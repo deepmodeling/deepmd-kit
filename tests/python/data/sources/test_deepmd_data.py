@@ -118,7 +118,6 @@ def test_cached_numpy_set_applies_copy_weights_once(tmp_path: Path) -> None:
     write_system(tmp_path, np.array([0]), sets)
     data = DeepmdData(str(tmp_path))
 
-    assert data.get_mean_batch_nframes(8) == 3
     for _ in range(3):
         batch = data.get_batch(8)
         np.testing.assert_array_equal(np.sort(batch["coord"][:, 0]), [0, 0, 1])
@@ -243,7 +242,7 @@ def test_hessian_frame_count_before_slicing(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("hdf5", [False, True])
-def test_uniform_numpy_counts_undersized_sets(tmp_path: Path, hdf5: bool) -> None:
+def test_uniform_numpy_counts_whole_system_batches(tmp_path: Path, hdf5: bool) -> None:
     paths = []
     container = tmp_path / "systems.h5"
     for index, sizes in enumerate(((1, 5), (2, 8))):
@@ -267,8 +266,8 @@ def test_uniform_numpy_counts_undersized_sets(tmp_path: Path, hdf5: bool) -> Non
         np.mean([data.get_batch(sys_idx=index)["coord"].shape[0] for _ in range(4)])
         for index in range(2)
     ]
-    np.testing.assert_allclose(means, [2, 3.5])
-    np.testing.assert_allclose(data.sys_probs * means, [14 / 11, 14 / 11])
+    np.testing.assert_allclose(means, [3, 5])
+    np.testing.assert_allclose(data.sys_probs * means, [15 / 8, 15 / 8])
     data = DeepmdDataSystem(paths, "mixed:4", auto_prob_style="prob_uniform")
     np.testing.assert_allclose(data.sys_probs, [0.5, 0.5])
     assert data.uniform_sampling_mass == 0.5

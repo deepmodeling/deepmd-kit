@@ -16,6 +16,9 @@ import pytest
 from deepmd.data.array.system import (
     DeepmdDataSystem,
 )
+from deepmd.data.batch import (
+    normalize_batch,
+)
 from deepmd.data.fields import (
     DataRequirementItem,
 )
@@ -31,6 +34,9 @@ from deepmd.data.progress import (
 from deepmd.data.samples import (
     make_stat_input,
     make_stat_sampler,
+)
+from deepmd.data.sources import (
+    DataSelection,
 )
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
@@ -156,11 +162,7 @@ def sparse_sources(tmp_path: Path) -> tuple[str, str, str]:
     sets = []
     with lmdb.open(lmdb_path) as db, db.begin(write=True) as txn:
         metadata = msgpack.unpackb(txn.get(b"__metadata__"))
-        metadata["label_availability"] = {
-            "version": 1,
-            "signatures": [["force"], ["atom_ener", "energy", "force"]],
-            "frame_ids": bytes([0, 0, 0, 1, 1]),
-        }
+        metadata["frame_system_ids"] = [0, 1, 0, 1, 0]
         txn.put(b"__metadata__", msgpack.packb(metadata))
         for index, ids in enumerate((np.arange(3), np.arange(3, 5))):
             coord = np.arange(6.0) + ids[:, None]
@@ -295,6 +297,64 @@ def test_sparse_sample_weights_and_training_progress(
             np.testing.assert_allclose(bias["energy"].sum(), 4.0)
             np.testing.assert_allclose(std["energy"], 4.0)
         assert collect_training_data_progress({"training": group}) == before
+
+
+def test_indexed_statistics_use_one_budget_per_label_group(
+    sparse_sources: tuple[str, str, str],
+) -> None:
+    """Only projected signatures divide one slot width into separate budgets."""
+    path = sparse_sources[2]
+    with lmdb.open(path) as db, db.begin(write=True) as txn:
+        metadata = msgpack.unpackb(txn.get(b"__metadata__"))
+        metadata["label_availability"] = {
+            "version": 1,
+            "signatures": [["force"], ["atom_ener", "energy", "force"]],
+            "frame_ids": bytes([0, 0, 0, 1, 1]),
+        }
+        txn.put(b"__metadata__", msgpack.packb(metadata))
+
+    unavailable = Path(sparse_sources[0]).parent / "unavailable"
+    too_wide = unavailable.parent / "wide"
+    for root, width in ((unavailable, 2), (too_wide, 5)):
+        write_system(
+            root,
+            np.zeros(width, dtype=np.int32),
+            [
+                {
+                    "coord": np.zeros((1, width * 3)),
+                    "box": np.eye(3),
+                    "numb_copy": np.zeros(1),
+                }
+            ],
+        )
+    selection = DataSelection(
+        {
+            "systems": [str(too_wide), str(unavailable), path, sparse_sources[0]],
+            "batch_size": "filter:4",
+        }
+    )
+    with closing(selection.open(["O", "H"])) as data:
+        data.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])
+        assert data.get_stat_nsystems() == 3
+        data.add_data_requirements([DataRequirementItem("energy", 1)])
+        selected = [
+            normalize_batch(next(data.iter_stat_batches(i))).selection
+            for i in range(1, data.get_stat_nsystems())
+        ]
+        assert [item.source_index for item in selected] == [2, 2, 3]
+        assert [item.frame_indices.tolist() for item in selected] == [
+            [0, 1],
+            [3, 4],
+            [0, 1],
+        ]
+        sample = make_stat_input(data, 1)
+        assert [row["coord"].reshape(2, -1)[:, 0].tolist() for row in sample] == [
+            [0, 1],
+            [3, 4],
+            [0, 1],
+        ]
+        bias, _ = compute_output_stats(sample, 2, "energy")
+        np.testing.assert_allclose(bias["energy"].sum(), 4.0)
 
 
 def test_atomic_energy_supplement(sparse_sources: tuple[str, str, str]) -> None:

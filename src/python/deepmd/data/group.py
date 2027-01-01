@@ -62,10 +62,10 @@ def bind_batches(
     """Bind fields, frame transforms and layout before planning a sampling pass.
 
     Each source already owns its group's filter. Transform streams follow
-    native source order across nested groups.
+    the expanded source order before any size filtering.
     """
     data.add_data_requirements(requirements)
-    for index, source in enumerate(iter_data_sources(data)):
+    for source in iter_data_sources(data):
         if transform is not None:
             install = getattr(source, "set_frame_transform", None)
             if install is None:
@@ -73,7 +73,7 @@ def bind_batches(
                     f"{type(source).__name__} cannot apply the required "
                     f"per-frame transform {type(transform).__name__}."
                 )
-            install(transform.for_source(index))
+            install(transform.for_source(source.source_index))
         set_layout = getattr(source, "use_ragged_batches", None)
         if set_layout is not None:
             set_layout(ragged)
@@ -158,6 +158,8 @@ class GroupedDataSystem:
         return np.concatenate(
             [
                 probability * normalized_weights(np.asarray(child.sys_probs))
+                if probability
+                else np.zeros(len(child.sys_probs), dtype=np.float64)
                 for child, probability in zip(
                     self.children, self.component_probabilities, strict=True
                 )

@@ -173,6 +173,8 @@ class LmdbDecodeConfig:
         frame-level diagnostics.
     select_fields
         Limit decoding to the selected task's inputs and labels.
+    source_index
+        File occurrence in the caller's expanded source list.
     """
 
     ntypes: int
@@ -184,6 +186,7 @@ class LmdbDecodeConfig:
     frame_transform: Callable[[dict[str, Any], int], dict[str, Any]] | None = None
     lmdb_type_map: list[str] | None = None
     select_fields: bool = False
+    source_index: int = 0
 
     def __post_init__(self) -> None:
         # A vacant site's index (-1) selects the last row and stays vacant.

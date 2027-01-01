@@ -10,7 +10,6 @@ from functools import (
     cached_property,
 )
 from typing import (
-    TYPE_CHECKING,
     Any,
 )
 
@@ -40,11 +39,6 @@ from deepmd.data.sampling import (
     uniform_sampling_weights,
 )
 
-if TYPE_CHECKING:
-    from deepmd.files.paths import (
-        DPPath,
-    )
-
 log = logging.getLogger(__name__)
 
 
@@ -63,6 +57,7 @@ class DeepmdDataSystem:
         sys_probs: list[float] | None = None,
         auto_prob_style: str = "prob_sys_size",
         sort_atoms: bool = True,
+        source_indices: tuple[int, ...] | None = None,
     ) -> None:
         """Open each system and establish its sampling probabilities.
 
@@ -89,6 +84,8 @@ class DeepmdDataSystem:
             accepts explicit probability blocks.
         sort_atoms
             Sort fixed-type atoms and their labels together by model type.
+        source_indices
+            Positions of retained systems in the expanded input list.
         """
         if not systems:
             raise ValueError("No systems provided")
@@ -136,10 +133,13 @@ class DeepmdDataSystem:
             ]
 
         self.nsystems = len(self.data_systems)
+        self.source_indices = np.asarray(
+            source.indices if source_indices is None else source_indices, dtype=np.int64
+        )
         self.sys_ntypes = max(system.get_ntypes() for system in self.data_systems)
         self.natoms = [system.natoms for system in self.data_systems]
         self.nbatches = [
-            system.get_sys_numb_batch(size)
+            system.population.nominal_batches(size)
             for system, size in zip(self.data_systems, self.batch_size, strict=True)
         ]
         self.type_map = check_type_map_consistency(
@@ -153,11 +153,10 @@ class DeepmdDataSystem:
             ):
                 if probability == 0:
                     continue
-                short = system.check_batch_size(size)
-                if short is not None:
-                    path, available = short
+                available = system.population.occurrences
+                if available < size:
                     warnings.warn(
-                        f"The frame count in {path} after applying numb_copy "
+                        f"The frame count in {system.source_name} after applying numb_copy "
                         f"({available}) is below the requested batch size ({size})."
                     )
 
@@ -186,8 +185,6 @@ class DeepmdDataSystem:
         sys_probs: list[float] | None = None,
         auto_prob_style: str = "prob_sys_size",
     ) -> None:
-        if not any(self.nbatches):
-            raise ValueError("No system has frames with positive numb_copy.")
         probabilities = system_probabilities(
             self.nbatches,
             sys_probs=sys_probs,
@@ -203,7 +200,7 @@ class DeepmdDataSystem:
             raise ValueError(
                 "A system with positive probability needs positive numb_copy."
             )
-        if not probabilities.any():
+        if any(self.nbatches) and not probabilities.any():
             raise ValueError("No nonempty system has positive probability.")
 
         if self.mixed_systems and self.batch_size[0] > 1:
@@ -229,7 +226,7 @@ class DeepmdDataSystem:
             return (np.asarray(self.nbatches) > 0).astype(np.float64)
         return np.asarray(
             [
-                system.get_mean_batch_nframes(size)
+                min(system.population.occurrences, size)
                 for system, size in zip(self.data_systems, self.batch_size, strict=True)
             ],
             dtype=np.float64,
@@ -262,6 +259,7 @@ class DeepmdDataSystem:
         )
         system = self.data_systems[index]
         batch = system.get_batch(self.batch_size[index])
+        batch["sid"] = int(self.source_indices[index])
         batch["natoms_vec"] = self.natoms_vec[index]
         if not system.pbc:
             batch["box"] = None
@@ -275,6 +273,7 @@ class DeepmdDataSystem:
         """
         return {
             "version": 1,
+            "source_indices": self.source_indices.tolist(),
             "batch_size": [int(size) for size in self.batch_size],
             "sys_probs": np.asarray(self.sys_probs).tolist(),
             "mixed_systems": self.mixed_systems,
@@ -285,6 +284,8 @@ class DeepmdDataSystem:
         """Validate all source identities before applying saved system weights."""
         if state.get("version") != 1:
             raise ValueError("Unsupported DeepmdDataSystem progress version")
+        if state.get("source_indices") != self.source_indices.tolist():
+            raise ValueError("Array progress has different source positions")
         if state.get("batch_size") != [int(size) for size in self.batch_size]:
             raise ValueError("DeepmdDataSystem progress has different batch sizes")
         try:
@@ -305,8 +306,13 @@ class DeepmdDataSystem:
         states = state.get("systems", [])
         if len(states) != self.nsystems:
             raise ValueError("DeepmdDataSystem progress has different systems")
-        for data, data_state in zip(self.data_systems, states, strict=True):
+        for data, data_state, size in zip(
+            self.data_systems, states, self.batch_size, strict=True
+        ):
             data._validate_state_dict(data_state)
+            stride = 1 if self.mixed_systems else min(size, data.population.occurrences)
+            if stride and data_state["next_position"] % stride:
+                raise ValueError("Array progress is not on a batch boundary")
         # Retain the checkpoint's exact thresholds for selection and rounding
         # the epoch length. NumPy uses the dtype for its probability tolerance.
         return saved_probs.astype(self.sys_probs.dtype, copy=False)
@@ -346,33 +352,32 @@ class DeepmdDataSystem:
         counts = self.natoms_vec[sys_idx].astype(np.int32, copy=False)
         system = self.data_systems[sys_idx]
         for batch in system.iter_stat_batches(self.batch_size[sys_idx]):
+            batch["sid"] = int(self.source_indices[sys_idx])
             batch["natoms_vec"] = counts
             if not system.pbc:
                 batch["box"] = None
             yield batch
 
     def _get_batch_mixed(self) -> dict:
-        """Interleave system and frame draws, then read each selected set once."""
+        """Interleave source and frame draws, then read each source once."""
         size = self.batch_size[0]
         systems = np.empty(size, dtype=np.int64)
         rows = np.empty(size, dtype=np.int64)
-        groups: dict[tuple[int, DPPath], list[int]] = {}
+        groups: dict[int, list[int]] = {}
         for position in range(size):
-            # Advancing a set may reshuffle its rows using the same RNG as
-            # system selection. Grouping therefore follows all logical draws.
+            # Source selection and shuffling consume the same random stream.
             index = int(sampling_rng.choice(self.nsystems, p=self.sys_probs))
             systems[position] = index
-            directory, selected = self.data_systems[index]._draw_rows(1)
-            rows[position] = selected[0]
-            groups.setdefault((index, directory), []).append(position)
+            rows[position] = self.data_systems[index]._draw_rows(1)[0]
+            groups.setdefault(index, []).append(position)
 
         counts = np.stack([self.natoms_vec[index] for index in systems])
         max_atoms = int(counts[:, 0].max())
 
         def parts() -> Iterator[tuple[np.ndarray, dict[str, Any]]]:
-            for (system, directory), positions in groups.items():
+            for system, positions in groups.items():
                 selection = np.asarray(positions)
-                data = self.data_systems[system]._read_batch(directory, rows[selection])
+                data = self.data_systems[system]._read_batch(rows[selection])
                 # A shorter local type map occupies the prefix of the
                 # system-wide type axis.
                 actual = data.pop("real_natoms_vec", None)
@@ -387,6 +392,8 @@ class DeepmdDataSystem:
         natoms[:3] = max_atoms
         batch["natoms_vec"] = natoms
         batch["real_natoms_vec"] = counts
+        batch["sid"] = self.source_indices[systems]
+        batch["fid"] = rows
         if not self.data_systems[systems[0]].pbc:
             batch["box"] = None
         return batch
@@ -408,14 +415,16 @@ class DeepmdDataSystem:
 
         The planned and consumed passes have the same size for array data.
 
-        Standard batches draw from one set at a time. Mixed batches select a
-        system for each frame and can cross set boundaries, so their frame
-        draws are grouped into batches after applying system probabilities.
+        Standard batches draw from one system. Mixed batches select a
+        system for each position, so their frame draws are grouped into
+        batches after applying system probabilities.
         """
         counts = [
-            system.get_sampling_pass_length(1 if self.mixed_systems else size)
+            system.population.training_batches(1 if self.mixed_systems else size)
             for system, size in zip(self.data_systems, self.batch_size, strict=True)
         ]
+        if not any(counts):
+            return 0
         draws = compute_total_numb_batch(counts, self.sys_probs)
         draws_per_batch = int(self.batch_size[0]) if self.mixed_systems else 1
         return (draws + draws_per_batch - 1) // draws_per_batch

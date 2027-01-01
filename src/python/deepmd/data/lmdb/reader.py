@@ -183,7 +183,6 @@ class LmdbDataReader:
 
         # Keep original IDs in block specifications, but only allocate rows
         # for retained systems. Gaps can span the entire int32 domain.
-        self._system_groups: dict[int, np.ndarray] | None = None
         if self._frame_system_ids is None:
             self.sampling_systems = np.array([0], dtype=np.int32)
             self.system_nframes = [self.nframes]
@@ -534,6 +533,7 @@ class LmdbDataReader:
         threshold = self._decode_config.pair_margin
         return {
             "path": self.lmdb_path,
+            "source_index": self._decode_config.source_index,
             "layout": self._layout_digest,
             "min_pair_dist": float(threshold.default) if threshold is not None else 0.0,
             "transaction": self._transaction().id(),
@@ -695,21 +695,6 @@ class LmdbDataReader:
     def frame_system_ids(self) -> np.ndarray | None:
         """Per-frame system index, or None when the metadata omits it."""
         return self._frame_system_ids
-
-    @property
-    def system_groups(self) -> dict[int, np.ndarray]:
-        """System index → the ascending dataset indices of its frames.
-
-        The lists are built only for consumers that need individual system
-        indices. Training probabilities use :attr:`system_nframes` directly.
-        """
-        if self._system_groups is None:
-            self._system_groups = (
-                _group_positions_by_value(self._frame_system_ids)
-                if self._frame_system_ids is not None
-                else {0: np.arange(self.nframes, dtype=np.int64)}
-            )
-        return self._system_groups
 
     def get_type_map(self) -> list[str]:
         """Name the element rows in the decoded geometry."""

@@ -29,10 +29,8 @@ from deepmd.data.lmdb.reader import (
 from deepmd.data.lmdb.sampling import (
     DistributedLmdbBatchSampler,
     LmdbBatchSampler,
+    collect_lmdb_sampling_groups,
     compute_block_targets,
-)
-from deepmd.data.lmdb.storage import (
-    _group_positions_by_value,
 )
 from deepmd.data.lmdb.validation import (
     LmdbTestDataNlocView,
@@ -49,8 +47,8 @@ class LmdbDataSystem:
 
     Each file forms one batch stream. The reader supplies frame data and the
     sampler controls the order and rank assignment of training draws.
-    Statistics visit each original system and atom count independently of
-    the training shuffle, label index, batching layout and prefetch queue.
+    Statistics share a budget across original systems with equal slot counts
+    and indexed label availability. They traverse each group in source order.
 
     Parameters
     ----------
@@ -76,6 +74,8 @@ class LmdbDataSystem:
         Number of distributed training processes. Values greater than one
         select :class:`DistributedLmdbBatchSampler`, which pads incomplete
         steps with batches from the beginning of the same epoch.
+    source_index
+        Position of this library in the expanded input list.
     """
 
     def __init__(
@@ -88,8 +88,10 @@ class LmdbDataSystem:
         num_workers: int | None = None,
         rank: int = 0,
         world_size: int = 1,
+        source_index: int = 0,
     ) -> None:
         self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
+        self._reader.decode_config.source_index = source_index
 
         block_targets = None
         if auto_prob_style is not None:
@@ -133,6 +135,11 @@ class LmdbDataSystem:
             self._sampler,
             num_workers,
         )
+
+    @property
+    def source_index(self) -> int:
+        """Return the file occurrence used by sampling and frame transforms."""
+        return self._reader.decode_config.source_index
 
     def use_ragged_batches(self, ragged: bool) -> None:
         """Select the layout :meth:`get_batch` delivers.
@@ -202,20 +209,8 @@ class LmdbDataSystem:
 
     @cached_property
     def _stat_groups(self) -> list[tuple[int, np.ndarray]]:
-        """Split only at physical system and atom-count boundaries."""
-        reader = self._reader
-        if reader.frame_system_ids is None or reader.sampling_nsystems == 1:
-            return sorted(reader.nloc_groups.items())
-
-        groups = []
-        for indices in reader.system_groups.values():
-            counts = reader.frame_nlocs[indices]
-            if np.all(counts == counts[0]):
-                groups.append((int(counts[0]), indices))
-            else:
-                for nloc, rows in _group_positions_by_value(counts).items():
-                    groups.append((nloc, indices[rows]))
-        return groups
+        """Use the same rectangular populations as ordinary training batches."""
+        return collect_lmdb_sampling_groups(self._reader)
 
     def has_eligible_frame(self) -> bool:
         """Check all retained frames independently of the training cursor."""
@@ -241,6 +236,7 @@ class LmdbDataSystem:
         self, data_requirement: list[DataRequirementItem]
     ) -> None:
         self._reader.add_data_requirements(data_requirement, select_fields=True)
+        self.__dict__.pop("_stat_groups", None)
 
     def set_frame_transform(
         self,

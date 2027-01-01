@@ -218,7 +218,7 @@ def test_filter_preserves_frame_and_system_ids(
         assert reader.nsystems == 4
         np.testing.assert_array_equal(reader.sampling_systems, [0, 2])
         assert reader.system_nframes == [2, 6]
-        assert not len(reader.system_groups.get(3, []))
+        assert 3 not in reader.frame_system_ids
         for i in (-1, len(reader)):
             with pytest.raises(IndexError):
                 reader[i]
@@ -351,7 +351,6 @@ def test_uniform_sampler_balances_a_bounded_pass(tmp_path: Path) -> None:
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=7)) as reader:
         assert reader.nsystems == 3
         assert reader.system_nframes == [7, 10, 13]
-        assert [len(reader.system_groups[i]) for i in range(3)] == [7, 10, 13]
         targets = compute_block_targets(
             "prob_uniform", reader.nsystems, reader.system_nframes
         )

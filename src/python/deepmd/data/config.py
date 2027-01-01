@@ -146,6 +146,7 @@ class DataSourceConfig:
     format: DatasetFormat
     systems: tuple[str, ...]
     batch_size: BatchSize
+    indices: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -164,31 +165,38 @@ class DataGroupConfig:
     sys_probs: list[float] | None
     prob: float | None
     min_pair_dist: float
+    offset: int
 
     @cached_property
     def sources(self) -> list[DataSourceConfig]:
-        """Group array systems into one stream and keep each LMDB independent.
+        """Preserve source order for both training draws and calibration scans.
 
-        LMDB filters individual frames and can remain available even when the
-        atom limit excludes every array system.
+        Consecutive array systems share a selector. Each LMDB retains its
+        own frame index and batch plan, including any size filtering.
         """
-        arrays = []
         sources = []
-        for index, path in enumerate(self.systems):
-            if not is_lmdb(path):
-                arrays.append(index)
-                continue
+        start = 0
+        while start < len(self.systems):
+            path = self.systems[start]
+            stop = start + 1
             size = self.batch_size
-            if isinstance(size, list):
-                size = size[index]
-            sources.append(DataSourceConfig("lmdb", (path,), size))
-        if arrays:
-            sizes = self.batch_size
-            if isinstance(sizes, list):
-                sizes = [sizes[index] for index in arrays]
-            source = array_source([self.systems[index] for index in arrays], sizes)
-            if source.systems:
-                sources.insert(0, source)
+            if is_lmdb(path):
+                if isinstance(size, list):
+                    size = size[start]
+                sources.append(
+                    DataSourceConfig("lmdb", (path,), size, (self.offset + start,))
+                )
+            else:
+                while stop < len(self.systems) and not is_lmdb(self.systems[stop]):
+                    stop += 1
+                if isinstance(size, list):
+                    size = size[start:stop]
+                source = array_source(
+                    self.systems[start:stop], size, offset=self.offset + start
+                )
+                if source.systems:
+                    sources.append(source)
+            start = stop
         if not sources:
             raise ValueError(
                 f"No system left in data group after applying {self.batch_size!r}."
@@ -196,26 +204,35 @@ class DataGroupConfig:
         return sources
 
 
-def array_source(systems: Sequence[str], batch_size: BatchSize) -> DataSourceConfig:
+def array_source(
+    systems: Sequence[str], batch_size: BatchSize, *, offset: int = 0
+) -> DataSourceConfig:
     """Resolve the retained array systems before assigning probabilities.
 
     A ``filter:N`` budget applies to whole systems. Sampling probabilities
     and block ranges refer to the retained systems in their original order.
     """
     if not isinstance(batch_size, str) or not batch_size.startswith("filter:"):
-        return DataSourceConfig("deepmd", tuple(systems), batch_size)
+        return DataSourceConfig(
+            "deepmd",
+            tuple(systems),
+            batch_size,
+            tuple(range(offset, offset + len(systems))),
+        )
     rule = BatchRule.parse(batch_size)
     retained = []
+    indices = []
     sizes = []
-    for path in systems:
+    for index, path in enumerate(systems, start=offset):
         natoms = (DPPath(path) / "type.raw").load_txt(ndmin=1).size
         if natoms <= rule.size:
             retained.append(path)
+            indices.append(index)
             sizes.append(rule.frames(natoms))
     removed = len(systems) - len(retained)
     if removed:
         log.warning("Removed %d systems with more than %d atoms.", removed, rule.size)
-    return DataSourceConfig("deepmd", tuple(retained), sizes)
+    return DataSourceConfig("deepmd", tuple(retained), sizes, tuple(indices))
 
 
 def resolve_data_groups(
@@ -225,6 +242,7 @@ def resolve_data_groups(
 ) -> list[DataGroupConfig]:
     """Resolve every group's paths and validate format-dependent options."""
     result = []
+    offset = 0
     for index, group in enumerate(data_group_configs(config)):
         if "systems" not in group:
             raise ValueError(f"Data group {index} is missing required field 'systems'.")
@@ -273,6 +291,8 @@ def resolve_data_groups(
                 sys_probs=group.get("sys_probs"),
                 prob=group.get("prob"),
                 min_pair_dist=float(group.get("min_pair_dist", 0.0)),
+                offset=offset,
             )
         )
+        offset += len(systems)
     return result

@@ -13,6 +13,7 @@ from dataclasses import (
     dataclass,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     ClassVar,
     Literal,
@@ -30,6 +31,11 @@ from deepmd.dpmodel.precision import (
 from deepmd.files.paths import (
     DPPath,
 )
+
+if TYPE_CHECKING:
+    from deepmd.data.batch import (
+        FrameSelection,
+    )
 
 DataRequirementSourcePolicy = Literal["tracked", "default", "derived"]
 
@@ -396,8 +402,10 @@ class DataBatch(dict[str, Any]):
         pair_filter_enabled: bool | None = None,
         *,
         per_atom_strides: Mapping[str, int] | None = None,
+        selection: "FrameSelection | None" = None,
     ) -> None:
         super().__init__(values)
+        self.selection = selection
         self.pair_filter_enabled = pair_filter_enabled
         self.per_atom_strides = per_atom_strides
 

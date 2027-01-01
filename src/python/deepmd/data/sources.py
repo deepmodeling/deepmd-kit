@@ -133,6 +133,7 @@ class DataSelection:
                         type_map=type_map,
                         sys_probs=group.sys_probs,
                         auto_prob_style=group.auto_prob or "prob_sys_size",
+                        source_indices=source.indices,
                     )
                     arrays.append(child)
                 else:
@@ -145,6 +146,7 @@ class DataSelection:
                         type_map,
                         batch_size=source.batch_size,
                         auto_prob_style=group.auto_prob,
+                        source_index=source.indices[0],
                         seed=seed,
                         rank=rank,
                         world_size=world_size,
@@ -152,6 +154,10 @@ class DataSelection:
                 if margin is not None:
                     child.add_data_requirements([margin])
                 children.append(child)
+            # Only the full group must contain a sampleable source. Array
+            # runs separated by an LMDB may individually have no copies.
+            if not any(child.get_model_sampling_size() for child in children):
+                raise ValueError("No frames remain after size and numb_copy filtering.")
             group_sources.append(children)
 
         ntypes = max(

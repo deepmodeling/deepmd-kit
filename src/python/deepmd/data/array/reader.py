@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Read frame and atom columns from NumPy or HDF5 sets."""
 
-import bisect
 import copy
 import hashlib
 from collections.abc import (
@@ -31,16 +30,21 @@ from deepmd.data.array.columns import (
     grid_extent,
 )
 from deepmd.data.array.sampling import (
+    FramePopulation,
+    SetSelection,
+)
+from deepmd.data.batch import (
     FrameSelection,
-    shuffled_rows,
 )
 from deepmd.data.distance import (
     assign_pair_margin,
     pair_margin_frame_mask,
 )
 from deepmd.data.fields import (
+    DataBatch,
     DataRequirementItem,
     availability_requirement_keys,
+    batch_find_flag,
     canonical_data_key,
     frame_major_extent,
     frame_type_counts,
@@ -158,18 +162,16 @@ class DeepmdData:
         self.sort_atoms = sort_atoms
         self.idx_map = self._make_idx_map(self.atom_type)
         self.requirements: dict[str, DataRequirementItem] = {}
-        self.set_count = 0
-        self.iterator = 0
-        self._batch_set_size = 0
+        self._pass_number = 0
+        self._next_position = 0
         self._batch_shuffle_state: tuple | None = None
-        self._batch_columns: SetColumns | None = None
         self._batch_indices: np.ndarray | None = None
         self._shuffle_test = shuffle_test
         self._test_rows: tuple[np.ndarray, np.ndarray] | None = None
-        self._test_set: FrameSelection | None = None
+        self._test_set: SetSelection | None = None
         self._set_sizes = {path: frame_count(path) for path in self.dirs}
-        self.prefix_sum = np.cumsum(list(self._set_sizes.values())).tolist()
-        self.nframes = self.prefix_sum[-1]
+        self._boundaries = np.cumsum([0, *self._set_sizes.values()], dtype=np.int64)
+        self.nframes = int(self._boundaries[-1])
         self.add_data_requirements(
             [
                 DataRequirementItem("box", 9, must=self.pbc),
@@ -192,7 +194,7 @@ class DeepmdData:
             if key == "numb_copy":
                 self._batch_indices = None
                 self._test_rows = None
-                self.__dict__.pop("_sampling_layout", None)
+                self.__dict__.pop("population", None)
         self._bind_columns()
 
     def _bind_columns(self) -> None:
@@ -202,36 +204,20 @@ class DeepmdData:
         # all sets. A nonperiodic batch retains only the zero placeholder.
         if not self.pbc and not self.requirements["box"].must:
             self._column_names["box"] = ()
-        # A compact type selection can have a different width in each frame.
-        # Only the rows requested together must share one output shape.
-        self._compact_mixed = self.mixed_type and any(
-            field.compact for field in self.requirements.values()
+        self._sets = [
+            SetColumns(path, size, self._column_names)
+            for path, size in self._set_sizes.items()
+        ]
+        # Compact mixed labels and frame-major point counts can vary by
+        # selection. Wider speculative reads would impose extra shape checks.
+        self._variable_shape = any(
+            (self.mixed_type and field.compact) or field.special_shape == "frame_major"
+            for field in self.requirements.values()
         )
-        # Column layouts affect decoded data and test work budgets. The
-        # current shuffle and test row order depend only on copy counts.
-        active = self._batch_columns.directory if self._batch_columns else None
-        self._bind_batch_set(active)
-        self._test_set = None
-
-    def _bind_batch_set(self, directory: DPPath | None) -> None:
-        """Keep decoded arrays and their memory budget local to one set."""
-        self._batch_columns = (
-            self._columns(directory) if directory is not None else None
-        )
-        self.batch_set: dict[str, Any] | None = None
+        self._canonical: dict[str, Any] | None = None
         self._batch_block: tuple[int, int, dict[str, Any]] | None = None
         self._cache_capacity = 0
-
-    def check_batch_size(self, batch_size: int) -> tuple[DPPath, int] | None:
-        """Return the first active set that supplies fewer draws than a batch."""
-        sizes, _ = self._sampling_layout
-        for directory, size in zip(self.dirs, sizes, strict=True):
-            if 0 < size < batch_size:
-                return directory, int(size)
-        return None
-
-    def _columns(self, directory: DPPath) -> SetColumns:
-        return SetColumns(directory, self._set_sizes[directory], self._column_names)
+        self._test_set = None
 
     def _copy_counts(self, columns: SetColumns) -> np.ndarray | None:
         """Read explicit copy weights, keeping an absent column implicit."""
@@ -251,138 +237,84 @@ class DeepmdData:
         return copies
 
     @cached_property
-    def _sampling_layout(self) -> tuple[np.ndarray, str]:
-        """Count eligible draws and identify their source rows without expanding them."""
-        sizes = []
-        digest = hashlib.sha256()
-        for path, size in self._set_sizes.items():
-            copies = self._copy_counts(self._columns(path))
-            sizes.append(size if copies is None else int(copies.sum()))
+    def population(self) -> FramePopulation:
+        """Combine copy counts in original frame order, defaulting to one."""
+        counts = None
+        total = 0
+        for index, columns in enumerate(self._sets):
+            copies = self._copy_counts(columns)
+            total += columns.nframes if copies is None else int(copies.sum())
             if copies is not None and not np.all(copies == 1):
-                digest.update(str(len(sizes)).encode() + b":")
-                digest.update(np.ascontiguousarray(copies, dtype="<i8"))
-        if sum(sizes) > np.iinfo(np.intp).max:
+                if counts is None:
+                    counts = np.ones(self.nframes, dtype=np.int64)
+                start, stop = self._boundaries[index : index + 2]
+                counts[start:stop] = copies
+        if total > np.iinfo(np.intp).max:
             raise ValueError(f"Total numb_copy is out of range in {self.source_name}")
-        return np.asarray(sizes, dtype=np.int64), digest.hexdigest()
-
-    def _sampling_batches(self, batch_size: int) -> tuple[np.ndarray, np.ndarray]:
-        """Return nonempty set sizes and their draw counts after copy expansion."""
-        sizes, _ = self._sampling_layout
-        sizes = sizes[sizes > 0]
-        return sizes, np.maximum(1, sizes // batch_size)
-
-    def get_sampling_pass_length(self, batch_size: int) -> int:
-        """Count actual draws in one pass, excluding sets with zero copies."""
-        _, counts = self._sampling_batches(batch_size)
-        return int(counts.sum())
-
-    def get_mean_batch_nframes(self, batch_size: int) -> float:
-        """Return the initial pass's mean batch size, including undersized sets.
-
-        A set smaller than one batch is returned whole. Larger sets drop their
-        short tail, as in :meth:`get_batch`. Copy weights are applied before
-        counting batches.
-        """
-        sizes, counts = self._sampling_batches(batch_size)
-        if not sizes.size:
-            return 0.0
-        return float(np.dot(counts, np.minimum(sizes, batch_size)) / counts.sum())
+        return FramePopulation(self.nframes, counts)
 
     def iter_stat_batches(self, batch_size: int) -> Iterator[dict[str, Any]]:
-        """Read one copy-weighted pass independently of the training shuffle.
+        """Read one ordered pass without advancing the training cursor."""
+        for rows in self.population.ordered_batches(batch_size):
+            data = self._decode_frames(rows)
+            self._resolve_derived_fields(data)
+            data["fid"] = rows
+            yield data
 
-        Set boundaries carry no sampling weight. Join a short set tail to
-        the next set before applying a per-system batch limit. Only explicit
-        copy counts require an index table, indexed by the cumulative number
-        of occurrences so the expanded table need not fit in memory.
-        """
-        parts = []
-        filled = 0
-        for directory in self.dirs:
-            columns = self._columns(directory)
-            ends = None
-            size = columns.nframes
-            counts = self._copy_counts(columns)
-            if counts is not None:
-                ends = np.cumsum(counts, dtype=np.int64)
-                size = int(ends[-1]) if ends.size else 0
-            start = 0
-            while start < size:
-                stop = min(start + batch_size - filled, size)
-                rows = np.arange(start, stop, dtype=np.int64)
-                if ends is not None:
-                    rows = np.searchsorted(ends, rows, side="right")
-                part = self._decode_rows(SetRows(columns, rows))
-                self._resolve_derived_fields(part)
-                start = stop
-                if not filled and len(rows) == batch_size:
-                    yield part
-                    continue
-                parts.append(
-                    (np.arange(filled, filled + len(rows), dtype=np.int64), part)
+    def get_batch(self, batch_size: int) -> dict[str, Any]:
+        """Draw a whole-system batch and retain the original frame identities."""
+        rows = self._draw_rows(batch_size)
+        data = self._read_batch(rows)
+        data["fid"] = rows
+        return data
+
+    def _draw_rows(self, batch_size: int) -> np.ndarray:
+        """Select original frame indices, dropping at most one tail per pass."""
+        population = self.population
+        size = population.occurrences
+        if not size:
+            raise ValueError(f"No frames with positive numb_copy in {self.source_name}")
+        if not self._pass_number or self._next_position + batch_size > size:
+            self._batch_shuffle_state = sampling_rng.get_state()
+            self._batch_indices = population.shuffled_rows()
+            self._pass_number += 1
+            self._next_position = 0
+            self._batch_block = None
+            # Reuse small sources in original order after measuring their
+            # decoded footprint. Zero-copy frames need never be read.
+            if (
+                self._canonical is None
+                and self.nframes <= self._cache_capacity
+                and (population.copies is None or np.all(population.copies > 0))
+            ):
+                self._canonical = self._decode_frames(
+                    np.arange(self.nframes, dtype=np.int64)
                 )
-                filled += len(rows)
-                if filled == batch_size:
-                    yield assemble_rows(parts, filled, self.requirements)
-                    parts.clear()
-                    filled = 0
-        if filled:
-            yield assemble_rows(parts, filled, self.requirements)
-
-    def get_batch(self, batch_size: int) -> dict:
-        """Draw a batch without crossing a set boundary."""
-        directory, rows = self._draw_rows(batch_size)
-        return self._read_batch(directory, rows)
-
-    def _draw_rows(self, batch_size: int) -> tuple[DPPath, np.ndarray]:
-        """Advance one draw, keeping selection independent of row decoding."""
-        if self.iterator + batch_size > self._batch_set_size:
-            for _ in self.dirs:
-                directory = self.dirs[self.set_count % len(self.dirs)]
-                self._load_batch_set(directory)
-                self.set_count += 1
-                if self._batch_set_size:
-                    break
-            else:
-                raise ValueError(f"No frames with positive numb_copy in {self.dirs}")
         elif self._batch_indices is None:
-            # Reconstruct only the active shuffle. An exhausted set advances
-            # directly to the next one without any additional RNG draws.
-            iterator = self.iterator
-            set_size = self._batch_set_size
-            self._load_batch_set(
-                self.dirs[(self.set_count - 1) % len(self.dirs)],
-                shuffle_state=self._batch_shuffle_state,
-            )
-            if self._batch_set_size != set_size:
-                raise ValueError("The restored data set has a different numb_copy size")
-            self.iterator = iterator
-        assert self._batch_columns is not None and self._batch_indices is not None
-        start = self.iterator
-        self.iterator += batch_size
-        return self._batch_columns.directory, self._batch_indices[start : self.iterator]
+            self._batch_indices = population.shuffled_rows(self._batch_shuffle_state)
+        start = self._next_position
+        self._next_position = min(start + batch_size, size)
+        return self._batch_indices[start : self._next_position]
 
-    def _read_batch(self, directory: DPPath, rows: np.ndarray) -> dict[str, Any]:
-        """Gather one set in draw order, then derive fields for these rows only."""
-        assert self._batch_columns is not None
-        if directory != self._batch_columns.directory:
-            batch = self._load_set(directory, rows)
-        elif self.batch_set is not None:
-            batch = self._get_subdata(self.batch_set, rows)
+    def _read_batch(self, rows: np.ndarray) -> dict[str, Any]:
+        """Derive distance margins only for this draw, outside the decoded cache."""
+        if self._canonical is not None:
+            data = self._get_subdata(self._canonical, rows)
+        elif self._variable_shape:
+            data = self._decode_frames(rows)
         else:
-            batch = self._read_draws(rows)
-        self._resolve_derived_fields(batch)
-        return batch
+            data = self._read_draws(rows)
+        self._resolve_derived_fields(data)
+        return data
 
     def _read_draws(self, rows: np.ndarray) -> dict[str, Any]:
-        """Amortize decoding over consecutive draws from one shuffled set."""
-        assert self._batch_columns is not None and self._batch_indices is not None
-        stop = self.iterator
+        """Amortize decoding over bounded intervals in the current permutation."""
+        assert self._batch_indices is not None
+        stop = self._next_position
         start = stop - len(rows)
-        # A mixed batch can span multiple passes over the same set. Only
-        # draws from the active shuffle form an interval in _batch_indices.
-        if start < 0 or self._compact_mixed:
-            return self._decode_rows(SetRows(self._batch_columns, rows))
+        # A mixed batch may span multiple passes over the same system.
+        if start < 0:
+            return self._decode_frames(rows)
         if self._batch_block is not None:
             begin, end, data = self._batch_block
             if begin <= start and stop <= end:
@@ -390,31 +322,37 @@ class DeepmdData:
                     data, np.arange(start - begin, stop - begin, dtype=np.intp)
                 )
 
-        # Decode just the first request to measure storage after expansion,
-        # including repeated, sparse and defaulted fields. A subsequent block
-        # covers at most as many draws as have already been consumed.
+        # Limit read-ahead by measured storage and work already requested.
         size = min(
-            _MAX_BLOCK_FRAMES, self._cache_capacity, start, self._batch_set_size - start
+            _MAX_BLOCK_FRAMES,
+            self._cache_capacity,
+            start,
+            len(self._batch_indices) - start,
         )
         if size <= len(rows):
-            data = self._decode_rows(SetRows(self._batch_columns, rows))
+            data = self._decode_frames(rows)
             if not self._cache_capacity:
-                # Availability scalars are stored once, even when copy weights
-                # make the first request larger than the physical set.
                 fixed = sum(v.nbytes for v in data.values() if not v.ndim)
                 per_frame = sum(v.nbytes for v in data.values() if v.ndim) // len(rows)
                 self._cache_capacity = (_MAX_BLOCK_BYTES - fixed) // per_frame
             return data
         block = self._batch_indices[start : start + size]
-        data = self._decode_rows(SetRows(self._batch_columns, block))
+        data = self._decode_frames(block)
         self._batch_block = (start, start + size, data)
         return self._get_subdata(data, np.arange(len(rows), dtype=np.intp))
+
+    def _decode_frames(self, indices: np.ndarray) -> dict[str, Any]:
+        """Resolve system-wide indices only after the caller chooses the batch."""
+        if len(self._sets) == 1:
+            return self._decode_rows(SetRows(self._sets[0], indices))
+        sets = np.searchsorted(self._boundaries[1:], indices, side="right")
+        return self._gather_rows(sets, indices - self._boundaries[sets])
 
     def _progress_identity(self) -> dict[str, Any]:
         """Describe the source using metadata already read at construction."""
         return {
             "sets": self._set_names,
-            "prefix_sum": self.prefix_sum,
+            "prefix_sum": self._boundaries[1:].tolist(),
             "atom_types": hashlib.sha256(self.atom_type.tobytes()).hexdigest(),
             "type_map": self.type_map,
             "sort_atoms": self.sort_atoms,
@@ -427,27 +365,25 @@ class DeepmdData:
         threshold = self.requirements.get("pair_margin")
         return {
             "min_pair_dist": float(threshold.default) if threshold is not None else 0.0,
-            "copies": self._sampling_layout[1],
+            "copies": self.population.copy_digest,
             "type_indices": self.type_idx_map.tolist()
             if self.type_idx_map is not None
             else None,
         }
 
     def state_dict(self) -> dict[str, Any]:
-        """Return compact batch progress, without frame arrays or permutations.
+        """Record the pass and next occurrence, excluding speculative reads.
 
-        The shared :mod:`deepmd.sampling_rng` state must be checkpointed
-        separately, once for all readers. Only the state before the active
-        set's shuffle is retained here to reconstruct its order lazily.
+        The state before this pass reconstructs its permutation. The trainer
+        separately records the shared stream after all consumed draws.
         """
         return copy.deepcopy(
             {
                 "version": 1,
                 "identity": self._progress_identity(),
                 "sampling": self._sampling_identity(),
-                "set_count": int(self.set_count),
-                "iterator": int(self.iterator),
-                "set_size": int(self._batch_set_size),
+                "pass_number": self._pass_number,
+                "next_position": self._next_position,
                 "shuffle_state": self._batch_shuffle_state,
             }
         )
@@ -457,55 +393,36 @@ class DeepmdData:
             raise ValueError("Unsupported DeepmdData progress version")
         if state.get("identity") != self._progress_identity():
             raise ValueError("DeepmdData progress does not match the data source")
-        if "sampling" in state and state["sampling"] != self._sampling_identity():
+        if state.get("sampling") != self._sampling_identity():
             raise ValueError(
                 "Array sampling changed (numb_copy, type mapping or min_pair_dist). "
                 "Set training.reset_data_progress=true to restart sampling."
             )
-        for key in ("set_count", "iterator", "set_size"):
+        for key in ("pass_number", "next_position"):
             if type(state.get(key)) is not int or state[key] < 0:
                 raise ValueError(f"Invalid DeepmdData progress {key}")
         shuffle_state = state.get("shuffle_state")
-        if state["set_count"] == 0:
-            if state["iterator"] or state["set_size"] or shuffle_state is not None:
+        if state["pass_number"] == 0:
+            if state["next_position"] or shuffle_state is not None:
                 raise ValueError("Invalid unstarted DeepmdData progress")
-        elif shuffle_state is None:
+            return
+        if not 0 < state["next_position"] <= self.population.occurrences:
+            raise ValueError("DeepmdData progress exceeds the sampling pass")
+        if shuffle_state is None:
             raise ValueError("Missing DeepmdData shuffle state")
-        if shuffle_state is not None:
-            try:
-                sampling_rng.numpy_state(shuffle_state)
-            except (TypeError, ValueError, OverflowError) as error:
-                raise ValueError("Invalid DeepmdData shuffle state") from error
+        try:
+            sampling_rng.numpy_state(shuffle_state)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("Invalid DeepmdData shuffle state") from error
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        """Restore logical progress without loading or scanning frame data.
-
-        A same-set canonical cache may be reused when its requirements have
-        not changed. New readers reconstruct arrays only on the next batch.
-        """
+        """Restore the cursor while preserving any cache in original frame order."""
         self._validate_state_dict(state)
-        active_set = (
-            self.dirs[(state["set_count"] - 1) % len(self.dirs)]
-            if state["set_count"]
-            else None
-        )
-        keep_set = (
-            self._batch_columns is not None
-            and self._batch_columns.directory == active_set
-        )
-        keep_order = (
-            keep_set
-            and self._batch_shuffle_state == state["shuffle_state"]
-            and self._batch_set_size == state["set_size"]
-        )
-        if not keep_set:
-            self._bind_batch_set(None)
-        if not keep_order:
+        if self._batch_shuffle_state != state["shuffle_state"]:
             self._batch_indices = None
             self._batch_block = None
-        self.set_count = state["set_count"]
-        self.iterator = state["iterator"]
-        self._batch_set_size = state["set_size"]
+        self._pass_number = state["pass_number"]
+        self._next_position = state["next_position"]
         self._batch_shuffle_state = copy.deepcopy(state["shuffle_state"])
 
     def _resolve_derived_fields(self, data: dict[str, Any]) -> None:
@@ -537,7 +454,9 @@ class DeepmdData:
         """
         total = len(self.test_set)
         count = total if ntests == -1 else min(ntests, total)
-        return self._test_batch(*self.test_set.rows(0, count), include_missing=True)
+        data = self._gather_rows(*self.test_set.rows(0, count))
+        self._resolve_derived_fields(data)
+        return data
 
     def iter_test(
         self,
@@ -571,35 +490,34 @@ class DeepmdData:
         for sets, rows in self.test_set.batches(
             self.natoms, chunk_atoms, numb_test, hessian_output
         ):
-            yield self._test_batch(sets, rows)
+            data = self._gather_rows(sets, rows, include_missing=False)
+            self._resolve_derived_fields(data)
+            selection = FrameSelection(0, self._boundaries[sets] + rows)
+            yield DataBatch(data, selection=selection)
 
-    def _test_batch(
-        self, sets: np.ndarray, rows: np.ndarray, *, include_missing: bool = False
-    ) -> dict:
-        """Gather each set once and restore the sampled frame order."""
+    def _gather_rows(
+        self, sets: np.ndarray, rows: np.ndarray, *, include_missing: bool = True
+    ) -> dict[str, Any]:
+        """Gather each set once and restore the requested frame order."""
         if not len(sets) or np.all(sets == sets[0]):
-            directory = self.dirs[sets[0] if len(sets) else 0]
-            return self._read_test_rows(directory, rows, include_missing)
+            columns = self._sets[sets[0] if len(sets) else 0]
+            return self._decode_rows(
+                SetRows(columns, rows), include_missing=include_missing
+            )
 
         positions = np.argsort(sets, kind="stable")
         boundaries = np.flatnonzero(np.diff(sets[positions])) + 1
         parts = (
             (
                 group,
-                self._read_test_rows(
-                    self.dirs[sets[group[0]]], rows[group], include_missing
+                self._decode_rows(
+                    SetRows(self._sets[sets[group[0]]], rows[group]),
+                    include_missing=include_missing,
                 ),
             )
             for group in np.split(positions, boundaries)
         )
         return assemble_rows(parts, len(rows), self.requirements)
-
-    def _read_test_rows(
-        self, directory: DPPath, rows: np.ndarray, include_missing: bool
-    ) -> dict[str, Any]:
-        data = self._load_set(directory, rows, include_missing=include_missing)
-        self._resolve_derived_fields(data)
-        return data
 
     def has_eligible_frame(self) -> bool:
         """Check retained geometries without consuming the training cursor."""
@@ -612,8 +530,8 @@ class DeepmdData:
         self, *, training: bool = True
     ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
         """Read each eligible geometry once, independently of its multiplicity."""
-        for path in self.dirs:
-            columns = self._columns(path)
+        for columns in self._sets:
+            path = columns.directory
             copies = self._copy_counts(columns) if training else None
             for start in range(0, columns.nframes, _MAX_BLOCK_FRAMES):
                 rows = np.arange(
@@ -664,13 +582,6 @@ class DeepmdData:
         """Get the type map."""
         return self.type_map
 
-    def get_sys_numb_batch(self, batch_size: int) -> int:
-        """Count nominal stored batches for systems with at least one draw."""
-        sizes, _ = self._sampling_layout
-        if not sizes.any():
-            return 0
-        return sum(max(1, size // batch_size) for size in self._set_sizes.values())
-
     def get_natoms_vec(self, ntypes: int) -> np.ndarray:
         """Count atom slots in entries 0 and 1 and atoms of type t in entry 2 + t."""
         return frame_type_counts(
@@ -681,9 +592,7 @@ class DeepmdData:
         """Read one frame by system-wide index with explicit atomic component axes."""
         if index < 0 or index >= self.nframes:
             raise IndexError(f"Frame index {index} out of range [0, {self.nframes})")
-        source = bisect.bisect_right(self.prefix_sum, index)
-        row = index - (self.prefix_sum[source - 1] if source else 0)
-        batch = self._load_set(self.dirs[source], np.asarray([row], dtype=np.int64))
+        batch = self._decode_frames(np.asarray([index], dtype=np.int64))
         self._resolve_derived_fields(batch)
         frame = self._get_subdata(batch, 0)
         for key, options in self.requirements.items():
@@ -700,46 +609,16 @@ class DeepmdData:
 
     @staticmethod
     def _get_subdata(data: dict[str, Any], idx: np.ndarray | int) -> dict[str, Any]:
-        """Select rows from a single set with scalar availability."""
-        return {
-            key: value if key.startswith("find_") else value[idx]
-            for key, value in data.items()
-        }
-
-    def _load_batch_set(
-        self, set_name: DPPath, *, shuffle_state: tuple | None = None
-    ) -> None:
-        """Plan the next pass in canonical source order.
-
-        Decode bounded blocks in shuffle order. On subsequent passes, retain
-        a small uniform set in source order only when all its rows participate.
-        """
-        if self._batch_columns is None or self._batch_columns.directory != set_name:
-            self._bind_batch_set(set_name)
-        assert self._batch_columns is not None
-        self._batch_block = None
-        if self.batch_set is not None:
-            copies = self.batch_set["numb_copy"]
-        else:
-            copies = self._copy_counts(self._batch_columns)
-            # Reuse the measured byte budget only after a complete pass.
-            # Zero-copy frames must never be decoded to populate the cache.
-            if (
-                shuffle_state is None
-                and 0 < self._batch_columns.nframes <= self._cache_capacity
-                and (copies is None or np.all(copies > 0))
-            ):
-                self.batch_set = self._decode_rows(SetRows(self._batch_columns))
-        self._batch_shuffle_state = (
-            sampling_rng.get_state()
-            if shuffle_state is None
-            else copy.deepcopy(shuffle_state)
-        )
-        self._batch_indices = shuffled_rows(
-            self._batch_columns.nframes, copies, shuffle_state
-        )
-        self._batch_set_size = len(self._batch_indices)
-        self.iterator = 0
+        """Slice labeled rows, preserving scalar flags for uniform availability."""
+        result = {}
+        for key, value in data.items():
+            if not value.ndim:
+                result[key] = value
+            elif key.startswith("find_"):
+                result[key] = batch_find_flag(value[idx])
+            else:
+                result[key] = value[idx]
+        return result
 
     @property
     def shuffle_test(self) -> bool:
@@ -752,36 +631,23 @@ class DeepmdData:
             self._test_rows = None
             self._test_set = None
 
-    def _test_copy_counts(self) -> np.ndarray | None:
-        """Collect frame weights only for systems with explicit copy counts."""
-        weights = None
-        start = 0
-        for path, stop in zip(self.dirs, self.prefix_sum, strict=True):
-            copies = self._copy_counts(self._columns(path))
-            if copies is not None:
-                if weights is None:
-                    weights = np.ones(self.nframes, dtype=np.int64)
-                weights[start:stop] = copies
-            start = stop
-        return weights
-
     def _sample_test_rows(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Fix the test permutation independently of the selected label columns."""
         if self.shuffle_test and self._test_rows is None:
-            order = shuffled_rows(self.nframes, self._test_copy_counts())
-            boundaries = np.asarray([0, *self.prefix_sum])
+            order = self.population.shuffled_rows()
+            boundaries = self._boundaries
             sets = np.searchsorted(boundaries[1:], order, side="right")
             self._test_rows = sets, order - boundaries[sets]
         return self._test_rows
 
     @property
-    def test_set(self) -> FrameSelection:
+    def test_set(self) -> SetSelection:
         """Plan source rows and work budgets without reading label payloads."""
         if self._test_set is None:
             self._test_set = self._plan_test()
         return self._test_set
 
-    def _plan_test(self) -> FrameSelection:
+    def _plan_test(self) -> SetSelection:
         flags = []
         extent = np.zeros(len(self.dirs), dtype=np.int64)
         hessian = np.zeros(len(self.dirs), dtype=bool)
@@ -816,25 +682,13 @@ class DeepmdData:
                     )
                 extent = np.maximum(extent, extents)
 
-        return FrameSelection(
-            np.asarray([0, *self.prefix_sum]),
+        return SetSelection(
+            self._boundaries,
             self._sample_test_rows(),
             tuple(flags),
             extent,
             hessian,
         )
-
-    def _load_set(
-        self,
-        set_name: DPPath | str,
-        rows: np.ndarray | None = None,
-        *,
-        include_missing: bool = True,
-    ) -> dict[str, Any]:
-        """Decode selected rows of every requested column in a single set."""
-        directory = set_name if isinstance(set_name, DPPath) else DPPath(set_name)
-        source = SetRows(self._columns(directory), rows)
-        return self._decode_rows(source, include_missing=include_missing)
 
     def _decode_rows(
         self, rows: SetRows, *, include_missing: bool = True

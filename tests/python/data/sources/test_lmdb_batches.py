@@ -143,7 +143,6 @@ def _expected_mixed_nloc_batch(indices: list[int], nlocs: list[int]) -> dict:
         "find_aparam": np.float32(0.0),
         "find_spin": np.float32(0.0),
         "find_charge_spin": np.float32(0.0),
-        "sid": np.array([0], dtype=np.int64),
     }
 
 
@@ -180,7 +179,8 @@ def test_batches_preserve_draw_order_and_pad_only_atoms(mixed_nloc_lmdb: str) ->
             )
             expected = _expected_mixed_nloc_batch(indices, nlocs)
             batch = reader.decode_batch(indices)
-            assert batch.keys() == expected.keys() | {"fid"}
+            assert batch.keys() == expected.keys() | {"fid", "sid"}
+            assert batch["sid"] == 0
             assert batch["fid"] == indices
             for key, value in expected.items():
                 assert batch[key].shape == value.shape

@@ -292,7 +292,7 @@ def decode_lmdb_batch(
     if config.pair_margin is not None and config.frame_transform is None:
         _assign_pair_margin(batch, config.pair_margin, layout)
     _finalize_find_flags(batch)
-    batch["sid"] = np.asarray([0], dtype=np.int64)
+    batch["sid"] = config.source_index
     return batch
 
 

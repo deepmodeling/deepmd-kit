@@ -79,6 +79,26 @@ def test_single_task_epochs_round_up(num_epoch: float, expected: int) -> None:
     assert schedule.model_prob is None
 
 
+def test_decimal_epoch_budget_rounds_once() -> None:
+    tasks = _tasks("a", "b", batches=100)
+    epochs = {"a": 0.012, "b": 0.012}
+    schedule = resolve_step_schedule(
+        {"num_epoch_dict": epochs}, multi_task=True, tasks=tasks
+    )
+    assert schedule.num_steps == 3
+    np.testing.assert_array_equal(schedule.model_prob, [0.5, 0.5])
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        resolve_step_schedule(
+            {"num_epoch_dict": epochs, "model_prob": {"a": 1, "b": 1}},
+            multi_task=True,
+            tasks=tasks,
+        )
+    ordinary = resolve_step_schedule(
+        {"numb_epoch": 0.14}, multi_task=False, tasks=_tasks("Default", batches=100)
+    )
+    assert ordinary.num_steps == 14
+
+
 def test_single_task_requires_a_run_length() -> None:
     with pytest.raises(ValueError, match=r"numb_steps or training\.numb_epoch"):
         resolve_step_schedule(

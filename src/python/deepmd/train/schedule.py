@@ -6,8 +6,13 @@ from __future__ import (
 )
 
 import logging
+import math
+import sys
 from dataclasses import (
     dataclass,
+)
+from fractions import (
+    Fraction,
 )
 from typing import (
     TYPE_CHECKING,
@@ -59,7 +64,7 @@ def _epoch_lengths(
     tasks: Mapping[str, TrainingTask],
     world_size: int,
     broadcast: Callable[[list[int]], Sequence[int]] | None,
-) -> np.ndarray:
+) -> list[int]:
     """Resolve rank-local workloads and use the chief's integer lengths.
 
     Each reader accounts for its own distributed padding. Replicated readers
@@ -82,7 +87,7 @@ def _epoch_lengths(
                 f"Number of training batches per epoch must be positive for "
                 f"task '{key}', got {length}."
             )
-    return np.asarray(lengths, dtype=np.float64)
+    return lengths
 
 
 def resolve_step_schedule(
@@ -104,18 +109,17 @@ def resolve_step_schedule(
     field = training_budget(training_params, multi_task=multi_task, tasks=tasks)
     if field != "numb_steps":
         epochs = training_params[field]
-        targets = (
-            _task_values(tasks, epochs)
-            if multi_task
-            else np.asarray([epochs], dtype=np.float64)
-        )
         lengths = _epoch_lengths(tasks, world_size, broadcast)
-        with np.errstate(over="ignore"):
-            weights = targets * lengths
-            total = weights.sum()
-        if not np.isfinite(total) or total <= 0.0:
+        # Preserve decimal input through the only rounding operation. In
+        # binary floating point, 100 * 0.14 is just above the integer 14.
+        targets = [
+            length * Fraction(str(epochs[key] if multi_task else epochs))
+            for key, length in zip(tasks, lengths, strict=True)
+        ]
+        total = sum(targets)
+        if total > sys.float_info.max:
             raise ValueError("Training step count must be finite and positive.")
-        steps = int(np.ceil(total))
+        steps = math.ceil(total)
         if is_node_main_process(rank):
             log.info(
                 "Computed num_steps=%d from %s=%s and epoch lengths %s.",
@@ -124,7 +128,12 @@ def resolve_step_schedule(
                 epochs,
                 lengths,
             )
-        return StepSchedule(steps, weights / total if multi_task else None)
+        return StepSchedule(
+            steps,
+            np.array([float(target / total) for target in targets])
+            if multi_task
+            else None,
+        )
 
     steps = int(training_params[field])
     if not multi_task:
@@ -135,7 +144,9 @@ def resolve_step_schedule(
     if probabilities:
         weights = _task_values(tasks, probabilities)
     elif policy == "epoch_length":
-        weights = _epoch_lengths(tasks, world_size, broadcast)
+        weights = np.asarray(
+            _epoch_lengths(tasks, world_size, broadcast), dtype=np.float64
+        )
     else:
         if is_node_main_process(rank):
             log.info(

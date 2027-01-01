@@ -36,6 +36,9 @@ from deepmd.data.sampling import (
     group_probabilities,
     process_sys_probs,
 )
+from deepmd.data.sources import (
+    DataSelection,
+)
 
 from ....cases.data.columns import (
     write_system,
@@ -112,6 +115,33 @@ def test_mixed_batches_preserve_compact_labels(tmp_path: Path) -> None:
         data.get_batch()
 
 
+def test_system_batch_boundaries_are_independent_of_set_files(tmp_path: Path) -> None:
+    """One shuffled permutation and one source probability cover every split."""
+    frames = np.arange(6)
+    paths = []
+    for split in (6, 3, 1):
+        parts = [frames] if split == 6 else np.split(frames, [split])
+        sets = [
+            {
+                "coord": np.repeat(rows[:, None], 3, axis=1),
+                "box": np.tile(np.eye(3), (len(rows), 1, 1)),
+            }
+            for rows in parts
+        ]
+        paths.append(write_system(tmp_path / str(split), np.array([0]), sets))
+
+    data = DeepmdDataSystem(paths, batch_size=2)
+    assert data.nbatches == [3, 3, 3]
+    np.testing.assert_allclose(data.sys_probs, [1 / 3] * 3)
+    expected = np.random.RandomState(771).permutation(frames).reshape(3, 2)
+    for source in range(len(paths)):
+        sampling_rng.seed(771)
+        for rows in expected:
+            batch = data.get_batch(sys_idx=source)
+            np.testing.assert_array_equal(batch["fid"], rows)
+            np.testing.assert_array_equal(batch["coord"][:, 0], rows)
+
+
 def test_epoch_length_excludes_empty_systems(tmp_path: Path) -> None:
     paths = [
         write_system(
@@ -139,7 +169,7 @@ def test_epoch_length_excludes_empty_systems(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="numb_copy"):
         DeepmdDataSystem(paths, 1, sys_probs=[0, 0, 1])
     with pytest.raises(ValueError, match="numb_copy"):
-        DeepmdDataSystem(paths[-1:], 1)
+        DataSelection({"systems": paths[-1:], "batch_size": 1}).open(None)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -238,7 +268,7 @@ def test_filter_reads_a_complete_local_pass(
     else:
         with pytest.raises(RuntimeError, match=r"task 'test'.*2 consecutive batches"):
             next_training_batch(data, filter_enabled=True, task_key="test")
-    assert data.state_dict()["systems"][0]["iterator"] == 2
+    assert data.state_dict()["systems"][0]["next_position"] == 2
 
 
 def test_repeated_system_draws_do_not_exhaust_the_filter(tmp_path: Path) -> None:
@@ -263,7 +293,7 @@ def test_repeated_system_draws_do_not_exhaust_the_filter(tmp_path: Path) -> None
     sampling_rng.seed(2)
     batch = next_training_batch(data, filter_enabled=True)
     assert batch["coord"][0, 3] == 2
-    assert [item["set_count"] for item in data.state_dict()["systems"]] == [2, 1]
+    assert [item["pass_number"] for item in data.state_dict()["systems"]] == [2, 1]
     samples = make_stat_input(data, 1, filter_enabled=True)
     assert len(samples) == 1 and samples[0]["coord"][0, 3] == 2
     requirement = min_pair_dist_requirement(1.0)
@@ -282,6 +312,7 @@ def test_training_filter_preserves_ragged_fields() -> None:
             "force": np.arange(9).reshape(3, 3),
             "find_force": np.array([True, False, True]),
             "n_node": np.array([2, 0, 1]),
+            "fid": [5, 2, 5],
             "energy": np.array([[7.0], [0.0], [0.5]]),
             "find_pair_margin": np.asarray(True),
             "pair_margin": np.array([[0.2], [np.inf], [np.inf]]),
@@ -289,6 +320,9 @@ def test_training_filter_preserves_ragged_fields() -> None:
         per_atom_strides={"atype": 1, "coord": 1, "force": 1},
     )
     batch = normalize_training_batch(data, filter_enabled=True)
+    assert batch.selection.source_index == 0
+    np.testing.assert_array_equal(batch.selection.frame_indices, [2, 5])
+    np.testing.assert_array_equal(batch.selection.request_positions, [1, 2])
     np.testing.assert_array_equal(batch["n_node"], [0, 1])
     np.testing.assert_array_equal(batch["atype"], [1])
     np.testing.assert_array_equal(batch["force"], [[6, 7, 8]])

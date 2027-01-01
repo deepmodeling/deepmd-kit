@@ -20,6 +20,7 @@ from deepmd.data.distance import (
     pair_margin_frame_mask,
 )
 from deepmd.data.fields import (
+    DataBatch,
     DataRequirementItem,
     batch_find_flag,
 )
@@ -140,8 +141,8 @@ class SampleBatch:
             raise ValueError(f"Expected {nframes} source slot counts")
 
 
-# Keys that are metadata / not needed by models or loss functions.
-_DROP_KEYS = {"sid", "fid"}
+# Selection metadata is independent of model inputs and references.
+_SELECTION_KEYS = {"sid", "fid"}
 
 # Keys that belong to model input (everything else is label).
 # ``n_node`` is an input rather than a label: it states how a ragged batch's
@@ -162,7 +163,7 @@ def is_reserved_label(key: str) -> bool:
     """Return whether a frame label would replace an input or batch metadata."""
     return (
         key in _INPUT_KEYS
-        or key in _DROP_KEYS
+        or key in _SELECTION_KEYS
         or key
         in {
             "type",
@@ -290,7 +291,7 @@ def _frame_flags(
     return values > 0.5
 
 
-def normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
+def normalize_batch(batch: dict[str, Any]) -> DataBatch:
     """Normalize a raw batch from :class:`DeepmdDataSystem` to canonical format.
 
     The following conversions are applied:
@@ -300,7 +301,7 @@ def normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
       and stored as ``"natoms"``.
     * ``find_*`` flags are boolean scalars for uniform availability and
       boolean arrays with shape (nframes,) for partially labeled batches.
-    * Metadata keys (``sid``, ``fid``) are dropped.
+    * Source and original frame indices are retained in ``selection``.
 
     Frame conditions index the charge and multiplicity tables. Validating
     these indices in NumPy keeps the check out of the compiled forward,
@@ -313,12 +314,15 @@ def normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
 
     Returns
     -------
-    dict[str, Any]
-        Normalized batch dict (new dict; the input is not mutated).
+    DataBatch
+        Normalized fields with any source metadata kept outside the columns.
     """
-    out: dict[str, Any] = {}
+    selection = getattr(batch, "selection", None)
+    if "fid" in batch:
+        selection = FrameSelection(batch.get("sid", 0), batch["fid"])
+    out = DataBatch({}, selection=selection)
     for key, val in batch.items():
-        if key in _DROP_KEYS:
+        if key in _SELECTION_KEYS:
             continue
 
         if key == "type":
@@ -349,7 +353,7 @@ def select_frames(
     frame_mask: np.ndarray,
     *,
     per_atom_strides: Mapping[str, int] | None = None,
-) -> dict[str, Any]:
+) -> DataBatch:
     """Keep the masked frames of a normalized NumPy batch.
 
     A rectangular batch leads every per-frame and per-atom array with the
@@ -371,8 +375,8 @@ def select_frames(
 
     Returns
     -------
-    dict[str, Any]
-        New batch in which every array on the frame axis or on the flat node
+    DataBatch
+        Batch in which every array on the frame axis or on the flat node
         axis is sliced; all other entries pass through.
     """
     node_masks = {}
@@ -383,7 +387,10 @@ def select_frames(
         for stride in set(per_atom_strides.values()) - {1}:
             node_masks[stride] = np.repeat(node_masks[1], stride)
 
-    selected = {}
+    selection = getattr(batch, "selection", None)
+    selected = DataBatch(
+        {}, selection=selection.take(frame_mask) if selection is not None else None
+    )
     for key, value in batch.items():
         if not isinstance(value, np.ndarray) or value.ndim == 0:
             selected[key] = value
@@ -398,7 +405,7 @@ def select_frames(
 
 def normalize_training_batch(
     raw: dict[str, Any], *, filter_enabled: bool = False
-) -> dict[str, Any] | None:
+) -> DataBatch | None:
     """Apply the source's pair filter and return None if no frame survives.
 
     Statistical sampling and training share the per-batch decision. Their
@@ -419,7 +426,7 @@ def normalize_training_batch(
 
 def next_training_batch(
     data: Any, *, filter_enabled: bool = False, task_key: str | None = None
-) -> dict[str, Any]:
+) -> DataBatch:
     """Read the next nonempty batch after the configured pair-clearance filter.
 
     Frames holding an atom pair closer than the filter allows are dropped,

@@ -132,7 +132,7 @@ def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
             progress = checkpoint[DATA_PROGRESS_CHECKPOINT_KEY]
             assert progress["world_size"] == 2
             assert [
-                local["tasks"]["Default"]["systems"][0]["iterator"]
+                local["tasks"]["Default"]["systems"][0]["next_position"]
                 for local in progress["ranks"]
             ] == [1, 2]
         if boundary != "regular":

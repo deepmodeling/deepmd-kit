@@ -673,10 +673,11 @@ def test_source_identity_controls_projection_stream(
     with closing(_system(path, batch_size="mix:120")) as original:
         _bind_projections(original)
         first = original.get_batch()
-    readers = [_system(replica, batch_size="mix:120") for _ in range(2)]
-    with closing(GroupedDataSystem(readers, [None, None], seed=7)) as group:
+    selection = DataSelection({"systems": [replica, replica], "batch_size": "mix:120"})
+    with closing(selection.open(["O", "H"], seed=7)) as group:
         _bind_projections(group)
-        copied, independent = (reader.get_batch() for reader in readers)
+        copied, independent = (reader.get_batch() for reader in group.children)
+        assert (copied["sid"], independent["sid"]) == (0, 1)
         for name in ("fid", "hvp_probe", "hvp"):
             np.testing.assert_array_equal(first[name], copied[name])
         np.testing.assert_array_equal(copied["fid"], independent["fid"])

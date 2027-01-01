@@ -160,33 +160,20 @@ def test_in_process_restore_reuses_canonical_cache(
         _assert_batch_equal(data.get_batch(2), expected)
 
 
-def test_in_process_restore_discards_other_set_cache(tmp_path):
-    path = _write_system(tmp_path / "data", nsets=2)
-    data = DeepmdData(path)
-    data.get_batch(2)
-    state = data.state_dict()
-    expected = data.get_batch(2)
-    for _ in range(2):
-        data.get_batch(2)
-    assert data.get_batch(2)["coord"][0, 0] >= 100
-    data.load_state_dict(state)
-    _assert_batch_equal(data.get_batch(2), expected)
-
-
-def test_exhausted_set_is_not_decoded_on_resume(tmp_path):
+def test_resume_across_pass_boundary(tmp_path: Path) -> None:
+    """An exhausted permutation restarts at the first batch of the next pass."""
     path = _write_system(tmp_path / "data", nsets=2)
     original = DeepmdData(path)
-    for _ in range(3):
+    sampling_rng.seed(122)
+    for _ in range(7):
         original.get_batch(2)
     state = original.state_dict()
-    restored = DeepmdData(path)
-    restored.load_state_dict(state)
-    with patch.object(restored, "_decode_rows", wraps=restored._decode_rows) as decode:
-        batch = restored.get_batch(2)
-    assert np.all(batch["coord"][:, 0] >= 100)
-    assert [call.args[0].source.directory for call in decode.call_args_list] == [
-        restored.dirs[1]
-    ]
+    rng_state = sampling_rng.get_state()
+    expected = original.get_batch(2)
+    for reader in (original, DeepmdData(path)):
+        reader.load_state_dict(state)
+        sampling_rng.set_state(rng_state)
+        _assert_batch_equal(reader.get_batch(2), expected)
 
 
 def test_numb_copy_does_not_compound_between_rounds(tmp_path):
@@ -206,15 +193,13 @@ def test_batch_order_matches_canonical_shuffle(tmp_path, copies):
     data = DeepmdData(path)
     sampling_rng.seed(716)
     rng = np.random.RandomState(716)
-    for index in range(6):
-        source = index % 3
-        rows = np.arange(7 + source)
-        if copies:
-            rows = np.repeat(rows, rows % 4)
-        rng.shuffle(rows)
-        # An oversized request preserves the short set boundary.
+    ids = np.concatenate([100 * i + np.arange(7 + i) for i in range(3)])
+    if copies:
+        ids = np.repeat(ids, ids % 4)
+    for _ in range(3):
+        # A system smaller than one batch supplies exactly one short batch.
         batch = data.get_batch(1000)
-        np.testing.assert_array_equal(batch["coord"][:, 0], source * 100 + rows)
+        np.testing.assert_array_equal(batch["coord"][:, 0], rng.permutation(ids))
         assert sampling_rng.random() == rng.random_sample()
 
 
@@ -371,7 +356,7 @@ def test_checkpoint_is_compact_and_detached(tmp_path: Path) -> None:
         sampling_rng.seed(17)
         data.get_batch(2)
         state = data.state_dict()
-        assert state["set_size"] == nframes
+        assert state["next_position"] == 2
         lengths.append(len(json.dumps(state)))
 
         original = state["shuffle_state"][1][0]
@@ -381,9 +366,9 @@ def test_checkpoint_is_compact_and_detached(tmp_path: Path) -> None:
         assert current["identity"]["prefix_sum"][0] == nframes
         assert current["shuffle_state"][1][0] == original
 
-    # Only the set size and its cumulative frame count gain decimal digits.
+    # Only the cumulative frame count gains decimal digits.
     extra_digits = len(str(sizes[1])) - len(str(sizes[0]))
-    assert lengths[1] - lengths[0] <= 2 * extra_digits
+    assert lengths[1] - lengths[0] <= extra_digits
 
 
 @pytest.mark.parametrize(
@@ -418,7 +403,13 @@ def test_incompatible_system_progress_is_rejected(tmp_path, change):
 
 @pytest.mark.parametrize(
     "field,value",
-    [("version", 99), ("iterator", -1), ("set_count", -1), ("shuffle_state", None)],
+    [
+        ("version", 99),
+        ("next_position", -1),
+        ("next_position", 8),
+        ("pass_number", -1),
+        ("shuffle_state", None),
+    ],
 )
 def test_invalid_reader_progress_is_rejected(tmp_path, field, value):
     path = _write_system(tmp_path / "data")
