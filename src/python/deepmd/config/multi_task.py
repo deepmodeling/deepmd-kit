@@ -5,9 +5,6 @@ from __future__ import (
     annotations,
 )
 
-from collections.abc import (
-    Mapping,
-)
 from copy import (
     deepcopy,
 )
@@ -82,33 +79,6 @@ class SharedReference(NamedTuple):
         else:
             branch[field]["list"][self.index] = value
 
-    def link(self) -> dict[str, Any]:
-        """Encode the component location and sharing level for the model state."""
-        return {
-            "model_key": self.task,
-            "shared_type": self.shared_type,
-            "shared_level": self.level,
-        }
-
-    @classmethod
-    def from_link(cls, link: Mapping[str, Any]) -> SharedReference:
-        """Decode one serialized sharing link into a structured reference."""
-        if not isinstance(link, Mapping):
-            raise ValueError(f"Expected a sharing link mapping, got {link!r}.")
-        task = link.get("model_key")
-        shared_type = link.get("shared_type")
-        if not isinstance(task, str) or not task:
-            raise ValueError(f"Invalid sharing link model_key {task!r}.")
-        if not isinstance(shared_type, str):
-            raise ValueError(f"Invalid sharing link shared_type {shared_type!r}.")
-        field, index = parse_shared_type(shared_type)
-        level = link.get("shared_level")
-        if isinstance(level, str) and level.isdecimal():
-            level = int(level)
-        if isinstance(level, bool) or not isinstance(level, int) or level < 0:
-            raise ValueError(f"Invalid sharing level {level!r} for task {task!r}.")
-        return cls(task, field, index, level)
-
 
 @dataclass(frozen=True)
 class SharedGroup:
@@ -119,19 +89,6 @@ class SharedGroup:
     def __post_init__(self) -> None:
         if len(self.links) < 2 or len({ref.field for ref in self.links}) != 1:
             raise ValueError("A shared group requires multiple uses of one component.")
-
-    @classmethod
-    def from_checkpoint(cls, record: Mapping[str, Any]) -> SharedGroup:
-        """Restore order and hybrid positions from the saved component names."""
-        if not isinstance(record, Mapping) or not isinstance(
-            record.get("links"), (list, tuple)
-        ):
-            raise ValueError(f"Invalid shared group record {record!r}.")
-        return cls(tuple(SharedReference.from_link(link) for link in record["links"]))
-
-    def to_checkpoint(self, component_type: str) -> dict[str, Any]:
-        """Record the bound implementation and the original order of references."""
-        return {"type": component_type, "links": [ref.link() for ref in self.links]}
 
 
 def shared_references(
@@ -185,16 +142,6 @@ def shared_references(
                     if isinstance(item, str):
                         add(task, field, item, index)
     return groups
-
-
-def parse_shared_type(name: str) -> tuple[str, int | None]:
-    """Resolve the component and optional hybrid index of a sharing link."""
-    if name in SHARED_COMPONENTS:
-        return name, None
-    kind, _, index = name.partition("_hybrid_")
-    if kind == "descriptor" and index.isdecimal():
-        return kind, int(index)
-    raise ValueError(f"Unknown shared component {name!r}.")
 
 
 def task_models(model_config: dict[str, Any]) -> dict[str, dict[str, Any]]:

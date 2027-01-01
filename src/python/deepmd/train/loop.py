@@ -315,6 +315,7 @@ class Trainer:
         require_learning_rate(config)
         configs = prepare_task_configs(
             config,
+            shared_links=bindings.shared_links,
             compute_neighbor_stats=compute_neighbor_stats,
             launch_dir=bindings.launch_dir,
             tasks=bindings.tasks,
@@ -478,7 +479,6 @@ class Trainer:
             bindings.finetune_links,
             bindings.shared_links,
             changed=changed,
-            distributed=self.is_distributed,
             is_chief=self.rank == 0,
             run_on_chief=self._run_on_chief,
         )
@@ -1346,8 +1346,7 @@ class Trainer:
             operation="output bias calibration",
         )
         if self.is_distributed:
-            for task in self.tasks.values():
-                broadcast_model_stat(task.model)
+            broadcast_model_stat(self.wrapper)
 
     def _finish_step(self, step: int) -> PublishedCheckpoint | None:
         """Evaluate due rankings before making any result of the step visible."""

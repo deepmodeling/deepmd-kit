@@ -105,8 +105,15 @@ class Checkpoint:
 
     def restore(self, name: str | None = None) -> torch.nn.Module:
         """Restore the ordinary model or one explicitly resolved formal task."""
+        from deepmd.dpmodel.tasks import (
+            TaskModels,
+        )
+
         model = restore_task(task_state(self.state, self.definition, name))
-        model.source_file = self.source_file
+        if name is not None:
+            self._bind_selected(TaskModels({name: model}))
+        else:
+            model.source_file = self.source_file
         return model
 
     def restore_tasks(self, names: Iterable[str] | None = None) -> TaskModels:
@@ -119,22 +126,30 @@ class Checkpoint:
             if names is not None and tuple(names) != (DEFAULT_TASK_KEY,):
                 raise ValueError("An ordinary checkpoint has no named tasks.")
             result = TaskModels(self.restore(), self.definition)
-            result.source_file = self.source_file
-            return result
-        selected = self.tasks.names if names is None else tuple(names)
-        branches = {key: self.tasks.branch(key) for key in selected}
-        validate_tasks(branches)
-        models = {key: self.restore(key) for key in selected}
-        result = TaskModels(models, {**self.definition, "model_dict": branches})
-        result.bind_shared_components(self.shared_links)
+        else:
+            selected = self.tasks.names if names is None else tuple(names)
+            branches = {key: self.tasks.branch(key) for key in selected}
+            validate_tasks(branches)
+            models = {
+                key: restore_task(task_state(self.state, self.definition, key))
+                for key in selected
+            }
+            result = TaskModels(models, {**self.definition, "model_dict": branches})
+            self._bind_selected(result)
         result.source_file = self.source_file
+        return result
+
+    def _bind_selected(self, result: TaskModels) -> None:
+        """Resolve aliases among the selected positions, including a single task."""
+        for model in result.values():
+            model.source_file = self.source_file
+        result.bind_shared_components(self.shared_links)
         if self.version == 3:
             # Compare the stored copies at their original precision, using
             # the components' bindings to distinguish task-local tensors.
             _check_shared_tensors(self.state, result.tensor_references())
         else:
             result.restore_references(self.state["_extra_state"].get("references", {}))
-        return result
 
 
 def _definition(state: dict[str, Any]) -> dict[str, Any]:
@@ -166,11 +181,23 @@ def _expand_references(state: dict[str, Any]) -> None:
     references = state["_extra_state"].get("references", {})
     if not isinstance(references, dict):
         raise ValueError("Checkpoint references must map model paths to tensor paths.")
+    tasks = state["_extra_state"]["model_params"].get("model_dict", (DEFAULT_TASK_KEY,))
+
+    def valid_path(path: object) -> bool:
+        if not isinstance(path, str):
+            return False
+        parts = path.split(".", 2)
+        return (
+            len(parts) == 3
+            and parts[0] == "model"
+            and parts[1] in tasks
+            and bool(parts[2])
+        )
+
     for name, source in references.items():
         if (
-            not isinstance(name, str)
-            or not name.startswith("model.")
-            or not isinstance(source, str)
+            not valid_path(name)
+            or not valid_path(source)
             or source in references
             or not isinstance(state.get(source), torch.Tensor)
             or (name in state and not _matches_snapshot(state[name], state[source]))

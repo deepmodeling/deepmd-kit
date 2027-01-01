@@ -31,6 +31,9 @@ from deepmd.dpmodel.model.native_spin_model import (
 from deepmd.dpmodel.model.unimol_pretrain_model import (
     UniMolPretrainOutput,
 )
+from deepmd.dpmodel.nn.module import (
+    SharedState,
+)
 from deepmd.execution.bindings.forward import (
     TorchModel,
 )
@@ -46,7 +49,7 @@ from deepmd.execution.programs.graph import (
 
 
 @BaseModel.register("standard")
-class DPModel(DPModelBase, TorchModel, BaseModel):
+class DPModel(DPModelBase, SharedState, TorchModel, BaseModel):
     """Evaluate a fitted quantity on rectangular or frame-segmented inputs."""
 
     graph_exportable = True
@@ -178,7 +181,7 @@ class DensityModel(DensityModelBase, DPModel):
 
 
 @BaseModel.register("spin_ener")
-class SpinModel(VirtualSiteEnergy, BaseModel):
+class SpinModel(SharedState, VirtualSiteEnergy, BaseModel):
     """Restore the virtual-site backbone with differentiable components."""
 
 

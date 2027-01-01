@@ -24,6 +24,11 @@ from typing import (
     Any,
 )
 
+from deepmd.config.multi_task import (
+    SHARED_COMPONENTS,
+    SharedGroup,
+    SharedReference,
+)
 from deepmd.options import (
     DEFAULT_TASK_KEY,
     CheckpointHead,
@@ -32,10 +37,6 @@ from deepmd.options import (
 
 if TYPE_CHECKING:
     import torch
-
-    from deepmd.config.multi_task import (
-        SharedGroup,
-    )
 
 
 @dataclass(frozen=True)
@@ -83,12 +84,61 @@ class TaskDirectory:
         return definition
 
 
+def _parse_shared_type(name: str) -> tuple[str, int | None]:
+    """Resolve the component and optional hybrid index of a sharing link."""
+    if name in SHARED_COMPONENTS:
+        return name, None
+    kind, _, index = name.partition("_hybrid_")
+    if kind == "descriptor" and index.isdecimal():
+        return kind, int(index)
+    raise ValueError(f"Unknown shared component {name!r}.")
+
+
+def _decode_reference(link: Mapping[str, Any]) -> SharedReference:
+    """Decode one serialized sharing link into a structured reference."""
+    if not isinstance(link, Mapping):
+        raise ValueError(f"Expected a sharing link mapping, got {link!r}.")
+    task = link.get("model_key")
+    shared_type = link.get("shared_type")
+    if not isinstance(task, str) or not task:
+        raise ValueError(f"Invalid sharing link model_key {task!r}.")
+    if not isinstance(shared_type, str):
+        raise ValueError(f"Invalid sharing link shared_type {shared_type!r}.")
+    field, index = _parse_shared_type(shared_type)
+    level = link.get("shared_level")
+    if isinstance(level, str) and level.isdecimal():
+        level = int(level)
+    if isinstance(level, bool) or not isinstance(level, int) or level < 0:
+        raise ValueError(f"Invalid sharing level {level!r} for task {task!r}.")
+    return SharedReference(task, field, index, level)
+
+
+def decode_group(record: Mapping[str, Any]) -> SharedGroup:
+    """Restore order and hybrid positions from the saved component names."""
+    if not isinstance(record, Mapping) or not isinstance(
+        record.get("links"), (list, tuple)
+    ):
+        raise ValueError(f"Invalid shared group record {record!r}.")
+    return SharedGroup(tuple(_decode_reference(link) for link in record["links"]))
+
+
+def encode_group(group: SharedGroup, component_type: str) -> dict[str, Any]:
+    """Record each use, including distinct positions within one hybrid."""
+    return {
+        "type": component_type,
+        "links": [
+            {
+                "model_key": ref.task,
+                "shared_type": ref.shared_type,
+                "shared_level": ref.level,
+            }
+            for ref in group.links
+        ],
+    }
+
+
 def shared_links(state: Mapping[str, Any]) -> dict[str, SharedGroup] | None:
     """Decode explicit references, distinguishing absent records from no sharing."""
-    from deepmd.config.multi_task import (
-        SharedGroup,
-    )
-
     records = state.get("_extra_state", {}).get("shared_links")
     if records is None:
         return None
@@ -98,7 +148,7 @@ def shared_links(state: Mapping[str, Any]) -> dict[str, SharedGroup] | None:
     groups = {}
     locations = set()
     for name, record in records.items():
-        group = SharedGroup.from_checkpoint(record)
+        group = decode_group(record)
         for ref in group.links:
             if ref.task not in tasks:
                 raise ValueError(
@@ -299,4 +349,6 @@ def restore_task(state: dict[str, Any]) -> torch.nn.Module:
     wrapper = TaskModels(model)
     check_tensor_layout(wrapper.model, state)
     wrapper.load_state_dict(state)
+    if references := state["_extra_state"].get("references"):
+        wrapper.restore_references(references)
     return model

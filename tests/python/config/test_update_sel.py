@@ -222,3 +222,16 @@ def test_full_neighborhood_skips_data_scan() -> None:
         assert build(resolved).get_rcut() == 6.0
         forbid.assert_not_called()
         assert full_sel.min_nbor_dist is None
+
+
+def test_recorded_capacity_preserves_element_slots() -> None:
+    """Reuse effective slots without querying the new training systems."""
+    reader = Mock(side_effect=AssertionError("unexpected neighbor survey"))
+    types = ["O", "H"]
+    saved = _se_a(types, [4, 8])
+    selector = UpdateSel(reader, types, recorded=saved)
+    assert BaseModel.resolve_selection(_se_a(types), selector) == saved
+    assert BaseModel.resolve_selection(saved, selector) == saved
+    with pytest.raises(ValueError, match=r"requires sel=\[4, 8\]"):
+        BaseModel.resolve_selection(_se_a(types, [8, 4]), selector)
+    reader.assert_not_called()

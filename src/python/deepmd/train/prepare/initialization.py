@@ -22,7 +22,6 @@ from typing import (
 )
 
 import torch
-import torch.distributed as dist
 
 from deepmd.checkpoint.definition import (
     restore_definition,
@@ -99,9 +98,6 @@ from deepmd.train.tasks import (
     TrainingTask,
     bind_task_data,
 )
-from deepmd.train.update.distributed import (
-    broadcast_model_stat,
-)
 from deepmd.train.update.gradient import (
     register_gradient_clone_hooks,
 )
@@ -145,6 +141,8 @@ def prepare_task_configs(
     config: dict[str, Any],
     *,
     compute_neighbor_stats: bool,
+    tasks: tuple[TrainingTaskConfig, ...] | None = None,
+    shared_links: Mapping[str, SharedGroup] | None = None,
     launch_dir: Path = Path("."),
     recorded: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, TrainingTaskConfig]:
@@ -156,17 +154,36 @@ def prepare_task_configs(
                 raise ValueError(
                     f"model.model_dict.{name} conflicts with a PyTorch module attribute."
                 )
-    tasks = {}
-    for task in bind_tasks(config, launch_dir=launch_dir):
+    if tasks is None:
+        tasks = tuple(bind_tasks(config, launch_dir=launch_dir))
+    selectors = {}
+    for task in tasks:
         if not task.model_params.get("type_map"):
             raise ValueError(
                 f"Training task {task.key!r} requires a nonempty model.type_map."
             )
-        selector = UpdateSel(
+        selectors[task.key] = UpdateSel(
             partial(_neighbor_data, task) if compute_neighbor_stats else None,
             task.model_params["type_map"],
             recorded=recorded.get(task.key) if recorded is not None else None,
         )
+
+    for group in (shared_links or {}).values():
+        if group.links[0].field != "descriptor":
+            continue
+        components = []
+        for ref in group.links:
+            if ref.level:
+                continue
+            target = selectors[ref.task].child("descriptor")
+            if ref.index is not None:
+                target = target.child("list", ref.index)
+            components.append(target)
+        UpdateSel.share_counts(components)
+
+    prepared = {}
+    for task in tasks:
+        selector = selectors[task.key]
         model = BaseModel.resolve_selection(dict(task.model_params), selector)
         minimum = selector.min_nbor_dist
         if minimum is not None or recorded is not None:
@@ -175,8 +192,8 @@ def prepare_task_configs(
                 config["model"]["model_dict"][task.key] = model
             else:
                 config["model"] = model
-        tasks[task.key] = task.bind_pair_tables(launch_dir)
-    return tasks
+        prepared[task.key] = task.bind_pair_tables(launch_dir)
+    return prepared
 
 
 def build_tasks(
@@ -393,7 +410,6 @@ def _share_statistics(
     rules: Mapping[str, FinetuneRuleItem] | None,
     *,
     changed: bool,
-    distributed: bool,
     is_chief: bool,
     run_on_chief: Callable[..., None],
 ) -> tuple[dict[str, Any], bool]:
@@ -431,9 +447,6 @@ def _share_statistics(
                         ),
                         operation="shared statistics merge",
                     )
-    if distributed and changed:
-        for task in wrapper.tasks.values():
-            broadcast_model_stat(task.model)
     return options, bound
 
 
@@ -445,7 +458,6 @@ def bind_parameters(
     shared_links: Mapping[str, SharedGroup] | None,
     *,
     changed: bool,
-    distributed: bool,
     is_chief: bool,
     run_on_chief: Callable[..., None],
 ) -> None:
@@ -455,7 +467,6 @@ def bind_parameters(
         shared_links,
         rules,
         changed=changed,
-        distributed=distributed,
         is_chief=is_chief,
         run_on_chief=run_on_chief,
     )
@@ -486,10 +497,6 @@ def bind_parameters(
             ),
             operation="fine-tuning readout statistics",
         )
-        if distributed:
-            for fresh in transfers.values():
-                for owner in fresh.long_range:
-                    broadcast_model_stat(owner.long_range)
 
     if shared_links and not bound:
         wrapper.share_params(shared_links, resume=True, owners=owners, **options)
@@ -503,12 +510,9 @@ def bind_parameters(
             _validate_hessian_model(task.model, task.loss)
 
     if rules is not None:
-        _calibrate_finetune(
-            wrapper,
-            rules,
-            spin_calibration,
-            distributed=distributed,
-            run_on_chief=run_on_chief,
+        run_on_chief(
+            partial(_calibrate_finetune, wrapper, rules, spin_calibration),
+            operation="fine-tuning statistics",
         )
 
     if wrapper.multi_task:
@@ -530,22 +534,13 @@ def _calibrate_finetune(
     wrapper: TrainingObjective,
     rules: Mapping[str, FinetuneRuleItem],
     spin_calibration: set[str],
-    *,
-    distributed: bool,
-    run_on_chief: Callable[..., None],
 ) -> None:
     """Fit readout biases after the shared grid and magnetic statistics are final."""
-    for key, task in wrapper.tasks.items():
+    for task in wrapper.tasks.values():
         for part in learned_atomic_models(task.model.atomic_model):
             readout = part.long_range
-            if readout is None or not readout.needs_grid_stats():
-                continue
-            run_on_chief(
-                partial(readout.size_k_grid, task.sample),
-                operation=f"reciprocal grid initialization for task {key!r}",
-            )
-            if distributed:
-                dist.broadcast(readout.k_grid_bounds, src=0)
+            if readout is not None and readout.needs_grid_stats():
+                readout.size_k_grid(task.sample)
 
     spin_tasks = [
         (task.model, task.sample, task.probability)
@@ -553,29 +548,20 @@ def _calibrate_finetune(
         if key in spin_calibration
     ]
     if spin_tasks:
-        run_on_chief(
-            partial(compute_native_spin_input_stats, spin_tasks),
-            operation="native-spin input statistics",
-        )
+        compute_native_spin_input_stats(spin_tasks)
 
     for key, rule in rules.items():
         if rule.resuming:
             continue
         task = wrapper.tasks[key]
-        run_on_chief(
-            partial(
-                change_model_out_bias,
-                task.model,
-                task.sample,
-                bias_adjust_mode=(
-                    "set-by-statistic" if rule.random_fitting else "change-by-statistic"
-                ),
-                recompute_input_stats=False,
+        change_model_out_bias(
+            task.model,
+            task.sample,
+            bias_adjust_mode=(
+                "set-by-statistic" if rule.random_fitting else "change-by-statistic"
             ),
-            operation=f"fine-tuning statistics for task {key!r}",
+            recompute_input_stats=False,
         )
-        if distributed:
-            broadcast_model_stat(task.model)
 
 
 def _validate_hessian_model(model: torch.nn.Module, loss: EnergyLoss) -> None:

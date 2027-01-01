@@ -3,7 +3,6 @@
 
 import logging
 from collections.abc import (
-    Callable,
     Collection,
     Iterable,
     Iterator,
@@ -18,7 +17,6 @@ from itertools import (
 )
 from typing import (
     Any,
-    Self,
 )
 
 import numpy as np
@@ -42,6 +40,9 @@ from deepmd.dpmodel.model.native_spin_model import (
 )
 from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
+)
+from deepmd.dpmodel.nn.module import (
+    SharedState,
 )
 from deepmd.dpmodel.options.composition import (
     TASK_OPTIONS,
@@ -416,7 +417,7 @@ def _require_contact_records(
                     )
 
 
-class TaskModels(torch.nn.Module):
+class TaskModels(SharedState):
     """Registered model branches and their persistent checkpoint metadata.
 
     The scheduler and optimizer state determine the learning rate.
@@ -430,7 +431,7 @@ class TaskModels(torch.nn.Module):
     ) -> None:
         super().__init__()
         self.register_load_state_dict_pre_hook(_require_contact_records)
-        self._shared_records: dict[str, dict[str, Any]] | None = {}
+        self._shared: dict[str, tuple[SharedGroup, str]] | None = {}
         self.model_params = model_params if model_params is not None else {}
         self.train_infos: dict[str, Any] = {"lr": 0, "step": 0}
         self.multi_task = isinstance(model, dict)
@@ -458,40 +459,6 @@ class TaskModels(torch.nn.Module):
                 self.model[key].definition = deepcopy(branch)
         if self.multi_task:
             _check_distinct_storage(self.model)
-
-    def _apply(
-        self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
-    ) -> Self:
-        """Convert shared buffers and parameters once across the task collection."""
-        if not recurse or not self.multi_task:
-            return super()._apply(fn, recurse=recurse)
-        slots: dict[torch.Tensor, list[tuple[torch.nn.Module, str]]] = {}
-        for module in self.modules():
-            for name, value in chain(
-                module.named_parameters(recurse=False, remove_duplicate=False),
-                module.named_buffers(recurse=False, remove_duplicate=False),
-            ):
-                slots.setdefault(value, []).append((module, name))
-        shared = {value: uses for value, uses in slots.items() if len(uses) > 1}
-        del slots
-        converted = {}
-
-        def convert(value: torch.Tensor) -> torch.Tensor:
-            if value not in shared:
-                return fn(value)
-            if value not in converted:
-                converted[value] = fn(value)
-            return converted[value]
-
-        super()._apply(convert)
-        # PyTorch can wrap the same converted tensor in a distinct Parameter
-        # at each location when the destination uses a different storage type.
-        for (owner, name), *peers in shared.values():
-            value = getattr(owner, name)
-            for module, slot in peers:
-                if getattr(module, slot) is not value:
-                    setattr(module, slot, value)
-        return self
 
     @property
     def branches(self) -> torch.nn.Module | dict[str, torch.nn.Module]:
@@ -582,8 +549,8 @@ class TaskModels(torch.nn.Module):
                 owner_key=None if owners is None else owners.get(name),
             )
             if component is not None:
-                records[name] = group.to_checkpoint(component)
-        self._shared_records = records
+                records[name] = (group, component)
+        self._shared = records
 
     def set_extra_state(self, state: dict) -> None:
         self.model_params = state.get("model_params", {})
@@ -647,7 +614,7 @@ class TaskModels(torch.nn.Module):
         included: Collection[str] | None = None,
     ) -> None:
         """Bind explicit tensor identities or verify the declared component groups."""
-        if not self._shared_records:
+        if not self._shared:
             _bind_references(dict(self.model.items()), recorded)
             return
         actual = self.tensor_references(included=included)
@@ -677,11 +644,17 @@ class TaskModels(torch.nn.Module):
         }
         if references:
             state["srtab_vacuum_ref"] = references
-        if self.multi_task:
-            if self._shared_records is not None:
-                state["shared_links"] = self._shared_records
-            if aliases := self.tensor_references():
-                state["references"] = aliases
+        if self.multi_task and self._shared is not None:
+            from deepmd.checkpoint.tasks import (
+                encode_group,
+            )
+
+            state["shared_links"] = {
+                name: encode_group(group, component)
+                for name, (group, component) in self._shared.items()
+            }
+        if aliases := self.tensor_references():
+            state["references"] = aliases
         return state
 
     def bind_shared_components(
@@ -690,7 +663,7 @@ class TaskModels(torch.nn.Module):
         """Keep references between selected tasks without recomputing statistics."""
         if shared_links is None:
             # An absent declaration cannot establish that tasks are independent.
-            self._shared_records = None
+            self._shared = None
             return
         groups = {}
         for key, group in shared_links.items():
@@ -702,12 +675,9 @@ class TaskModels(torch.nn.Module):
     @property
     def shared_links(self) -> dict[str, SharedGroup] | None:
         """Return the ordered uses of each component when sharing was recorded."""
-        if self._shared_records is None:
+        if self._shared is None:
             return None
-        return {
-            name: SharedGroup.from_checkpoint(record)
-            for name, record in self._shared_records.items()
-        }
+        return {name: group for name, (group, _) in self._shared.items()}
 
     def change_type_map(
         self,

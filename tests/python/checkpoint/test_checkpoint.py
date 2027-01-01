@@ -19,6 +19,11 @@ from deepmd.checkpoint.definition import (
 )
 from deepmd.checkpoint.tasks import (
     TaskDirectory,
+    decode_group,
+    encode_group,
+)
+from deepmd.config.multi_task import (
+    SharedReference,
 )
 from deepmd.dpmodel import (
     build,
@@ -458,7 +463,13 @@ def test_shared_checkpoint_round_trip(tmp_path: Path) -> None:
             else:
                 assert owner is not target
     alias = next(iter(packed["_extra_state"]["references"]))
-    packed["_extra_state"]["references"][alias] = "model.missing"
+    refs = packed["_extra_state"]["references"]
+    refs["model.unknown.weight"] = refs[alias]
+    torch.save(packed, path)
+    with pytest.raises(ValueError, match="Invalid checkpoint tensor reference"):
+        read(path)
+    del refs["model.unknown.weight"]
+    refs[alias] = "model.missing"
     torch.save(packed, path)
     with pytest.raises(ValueError, match="Invalid checkpoint tensor reference"):
         read(path)
@@ -591,3 +602,58 @@ def test_failed_write_preserves_previous_snapshot(
         write(path, model)
     assert before == path.read_bytes()
     read(path).restore()
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_repeated_hybrid_reference(tmp_path: Path, declared: bool) -> None:
+    """A selected branch retains its aliases even if their first owner is absent."""
+    params = model_params()
+    tasks = build(
+        {
+            "shared_dict": {"a": params["descriptor"], "b": params["descriptor"]},
+            "model_dict": {
+                name: {**params, "descriptor": {"type": "hybrid", "list": items}}
+                for name, items in (("owner", ["a", "b"]), ("peer", ["a", "b", "a"]))
+            },
+        }
+    )
+    path = tmp_path / "shared.pt"
+    write(path, tasks if declared else dict(tasks.items()))
+    source = read(path)
+    single = source.restore("peer")
+    projected = tmp_path / "projected.pt"
+    write(projected, single)
+    for model in (
+        single,
+        source.restore_tasks(["peer"])["peer"],
+        read(projected).restore(),
+    ):
+        for dtype in (torch.float32, torch.float64):
+            model.to(dtype=dtype)
+            a, b, repeated = model.get_descriptor().descrpt_list
+            assert next(a.parameters()) is next(repeated.parameters())
+            assert next(a.parameters()) is not next(b.parameters())
+            assert a.davg is repeated.davg and a.dstd is repeated.dstd
+            assert a.davg is not b.davg
+
+
+def test_shared_reference_checkpoint_roundtrip() -> None:
+    """Hybrid positions and partial sharing survive the serialized field name."""
+    link = {
+        "model_key": "task",
+        "shared_type": "descriptor_hybrid_1",
+        "shared_level": "1",
+    }
+    owner = {"model_key": "owner", "shared_type": "descriptor", "shared_level": 0}
+    group = decode_group({"links": [link, owner]})
+    assert group.links == (
+        SharedReference("task", "descriptor", 1, 1),
+        SharedReference("owner", "descriptor"),
+    )
+    assert encode_group(group, "DescrptDPA1") == {
+        "type": "DescrptDPA1",
+        "links": [{**link, "shared_level": 1}, owner],
+    }
+    for invalid in (True, -1):
+        with pytest.raises(ValueError, match="sharing level"):
+            decode_group({"links": [{**link, "shared_level": invalid}]})

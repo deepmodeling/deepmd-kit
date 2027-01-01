@@ -85,6 +85,26 @@ class UpdateSel:
             and parse_spin_scheme(spin.get("scheme", DEFAULT_SPIN_SCHEME)) is None
         )
         self._stats: dict[tuple[float, bool], tuple[float, np.ndarray]] = {}
+        self._children: dict[tuple[str, int | None, tuple[str, ...]], UpdateSel] = {}
+        self._pooled_counts: Callable[[float, bool], list[int]] | None = None
+
+    @staticmethod
+    def share_counts(components: list[UpdateSel]) -> None:
+        """Share per-species maxima without mixing task-local minimum distances."""
+        if len(components) < 2:
+            return
+        if any(item._model_types != components[0]._model_types for item in components):
+            raise ValueError("Shared descriptors require the same ordered type map.")
+
+        surveys = [copy(item) for item in components]
+
+        @cache
+        def pooled_counts(rcut: float, mixed_type: bool) -> list[int]:
+            counts = (item._counts(rcut, mixed_type) for item in surveys)
+            return [max(column) for column in zip(*counts, strict=True)]
+
+        for item in components:
+            item._pooled_counts = pooled_counts
 
     @property
     def min_nbor_dist(self) -> float | None:
@@ -95,13 +115,16 @@ class UpdateSel:
         self, key: str, index: int | None = None, *, type_map: list[str] | None = None
     ) -> UpdateSel:
         """Share measured data and bind a child's element order and saved layout."""
+        types = type_map or self._model_types
+        position = (key, index, tuple(types))
+        if position in self._children:
+            return self._children[position]
         recorded = self._recorded.get(key)
         if index is not None:
             recorded = recorded[index] if recorded and index < len(recorded) else None
-        types = type_map or self._model_types
-        if not self._recorded and types == self._model_types:
-            return self
         component = copy(self)
+        self._children[position] = component
+        component._children = {}
         component._model_types = types
         component._recorded = recorded or {}
         return component
@@ -120,7 +143,7 @@ class UpdateSel:
         if isinstance(sel, str):
             ratio = parse_auto_sel_ratio(sel)
             if not isinstance(saved, (int, list)):
-                counts = self._counts(rcut, mixed_type)
+                counts = (self._pooled_counts or self._counts)(rcut, mixed_type)
                 limits = [self.wrap_up_4(count * ratio) for count in counts]
                 if not any(limits):
                     log.warning(
@@ -144,7 +167,7 @@ class UpdateSel:
                     f"Cannot restore with {field}={sel}. "
                     f"The checkpoint requires {field}={saved}."
                 )
-        if self._get_data is None:
+        if isinstance(saved, (int, list)) or self._get_data is None:
             return sel
 
         counts = self._counts(rcut, mixed_type)

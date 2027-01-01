@@ -14,6 +14,7 @@ from itertools import (
 )
 from typing import (
     Any,
+    Self,
 )
 
 import torch
@@ -103,6 +104,44 @@ def cached_inference_weights[Packed](
     weights = prepare()
     owner.__dict__["_inference_weights"] = (stamp, weights)
     return weights
+
+
+class SharedState(torch.nn.Module):
+    """Preserve tensor identity on conversion of a model or a task collection."""
+
+    def _apply(
+        self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
+    ) -> Self:
+        """Convert shared buffers and parameters once across all references."""
+        if not recurse:
+            return super()._apply(fn, recurse=recurse)
+        slots: dict[torch.Tensor, list[tuple[torch.nn.Module, str]]] = {}
+        for module in self.modules():
+            for name, value in chain(
+                module.named_parameters(recurse=False, remove_duplicate=False),
+                module.named_buffers(recurse=False, remove_duplicate=False),
+            ):
+                slots.setdefault(value, []).append((module, name))
+        shared = {value: uses for value, uses in slots.items() if len(uses) > 1}
+        del slots
+        converted = {}
+
+        def convert(value: torch.Tensor) -> torch.Tensor:
+            if value not in shared:
+                return fn(value)
+            if value not in converted:
+                converted[value] = fn(value)
+            return converted[value]
+
+        super()._apply(convert)
+        # PyTorch can wrap the same converted tensor in a distinct Parameter
+        # at each location when the destination uses a different storage type.
+        for (owner, name), *peers in shared.values():
+            value = getattr(owner, name)
+            for module, slot in peers:
+                if getattr(module, slot) is not value:
+                    setattr(module, slot, value)
+        return self
 
 
 class Module(torch.nn.Module):

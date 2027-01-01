@@ -330,6 +330,52 @@ def test_partial_update_and_local_failure(
     )
 
 
+def _worker_shared_broadcast(rank: int, data: str) -> dict:
+    config = _make_multitask_config(_descriptor_se_e2_a, data, 2)
+    model = config["model"]
+    model["shared_dict"]["other"] = deepcopy(_descriptor_se_e2_a)
+    for key, task in model["model_dict"].items():
+        last = "my_descriptor" if key == "model_1" else "other"
+        task["descriptor"] = {
+            "type": "hybrid",
+            "list": ["my_descriptor", "other", last],
+        }
+
+    broadcast = dist.broadcast
+
+    def checked(tensor: torch.Tensor, src: int) -> None:
+        # Catch incompatible counts before the backend can abort the process.
+        layouts = [None, None]
+        dist.all_gather_object(layouts, (tensor.shape, tensor.dtype))
+        assert layouts[0] == layouts[1], layouts
+        broadcast(tensor, src)
+
+    with patch.object(dist, "broadcast", side_effect=checked) as send:
+        trainer = _trainer(config)
+    with closing(trainer):
+        wrapper = trainer.wrapper
+        first, second = (
+            task.model.get_descriptor().descrpt_list for task in trainer.tasks.values()
+        )
+        weight = next(first[0].parameters())
+        assert weight is next(first[2].parameters()) is next(second[0].parameters())
+        assert weight is not next(first[1].parameters())
+        assert first[0].davg is first[2].davg is second[0].davg
+        assert first[0].davg is not first[1].davg
+        tensors = [*wrapper.parameters(), *wrapper.buffers()]
+        assert [call.args[0].data_ptr() for call in send.call_args_list] == [
+            tensor.data_ptr() for tensor in tensors
+        ]
+        trainer.on_train_begin()
+        assert trainer.train_step(trainer.tasks["model_1"], 0).step_applied
+        return {key: value.cpu() for key, value in _weights(trainer).items()}
+
+
+def test_shared_broadcast(data: tuple[str, str]) -> None:
+    first, second = run_two_ranks(_worker_shared_broadcast, data[0])
+    torch.testing.assert_close(first, second, rtol=0, atol=0)
+
+
 def test_ddp_multitask_gradient(data: tuple[str, str]) -> None:
     config = _make_multitask_config(_descriptor_se_e2_a, data[0], 2)
     first, second = _check_updates(config)

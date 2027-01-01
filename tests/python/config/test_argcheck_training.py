@@ -24,8 +24,6 @@ from deepmd.config.arguments.training import (
     training_args,
 )
 from deepmd.config.multi_task import (
-    SharedGroup,
-    SharedReference,
     preprocess_shared_params,
 )
 from deepmd.config.precision import (
@@ -455,28 +453,6 @@ def test_shared_reference_constraints() -> None:
     ):
         with pytest.raises(ValueError, match="task"):
             preprocess_shared_params({**config, "model_dict": {"task": branch}})
-
-
-def test_shared_reference_checkpoint_roundtrip() -> None:
-    """Hybrid positions and partial sharing survive the serialized field name."""
-    link = {
-        "model_key": "task",
-        "shared_type": "descriptor_hybrid_1",
-        "shared_level": "1",
-    }
-    owner = {"model_key": "owner", "shared_type": "descriptor", "shared_level": 0}
-    group = SharedGroup.from_checkpoint({"links": [link, owner]})
-    assert group.links == (
-        SharedReference("task", "descriptor", 1, 1),
-        SharedReference("owner", "descriptor"),
-    )
-    assert group.to_checkpoint("DescrptDPA1") == {
-        "type": "DescrptDPA1",
-        "links": [{**link, "shared_level": 1}, owner],
-    }
-    for invalid in (True, -1):
-        with pytest.raises(ValueError, match="sharing level"):
-            SharedGroup.from_checkpoint({"links": [{**link, "shared_level": invalid}]})
 
 
 def test_data_layout_preserves_decay_schedule() -> None:

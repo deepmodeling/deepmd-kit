@@ -685,7 +685,10 @@ def test_partial_sharing_checks_owner_before_statistics(
     saved = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
     assert saved["model"]["_extra_state"]["shared_links"]["my_descriptor"] == {
         "type": "DescrptDPA1",
-        "links": [ref.link() for ref in expected],
+        "links": [
+            {"model_key": "model_2", "shared_type": "descriptor", "shared_level": 1},
+            {"model_key": "model_1", "shared_type": "descriptor", "shared_level": 0},
+        ],
     }
     archive = checkpoint.read("model.ckpt.pt")
     models = archive.restore_tasks()
@@ -1663,3 +1666,108 @@ def test_finetune_shared_owner_and_restart(
             )
         finally:
             resumed.close()
+
+
+def test_shared_capacity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pool counts before collecting moments, independent of the first task."""
+    from ...cases.data.columns import (
+        write_system,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    for key, count, step in (("a", 3, 0.6), ("b", 7, 0.4), ("c", 3, 0.85)):
+        coord = np.zeros((1, count, 3))
+        coord[0, :, 0] = np.arange(count) * step
+        write_system(
+            Path(key),
+            np.zeros(count, dtype=int),
+            [{"coord": coord.reshape(1, -1), "energy": np.zeros(1)}],
+        )
+        Path(key, "nopbc").touch()
+
+    def evaluate(order: str, sel: list[int] | str) -> list[torch.Tensor]:
+        config = _make_multitask_config(
+            {
+                "type": "se_e2_r",
+                "sel": sel,
+                "rcut": 3.0,
+                "rcut_smth": 0.5,
+                "neuron": [4, 8],
+                "seed": 1,
+            }
+        )
+        model = config["model"]
+        model["shared_dict"]["my_type_map"] = ["H"]
+        branch = model["model_dict"]["model_1"]
+        branch["fitting_net"] = {"neuron": [8, 8], "seed": 1}
+        model["model_dict"] = dict.fromkeys(order, branch)
+        config["loss_dict"] = {key: {"type": "ener"} for key in order}
+        config["training"].update(
+            model_prob=dict.fromkeys(order, 1 / len(order)),
+            data_dict={
+                key: {"training_data": {"systems": [key], "batch_size": 1}}
+                for key in order
+            },
+        )
+        resolved, bindings = resolve_training(config)
+        with closing(Trainer(resolved, bindings)) as trainer:
+            from deepmd.train.input import (
+                resolved_input,
+            )
+
+            saved = resolved_input(resolved, bindings.shared_links)
+            assert saved["model"]["shared_dict"]["my_descriptor"]["sel"] == [8]
+            target = trainer.tasks["a"].model
+            base = target.get_descriptor()
+            for task in trainer.tasks.values():
+                descriptor = task.model.get_descriptor()
+                assert descriptor.get_sel() == [8]
+                assert descriptor.davg is base.davg and descriptor.dstd is base.dstd
+            prediction = target(
+                torch.tensor(
+                    [[[0.0, 0, 0], [0.6, 0, 0], [1.2, 0, 0]]],
+                    dtype=torch.float64,
+                    device=DEVICE,
+                ),
+                torch.zeros((1, 3), dtype=torch.long, device=DEVICE),
+            )
+            return [base.davg, base.dstd, prediction["energy"], prediction["force"]]
+
+    reference = evaluate("abc", [8])
+    for order in ("abc", "bac"):
+        torch.testing.assert_close(evaluate(order, "auto"), reference)
+
+
+def test_shared_network_case_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared readout has a single optimizer slot per weight and 24 private codes."""
+    monkeypatch.chdir(tmp_path)
+    _generate_random_data_dir("water", [0, 1, 1], 2, 42)
+    config = _make_multitask_config(_descriptor_se_e2_a, "water", 1, share_fitting=True)
+    names = [f"case_{index:02}" for index in reversed(range(24))]
+    model = config["model"]
+    model["shared_dict"]["my_fitting"]["dim_case_embd"] = len(names)
+    model["model_dict"] = {
+        key: deepcopy(model["model_dict"]["model_1"]) for key in names
+    }
+    config["loss_dict"] = {key: {"type": "ener"} for key in names}
+    config["training"].update(
+        model_prob=dict.fromkeys(names, 1 / len(names)),
+        data_dict={
+            key: {"training_data": {"systems": ["water"], "batch_size": 1}}
+            for key in names
+        },
+    )
+    with closing(Trainer(*resolve_training(config))) as trainer:
+        trainer.on_train_begin()
+        assert trainer.train_step(trainer.tasks[names[0]], 0).step_applied
+        heads = [trainer.tasks[key].model.get_fitting_net() for key in sorted(names)]
+        codes = torch.stack([head.case_embd.reshape(-1) for head in heads])
+        torch.testing.assert_close(
+            codes, torch.eye(len(names), device=codes.device, dtype=codes.dtype)
+        )
+        assert len({id(head.case_embd) for head in heads}) == len(names)
+        for weights in zip(*(head.parameters() for head in heads), strict=True):
+            assert len(set(weights)) == 1
+            assert weights[0] in trainer.optimizer.state
