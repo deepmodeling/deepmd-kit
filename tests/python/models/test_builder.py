@@ -17,6 +17,9 @@ from deepmd.dpmodel.composition import (
     BaseModel,
     EnergyModel,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 from ...cases.seed import (
     GLOBAL_SEED,
@@ -90,7 +93,7 @@ def test_tensor_construction(tensor_config: dict, kind: str) -> None:
         [[[0.0, 0.0, 0.0], [0.0, 0.0, 0.3], [0.2, 0.3, 0.0]]]
     )
     types = torch.tensor([[0, 0, 1]], device=coord.device)
-    output = model(coord, types)
+    output = forward_graph(model, coord, types)
     torch.testing.assert_close(output["mask"], (types == 0).to(output["mask"]))
     assert output[kind][0, :2].count_nonzero()
     assert not output[kind][0, 2].count_nonzero()

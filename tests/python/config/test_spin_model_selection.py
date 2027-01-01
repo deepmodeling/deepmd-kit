@@ -14,6 +14,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.composition import (
     SpinModel,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.train.input import (
     normalize,
 )
@@ -77,17 +80,19 @@ def test_spin_neighbors_are_selected_before_exclusions() -> None:
     # Moving Fe inside 0.4 in the third frame makes its contribution visible.
     coord[:, 1, 0] = 0.4
     coord[:, 2, 0] = [1.2, 1.4, 0.35]
-    inputs = (
-        to_torch_tensor(coord),
-        to_torch_tensor(np.tile(atype, (3, 1))),
-        to_torch_tensor(np.tile(spin, (3, 1, 1))),
-    )
-    original = model(*inputs)
+    inputs = {
+        "coord": to_torch_tensor(coord),
+        "atype": to_torch_tensor(np.tile(atype, (3, 1))),
+        "spin": to_torch_tensor(np.tile(spin, (3, 1, 1))),
+    }
+    original = forward_graph(model, **inputs)
     energies = original["atom_energy"][:, 0]
     assert torch.equal(energies[0], energies[1])
     assert not torch.allclose(energies[0], energies[2])
     restored = SpinModel.deserialize(model.serialize())
-    assert torch.equal(restored(*inputs)["atom_energy"], original["atom_energy"])
+    assert torch.equal(
+        forward_graph(restored, **inputs)["atom_energy"], original["atom_energy"]
+    )
 
 
 def test_periodic_spin_statistics_follow_physical_images() -> None:
@@ -112,7 +117,9 @@ def test_periodic_spin_statistics_follow_physical_images() -> None:
     }
     # Fe at x=0.5 has its own partner at 0.25. The H image at -0.5 and
     # the second Fe partner at 1.5 compete for its remaining slot.
-    reference = model(**{name: to_torch_tensor(v) for name, v in sample.items()})
+    reference = forward_graph(
+        model, **{name: to_torch_tensor(v) for name, v in sample.items()}
+    )
     center = reference["atom_energy"][:, 0]
     assert torch.equal(center[0], center[1])
     assert not torch.allclose(center[0], center[2])

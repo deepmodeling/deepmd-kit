@@ -16,6 +16,12 @@ from deepmd.device import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
+from deepmd.dpmodel.descriptor import (
+    DescrptDPA1,
+    DescrptDPA2,
+    DescrptDPA3,
+    DescrptSeTTebd,
+)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -23,17 +29,11 @@ from deepmd.dpmodel.descriptor.dpa2 import (
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
 )
+from deepmd.dpmodel.descriptor.type_tables import (
+    SeZMTypeEmbedding,
+)
 from deepmd.dpmodel.nn.type_embed import (
     take_type_embedding,
-)
-from deepmd.execution.descriptors import (
-    DescrptDPA1,
-    DescrptDPA2,
-    DescrptDPA3,
-    DescrptSeTTebd,
-)
-from deepmd.execution.descriptors.type_tables import (
-    SeZMTypeEmbedding,
 )
 
 

@@ -12,20 +12,20 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c_nn import (
+    profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.compressed import (
+    pullback_operand,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+    compressed_operator_arguments,
+)
 from deepmd.execution.kernels.dispatch import (
     native_atom_types,
 )
 
 from . import canonical_ops  # noqa: F401
-from . import (
-    profile,
-)
-from .reference import (
-    pullback_operand,
-)
-from .tables import (
-    compressed_operator_arguments,
-)
 
 if TYPE_CHECKING:
     from deepmd.execution.neighbor.canonical_graph import (
@@ -317,11 +317,15 @@ def dpa4c_canonical_compress_long_range_energy_force(
     mask
         Ownership mask with shape ``(N,)``, int32.
     """
+    from deepmd.execution.kernels.fitting.graph import (
+        fitting_operator_arguments,
+    )
     from deepmd.execution.kernels.long_range import (
         interaction_arguments,
     )
 
     blocks, cutoffs = _attention_arguments(descriptor, border)
+    charge = fitting_operator_arguments(long_range.charge_net, gated=False)
     field = interaction_arguments(
         long_range, coord, box, charge_spin, graph.n_node.shape[0]
     )
@@ -329,7 +333,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
         communicator = torch.zeros(1, dtype=torch.int64, device="cpu")
     return torch.ops.deepmd.dpa4c_canonical_compress_long_range_energy_force(
         *_fused_arguments(descriptor, fitting, graph, atype, atom_bias),
-        *long_range.canonical_head(),
+        *charge.canonical_head(long_range.charge_net.bias_atom_e[:, 0]),
         field.coord,
         field.total_charge,
         field.box,
@@ -379,6 +383,9 @@ def composed_energy_force(
         canonical_edge_force_virial,
         frame_scalar_sum,
     )
+    from deepmd.execution.kernels.long_range import (
+        latent_charge_response,
+    )
 
     # Both readouts differentiate the features locally. Autograd may need
     # to save the node indices and mask even inside a caller's inference scope.
@@ -399,8 +406,15 @@ def composed_energy_force(
     interaction = None
     if learned.has_long_range():
         assert coord is not None
-        interaction = learned.long_range.energy_force_from_coord(
-            features, atype, ownership, graph.n_node, coord, communicator, box
+        interaction = latent_charge_response(
+            learned.long_range,
+            features,
+            atype,
+            ownership,
+            graph.n_node,
+            coord,
+            communicator,
+            box,
         )
 
     if atom_bias is None:

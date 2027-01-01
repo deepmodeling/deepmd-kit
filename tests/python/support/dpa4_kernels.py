@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Shared DPA4 kernel inputs and eager dispatch checks."""
 
+from dataclasses import (
+    replace,
+)
 from typing import (
     Any,
 )
@@ -8,9 +11,28 @@ from typing import (
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4 import (
+from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
+from deepmd.dpmodel.descriptor.dpa4_nn.functions import (
+    DPA4Functions,
+)
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    SO2Convolution,
+)
+from deepmd.execution.kernels.dpa4 import (
+    selection,
+)
+from deepmd.execution.kernels.dpa4.convolution import (
+    Convolution,
+    KernelTarget,
+)
+
+
+def selected(module: torch.nn.Module) -> DPA4Functions:
+    """Bind a live test module after loading and device placement."""
+    return selection.select_functions(module, device=next(module.parameters()).device)
+
 
 KERNEL_LEVELS = (
     "DP_AMP_INFER",
@@ -59,7 +81,8 @@ def kernel_descriptor(
         "precision": precision,
         "seed": 7,
     }
-    return DescrptDPA4(**{**options, **overrides})
+    descriptor = DescrptDPA4(**{**options, **overrides})
+    return descriptor
 
 
 def trace_so2(
@@ -84,22 +107,29 @@ def trace_so2(
             calls.setdefault(self.name, set()).add(self.index)
             return result
 
-    for index, block in enumerate(descriptor.blocks):
-        convolution = block.so2_conv
+    indices = {block.so2_conv: i for i, block in enumerate(descriptor.blocks)}
+    select = selection._IMPLEMENTATIONS[SO2Convolution]
+
+    def traced(layer: SO2Convolution, target: KernelTarget) -> Convolution:
+        convolution = select(layer, target)
+        if layer not in indices:
+            return convolution
+        wrappers = {}
         for name in (
-            "_cuda_conv_fn",
-            "_cuda_value_train",
-            "_flash_atten_fn",
-            "_flash_atten_train_fn",
-            "_segment_softmax_fn",
-            "_triton_value_path",
-            "_cutile_value_path",
+            "cuda_conv_fn",
+            "cuda_value_train",
+            "flash_atten_fn",
+            "flash_atten_train_fn",
+            "segment_softmax_fn",
+            "triton_value_path",
+            "cutile_value_path",
         ):
             kernel = getattr(convolution, name)
             if kernel is not None:
-                monkeypatch.setattr(
-                    convolution, name, TracedKernel(index, name, kernel)
-                )
+                wrappers[name] = TracedKernel(indices[layer], "_" + name, kernel)
+        return replace(convolution, **wrappers)
+
+    monkeypatch.setitem(selection._IMPLEMENTATIONS, SO2Convolution, traced)
     return calls
 
 

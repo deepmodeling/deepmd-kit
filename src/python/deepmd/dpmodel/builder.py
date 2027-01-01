@@ -36,11 +36,20 @@ from deepmd.dpmodel.composition import (
 from deepmd.dpmodel.definition import (
     TaskDefinition,
 )
+from deepmd.dpmodel.descriptor import (
+    BaseDescriptor,
+)
 from deepmd.dpmodel.elements.output_bias import (
     project_preset_out_bias,
 )
+from deepmd.dpmodel.fitting import (
+    BaseFitting,
+)
 from deepmd.dpmodel.fitting.dpa4_ener import (
     resolve_auto_neuron,
+)
+from deepmd.dpmodel.long_range import (
+    BaseLongRange,
 )
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_INNER_MODE,
@@ -74,12 +83,6 @@ from deepmd.dpmodel.stats import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
     assign_case_codes,
-)
-from deepmd.execution.descriptors import (
-    BaseDescriptor,
-)
-from deepmd.execution.heads import (
-    BaseFitting,
 )
 
 
@@ -195,8 +198,7 @@ def _learned_components(data: dict) -> dict:
         components["recorded_vacuum_ref"] = data["_vacuum_ref"]
     if config is not None:
         options = copy.deepcopy(config)
-        long_range = DPAtomicModel.base_long_range_cls
-        module = long_range.get_class_by_type(options.pop("type"))
+        module = BaseLongRange.get_class_by_type(options.pop("type"))
         components["long_range"] = module.from_config(
             options,
             descriptor,

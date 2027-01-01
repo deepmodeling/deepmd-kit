@@ -6,16 +6,14 @@ import pytest
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
-    GridNetMode,
-    _project_frames,
-)
-from deepmd.execution.descriptors.dpa4_nn.grid_net import (
     FrameContract,
     FrameExpand,
     GridBranch,
     GridMLP,
+    GridNetMode,
+    _project_frames,
 )
-from deepmd.execution.descriptors.dpa4_nn.so3 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
     ChannelLinear,
 )
 

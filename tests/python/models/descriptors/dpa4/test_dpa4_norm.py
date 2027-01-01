@@ -8,7 +8,7 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.execution.descriptors.dpa4_nn.norm import (
+from deepmd.dpmodel.descriptor.dpa4_nn.norm import (
     EquivariantRMSNorm,
 )
 

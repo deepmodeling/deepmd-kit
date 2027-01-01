@@ -3,6 +3,9 @@ import dataclasses
 from collections.abc import (
     Callable,
 )
+from functools import (
+    partial,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -28,10 +31,6 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.atomic_model.geometry import (
     extend_graph_aparam,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
-    set_module,
-)
 from deepmd.dpmodel.charge_state import (
     CHARGE_STATE_WIDTH,
     canonicalize_charge_spin,
@@ -43,6 +42,11 @@ from deepmd.dpmodel.computation import (
 )
 from deepmd.dpmodel.conditions import (
     bind_model_charge_spin,
+)
+from deepmd.dpmodel.descriptor import (
+    BUILTIN_DESCRIPTORS,
+    BaseDescriptor,
+    DescrptHybrid,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     CompressionSettings,
@@ -58,6 +62,13 @@ from deepmd.dpmodel.elements.vacuum_reference import (
     reference_charge_spin,
     reference_spin,
 )
+from deepmd.dpmodel.fitting import (
+    BUILTIN_FITTINGS,
+    BaseFitting,
+)
+from deepmd.dpmodel.long_range import (
+    BaseLongRange,
+)
 from deepmd.dpmodel.neighbor.graph.graph import (
     isolated_graph,
 )
@@ -67,6 +78,9 @@ from deepmd.dpmodel.neighbor.graph.pair_graph import (
 )
 from deepmd.dpmodel.nn.expert_route import (
     ExpertCondition,
+)
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -87,18 +101,6 @@ from deepmd.dpmodel.stats.env_mat import (
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
 )
-from deepmd.execution.descriptors import (
-    BaseDescriptor,
-)
-from deepmd.execution.heads import (
-    BaseFitting,
-)
-from deepmd.execution.interactions import (
-    BaseLongRange,
-)
-from deepmd.execution.runtime.precision import (
-    descriptor_amp_context,
-)
 from deepmd.files.paths import (
     DPPath,
 )
@@ -110,6 +112,8 @@ from .vacuum import (
     check_folded_reference,
     frame_reference_indices,
     reference_rows,
+    requires_fp64_reference,
+    static_vacuum_bias,
 )
 
 
@@ -169,7 +173,7 @@ class DPAtomicModel(BaseAtomicModel):
     long_range
         Optional interaction added to the atomic energy on a neighbor graph.
     recorded_vacuum_ref
-        Effective isolated-atom subtraction from a portable record. A fresh
+        Effective isolated-atom subtraction saved with the fitting. A fresh
         fitting enables the requested subtraction only with an assigned preset.
     """
 
@@ -212,16 +216,16 @@ class DPAtomicModel(BaseAtomicModel):
         if ntypes != len(type_map):
             raise ValueError(f"Expected {len(type_map)} fitting types, got {ntypes}.")
         super().__init__(type_map, **kwargs)
-        set_module(self, "descriptor", descriptor)
-        set_module(self, "fitting_net", fitting)
+        self.add_module("descriptor", descriptor)
+        self.add_module("fitting_net", fitting)
         outputs = self.fitting_output_def()
         self._has_energy_output = outputs.is_energy()
         self._has_query_output = any(field.query for field in outputs.values())
         self._check_experts()
-        set_module(self, "long_range", long_range)
+        self.add_module("long_range", long_range)
         self.uses_output_scale = fitting.uses_output_scale
         super().init_out_stat(uses_output_statistics=fitting.uses_output_statistics)
-        # A portable fitting records the effective subtraction even if a
+        # The fitting records the effective subtraction even if a
         # subset of the elements retains none of the original assignments.
         if recorded_vacuum_ref is not None:
             fitting.vacuum_ref = recorded_vacuum_ref
@@ -257,6 +261,28 @@ class DPAtomicModel(BaseAtomicModel):
             raise ValueError(
                 "An MoE descriptor must support isolated reference atoms on the graph."
             )
+
+    def has_builtin_components(self) -> bool:
+        """Check that reconstructing the learned term preserves every equation.
+
+        Extensions can override the equations of a built-in component while
+        inheriting its serialization, including inside nested hybrids.
+        """
+        from deepmd.dpmodel.atomic_model import (
+            BUILTIN_ATOMIC_MODELS,
+        )
+
+        def builtin(descriptor: BaseDescriptor) -> bool:
+            return type(descriptor) in BUILTIN_DESCRIPTORS and (
+                not isinstance(descriptor, DescrptHybrid)
+                or all(builtin(child) for child in descriptor.descrpt_list)
+            )
+
+        return (
+            type(self) in BUILTIN_ATOMIC_MODELS
+            and type(self.fitting_net) in BUILTIN_FITTINGS
+            and builtin(self.descriptor)
+        )
 
     def has_experts(self) -> bool:
         """Whether the descriptor or the fitting has MoE."""
@@ -509,7 +535,9 @@ class DPAtomicModel(BaseAtomicModel):
         """Delegate the molecular geometry requirement to the descriptor."""
         return self.descriptor.requires_complete_frames()
 
-    def observe_contacts(self, graph: Any, atype: Array) -> None:
+    def observe_contacts(
+        self, graph: Any, atype: Array, *, record: Callable | None = None
+    ) -> None:
         """Record the batch's pair distances before evaluating the contact clamp."""
         clamp = getattr(self.descriptor, "contact_clamp", None)
         if clamp is not None:
@@ -524,6 +552,7 @@ class DPAtomicModel(BaseAtomicModel):
                 graph.edge_mask,
                 frame_id_from_n_node(graph.n_node, n_total=atype.shape[0]),
                 nframes=graph.n_node.shape[0],
+                record=record,
             )
 
     def fused_decomposition(self) -> "tuple[DPAtomicModel, None]":
@@ -749,7 +778,7 @@ class DPAtomicModel(BaseAtomicModel):
             raise NotImplementedError(
                 "Long-range and additive site energies require a NeighborGraph."
             )
-        with descriptor_amp_context(self.descriptor):
+        with self.descriptor.autocast(self.descriptor.training):
             descriptor, rot_mat, g2, h2, _ = self.descriptor(
                 extended_coord,
                 extended_atype,
@@ -864,7 +893,7 @@ class DPAtomicModel(BaseAtomicModel):
             precision=self.ranked_edge_precision() if ranked else None,
         )
         graph = self._with_query_vacancies(graph)
-        with descriptor_amp_context(self.descriptor):
+        with self.descriptor.autocast(self.descriptor.training):
             features = self.descriptor(
                 graph,
                 atype,
@@ -978,18 +1007,18 @@ class DPAtomicModel(BaseAtomicModel):
         so inference never re-evaluates the descriptor on isolated reference
         atoms.
         """
-        from deepmd.execution.vacuum import (
-            can_fold_vacuum_in_fp64,
-            static_vacuum_bias,
-        )
-
-        if can_fold_vacuum_in_fp64(self):
-            self.fitting_net.bias_atom_e = static_vacuum_bias(self)
-            self.fitting_net.vacuum_ref = False
-            return
         fitting = self.fitting_net
         if not fitting.needs_vacuum_descriptor():
             return
+        if requires_fp64_reference(self):
+            fitting.bias_atom_e = static_vacuum_bias(self)
+            fitting.vacuum_ref = False
+            return
+        self._fold_reference_at_model_precision()
+
+    def _fold_reference_at_model_precision(self) -> None:
+        """Evaluate isolated atoms and store fixed contributions on this model."""
+        fitting = self.fitting_net
         fold_energy = self._has_energy_output and fitting.vacuum_ref
         orig_bias = (
             to_numpy_array(fitting.bias_atom_e).astype(np.float64, copy=True)
@@ -1129,6 +1158,17 @@ class DPAtomicModel(BaseAtomicModel):
             )
         return graph, atype, charge_spin, spin
 
+    def bind_functions(self, choose: Callable) -> Callable:
+        """Bind the descriptor and readout independently to their live weights."""
+        if type(self).forward_atomic_graph is not DPAtomicModel.forward_atomic_graph:
+            return self
+        evaluate = partial(
+            self.forward_atomic_graph,
+            descriptor=choose(self.descriptor, self.descriptor),
+            fitting=choose(self.fitting_net, self.fitting_net.call_graph),
+        )
+        return partial(self, evaluate=evaluate)
+
     def forward_atomic_graph(
         self,
         graph: "NeighborGraph",
@@ -1142,6 +1182,8 @@ class DPAtomicModel(BaseAtomicModel):
         node_mask: Array | None = None,
         feature_outputs: FeatureOutputs | None = None,
         mat_draws: tuple[Array | None, ...] | None = None,
+        descriptor: Callable | None = None,
+        fitting: Callable | None = None,
     ) -> dict[str, Array]:
         """Evaluate the descriptor and fitting on the flat node axis.
 
@@ -1223,6 +1265,7 @@ class DPAtomicModel(BaseAtomicModel):
             condition if frame_weights else None,
             l1_channels=l1_channels,
             vacuum=not only_features and self.fitting_net.needs_vacuum_descriptor(),
+            descriptor=descriptor,
         )
         if feature_outputs is not None and "descriptor" in feature_outputs.names:
             feature_outputs.values["descriptor"] = features.invariant
@@ -1257,7 +1300,9 @@ class DPAtomicModel(BaseAtomicModel):
                 fitting_kwargs["feature_outputs"] = feature_outputs.values
             elif aparam_node is not None:
                 fitting_kwargs["node_mask"] = node_mask
-            ret = self.fitting_net.call_graph(
+            if fitting is None:
+                fitting = self.fitting_net.call_graph
+            ret = fitting(
                 features.invariant,
                 atype,
                 gr=features.rot_mat,
@@ -1337,6 +1382,7 @@ class DPAtomicModel(BaseAtomicModel):
         *,
         l1_channels: int,
         vacuum: bool,
+        descriptor: Callable | None = None,
     ) -> tuple[GraphFeatures, Array | None, Array | None]:
         """Separate physical features, fitting references and site-energy offsets.
 
@@ -1370,8 +1416,10 @@ class DPAtomicModel(BaseAtomicModel):
         if l1_channels:
             kwargs["return_l1"] = True
         type_embedding = self.descriptor.graph_type_embedding_table()
-        with descriptor_amp_context(self.descriptor):
-            features = self.descriptor(
+        if descriptor is None:
+            descriptor = self.descriptor
+        with self.descriptor.autocast(self.descriptor.training):
+            features = descriptor(
                 graph,
                 types,
                 type_embedding=type_embedding,
@@ -1692,22 +1740,15 @@ class DPAtomicModel(BaseAtomicModel):
             dd["long_range"] = self.long_range.serialize()
         return dd
 
-    base_descriptor_cls = BaseDescriptor
-    """The base descriptor class."""
-    base_fitting_cls = BaseFitting
-    """The base fitting class."""
-    base_long_range_cls = BaseLongRange
-    """The base long-range module class."""
-
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> "DPAtomicModel":
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), 3, 2)
         data.pop("@class")
         data.pop("type")
-        data["descriptor"] = cls.base_descriptor_cls.deserialize(data["descriptor"])
+        data["descriptor"] = BaseDescriptor.deserialize(data["descriptor"])
         if isinstance(data["fitting"], dict):
-            data["fitting"] = cls.base_fitting_cls.deserialize(data["fitting"])
+            data["fitting"] = BaseFitting.deserialize(data["fitting"])
         if not data["fitting"].allows_preset_bias:
             # Raw outputs have no calibration offset. Historical records
             # may carry inactive assignments alongside the learned weights.
@@ -1715,7 +1756,7 @@ class DPAtomicModel(BaseAtomicModel):
         data["recorded_vacuum_ref"] = data["fitting"].vacuum_ref
         long_range = data.pop("long_range", None)
         if long_range is not None:
-            data["long_range"] = cls.base_long_range_cls.deserialize(long_range)
+            data["long_range"] = BaseLongRange.deserialize(long_range)
         return super().deserialize(data)
 
     def get_dim_fparam(self) -> int:

@@ -1,9 +1,21 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Indexing and numerical checks for isolated-atom energy references."""
+"""Isolated-atom energies, reference indexing and numerical checks."""
+
+from itertools import (
+    chain,
+)
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 import array_api_compat
+import ml_dtypes
 import numpy as np
 
+from deepmd.device import (
+    parameter_placement,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     xp_add_at,
@@ -11,6 +23,93 @@ from deepmd.dpmodel.array_api import (
     xp_hint_dynamic_size,
     xp_take_rows,
 )
+from deepmd.dpmodel.descriptor import (
+    BaseDescriptor,
+)
+from deepmd.dpmodel.fitting import (
+    BaseFitting,
+)
+from deepmd.dpmodel.precision import (
+    PRECISION_DICT,
+)
+
+if TYPE_CHECKING:
+    import torch
+
+    from .dp_atomic_model import (
+        DPAtomicModel,
+    )
+
+_LOW_PRECISIONS = frozenset((np.float16, ml_dtypes.bfloat16, np.float32))
+
+
+def _is_low_precision(module: Any) -> bool:
+    """Whether a component declares a floating precision narrower than FP64."""
+    precision = getattr(module, "precision", None)
+    return (
+        isinstance(precision, str)
+        and PRECISION_DICT.get(precision.lower()) in _LOW_PRECISIONS
+    )
+
+
+def requires_fp64_reference(atomic: "DPAtomicModel") -> bool:
+    """Check whether a fixed reference needs a high-precision working copy."""
+    fitting = atomic.fitting_net
+    return (
+        fitting.uniform_conditioning()
+        and any(
+            _is_low_precision(module)
+            for module in chain(fitting.modules(), atomic.descriptor.modules())
+        )
+        and atomic.has_builtin_components()
+    )
+
+
+def _vacuum_precision(value: Any) -> Any:
+    """Promote lower-precision floating arrays and component precisions to FP64."""
+    if isinstance(value, dict):
+        # The isolated-site reference uses the original embedding functions.
+        return {
+            key: "float64" if key == "precision" else _vacuum_precision(item)
+            for key, item in value.items()
+            if key != "compress" or not isinstance(item, dict)
+        }
+    if isinstance(value, list):
+        return [_vacuum_precision(item) for item in value]
+    if (
+        isinstance(value, (np.ndarray, np.generic))
+        and value.dtype.type in _LOW_PRECISIONS
+    ):
+        return value.astype(np.float64)
+    return value
+
+
+def static_vacuum_bias(atomic: "DPAtomicModel") -> "torch.Tensor":
+    """Return the folded fitting bias on its original device, with shape (ntypes, dim_out).
+
+    A rounding error in the isolated-site energy repeats at every site of
+    the same type. Use the model's own descriptor and readout on an isolated
+    CPU snapshot without accelerator bindings or tabulation.
+    """
+    import torch
+
+    with parameter_placement(torch.device("cpu")):
+        reference = type(atomic)(
+            descriptor=BaseDescriptor.deserialize(
+                _vacuum_precision(atomic.descriptor.serialize())
+            ),
+            fitting=BaseFitting.deserialize(
+                _vacuum_precision(atomic.fitting_net.serialize())
+            ),
+            type_map=atomic.type_map,
+            preset_out_bias=atomic.preset_out_bias,
+            recorded_vacuum_ref=atomic.fitting_net.vacuum_ref,
+            atom_exclude_types=atomic.atom_exclude_types,
+        ).eval()
+        if not atomic.uses_full_neighbors() and reference.uses_full_neighbors():
+            reference.descriptor.select_ranked_neighbors()
+        reference._fold_reference_at_model_precision()
+        return reference.fitting_net.bias_atom_e.to(atomic.fitting_net.bias_atom_e)
 
 
 def reference_rows(

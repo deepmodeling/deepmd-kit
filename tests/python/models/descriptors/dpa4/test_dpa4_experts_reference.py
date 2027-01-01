@@ -38,6 +38,9 @@ from deepmd.dpmodel.nn.expert_route import (
     ExpertComponent,
     ExpertScenario,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 from .....cases.models.dpa4 import (
     expert_geometry,
@@ -137,7 +140,8 @@ def energy(
     key: str = "energy",
     charge_spin: np.ndarray | None = None,
 ) -> torch.Tensor:
-    return model(
+    return forward_graph(
+        model,
         torch.from_numpy(coord),
         torch.from_numpy(atype),
         torch.from_numpy(box),
@@ -579,12 +583,12 @@ def test_native_spin_merge_keeps_the_moment_input() -> None:
     box = 8.0 * torch.eye(3, dtype=torch.float64)[None]
     spin = torch.from_numpy(rng.normal(size=(1, 6, 3)))
     state = coord.new_tensor([[0.0, 3.0]])
-    expected = model(coord, atype, spin, box=box, charge_spin=state)
-    actual = merged(coord, atype, spin, box=box)
+    expected = forward_graph(model, coord, atype, spin=spin, box=box, charge_spin=state)
+    actual = forward_graph(merged, coord, atype, spin=spin, box=box)
     torch.testing.assert_close(
         actual["atom_energy"], expected["atom_energy"], rtol=1e-12, atol=1e-12
     )
-    flipped = merged(coord, atype, 2.0 * spin, box=box)
+    flipped = forward_graph(merged, coord, atype, spin=2.0 * spin, box=box)
     assert torch.abs(flipped["energy"] - actual["energy"]).max() > 1e-8
 
 

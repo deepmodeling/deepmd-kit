@@ -13,21 +13,19 @@ from deepmd.dpmodel.composition import (
     EnergyModel,
 )
 from deepmd.dpmodel.descriptor.dpa2 import (
+    DescrptDPA2,
     RepformerArgs,
     RepinitArgs,
+)
+from deepmd.dpmodel.fitting import (
+    EnergyFittingNet,
+    InvarFitting,
 )
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
-from deepmd.execution.descriptors.dpa2 import (
-    DescrptDPA2,
-)
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
-)
-from deepmd.execution.heads import (
-    EnergyFittingNet,
-    InvarFitting,
 )
 from deepmd.execution.programs.executor import (
     ModelExecutor,
@@ -148,18 +146,29 @@ class TestDpa2GraphLower:
     def test_padded_derivatives(self, hessian: bool) -> None:
         """Padded and unpadded graphs share a Cartesian response on real atoms."""
         model = self._make_model().eval()
-        if hessian:
-            model.enable_hessian()
         assert not model_uses_bounded_neighbors(model)
         real = self.natoms - 2
         padded = self.atype.clone()
         padded[:, real:] = -1
 
-        graph = model(self.coord, padded, box=self.cell, do_atomic_virial=True)
+        graph = forward_graph(
+            model,
+            self.coord,
+            padded,
+            box=self.cell,
+            do_atomic_virial=True,
+            compute_hessian=hessian,
+        )
         # Each prefix contains every real image in this system.
         coord = self.coord.clone().requires_grad_(hessian)
         expected, _ = _slot_prediction(model, coord, padded, self.cell)
-        unpadded = model(self.coord[:, :real], self.atype[:, :real], box=self.cell)
+        unpadded = forward_graph(
+            model,
+            self.coord[:, :real],
+            self.atype[:, :real],
+            box=self.cell,
+            compute_hessian=hessian,
+        )
         tol = {"rtol": 1e-10, "atol": 1e-10}
         for key in ("atom_energy", "energy", "force", "virial"):
             torch.testing.assert_close(graph[key], expected[key], **tol)
@@ -196,7 +205,14 @@ class TestDpa2GraphLower:
             torch.testing.assert_close(direct.reshape_as(matrix), matrix, **tol)
             model.get_descriptor().select_ranked_neighbors()
             assert model_uses_bounded_neighbors(model)
-            ranked = model(self.coord, padded, box=self.cell, do_atomic_virial=True)
+            ranked = forward_graph(
+                model,
+                self.coord,
+                padded,
+                box=self.cell,
+                do_atomic_virial=True,
+                compute_hessian=True,
+            )
             torch.testing.assert_close(ranked["hessian"], matrix, **tol)
             torch.testing.assert_close(
                 ranked["atom_virial"], expected["atom_virial"], rtol=1e-10, atol=1e-10
@@ -237,16 +253,17 @@ class TestDpa2GraphLower:
     def test_hessian_model_rejects_a_ragged_axis(self) -> None:
         """A flat node axis cannot encode per-frame Hessian pair dimensions."""
         model = self._make_model().eval()
-        model.enable_hessian()
         box = self.cell.reshape(1, 9)
         n_node = torch.tensor([self.natoms], dtype=torch.int64, device=self.device)
 
-        with pytest.raises(NotImplementedError, match="rectangular atom axis"):
-            model.forward_ragged(
+        with pytest.raises(ValueError, match="rectangular atom axis"):
+            forward_graph(
+                model,
                 self.coord.reshape(-1, 3).requires_grad_(True),
                 self.atype.reshape(-1),
-                n_node,
+                n_node=n_node,
                 box=box,
+                compute_hessian=True,
             )
 
     @pytest.mark.parametrize("attention", [False, True])
@@ -274,12 +291,12 @@ class TestDpa2GraphLower:
         model.eval()
 
         assert not model_uses_bounded_neighbors(model)
-        full = model(coord, atype, box=box)
+        full = forward_graph(model, coord, atype, box=box)
         graph = _assert_full_neighbors(model, coord, atype, box, full)
         inside = graph.edge_vec.norm(dim=-1) < 2.0
         assert torch.bincount(graph.edge_index[1, inside]).max() > 3
         model.get_descriptor().select_ranked_neighbors()
-        bounded = model(coord, atype, box=box)
+        bounded = forward_graph(model, coord, atype, box=box)
         for key in ("energy", "force"):
             assert (full[key] - bounded[key]).abs().max() > 1e-8
         _assert_bounded_physics(model.train(), coord, atype, box)
@@ -294,8 +311,8 @@ class TestDpa2GraphLower:
             ]
         )
         types = self.atype.new_tensor([[0, 1, 1, 0]] * 2)
-        solo = model(coord[1:], types[1:])
-        batch = model(coord, types)
+        solo = forward_graph(model, coord[1:], types[1:])
+        batch = forward_graph(model, coord, types)
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(
                 batch[key][1], solo[key][0], rtol=1e-10, atol=1e-12
@@ -374,9 +391,9 @@ class TestDpa2GraphLower:
 
         model = build()
         coord = self.coord * 0.15
-        full = model(coord, self.atype)
+        full = forward_graph(model, coord, self.atype)
         model.atomic_model.descriptor.select_ranked_neighbors()
-        bounded = model(coord, self.atype)
+        bounded = forward_graph(model, coord, self.atype)
         assert not torch.allclose(full["force"], bounded["force"], rtol=1e-7, atol=1e-9)
 
         state = model.state_dict()
@@ -384,7 +401,7 @@ class TestDpa2GraphLower:
         target.load_state_dict(state, strict=True)
         assert model_uses_bounded_neighbors(target)
         torch.testing.assert_close(
-            target(coord, self.atype), bounded, rtol=1e-12, atol=1e-12
+            forward_graph(target, coord, self.atype), bounded, rtol=1e-12, atol=1e-12
         )
 
         # A checkpoint without an explicit preference uses the target layout.
@@ -392,7 +409,7 @@ class TestDpa2GraphLower:
         target = build()
         target.load_state_dict(state, strict=True)
         torch.testing.assert_close(
-            target(coord, self.atype), full, rtol=1e-12, atol=1e-12
+            forward_graph(target, coord, self.atype), full, rtol=1e-12, atol=1e-12
         )
 
     def test_nonzero_mean_vacancies(self) -> None:
@@ -414,8 +431,8 @@ class TestDpa2GraphLower:
         twin = self._make_model(repinit_nsel=12, repformer_nsel=8)
         twin.load_state_dict(model.state_dict())
         assert not model_uses_bounded_neighbors(twin)
-        full = twin.eval()(self.coord, self.atype, box=self.cell)
-        bounded = model.eval()(self.coord, self.atype, box=self.cell)
+        full = forward_graph(twin.eval(), self.coord, self.atype, box=self.cell)
+        bounded = forward_graph(model.eval(), self.coord, self.atype, box=self.cell)
         assert (full["energy"] - bounded["energy"]).abs().max() > 1e-8
 
     @pytest.mark.parametrize(
@@ -491,7 +508,10 @@ class TestDpa2GraphLower:
         restored = EnergyModel.deserialize(model.serialize()).to(self.device)
         assert restored.atomic_model.descriptor.compress == compress
         torch.testing.assert_close(
-            restored(coord, atype), model(coord, atype), rtol=1e-12, atol=1e-12
+            forward_graph(restored, coord, atype),
+            forward_graph(model, coord, atype),
+            rtol=1e-12,
+            atol=1e-12,
         )
         if compress:
             _assert_compressed_physics(restored, coord, atype)
@@ -507,11 +527,11 @@ class TestDpa2GraphLower:
         from deepmd.dpmodel.composition import (
             DPModel,
         )
+        from deepmd.dpmodel.fitting import (
+            PropertyFittingNet,
+        )
         from deepmd.execution.contract import (
             can_export_selected_graph,
-        )
-        from deepmd.execution.heads import (
-            PropertyFittingNet,
         )
         from deepmd.train.loss import (
             PropertyLoss,
@@ -535,7 +555,7 @@ class TestDpa2GraphLower:
         objective = PropertyLoss(task_dim=2, var_name="property")
         labels = {"property": self.coord.new_tensor([[0.25, -0.5]])}
         request = objective.required_outputs
-        expected = model(*inputs, request=request)
+        expected = forward_graph(model, *inputs, request=request)
         actual = forward_graph(
             compiled_model, *inputs, request=request, executor=compiled
         )
@@ -567,7 +587,7 @@ class TestDpa2GraphLower:
         for layer in (ds, ft):
             assert any(not torch.equal(p, initial[p]) for p in layer.parameters())
 
-        expected = model(*inputs)
+        expected = forward_graph(model, *inputs)
         actual = forward_graph(compiled_model, *inputs, executor=compiled)
         for key in ("property", "atom_property", "mask"):
             torch.testing.assert_close(actual[key], expected[key])

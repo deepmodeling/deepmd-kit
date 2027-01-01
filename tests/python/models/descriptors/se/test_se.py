@@ -7,15 +7,15 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.graph import (
-    build_neighbor_graph,
-)
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptSeA,
     DescrptSeR,
     DescrptSeT,
     DescrptSeTTebd,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    build_neighbor_graph,
 )
 from deepmd.execution.runtime import (
     env,

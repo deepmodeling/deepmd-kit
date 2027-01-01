@@ -11,7 +11,7 @@ to the output keeps the case embedding.
 import pytest
 import torch
 
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     InvarFitting,
     SeZMEnergyFittingNet,
 )

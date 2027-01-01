@@ -14,11 +14,14 @@ from deepmd.dpmodel.atomic_model import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptSeA,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     EnergyFittingNet,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 
 from ...cases.data.graphs import (
@@ -63,15 +66,15 @@ def test_exclusions_survive_roundtrip(atomic: DPAtomicModel) -> None:
     model = EnergyModel(atomic_model_=atomic)
     coord = atomic.out_bias.new_tensor([[[0, 0, 0], [0, 1, 0], [0, 0, 1]]])
     types = torch.tensor([[0, 0, 1]], device=coord.device)
-    pair = model(coord[:, :2], types[:, :2])["atom_energy"]
-    full = model(coord, types)["atom_energy"]
+    pair = forward_graph(model, coord[:, :2], types[:, :2])["atom_energy"]
+    full = forward_graph(model, coord, types)["atom_energy"]
     assert not torch.allclose(full[:, :2], pair)
 
     atomic.reinit_atom_exclude([1])
     atomic.reinit_pair_exclude([(0, 1)])
     restored = DPAtomicModel.deserialize(atomic.serialize())
     for component in (atomic, restored):
-        result = EnergyModel(atomic_model_=component)(coord, types)
+        result = forward_graph(EnergyModel(atomic_model_=component), coord, types)
         torch.testing.assert_close(result["mask"], (types == 0).to(result["mask"]))
         torch.testing.assert_close(result["atom_energy"][:, :2], pair)
         assert not result["atom_energy"][:, 2].count_nonzero()
@@ -92,7 +95,8 @@ def test_padding_preserves_real_sites_and_image_owners(atomic: DPAtomicModel) ->
         positions = frames.coord_ext.reshape(*frames.atype_ext.shape, 3)
         neighbors = FixedNeighbors(positions, frames.atype_ext, frames.nlist, owners)
         width = frames.nlist.shape[1]
-        return model(
+        return forward_graph(
+            model,
             to_torch_tensor(positions[:, :width]),
             to_torch_tensor(frames.atype_ext[:, :width]),
             neighbor_list=neighbors,

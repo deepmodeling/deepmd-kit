@@ -17,20 +17,20 @@ from deepmd.dpmodel.atomic_model.linear_atomic_model import (
 from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
     PairTabAtomicModel,
 )
+from deepmd.dpmodel.descriptor import (
+    DescrptDPA1,
+)
 from deepmd.dpmodel.elements.output_bias import (
     preset_type_check,
+)
+from deepmd.dpmodel.fitting import (
+    InvarFitting,
 )
 from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
 )
 from deepmd.dpmodel.stats.cache import (
     load_observed_types,
-)
-from deepmd.execution.descriptors import (
-    DescrptDPA1,
-)
-from deepmd.execution.heads import (
-    InvarFitting,
 )
 from deepmd.files.paths import (
     DPPath,

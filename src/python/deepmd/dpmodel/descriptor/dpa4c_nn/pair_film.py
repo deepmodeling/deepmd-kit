@@ -19,11 +19,11 @@ from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
 )
-from deepmd.dpmodel.binding import (
+from deepmd.dpmodel.nn.module import (
+    Module,
     set_buffer,
     set_parameter,
 )
@@ -50,6 +50,12 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+    import torch
+
     from deepmd.dpmodel.descriptor.type_tables import (
         TypeSelection,
     )
@@ -65,7 +71,7 @@ class PairHeads(NamedTuple):
     spin_shift: Any | None
 
 
-class OrderedPairFiLM(NativeOP):
+class OrderedPairFiLM(Module):
     r"""Map type embeddings to the ordered finite type-pair cache.
 
     For center type :math:`a` and neighbor type :math:`b`, the network
@@ -158,6 +164,7 @@ class OrderedPairFiLM(NativeOP):
         trainable: bool = True,
         seed: int | list[int] | None = None,
     ) -> None:
+        super().__init__()
         if channels <= 0:
             raise ValueError(f"`channels` must be positive, got {channels}")
         if radial_modes < 0:
@@ -532,3 +539,11 @@ class OrderedPairFiLM(NativeOP):
         restore_parameters(obj, variables)
         obj.network = deserialize_projection(obj.network, network, "OrderedPairFiLM")
         return obj
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        for weight in (self.adamw_spin_head, self.adamw_soc_pair_film):
+            if weight is not None:
+                yield weight, "adamw"
+        for anchor in (self.adam_spin_scale_anchor, self.adam_spin_shift_anchor):
+            if anchor is not None:
+                yield anchor, "adam"

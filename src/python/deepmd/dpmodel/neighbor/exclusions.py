@@ -3,21 +3,38 @@
 from collections.abc import (
     Iterable,
 )
+from typing import (
+    Any,
+)
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     xp_asarray_nodetach,
     xp_take_along_axis,
     xp_take_first_n,
     xp_type_indices,
 )
-from deepmd.dpmodel.binding import (
+from deepmd.dpmodel.nn.module import (
+    Module,
     set_buffer,
 )
+
+
+def _saved_mask(
+    state_dict: dict, prefix: str, target: torch.Tensor
+) -> torch.Tensor | None:
+    """Read a binary keep table. PyTorch reports missing or mismatched tensors."""
+    saved = state_dict.get(prefix + "type_mask")
+    if not isinstance(saved, torch.Tensor) or saved.shape != target.shape:
+        return None
+    table = saved.cpu()
+    if not torch.equal(table, table.bool()):
+        raise ValueError(f"{prefix}type_mask must contain only zeros and ones.")
+    return table
 
 
 def _type_table(table: np.ndarray, like: Array | None) -> Array:
@@ -51,7 +68,7 @@ def pair_keep_table(
     return keep
 
 
-class AtomExclusions(NativeOP):
+class AtomExclusions(Module):
     """Look up the keep mask for each atom type."""
 
     type_mask: Array
@@ -63,6 +80,7 @@ class AtomExclusions(NativeOP):
         *,
         like: Array | None = None,
     ) -> None:
+        super().__init__()
         self.reinit(ntypes, exclude_types, like=like)
 
     def reinit(
@@ -110,8 +128,18 @@ class AtomExclusions(NativeOP):
         )
         return xp.reshape(xp.take(table, xp.reshape(atype, (-1,)), axis=0), atype.shape)
 
+    def _load_from_state_dict(
+        self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        table = _saved_mask(state_dict, prefix, self.type_mask)
+        if table is not None:
+            excluded = (table == 0).nonzero().flatten().tolist()
+            if set(excluded) != set(self._exclude_types):
+                self._exclude_types = tuple(excluded)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-class PairExclusions(NativeOP):
+
+class PairExclusions(Module):
     """Symmetric exclusions for neighbor rows and graph edges.
 
     Membership tests identify excluded pairs. Both mask queries return
@@ -127,6 +155,7 @@ class PairExclusions(NativeOP):
         *,
         like: Array | None = None,
     ) -> None:
+        super().__init__()
         self.reinit(ntypes, exclude_types, like=like)
 
     def reinit(
@@ -268,3 +297,25 @@ class PairExclusions(NativeOP):
 
     def __contains__(self, item: tuple[int, int]) -> bool:
         return item in self._exclude_types
+
+    def _load_from_state_dict(
+        self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        """Keep the empty-mask shortcut and portable record consistent with the table."""
+        table = _saved_mask(state_dict, prefix, self.type_mask)
+        if table is not None:
+            table = table.reshape(self.ntypes + 1, -1)
+            if not torch.equal(table, table.T) or not table[-1].all():
+                raise ValueError(
+                    f"{prefix}type_mask must be symmetric and allow padding."
+                )
+            excluded = frozenset((i, j) for i, j in (table == 0).nonzero().tolist())
+            # Retain input order where available. A symmetric table alone
+            # specifies neither the order nor the orientation of a pair.
+            added = excluded - self._exclude_types
+            self._ordered_pairs = (
+                *(pair for pair in self._ordered_pairs if tuple(pair) in excluded),
+                *sorted((i, j) for i, j in added if i <= j),
+            )
+            self._exclude_types = excluded
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)

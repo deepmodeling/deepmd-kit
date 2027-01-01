@@ -31,6 +31,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -157,7 +160,7 @@ def test_property_resume_with_omitted_distinguish_types(
     atype = torch.tensor([[0, 1]], device=DEVICE)
     for _ in range(saved_train_infos["step"]):
         optimizer.zero_grad(set_to_none=True)
-        (model(coord, atype)["property"] - 1.0).square().sum().backward()
+        (forward_graph(model, coord, atype)["property"] - 1.0).square().sum().backward()
         optimizer.step()
     source.train_infos = copy.deepcopy(saved_train_infos)
     stored_state = source.state_dict()
@@ -357,7 +360,7 @@ def test_property_constant_statistics_training(
 
     coord = torch.as_tensor(coords_a, device=DEVICE)
     atype = torch.tensor([[0, 1, 1], [0, 1, 1]], device=DEVICE)
-    pred = model(coord, atype)["gap"]
+    pred = forward_graph(model, coord, atype)["gap"]
     assert not torch.allclose(pred[0, 0], pred[1, 0])
     model.zero_grad(set_to_none=True)
     ((pred[:, 0] - 5.0).square().sum()).backward()
@@ -376,7 +379,7 @@ def test_property_constant_statistics_training(
     # Warm-start change-by-statistic shifts predictions by the residual offset
     # without overwriting out_std even when residuals are constant.
     with torch.no_grad():
-        before = model(coord, atype)["gap"].cpu().numpy()
+        before = forward_graph(model, coord, atype)["gap"].cpu().numpy()
     shifted = before + np.array([[10.0, -4.0]])
     shift_sample = {
         "coord": coords_a,
@@ -391,7 +394,7 @@ def test_property_constant_statistics_training(
         to_numpy_array(model.atomic_model.out_std), expected_std, rtol=1e-12, atol=1e-12
     )
     with torch.no_grad():
-        after = model(coord, atype)["gap"].cpu().numpy()
+        after = forward_graph(model, coord, atype)["gap"].cpu().numpy()
     np.testing.assert_allclose(after, shifted, rtol=1e-10, atol=1e-10)
 
     # Single-frame set-by-statistic yields exact zero std and falls back to 1.0.
@@ -408,7 +411,9 @@ def test_property_constant_statistics_training(
         to_numpy_array(model.atomic_model.out_std), np.ones((1, 3, 2))
     )
     model.zero_grad(set_to_none=True)
-    ((model(coord[:1], atype[:1])["gap"] - 5.0).square().sum()).backward()
+    (
+        (forward_graph(model, coord[:1], atype[:1])["gap"] - 5.0).square().sum()
+    ).backward()
     assert any(
         p.grad is not None and p.grad.abs().max() > 0 for p in model.parameters()
     )
@@ -419,7 +424,7 @@ def test_property_constant_statistics_training(
     legacy = type(model).deserialize(record).to(DEVICE).eval()
     assert not legacy.atomic_model.out_std.any()
     torch.testing.assert_close(
-        legacy(coord[:1], atype[:1])["gap"],
+        forward_graph(legacy, coord[:1], atype[:1])["gap"],
         coord.new_tensor([[3.2, 1.0]]),
         rtol=1e-12,
         atol=1e-12,
@@ -787,7 +792,7 @@ def test_compiled_silu_validation(water: dict) -> None:
         eager.wrapper.eval()
         compiled.wrapper.eval()
         inputs, labels = eager.next_batch()
-        reference = eager.tasks["Default"].model(**inputs)
+        reference = forward_graph(eager.tasks["Default"].model, **inputs)
         task = compiled.tasks["Default"]
         compiled.wrapper(**inputs, cur_lr=1.0, label=labels)
         evaluate = task.validation_evaluator

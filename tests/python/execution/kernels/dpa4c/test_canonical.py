@@ -10,8 +10,11 @@ from typing import (
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+    build_compression_artifacts,
 )
 from deepmd.execution.kernels.dpa4c.canonical import (
     op_available,
@@ -19,8 +22,8 @@ from deepmd.execution.kernels.dpa4c.canonical import (
 from deepmd.execution.kernels.dpa4c.readout import (
     dpa4c_canonical_compress_energy_force,
 )
-from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
+from deepmd.execution.kernels.dpa4c.selection import (
+    resolve_fused_energy_force,
 )
 from deepmd.execution.neighbor.canonical_graph import (
     canonical_graph_from_pairs,
@@ -191,7 +194,7 @@ def test_fused_energy_force_parity(
         device="cuda",
     )
     ownership = torch.ones(atype.shape[0], dtype=torch.bool, device="cuda")
-    operator = descriptor.resolve_fused_energy_force(fitting, graph)
+    operator = resolve_fused_energy_force(descriptor, fitting, graph)
     assert operator is not None
     fused = operator(
         graph, atype, ownership, fitting.bias_atom_e[:, 0], atype.shape[0], True
@@ -548,7 +551,7 @@ def test_an_empty_graph_has_no_energy(
         assert force_mag.shape == ((0, 3) if spin else (0,))
         assert mask.shape == (0,)
 
-    from deepmd.execution.kernels.dpa4c.tables import (
+    from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
         compressed_operator_arguments,
     )
 

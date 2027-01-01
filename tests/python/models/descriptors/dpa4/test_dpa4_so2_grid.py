@@ -12,17 +12,15 @@ import torch
 from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
     EdgeCache,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
-    build_edge_quaternion,
-)
-from deepmd.execution.descriptors.dpa4_nn.grid_net import (
+from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
     S2GridNet,
 )
-from deepmd.execution.descriptors.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     SO2Convolution,
 )
-from deepmd.execution.descriptors.dpa4_nn.wignerd import (
+from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
     WignerDCalculator,
+    build_edge_quaternion,
 )
 
 from ....support.dpa4_parity import (

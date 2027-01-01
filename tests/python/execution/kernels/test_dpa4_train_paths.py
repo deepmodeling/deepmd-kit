@@ -24,32 +24,38 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.execution.kernels.dpa4.selection import (
+    select_functions,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
     )
 
-from deepmd.execution.descriptors.dpa4 import (
+    from deepmd.dpmodel.descriptor.dpa4_nn.functions import (
+        DPA4Functions,
+    )
+
+from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
-from deepmd.execution.descriptors.dpa4_nn.activation import (
+from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
     GatedActivation,
 )
-from deepmd.execution.descriptors.dpa4_nn.grid_net import (
+from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
     SO3GridNet,
 )
-from deepmd.execution.descriptors.dpa4_nn.norm import (
+from deepmd.dpmodel.descriptor.dpa4_nn.norm import (
     EquivariantRMSNorm,
 )
-from deepmd.execution.descriptors.dpa4_nn.so2 import (
-    DynamicRadialDegreeMixer,
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     SO2Convolution,
     SO2Linear,
 )
 from deepmd.execution.kernels.dispatch import (
     cuda_train_enabled,
     cuda_train_level,
-    set_dpa4_export_device,
     triton_available,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
@@ -68,7 +74,6 @@ from deepmd.execution.runtime.device import (
     is_nvidia,
 )
 from deepmd.execution.runtime.precision import (
-    active_triton_level,
     hvp_scope,
     precision_scope,
 )
@@ -85,6 +90,7 @@ from ...support.dpa4_kernels import (
     assert_gradients_close,
     kernel_descriptor,
     parameter_gradients,
+    selected,
     trace_so2,
 )
 from ...support.dpa4_parity import (
@@ -123,6 +129,39 @@ def test_training_levels(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DP_CUDA_TRAIN", "3")
     with pytest.raises(ValueError, match="DP_CUDA_TRAIN"):
         cuda_train_level()
+
+
+@pytest.mark.usefixtures("cpu_policy")
+def test_deployment_reselects_kernels_on_its_own_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host trace retains the source model's settings outside the snapshot."""
+    from copy import (
+        deepcopy,
+    )
+
+    from deepmd.execution.runtime.target import (
+        kernel_target,
+    )
+
+    monkeypatch.setenv("DP_TRITON_INFER", "1")
+    source = kernel_descriptor(2, [4], 4.0).eval()
+    snapshot = deepcopy(source)
+    device = torch.device("cpu")
+    conv = snapshot.blocks[0].so2_conv
+    before = {layer: set(vars(layer)) for layer in snapshot.modules()}
+    first = selected(snapshot)
+    assert first.layers[conv].rotate_to_local_fn is not None
+    with kernel_target(device):
+        second = select_functions(snapshot, device=device, deployment=True)
+        assert second.layers[conv].rotate_to_local_fn is None
+    assert first.layers[conv].rotate_to_local_fn is not None
+    assert {layer: set(vars(layer)) for layer in snapshot.modules()} == before
+    for actual, expected in zip(
+        snapshot.parameters(), source.parameters(), strict=True
+    ):
+        assert actual is not expected
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def _four_atom_inputs(
@@ -177,21 +216,20 @@ def test_triton_mode_gate_binds_each_stage(
     descriptor = kernel_descriptor(2, [20], 4.0, precision=precision)
     assert any(isinstance(m, SO2Convolution) for m in descriptor.modules())
 
-    for mode, active_level in ((True, train_level), (False, infer_level)):
-        descriptor.train(mode)
-        for module in descriptor.modules():
-            if isinstance(
-                module,
-                (SO2Convolution, SO2Linear, DynamicRadialDegreeMixer, GatedActivation),
-            ):
-                assert active_triton_level(module) == active_level
-
     inputs = _four_atom_inputs(precision)
-    set_dpa4_export_device(descriptor, nvidia_target)
+    functions = select_functions(descriptor, device=nvidia_target, deployment=True)
+    for module in descriptor.modules():
+        if isinstance(module, SO2Convolution):
+            target = functions.layers[module].target
+            assert target.train == train_level
+            assert target.infer == infer_level
     if not requested:
         descriptor.eval()
         assert (
-            _traced_triton_ops(lambda c, a, n: descriptor(c, a, n)[0], *inputs) == set()
+            _traced_triton_ops(
+                lambda c, a, n: descriptor(c, a, n, functions=functions)[0], *inputs
+            )
+            == set()
         )
         return
 
@@ -208,11 +246,19 @@ def test_triton_mode_gate_binds_each_stage(
     if not active_mode:
         expected.add("sezm_triton.wigner_monomials.default")
     assert (
-        _traced_triton_ops(lambda c, a, n: descriptor(c, a, n)[0], *inputs) == expected
+        _traced_triton_ops(
+            lambda c, a, n: descriptor(c, a, n, functions=functions)[0], *inputs
+        )
+        == expected
     )
 
     descriptor.train(not active_mode)
-    assert _traced_triton_ops(lambda c, a, n: descriptor(c, a, n)[0], *inputs) == set()
+    assert (
+        _traced_triton_ops(
+            lambda c, a, n: descriptor(c, a, n, functions=functions)[0], *inputs
+        )
+        == set()
+    )
 
 
 @pytest.mark.parametrize(
@@ -262,8 +308,10 @@ def test_so2_export_device_dispatch(
     ).eval()
     inputs = _four_atom_inputs("float32")
 
+    functions = selected(descriptor)
+
     def run_desc(c: torch.Tensor, a: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
-        return descriptor(c, a, n)[0]
+        return descriptor(c, a, n, functions=functions)[0]
 
     # Directly verify SO2Linear CPU dense einsum vs non-NVIDIA portable block
     # matmul on non-zero activations (the full descriptor initializes residual
@@ -278,18 +326,20 @@ def test_so2_export_device_dispatch(
         generator=gen,
     )
     with torch.no_grad():
-        y_cpu = linear._block_diagonal_matmul(x_flat)
+        y_cpu = linear._block_diagonal_matmul(x_flat, functions=functions)
     assert y_cpu.abs().max().item() > 1e-2
 
     # CPU (no export target) and non-NVIDIA targets never emit Triton ops.
     assert _traced_triton_ops(run_desc, *inputs) == set()
-    set_dpa4_export_device(descriptor, torch.device("xpu"))
+    functions = select_functions(
+        descriptor, device=torch.device("xpu"), deployment=True
+    )
     assert _traced_triton_ops(run_desc, *inputs) == set()
     with torch.no_grad():
-        y_xpu = linear._block_diagonal_matmul(x_flat)
+        y_xpu = linear._block_diagonal_matmul(x_flat, functions=functions)
     torch.testing.assert_close(y_xpu, y_cpu)
 
-    set_dpa4_export_device(descriptor, nvidia_target)
+    functions = select_functions(descriptor, device=nvidia_target, deployment=True)
     assert stage_ops <= _traced_triton_ops(run_desc, *inputs)
     with hvp_scope("exact"):
         assert _traced_triton_ops(run_desc, *inputs) == set()
@@ -297,11 +347,15 @@ def test_so2_export_device_dispatch(
     assert _traced_triton_ops(run_desc, *inputs) == set()
     descriptor.eval()
 
-    set_dpa4_export_device(descriptor, torch.device("cpu"))
+    functions = select_functions(
+        descriptor, device=torch.device("cpu"), deployment=True
+    )
     assert _traced_triton_ops(run_desc, *inputs) == set()
     monkeypatch.setattr(torch.version, "cuda", None)
     monkeypatch.setattr(torch.version, "hip", "6.0")
-    set_dpa4_export_device(descriptor, torch.device("cuda"))
+    functions = select_functions(
+        descriptor, device=torch.device("cuda"), deployment=True
+    )
     assert _traced_triton_ops(run_desc, *inputs) == set()
 
 
@@ -311,8 +365,11 @@ def test_aligned_block_gemm(monkeypatch: pytest.MonkeyPatch) -> None:
     descriptor = kernel_descriptor(2, [20], 4.0, channels=64)
     layers = [m for m in descriptor.modules() if isinstance(m, SO2Linear)]
     assert layers
+    functions = selected(descriptor)
     for layer in layers:
-        assert (layer._block_diag_gemm is not None) is TRITON_AVAILABLE
+        assert (
+            functions.layers[layer].keywords["kernel"] is not None
+        ) is TRITON_AVAILABLE
 
 
 @pytest.mark.cuda_ci
@@ -362,9 +419,13 @@ def test_gated_activation_selects_the_active_mode(
         for m in descriptor.modules()
         if isinstance(m, GatedActivation) and m.layout == "fndc"
     )
-    assert layer._fused_gated_act is not None
-    activation = Mock(wraps=layer._fused_gated_act)
-    monkeypatch.setattr(layer, "_fused_gated_act", activation)
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+        gated_activation,
+    )
+
+    activation = Mock(wraps=gated_activation.fused_gated_activation)
+    monkeypatch.setattr(gated_activation, "fused_gated_activation", activation)
+    functions = selected(layer)
     gen = torch.Generator(device="cuda").manual_seed(73)
     x = torch.randn(
         1, 32, 7, channels, device="cuda", generator=gen, requires_grad=True
@@ -377,7 +438,7 @@ def test_gated_activation_selects_the_active_mode(
     ]
 
     def evaluate(mode: bool) -> tuple[torch.Tensor, ...]:
-        value = layer.train(mode)(x)
+        value = functions.apply(layer.train(mode), x)
         (grad,) = torch.autograd.grad(value, x, cotangent, create_graph=True)
         (curvature,) = torch.autograd.grad(grad, x, direction)
         return value, grad, curvature
@@ -403,6 +464,7 @@ def test_equivariant_rms_projection(
 
     monkeypatch.setenv("DP_TRITON_TRAIN", "1")
     layer = EquivariantRMSNorm(1, channels, precision="float32").cuda()
+    functions = selected(layer)
     gen = torch.Generator(device="cuda").manual_seed(37)
     x, g, h = torch.randn(3, 4, 6, 1, channels, device="cuda", generator=gen)[:, :, :4]
     # Raising 16 channels by one FP32 spacing leaves the rounded mean at
@@ -421,7 +483,7 @@ def test_equivariant_rms_projection(
     g.requires_grad_()
 
     def evaluate(training: bool) -> tuple[torch.Tensor, ...]:
-        y = layer.train(training)(x)
+        y = functions.apply(layer.train(training), x)
         (grad,) = torch.autograd.grad(y, x, g, create_graph=True)
         dx, dg = torch.autograd.grad(grad, (x, g), h)
         return y, grad, dx, dg
@@ -478,14 +540,16 @@ def test_cuda_train_gate_binds_the_value_stream(
         module for module in descriptor.modules() if isinstance(module, SO2Convolution)
     ]
     assert convolutions
-    for conv in convolutions:
-        assert conv._cuda_value_train is not None
+    functions = selected(descriptor)
+    for layer in convolutions:
+        conv = functions.layers[layer]
+        assert conv.cuda_value_train is not None
         # The two layers are independent: the CUDA value stream does not
         # switch on any Triton stage, and the attention span stays dense
         # until the Triton gate asks for it.
-        assert conv.triton_train_level == 0
-        assert conv._segment_softmax_fn is None
-        assert conv._flash_atten_train_fn is None
+        assert conv.target.train == 0
+        assert conv.segment_softmax_fn is None
+        assert conv.flash_atten_train_fn is None
 
 
 @pytest.mark.usefixtures("cpu_policy")
@@ -520,14 +584,18 @@ def test_grid_pair_train_follows_its_gate_and_slot_bound(
         trainable=True,
         seed=7,
     )
+    functions = selected(net)
     assert net.projector.to_grid_mat.shape[1] == slots
     assert net._project_inversion is parity
-    assert (net._grid_pair_train_fn is not None) is (eligible and TRITON_AVAILABLE)
+    grid = functions.layers.get(net)
+    assert (grid is not None and grid.training is not None) is (
+        eligible and TRITON_AVAILABLE
+    )
     net.cpu().train()
     shape = (2, (lmax + 1) ** 2, 1)
     query = torch.ones(*shape, net.query_channels, requires_grad=True)
     context = torch.ones(*shape, net.context_channels)
-    result = net(query, context)
+    result = net(query, context, functions=functions)
     (grad,) = torch.autograd.grad(result.sum(), query)
     assert torch.isfinite(grad).all()
 
@@ -536,7 +604,9 @@ def test_grid_pair_train_follows_its_gate_and_slot_bound(
 class TestDPA4TrainPathParity(DPA4Frame):
     """Compare fused and dense BF16 training against shared FP64 weights."""
 
-    def _step(self, descriptor: DescrptDPA4) -> dict[str, torch.Tensor]:
+    def _step(
+        self, descriptor: DescrptDPA4, functions: DPA4Functions
+    ) -> dict[str, torch.Tensor]:
         """Differentiate a force loss against a harmonic reference field."""
         descriptor.zero_grad(set_to_none=True)
         dtype = torch.float64 if descriptor.precision == "float64" else torch.float32
@@ -546,7 +616,7 @@ class TestDPA4TrainPathParity(DPA4Frame):
         coord = positions[:, : self.nloc].detach().requires_grad_()
         owned = coord.gather(1, owner[..., None].expand(-1, -1, 3))
         shift = positions - owned.detach()
-        output = descriptor(owned + shift, atype, nlist, owner)[0]
+        output = descriptor(owned + shift, atype, nlist, owner, functions=functions)[0]
         objective = output.square().sum()
         force = -torch.autograd.grad(objective, coord, create_graph=True)[0]
         # The zero-initialized residual projections give zero initial forces.
@@ -577,22 +647,28 @@ class TestDPA4TrainPathParity(DPA4Frame):
         args = (self.nt, self.sel_mix, self.rcut)
         dense = kernel_descriptor(*args).to(self.device).train()
         gold = kernel_descriptor(*args, precision="float64").to(self.device).train()
+        dense_functions = selected(dense)
+        gold_functions = selected(gold)
 
         if "triton" in path:
             monkeypatch.setenv("DP_TRITON_TRAIN", "1")
         if "cuda" in path:
             monkeypatch.setenv("DP_CUDA_TRAIN", "1")
         fused = kernel_descriptor(*args).to(self.device).train()
-        for block in fused.blocks:
-            if "cuda" in path:
-                assert block.so2_conv._cuda_value_train is not None
-            if "triton" in path:
-                assert block.so2_conv._segment_softmax_fn is not None
-
         if path == "cuda-triton":
-            assert fused.cpu()._build_full_wigner()
-            assert not fused.to(self.device)._build_full_wigner()
+            separate = selected(fused.cpu())
+            assert separate.geometry.__self__.provider(fused) is None
+            fused.to(self.device)
         calls = trace_so2(monkeypatch, fused)
+        functions = selected(fused)
+        if path == "cuda-triton":
+            assert functions.geometry.__self__.provider(fused) is not None
+        for block in fused.blocks:
+            conv = functions.layers[block.so2_conv]
+            if "cuda" in path:
+                assert conv.cuda_value_train is not None
+            if "triton" in path:
+                assert conv.segment_softmax_fn is not None
 
         def compare_step() -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
             # Each comparison starts from identical weights so optimizer
@@ -600,9 +676,9 @@ class TestDPA4TrainPathParity(DPA4Frame):
             gold.load_state_dict(dense.state_dict())
             fused.load_state_dict(dense.state_dict())
             with precision_scope(torch.float32):
-                truth = self._step(gold)
+                truth = self._step(gold, gold_functions)
             with precision_scope(torch.bfloat16):
-                expected = self._step(dense)
+                expected = self._step(dense, dense_functions)
                 calls.clear()
                 # Both convolutions have the same degree. Their rotation
                 # rows belong to this geometry and must be rebuilt on the next.
@@ -612,7 +688,7 @@ class TestDPA4TrainPathParity(DPA4Frame):
                     autospec=True,
                     side_effect=SO2ValueTrainCuda._build_runs,
                 ) as runs:
-                    actual = self._step(fused)
+                    actual = self._step(fused, functions)
                 assert runs.call_count == int("cuda" in path)
             blocks = set(range(len(fused.blocks)))
             assert calls.get("_cuda_value_train", set()) == (
@@ -669,10 +745,11 @@ def test_native_spin_magnetic_loss_matches_dense(
     data = descriptor.serialize()
     data = jitter_zero_arrays(data, np.random.default_rng(319))
     dense = DescrptDPA4.deserialize(data).cuda().train()
+    dense_functions = selected(dense)
     monkeypatch.setenv("DP_CUDA_TRAIN", "1")
     monkeypatch.setenv("DP_TRITON_TRAIN", "1")
     fused = DescrptDPA4.deserialize(data).cuda().train()
-    assert fused.blocks[0].so2_conv._cuda_value_train is not None
+    assert selected(fused).layers[fused.blocks[0].so2_conv].cuda_value_train is not None
     coord_array, atype_array, spin_array, nlist_array = four_atom_spin_inputs()
     coord = torch.as_tensor(coord_array, dtype=torch.float32, device="cuda")
     atype = torch.as_tensor(atype_array, device="cuda")
@@ -683,7 +760,13 @@ def test_native_spin_magnetic_loss_matches_dense(
         model: DescrptDPA4,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor | None]]:
         spin = moment.detach().requires_grad_(True)
-        output = model(coord, atype, nlist, spin=spin)[0]
+        output = model(
+            coord,
+            atype,
+            nlist,
+            spin=spin,
+            functions=dense_functions if model is dense else selected(model),
+        )[0]
         force = -torch.autograd.grad(output.sum(), spin, create_graph=True)[0]
         (force - 0.2).square().sum().backward()
         return force.detach(), parameter_gradients(model)

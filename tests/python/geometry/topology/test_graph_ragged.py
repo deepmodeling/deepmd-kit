@@ -10,18 +10,22 @@ from deepmd.dpmodel.atomic_model.geometry import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.dpmodel.descriptor.dpa1 import (
+    DescrptDPA1,
+)
+from deepmd.dpmodel.fitting import (
+    InvarFitting,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     compact_nodes,
 )
-from deepmd.execution.descriptors.dpa1 import (
-    DescrptDPA1,
-)
-from deepmd.execution.heads import (
-    InvarFitting,
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -92,7 +96,8 @@ class TestGraphRagged:
         )
         assert all(not value.requires_grad for value in ret.values())
         frames = [
-            self.model(
+            forward_graph(
+                self.model,
                 self.coord[None, atoms],
                 self.atype[None, atoms],
                 do_atomic_virial=True,
@@ -125,7 +130,7 @@ class TestGraphRagged:
                 torch.ones_like(index[0], dtype=torch.bool),
                 n_local=sizes,
             )
-            return GraphInputs(graph, types).evaluate(self.model, {}, internal=True)
+            return evaluate_graph_outputs(self.model, GraphInputs(graph, types))
 
         batch = predict(self.atype, counts, edges, vectors)
         energies = batch["energy"]
@@ -144,9 +149,14 @@ class TestGraphRagged:
 
     def test_narrow_types_and_packed_frame_counts(self) -> None:
         """Padding a shorter frame needs a signed sentinel even for unsigned types."""
-        expected = self.model.forward_ragged(self.coord, self.atype, self.graph.n_node)
-        packed = self.model.forward_ragged(
-            self.coord, self.atype.byte(), self.graph.n_node.to(torch.int8)
+        expected = forward_graph(
+            self.model, self.coord, self.atype, n_node=self.graph.n_node
+        )
+        packed = forward_graph(
+            self.model,
+            self.coord,
+            self.atype.byte(),
+            n_node=self.graph.n_node.to(torch.int8),
         )
         explicit = GraphInputs(self.graph, self.atype.short()).evaluate(
             self.model, {}, input_precision=self.coord.dtype
@@ -169,7 +179,7 @@ class TestGraphRagged:
         placeholder = torch.tensor([0, -1, 1], dtype=torch.int64, device=self.device)
         counts = torch.tensor([2, 1], dtype=torch.int64, device=self.device)
         with pytest.raises(ValueError, match="real atoms only"):
-            self.model.forward_ragged(coord, placeholder, counts)
+            forward_graph(self.model, coord, placeholder, n_node=counts)
         with pytest.raises(ValueError, match="real atoms only"):
             build_ragged_neighbor_graph(
                 "dense", coord, placeholder, counts, None, _RCUT, None
@@ -182,7 +192,7 @@ class TestGraphRagged:
         ):
             n_node = torch.tensor(bad_counts, dtype=torch.int64, device=self.device)
             with pytest.raises(ValueError, match=message):
-                self.model.forward_ragged(coord, real, n_node)
+                forward_graph(self.model, coord, real, n_node=n_node)
             with pytest.raises(ValueError, match=message):
                 build_ragged_neighbor_graph(
                     "dense", coord, real, n_node, None, _RCUT, None
@@ -193,9 +203,15 @@ class TestGraphRagged:
         coord = self.coord[:3]
         atype = self.atype[:3]
         counts = torch.tensor([2, 0, 1], dtype=torch.int64, device=self.device)
-        actual = self.model.forward_ragged(coord, atype, counts, do_atomic_virial=True)
-        first = self.model(coord[None, :2], atype[None, :2], do_atomic_virial=True)
-        last = self.model(coord[None, 2:3], atype[None, 2:3], do_atomic_virial=True)
+        actual = forward_graph(
+            self.model, coord, atype, n_node=counts, do_atomic_virial=True
+        )
+        first = forward_graph(
+            self.model, coord[None, :2], atype[None, :2], do_atomic_virial=True
+        )
+        last = forward_graph(
+            self.model, coord[None, 2:3], atype[None, 2:3], do_atomic_virial=True
+        )
         for key in ("energy", "virial"):
             expected = torch.cat((first[key], torch.zeros_like(first[key]), last[key]))
             torch.testing.assert_close(actual[key], expected, rtol=1e-12, atol=1e-12)
@@ -205,7 +221,8 @@ class TestGraphRagged:
 
     def test_halo_nodes_do_not_contribute_atomic_energy(self) -> None:
         n_local = torch.tensor([2, 1], dtype=torch.int64, device=self.device)
-        ret = self.model.forward_common_lower_graph(
+        ret = evaluate_graph_outputs(
+            self.model,
             GraphInputs.from_graph(self.graph, self.atype, n_local=n_local),
             do_atomic_virial=True,
         )
@@ -226,11 +243,11 @@ class TestGraphRagged:
         """A descriptor without charge conditioning ignores frame charge and spin."""
         assert self.model.get_descriptor().get_dim_chg_spin() == 0
         inputs = GraphInputs(self.graph, self.atype)
-        base = self.model.forward_common_lower_graph(inputs, do_atomic_virial=True)
+        base = evaluate_graph_outputs(self.model, inputs, do_atomic_virial=True)
         nf = int(self.graph.n_node.shape[0])
         cs = torch.tensor([[1.0, 2.0]] * nf, dtype=torch.float64, device=self.device)
-        with_cs = self.model.forward_common_lower_graph(
-            inputs._replace(charge_spin=cs), do_atomic_virial=True
+        with_cs = evaluate_graph_outputs(
+            self.model, inputs._replace(charge_spin=cs), do_atomic_virial=True
         )
         assert set(base) == set(with_cs)
         for k, v in base.items():

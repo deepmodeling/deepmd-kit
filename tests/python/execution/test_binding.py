@@ -301,3 +301,72 @@ def test_open_pair_virial_with_periodic_model() -> None:
     )(frames)
     torch.testing.assert_close(joint["atom_virial"], single["atom_virial"])
     torch.testing.assert_close(joint["atom_virial"].sum(1), joint["virial"])
+
+
+@pytest.mark.parametrize("method", [None, "auto", "dense"])
+def test_selected_energy_and_prepared_graph(method: str | None) -> None:
+    """A selected readout scales both the force and its parameter derivative."""
+    from deepmd.dpmodel import (
+        build,
+    )
+    from deepmd.dpmodel.composition import (
+        EnergyModel,
+    )
+
+    class Twice(EnergyModel):
+        def select_computation(self, direct_outputs, features):
+            selected = super().select_computation(direct_outputs, features)
+
+            def compute(*args, **kwargs):
+                values = selected.compute(*args, **kwargs)
+                values.outputs["energy"] = 2 * values.outputs["energy"]
+                return values
+
+            return replace(selected, compute=compute)
+
+    base = build(
+        {
+            "type_map": ["O", "H"],
+            "descriptor": {
+                "type": "se_a",
+                "rcut": 3.0,
+                "rcut_smth": 2.0,
+                "sel": [2, 2],
+                "neuron": [4, 8],
+                "axis_neuron": 2,
+                "seed": 17,
+                "precision": "float64",
+            },
+            "fitting_net": {"neuron": [4], "precision": "float64", "seed": 17},
+        }
+    ).cpu()
+    model = Twice(atomic_model_=base.atomic_model)
+    positions = torch.zeros((1, 2, 3), dtype=torch.float64)
+    positions[0, 1, 0] = 1.0
+    frames = AtomicFrames(positions, torch.tensor([[0, 1]]))
+    request = execution.Request(("energy", "force"), parameter_gradients=("force",))
+    target = execution.Target(positions.device)
+    fitting = base.get_fitting_net()
+    members = set(vars(fitting))
+    reference = execution.bind(base, request, target)(frames)
+    evaluate = execution.bind(model, request, target, graph_method=method)
+    assert set(vars(fitting)) == members
+    weights = tuple(p for p in model.parameters() if p.requires_grad)
+
+    def gradients(result):
+        return torch.autograd.grad(result["force"][0, 1, 0], weights, allow_unused=True)
+
+    expected = gradients(reference)
+    prepared = evaluate.prepare_graph(frames)
+    for batch in (None, prepared):
+        actual = evaluate(frames, prepared_batch=batch)
+        for name in request.outputs:
+            torch.testing.assert_close(actual[name], 2 * reference[name])
+        for value, original in zip(gradients(actual), expected, strict=True):
+            if original is None:
+                assert value is None
+            else:
+                torch.testing.assert_close(value, 2 * original)
+    positions[0, 1, 0] += 0.1
+    with pytest.raises(ValueError, match="different binding or frame batch"):
+        evaluate(frames, prepared_batch=prepared)

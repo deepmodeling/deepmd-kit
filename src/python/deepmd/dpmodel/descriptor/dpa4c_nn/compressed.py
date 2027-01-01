@@ -24,9 +24,6 @@ import array_api_compat
 import numpy as np
 import torch
 
-from deepmd.dpmodel.atomic_model.inner_potential import (
-    atomic_pair_energies,
-)
 from deepmd.dpmodel.descriptor.dpa4c_nn.bispectrum import (
     contract_bispectrum,
 )
@@ -46,17 +43,16 @@ from deepmd.dpmodel.neighbor.cutoff import (
     c3_envelope,
 )
 
-from .attention import (
+from .block_tables import (
     block_layout,
     further_block_moments,
 )
-from .shapes import (
+from .tables import (
     SCALAR_COUNT,
     TABLE_COUNT,
-    check_split_tensors,
-)
-from .tables import (
     OperatorTables,
+    check_split_tensors,
+    compressed_operator_arguments,
     coupling_layout,
 )
 
@@ -240,6 +236,10 @@ class ReferenceInputs:
             objective = (descriptor * seed).sum()
             if pair_table is not None and pair_table.numel():
                 assert pair_seed is not None
+                from deepmd.dpmodel.atomic_model.inner_potential import (
+                    atomic_pair_energies,
+                )
+
                 pair_energy = atomic_pair_energies(
                     value,
                     inputs.edge_index,
@@ -699,3 +699,26 @@ def _closed_form_222(tensors: torch.Tensor) -> torch.Tensor:
             * torch.linalg.diagonal(product, dim1=-2, dim2=-1).sum(-1)
         )
     return torch.stack(values, dim=-1)
+
+
+def compressed_features(
+    descriptor: Any,
+    graph: Any,
+    atype: torch.Tensor,
+    spin: torch.Tensor | None = None,
+    *,
+    exchange: Callable[[torch.Tensor], torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Evaluate the same radial and ordered-pair tables as a native descriptor."""
+    inputs = ReferenceInputs.from_tables(
+        graph.edge_vec,
+        graph.edge_index,
+        graph.edge_mask,
+        atype,
+        *compressed_operator_arguments(descriptor, spin),
+        int(descriptor.lmax),
+        *descriptor._compression_scalars,
+        blocks_record=descriptor.compress_blocks,
+        exchange=exchange,
+    )
+    return inputs.descriptor().to(graph.edge_vec.dtype)

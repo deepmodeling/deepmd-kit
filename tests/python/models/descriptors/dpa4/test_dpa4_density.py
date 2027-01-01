@@ -20,6 +20,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
+from deepmd.dpmodel.descriptor.dpa4 import (
+    DescrptDPA4,
+)
 from deepmd.dpmodel.neighbor.cutoff import (
     C3CutoffEnvelope,
 )
@@ -35,8 +38,8 @@ from deepmd.dpmodel.stats.envelope import (
     load_or_measure_envelope_mass,
     mean_envelope_mass,
 )
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -139,8 +142,8 @@ def test_sparse_force_in_half_precision(heads: int) -> None:
     reference = build(options).cpu().train()
     reference.load_state_dict(model.state_dict())
     inputs = torch.from_numpy(coord.reshape(1, 2, 3)), torch.from_numpy(atype)
-    expected = reference(*inputs)
-    actual = model(*inputs)
+    expected = forward_graph(reference, *inputs)
+    actual = forward_graph(model, *inputs)
     assert expected["force"].abs().max() > 0.01
     for field in ("energy", "force", "virial"):
         torch.testing.assert_close(

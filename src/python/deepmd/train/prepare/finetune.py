@@ -23,12 +23,12 @@ from deepmd.dpmodel.atomic_model.linear_atomic_model import (
 from deepmd.dpmodel.definition import (
     expand_model_composition,
 )
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    EnvironmentDescriptor,
+    SelectableDescriptor,
+)
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
-)
-from deepmd.execution.descriptors.base_descriptor import (
-    EnvironmentDescriptor,
-    NeighborSelectionState,
 )
 from deepmd.execution.runtime import (
     env,
@@ -124,7 +124,7 @@ def prepare_finetune_layout(
     policies = {
         name: layer
         for name, layer in target.named_modules()
-        if isinstance(layer, NeighborSelectionState)
+        if isinstance(layer, SelectableDescriptor)
     }
     if not policies:
         return
@@ -137,7 +137,7 @@ def prepare_finetune_layout(
 
     ranked = {
         policy_path(name)
-        for name in NeighborSelectionState.ranked_paths(
+        for name in SelectableDescriptor.ranked_paths(
             source.model_state, rule.source_task
         )
     }

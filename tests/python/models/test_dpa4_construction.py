@@ -19,6 +19,9 @@ from deepmd.dpmodel.composition import (
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -68,17 +71,17 @@ class TestDPA4Construction(unittest.TestCase):
             perturb_parameters(candidate.get_descriptor(), seed=3)
         coord, atype, cell = periodic_geometry([0, 0, 0, 1, 1], self.device)
         coord.requires_grad_(True)
-        ret = model(coord, atype, cell.reshape(1, 9))
+        ret = forward_graph(model, coord, atype, cell.reshape(1, 9))
         self.assertEqual(ret["energy"].shape, (1, 1))
         self.assertEqual(ret["force"].shape, (1, 5, 3))
         self.assertGreater(ret["force"].abs().max().item(), 1e-6)
-        expected = direct(coord, atype, cell.reshape(1, 9))
+        expected = forward_graph(direct, coord, atype, cell.reshape(1, 9))
         data = model.serialize()
         self.assertEqual(data["type"], "standard")
         self.assertEqual(data["fitting"]["type"], "sezm_ener")
         restored = BaseModel.deserialize(data).to(self.device).eval()
         self.assertIsInstance(restored, EnergyModel)
-        reloaded = restored(coord, atype, cell.reshape(1, 9))
+        reloaded = forward_graph(restored, coord, atype, cell.reshape(1, 9))
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(ret[key], expected[key])
             torch.testing.assert_close(reloaded[key], expected[key])
@@ -90,7 +93,6 @@ class TestDPA4Construction(unittest.TestCase):
         model = build(config)
         data = jitter_zero_arrays(model.serialize(), np.random.default_rng(17))
         model = type(model).deserialize(data).to(self.device).eval()
-        model.enable_hessian()
         coord = torch.tensor(
             [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
             dtype=torch.float64,
@@ -112,10 +114,12 @@ class TestDPA4Construction(unittest.TestCase):
             )
             return atomic["energy"].sum()
 
-        graph = model.call_common(coord, atype, box, charge_spin=charge_spin)
+        graph = forward_graph(
+            model, coord, atype, box, charge_spin=charge_spin, compute_hessian=True
+        )
         reference = torch.autograd.functional.hessian(energy, coord)
-        graph_hessian = graph["energy_derv_r_derv_r"]
-        self.assertEqual(graph_hessian.shape, (1, 1, 6, 6))
+        graph_hessian = graph["hessian"]
+        self.assertEqual(graph_hessian.shape, (1, 6, 6))
         self.assertGreater(graph_hessian.abs().max().item(), 1e-6)
         torch.testing.assert_close(
             graph_hessian,

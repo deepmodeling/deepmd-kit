@@ -16,6 +16,9 @@ import pytest
 from deepmd.data.array.reader import (
     DeepmdData,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.infer import (
     evaluate_dataset,
     open_session,
@@ -74,7 +77,8 @@ def test_population_gradients(model: DPModel) -> None:
     loss = build_loss(RECORD["loss"], model, start_lr=1.0)
     batch = _data(model).get_test()
     device = next(model.parameters()).device
-    prediction = model(
+    prediction = forward_graph(
+        model,
         torch.as_tensor(batch["coord"], device=device).reshape(2, 3, 3),
         torch.as_tensor(batch["type"], device=device),
         torch.as_tensor(batch["box"], device=device),

@@ -7,15 +7,15 @@ import torch
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
-from deepmd.dpmodel.model.base_model import (
-    model_uses_bounded_neighbors,
-)
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptSeAttenV2,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     InvarFitting,
+)
+from deepmd.dpmodel.model.base_model import (
+    model_uses_bounded_neighbors,
 )
 from deepmd.execution.programs.executor import (
     ModelExecutor,
@@ -119,7 +119,7 @@ class TestDpa1GraphLower:
         model = self._make_model(attn_layer=attn_layer).eval()
         box = self.cell if periodic else None
         if exclusion is not None:
-            baseline = model(self.coord, self.atype, box=box)
+            baseline = forward_graph(model, self.coord, self.atype, box=box)
             record = model.serialize()
             if exclusion == "model":
                 record["pair_exclude_types"] = [[0, 1]]
@@ -128,7 +128,9 @@ class TestDpa1GraphLower:
             model = EnergyModel.deserialize(record).to(self.device).eval()
 
         assert not model_uses_bounded_neighbors(model)
-        actual = model(self.coord, self.atype, box=box, do_atomic_virial=True)
+        actual = forward_graph(
+            model, self.coord, self.atype, box=box, do_atomic_virial=True
+        )
         expected, _ = _slot_prediction(model, self.coord, self.atype, box)
         tol = 1e-12 if self.device.type == "cpu" else 1e-10
         for key, target in expected.items():
@@ -141,7 +143,7 @@ class TestDpa1GraphLower:
     def test_float32_descriptor(self, attn_layer: int) -> None:
         """The descriptor accepts double-precision geometry at single precision."""
         model = self._make_model(attn_layer=attn_layer, precision="float32").eval()
-        actual = model(self.coord, self.atype, box=self.cell)
+        actual = forward_graph(model, self.coord, self.atype, box=self.cell)
         expected, _ = _slot_prediction(model, self.coord, self.atype, self.cell)
         assert actual["energy"].dtype == expected["energy"].dtype
         for key in ("atom_energy", "energy", "force", "virial"):
@@ -221,12 +223,12 @@ class TestDpa1GraphLower:
             vacancies.append(args[1].vacant_count)
 
         with attention.register_forward_pre_hook(capture):
-            full = model(self.coord, self.atype, box=self.cell)
+            full = forward_graph(model, self.coord, self.atype, box=self.cell)
         assert vacancies == [None]
         _assert_full_neighbors(model, self.coord, self.atype, self.cell, full)
         model.get_descriptor().select_ranked_neighbors()
         with attention.register_forward_pre_hook(capture):
-            bounded = model(self.coord, self.atype, box=self.cell)
+            bounded = forward_graph(model, self.coord, self.atype, box=self.cell)
         assert len(vacancies) == 2 and (vacancies[1] > 0).any()
         assert (full["energy"] - bounded["energy"]).abs().max() > 1e-10
         assert not torch.equal(full["force"], bounded["force"])
@@ -281,12 +283,12 @@ class TestDpa1GraphLower:
         coord = self.coord.new_tensor(
             [[[0, 0, 0], [0.9, 0, 0], [0, 0.8, 0.1], [1, 0.9, 0], [1.8, 1.1, 0.2]]]
         )
-        uncompressed = model(coord, self.atype)
+        uncompressed = forward_graph(model, coord, self.atype)
         descriptor.enable_compression(0.5)
         assert descriptor.compress
         assert descriptor.geo_compress == (options["attn_layer"] == 0)
         _assert_compressed_physics(model, coord, self.atype)
-        actual = model(coord, self.atype)
+        actual = forward_graph(model, coord, self.atype)
         for key in ("atom_energy", "force", "virial"):
             torch.testing.assert_close(actual[key], uncompressed[key])
         if descriptor.geo_compress:
@@ -327,12 +329,14 @@ def test_graph_forward_aparam_flattened_frames(training: bool) -> None:
         0.1, 1.2, nframes * nloc * nda, dtype=torch.float64, device=env.DEVICE
     ).reshape(nframes, nloc, nda)
     kwargs = {"box": box, "do_atomic_virial": True}
-    ref = model(coord, atype, aparam=aparam, **kwargs)
+    ref = forward_graph(model, coord, atype, aparam=aparam, **kwargs)
     with pytest.raises(ValueError, match="aparam"):
-        model(coord, atype, aparam=aparam.transpose(0, 1), **kwargs)
-    out = model(coord, atype, aparam=aparam.reshape(nframes, nloc * nda), **kwargs)
+        forward_graph(model, coord, atype, aparam=aparam.transpose(0, 1), **kwargs)
+    out = forward_graph(
+        model, coord, atype, aparam=aparam.reshape(nframes, nloc * nda), **kwargs
+    )
     for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
         assert torch.isfinite(out[key]).all()
         torch.testing.assert_close(out[key], ref[key], rtol=1e-10, atol=1e-10)
-    bumped = model(coord, atype, aparam=aparam + 1.5, **kwargs)
+    bumped = forward_graph(model, coord, atype, aparam=aparam + 1.5, **kwargs)
     assert not torch.allclose(out["energy"], bumped["energy"])

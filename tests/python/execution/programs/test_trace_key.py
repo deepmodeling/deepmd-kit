@@ -20,17 +20,17 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.dpmodel.descriptor import (
+    DescrptSeR,
+)
+from deepmd.dpmodel.fitting import (
+    InvarFitting,
+)
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
 )
 from deepmd.execution.contract import (
     ModelParts,
-)
-from deepmd.execution.descriptors import (
-    DescrptSeR,
-)
-from deepmd.execution.heads import (
-    InvarFitting,
 )
 from deepmd.execution.programs.executor import (
     ModelExecutor,
@@ -307,7 +307,7 @@ def test_composition_trace_preserves_coefficients_and_hooks() -> None:
         assert needs_joint_trace(bridged)
 
 
-def test_compiled_global_counts_are_live() -> None:
+def test_compiled_global_counts_are_live(monkeypatch: pytest.MonkeyPatch) -> None:
     """A graph readout receives the actual global population on every call."""
     from deepmd.dpmodel.neighbor.graph import (
         build_neighbor_graph,
@@ -320,11 +320,15 @@ def test_compiled_global_counts_are_live() -> None:
     atype = torch.tensor([[0, 1, 0]], dtype=torch.int64)
     graph = build_neighbor_graph(coord, atype, None, model.get_rcut())
 
-    def intensive(inputs: GraphInputs, **kwargs: Any) -> dict[str, torch.Tensor]:
+    def intensive(
+        model: torch.nn.Module, inputs: GraphInputs, **kwargs: Any
+    ) -> dict[str, torch.Tensor]:
         count = inputs.graph.n_global
         return {"energy_redu": count[:, None].double().reciprocal()}
 
-    model.forward_common_lower_graph = intensive
+    monkeypatch.setattr(
+        "deepmd.execution.programs.graph.evaluate_graph_outputs", intensive
+    )
     call = GraphCall.from_model(model, request=frozenset({"energy"}))
     executor = ModelExecutor(model, compiler=lambda graph, **kwargs: graph)
     for count in (3, 5):

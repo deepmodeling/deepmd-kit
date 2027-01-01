@@ -9,6 +9,15 @@ from deepmd.device import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.dpmodel.descriptor import (
+    DescrptDPA1,
+)
+from deepmd.dpmodel.fitting import (
+    InvarFitting,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExclusions,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
     from_dense_quartet,
@@ -17,17 +26,12 @@ from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
     extend_input_and_build_neighbor_list,
 )
-from deepmd.execution.descriptors import (
-    DescrptDPA1,
-)
-from deepmd.execution.heads import (
-    InvarFitting,
-)
-from deepmd.execution.neighbor.exclusions import (
-    PairExclusions,
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 
 from ...cases.data.graphs import (
@@ -73,13 +77,15 @@ def _check_slots(
     fparam: torch.Tensor | None = None,
 ) -> dict:
     """Compare graph results against explicit neighbor slots and a direct sum."""
-    result = model.call_common(
-        coord, atype, box, fparam=fparam, neighbor_graph_method="dense"
-    )
+    result = forward_graph(model, coord, atype, box, fparam=fparam, method="dense")
     expected = atomic_energy_reference(model, coord, atype, box, fparam=fparam)
-    for key in ("energy", "energy_redu", "mask"):
+    for key, source in (
+        ("energy", "energy_redu"),
+        ("atom_energy", "energy"),
+        ("mask", "mask"),
+    ):
         torch.testing.assert_close(
-            result[key], expected[key], rtol=1e-12, atol=1e-12, msg=key
+            result[key], expected[source], rtol=1e-12, atol=1e-12, msg=key
         )
     return result
 
@@ -107,7 +113,7 @@ def test_pair_exclusions() -> None:
     model.atomic_model.reinit_pair_exclude([(0, 1)])
     exclusion = model.atomic_model.pair_excl
     assert exclusion is not None
-    reference = _check_slots(model, coord, atype, box)["energy_redu"]
+    reference = _check_slots(model, coord, atype, box)["energy"]
 
     positions, types, owners, slots = extend_input_and_build_neighbor_list(
         coord, atype, model.get_rcut(), model.get_sel(), mixed_types=True, box=box
@@ -115,7 +121,7 @@ def test_pair_exclusions() -> None:
     raw = FixedNeighbors(
         *(item.cpu().numpy() for item in (positions, types, slots, owners))
     )
-    external = model(coord, atype, box, neighbor_list=raw)
+    external = forward_graph(model, coord, atype, box, neighbor_list=raw)
     torch.testing.assert_close(external["energy"], reference, rtol=1e-12, atol=1e-12)
 
     def lower(mask: PairExclusions | None) -> torch.Tensor:
@@ -125,21 +131,21 @@ def test_pair_exclusions() -> None:
         src, dst = graph.edge_index[:, graph.edge_mask]
         crosses_types = atype.ravel()[src] != atype.ravel()[dst]
         assert bool(crosses_types.any()) == (mask is None)
-        result = GraphInputs(graph, atype.ravel()).evaluate(model, {}, internal=True)
+        result = evaluate_graph_outputs(model, GraphInputs(graph, atype.ravel()))
         return result["energy_redu"]
 
     selected = apply_pair_exclusion_nlist(slots, types, exclusion)
     filtered = FixedNeighbors(
         raw.positions, raw.types, selected.cpu().numpy(), raw.owners
     )
-    external = model(coord, atype, box, neighbor_list=filtered)
+    external = forward_graph(model, coord, atype, box, neighbor_list=filtered)
     torch.testing.assert_close(external["energy"], reference, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(lower(exclusion), reference, rtol=1e-12, atol=1e-12)
 
     model.atomic_model.reinit_pair_exclude([])
-    unfiltered = _check_slots(model, coord, atype, box)["energy_redu"]
+    unfiltered = _check_slots(model, coord, atype, box)["energy"]
     assert not torch.allclose(reference, unfiltered, rtol=1e-9, atol=1e-9)
-    external = model(coord, atype, box, neighbor_list=raw)
+    external = forward_graph(model, coord, atype, box, neighbor_list=raw)
     torch.testing.assert_close(external["energy"], unfiltered, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(lower(None), unfiltered, rtol=1e-12, atol=1e-12)
 
@@ -153,20 +159,20 @@ def test_frame_parameters() -> None:
     coord, atype, box = map(to_torch_tensor, (coord, atype, box))
     model = _energy_model(numb_fparam=3)
     frame = to_torch_tensor(rng.normal(size=(2, 3)))
-    energies = _check_slots(model, coord, atype, box, frame)["energy_redu"]
+    energies = _check_slots(model, coord, atype, box, frame)["energy"]
     assert not torch.allclose(energies[0], energies[1])
-    shared = model(coord, atype, box, fparam=frame[:1])
+    shared = forward_graph(model, coord, atype, box, fparam=frame[:1])
     torch.testing.assert_close(shared["energy"], energies[:1].repeat(2, 1))
 
     graph = build_neighbor_graph(coord, atype, box, model.get_rcut())
-    packed = model(coord, atype, box, fparam=frame.ravel())
+    packed = forward_graph(model, coord, atype, box, fparam=frame.ravel())
     torch.testing.assert_close(packed["energy"], energies, rtol=1e-12, atol=1e-12)
-    flat = GraphInputs(graph, atype.ravel(), fparam=frame).evaluate(
-        model, {}, internal=True
+    flat = evaluate_graph_outputs(
+        model, GraphInputs(graph, atype.ravel(), fparam=frame)
     )
     torch.testing.assert_close(flat["energy_redu"], energies, rtol=1e-12, atol=1e-12)
     with pytest.raises(ValueError, match="fparam"):
-        model(coord, atype, box, fparam=torch.vstack((frame, -frame)))
+        forward_graph(model, coord, atype, box, fparam=torch.vstack((frame, -frame)))
 
 
 def test_atomic_bias_and_exclusion() -> None:
@@ -199,7 +205,7 @@ def test_atomic_bias_and_exclusion() -> None:
     torch.testing.assert_close(final["mask"].bool(), mask[0])
     torch.testing.assert_close(dense["energy"], expected, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(final["energy"], expected[0], rtol=1e-12, atol=1e-12)
-    lower = GraphInputs(graph, atype.ravel()).evaluate(model, {}, internal=True)
+    lower = evaluate_graph_outputs(model, GraphInputs(graph, atype.ravel()))
     torch.testing.assert_close(lower["energy"], expected[0], rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(
         lower["energy_redu"],
@@ -217,13 +223,13 @@ def test_singleton_frames() -> None:
     coord, atype, box = map(to_torch_tensor, (coord, atype, box))
     model = _energy_model()
     before = _check_slots(model, coord, atype, box)
-    assert before["energy"].shape == (2, 1, 1)
-    assert before["energy_redu"].shape == (2, 1)
+    assert before["atom_energy"].shape == (2, 1, 1)
+    assert before["energy"].shape == (2, 1)
     assert before["mask"].shape == (2, 1)
     model.atomic_model.out_bias[0, :, 0] = coord.new_tensor([0.3, -0.7])
     after = _check_slots(model, coord, atype, box)
     torch.testing.assert_close(
-        after["energy_redu"] - before["energy_redu"],
+        after["energy"] - before["energy"],
         coord.new_tensor([[0.3], [-0.7]]),
         rtol=1e-12,
         atol=1e-12,

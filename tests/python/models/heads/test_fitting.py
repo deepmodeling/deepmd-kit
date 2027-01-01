@@ -7,7 +7,7 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     DipoleFitting,
     DOSFittingNet,
     EnergyFittingNet,

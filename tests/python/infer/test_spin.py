@@ -20,6 +20,12 @@ from deepmd import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.geometry.spin import (
+    build_site_batch,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -82,7 +88,7 @@ def test_periodic_site_ties(tmp_path: Path) -> None:
     box[7:] = coord.new_tensor([[26, 2, -3], [1, 23, 0], [1, -8, 12]])
     coord[8, 0] = box[8, 1]
     types = torch.zeros(coord.shape[:2], dtype=torch.long, device=DEVICE)
-    graph = model.build_site_graph(coord, types, spin, box, None).graph
+    graph = build_site_batch(model, coord, types, spin, box, None).graph
     src, dst = graph.edge_index
     for frame, last in enumerate([5, 5, 3, 2, 5, 5]):
         base = 6 * frame
@@ -93,7 +99,9 @@ def test_periodic_site_ties(tmp_path: Path) -> None:
     for base in (42, 48):
         assert src[dst == base + 1].tolist() == [base + 4, base + 3]
 
-    expected = model(coord, types, spin, box, do_atomic_virial=True)
+    expected = forward_graph(
+        model, coord, types, spin=spin, box=box, do_atomic_virial=True
+    )
     frames = AtomicFrames(
         coord.float().cpu().numpy(),
         [0, 0, 0],

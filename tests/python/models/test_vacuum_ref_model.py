@@ -10,6 +10,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 from ...cases.models.vacuum_reference import (
     BIAS,
@@ -60,22 +63,26 @@ def test_isolated_atoms_and_reference_subtraction(descriptor: dict) -> None:
     types = torch.tensor([[0, 1, 1]], device=coord.device)
     isolated = (coord.new_zeros((2, 1, 3)), types[:, :2].T)
     request = frozenset({"atom_energy"})
-    direct = plain(coord, types, request=request)["atom_energy"]
-    reference = plain(*isolated, request=request)["atom_energy"][:, 0] - bias
+    direct = forward_graph(plain, coord, types, request=request)["atom_energy"]
+    reference = (
+        forward_graph(plain, *isolated, request=request)["atom_energy"][:, 0] - bias
+    )
     assert reference.abs().max() > 1e-8
     expected = direct - reference[types]
     # A nonmagnetic descriptor ignores spin in the statistics graph.
     for potential, target in ((plain, direct), (vacuum, expected)):
-        result = potential.call_common(
-            coord, types, spin=torch.ones_like(coord), request=request
+        result = forward_graph(
+            potential, coord, types, spin=torch.ones_like(coord), request=request
         )
-        torch.testing.assert_close(result["energy"], target, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(
+            result["atom_energy"], target, rtol=1e-10, atol=1e-10
+        )
     for folded in (False, True):
         if folded:
             vacuum.fold_vacuum_reference()
             assert not vacuum.get_fitting_net().vacuum_ref
-        actual = vacuum(coord, types, request=request)["atom_energy"]
-        single = vacuum(*isolated, request=request)["atom_energy"][:, 0]
+        actual = forward_graph(vacuum, coord, types, request=request)["atom_energy"]
+        single = forward_graph(vacuum, *isolated, request=request)["atom_energy"][:, 0]
         torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
         torch.testing.assert_close(single, bias, rtol=1e-10, atol=1e-10)
 
@@ -85,7 +92,7 @@ def test_isolated_atoms_and_reference_subtraction(descriptor: dict) -> None:
     unreferenced.fold_vacuum_reference()
     torch.testing.assert_close(unreferenced.get_fitting_net().bias_atom_e, bias)
     torch.testing.assert_close(
-        unreferenced(coord, types, request=request)["atom_energy"],
+        forward_graph(unreferenced, coord, types, request=request)["atom_energy"],
         direct,
         rtol=1e-12,
         atol=1e-12,

@@ -21,12 +21,14 @@ from deepmd.data.batch import (
     normalize_batch,
     split_batch,
 )
-from deepmd.execution.geometry.batch import (
-    BatchGraph,
-    build_batch_graph,
-)
-from deepmd.execution.neighbor.contact_clamp import (
+from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
+)
+from deepmd.execution.binding import (
+    Evaluator,
+)
+from deepmd.execution.geometry.batch import (
+    PreparedGraph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -44,21 +46,14 @@ class Batch(NamedTuple):
     def frames(self) -> int:
         return self.inputs.get("n_node", self.inputs["atype"]).shape[0]
 
-    def geometry(self, model: torch.nn.Module) -> BatchGraph:
-        """Build a detached graph on the model's training layout."""
-        data = self.inputs
-        atype = data["atype"]
-        box = data.get("box")
-        return build_batch_graph(
-            model,
-            model.neighbor_graph_method,
-            data["coord"].detach().reshape(*atype.shape, 3),
-            atype,
-            box.reshape(self.frames, 9) if box is not None else None,
-            data.get("n_node"),
-            spin=data.get("spin") if model.has_spin() else None,
-            grid=data.get("grid"),
+    def geometry(self, evaluate: Evaluator) -> PreparedGraph:
+        """Use the training binding to prepare its own central neighborhood."""
+        from deepmd.train.objective import (
+            training_frames,
         )
+
+        frames = training_frames(evaluate.model, **self.inputs)
+        return evaluate.prepare_graph(frames)
 
 
 def to_device(batch: dict[str, Any], *, asynchronous: bool = False) -> Batch:
@@ -97,14 +92,14 @@ class BatchPrefetch:
     def __init__(
         self,
         data: Prefetchable,
-        model: torch.nn.Module,
+        evaluate: Evaluator,
         *,
         validate_batch: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.data = data
-        self.model = model
+        self.evaluate = evaluate
         self._validate_batch = validate_batch
-        self._planner = _BatchPlanner(model)
+        self._planner = _BatchPlanner(evaluate.model)
         self._stream = torch.cuda.Stream(device=env.DEVICE)
         self._worker = ThreadPoolExecutor(max_workers=1)
         self._pending: (
@@ -119,12 +114,12 @@ class BatchPrefetch:
 
     def reset_planner(self) -> None:
         """Recalibrate memory use after changing the training precision."""
-        self._planner = _BatchPlanner(self.model)
+        self._planner = _BatchPlanner(self.evaluate.model)
 
     def prepare(self, batch: Batch) -> None:
         """Complete the current graph and measure its workspace demand."""
         if "prepared_batch" not in batch.inputs:
-            batch.inputs["prepared_batch"] = batch.geometry(self.model)
+            batch.inputs["prepared_batch"] = batch.geometry(self.evaluate)
         self._planner.update(batch)
 
     @property
@@ -167,7 +162,7 @@ class BatchPrefetch:
         try:
             with torch.cuda.device(env.DEVICE), torch.cuda.stream(self._stream):
                 batch = to_device(normalized, asynchronous=True)
-                batch.inputs["prepared_batch"] = batch.geometry(self.model)
+                batch.inputs["prepared_batch"] = batch.geometry(self.evaluate)
                 return batch, self._stream.record_event()
         except torch.cuda.OutOfMemoryError:
             # A failed Future retains the traceback and its device tensors.
@@ -193,7 +188,7 @@ class BatchPrefetch:
         stream.wait_event(event)
         graph = batch.inputs.get("prepared_batch")
         if graph is not None:
-            graph.record_stream(stream)
+            graph.batch.record_stream(stream)
         for fields in (batch.inputs, batch.labels):
             for tensor in fields.values():
                 if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
@@ -239,7 +234,7 @@ class _BatchPlanner:
         The bytes allocated during the first step bound the initial
         estimate when earlier work dominates the process-wide peak.
         """
-        geometry = batch.inputs["prepared_batch"]
+        geometry = batch.inputs["prepared_batch"].batch
         # Account for both padded outputs and any additional interaction sites.
         self._atoms = batch.inputs["atype"].numel()
         nodes = max(self._atoms, geometry.atype.numel())

@@ -28,26 +28,26 @@ batch. A bin may contain contacts from several frames. Rounding can move
 a recomputed contact across a bin boundary.
 """
 
+from collections.abc import (
+    Callable,
+)
 from typing import (
     Any,
 )
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
     xp_check_all,
     xp_take_along_axis,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
 )
 from deepmd.dpmodel.elements.radii import (
     covalent_radii_from_type_map,
@@ -56,18 +56,20 @@ from deepmd.dpmodel.neighbor.graph.segment import (
     segment_max,
 )
 from deepmd.dpmodel.neighbor.short_range import (
+    CONTACT_RESOLUTION,
     DEFAULT_CLAMP,
     DEFAULT_SUPPORT,
     clamp_fraction,
     contact_support,
 )
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_buffer,
+)
 
 #: Edge of every pair that involves the padding type, in Å. Such edges are
 #: masked wherever they occur; a positive value keeps their profile finite.
 PADDING_EDGE = 1.0
-
-#: Bin width for per-frame minima in Å.
-CONTACT_RESOLUTION = 1e-6
 
 
 #: Float64 multiplication defines bin membership for every device.
@@ -174,7 +176,7 @@ def contact_separation(
     return xp.where(identity, distance, frozen), identity
 
 
-class ContactClamp(NativeOP):
+class ContactClamp(Module):
     r"""Freeze the pair separations a learned model reads below its data edges.
 
     Parameters
@@ -194,6 +196,7 @@ class ContactClamp(NativeOP):
         type is not an element.
     """
 
+    frozen: bool = False
     start: Array
     edges: Array
     contacts: Array
@@ -445,6 +448,7 @@ class ContactClamp(NativeOP):
         record = xp_asarray_nodetach(xp, self.contacts, dtype=xp.float64, device=device)
         return _smallest_distinct(record, (pair, shortest))
 
+    @torch.no_grad()
     def observe(
         self,
         distance: Array,
@@ -452,12 +456,20 @@ class ContactClamp(NativeOP):
         neighbor_type: Array,
         mask: Array,
         frame: Array,
+        *,
+        record: Callable | None = None,
     ) -> None:
         """Store the cumulative record from :meth:`observed` and recompute the edges."""
-        contacts = self.observed(distance, center_type, neighbor_type, mask, frame)
-        set_buffer(self, "contacts", to_numpy_array(contacts))
-        set_buffer(self, "edges", to_numpy_array(self.edges_of(contacts)))
+        if self.frozen:
+            return
+        if record is not None:
+            contacts = record(self, distance, center_type, neighbor_type, mask, frame)
+            if contacts is not None:
+                self.adopt(contacts)
+                return
+        self.adopt(self.observed(distance, center_type, neighbor_type, mask, frame))
 
+    @torch.no_grad()
     def observe_edges(
         self,
         edge_vec: Array,
@@ -467,6 +479,7 @@ class ContactClamp(NativeOP):
         node_frame: Array,
         *,
         nframes: int | None = None,
+        record: Callable | None = None,
     ) -> None:
         """Record the contacts of a training graph and update the edges.
 
@@ -487,7 +500,18 @@ class ContactClamp(NativeOP):
             Upper bound for zero-based frame indices in a training graph.
             Omit for arbitrary frame identifiers. Accelerated implementations
             can use the bound to size their workspace.
+        record
+            Optional graph reduction for this invocation.
         """
+        if self.frozen:
+            return
+        if record is not None:
+            contacts = record(
+                self, edge_vec, edge_index, atype, edge_mask, node_frame, nframes
+            )
+            if contacts is not None:
+                self.adopt(contacts)
+                return
         xp = array_api_compat.array_namespace(edge_vec)
         frame = xp.take(node_frame, edge_index[1, :], axis=0)
         if nframes is not None:
@@ -578,3 +602,54 @@ class ContactClamp(NativeOP):
             )
         set_buffer(self, "edges", edges)
         set_buffer(self, "contacts", contacts)
+
+    @torch.no_grad()
+    def adopt(self, contacts: torch.Tensor) -> None:
+        """Take over a contact record and the edges it sets.
+
+        Parameters
+        ----------
+        contacts : torch.Tensor
+            Record with shape ``(T + 1, T + 1, K)`` in Å.
+        """
+        self.contacts.copy_(
+            torch.as_tensor(
+                contacts, device=self.contacts.device, dtype=self.contacts.dtype
+            )
+        )
+        self.edges.copy_(self.edges_of(self.contacts).to(dtype=self.edges.dtype))
+
+    def _load_from_state_dict(
+        self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        # An unbridged source has neither tensor. The target retains its
+        # initial clamp only when the entire record is absent.
+        edges_key, contacts_key = prefix + "edges", prefix + "contacts"
+        if (edges_key in state_dict) != (contacts_key in state_dict):
+            missing_key = contacts_key if edges_key in state_dict else edges_key
+            raise ValueError(
+                f"Incomplete contact clamp state: missing {missing_key!r}."
+            )
+        if contacts_key not in state_dict:
+            state_dict[edges_key] = self.edges.detach().clone()
+            state_dict[contacts_key] = self.contacts.detach().clone()
+        else:
+            self._check_record(state_dict[edges_key], state_dict[contacts_key])
+        # A record of another support, such as that of a model fine-tuned with
+        # a different ``bridging_support``, keeps its smallest contacts: it is
+        # cut to the K smallest or padded with unfilled slots, and the edges
+        # follow from it.
+        contacts = state_dict[contacts_key]
+        if contacts.shape[-1] != self.support:
+            kept = contacts[..., : self.support]
+            missing = self.support - kept.shape[-1]
+            if missing > 0:
+                kept = torch.cat(
+                    [kept, kept.new_full((*kept.shape[:-1], missing), float("inf"))],
+                    dim=-1,
+                )
+            state_dict[contacts_key] = kept
+            state_dict[edges_key] = self.edges_of(kept.to(torch.float64)).to(
+                dtype=self.edges.dtype
+            )
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)

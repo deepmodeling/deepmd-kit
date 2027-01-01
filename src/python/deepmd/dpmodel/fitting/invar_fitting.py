@@ -7,6 +7,8 @@ from typing import (
     ClassVar,
 )
 
+import torch
+
 from deepmd.components import (
     check_version_compatibility,
 )
@@ -15,6 +17,9 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.nn.expert_linear import (
     pair_task_increments,
+)
+from deepmd.dpmodel.nn.network import (
+    NativeLayer,
 )
 from deepmd.dpmodel.options.fitting import (
     valid_output_width,
@@ -179,6 +184,24 @@ class InvarFitting(GeneralFitting):
             )
         self.zero_reference_mask = (True,)
 
+    def input_projection(self, index: int) -> NativeLayer:
+        """Return the affine map that reads the descriptor and its conditions."""
+        return self.nets[index].layers[0]
+
+    def input_weights(self, index: int) -> dict[str, torch.Tensor]:
+        """Matrices with the fitting input on the penultimate axis."""
+        layer = self.input_projection(index)
+        weights = {"w": layer.w}
+        if self.has_experts():
+            # A fitting with experts owns one mixed-type network. Its first
+            # task increment acts on the same features as the shared map.
+            weights["task_weight"] = self.task_weight[0]
+            if layer.element_weight is not None:
+                weights["element_weight"] = layer.element_weight
+            if layer.expert_weight is not None:
+                weights["expert_weight"] = layer.expert_weight
+        return weights
+
     def parameter_types(self) -> Iterator[tuple[Array, set[int], set[int]]]:
         """Match each network to the atom types that read its projections."""
         included = set(self.get_sel_type())
@@ -224,7 +247,7 @@ class InvarFitting(GeneralFitting):
         )
 
     @cast_precision
-    def call(
+    def forward(
         self,
         descriptor: Array,
         atype: Array,

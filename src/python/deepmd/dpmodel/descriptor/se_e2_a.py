@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from collections.abc import (
+    Callable,
+)
 from typing import (
     Any,
 )
@@ -8,6 +11,12 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
+)
+from deepmd.dpmodel.compression.tabulate import (
+    tabulate_points,
+)
+from deepmd.dpmodel.computation import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -161,7 +170,7 @@ class DescrptSeA(RadialEmbeddingSE):
         nlist: Array,
         mapping: Array | None = None,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, Array, None, None, Array]:
         """Return invariants, a rotation basis, two None entries and switches.
@@ -200,10 +209,12 @@ class DescrptSeA(RadialEmbeddingSE):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
+        *,
+        lookup: Callable = tabulate_points,
     ) -> GraphFeatures:
         """Return SE-A invariants and rotation matrices on the flat node axis."""
-        gr = se_graph_sum(self, graph, atype, radial_only=False)
+        gr = se_graph_sum(self, graph, atype, radial_only=False, lookup=lookup)
         descriptor, rot_mat = self._contract(gr, atype.shape)
         return GraphFeatures.for_fitting(descriptor, rot_mat)
 

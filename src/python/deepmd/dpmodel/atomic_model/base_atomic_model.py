@@ -33,9 +33,6 @@ from deepmd.dpmodel.atomic_model.geometry import (
     prepare_graph_fields,
     restore_model_output,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
-)
 from deepmd.dpmodel.computation import (
     FeatureOutputs,
 )
@@ -58,6 +55,13 @@ from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
     source_rows_for_target_types,
 )
+from deepmd.dpmodel.fitting import (
+    BaseFitting,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    AtomExclusions,
+    PairExclusions,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_topologies,
@@ -70,6 +74,7 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 )
 from deepmd.dpmodel.nn.module import (
     Module,
+    set_buffer,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -84,10 +89,6 @@ from deepmd.dpmodel.stats import (
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
     map_stat_sampler,
-)
-from deepmd.execution.neighbor.exclusions import (
-    AtomExclusions,
-    PairExclusions,
 )
 from deepmd.files.paths import (
     DPPath,
@@ -542,7 +543,9 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         """Whether this model consumes a spin vector per atom."""
         return False
 
-    def observe_contacts(self, graph: Any, atype: Array) -> None:
+    def observe_contacts(
+        self, graph: Any, atype: Array, *, record: Callable | None = None
+    ) -> None:
         """Record the batch's pair distances before evaluating the contact clamp."""
 
     def has_message_passing_across_ranks(self) -> bool:
@@ -892,6 +895,10 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         self._assert_graph_pair_excluded(graph, atype_clamped)
         return graph, atype_clamped, real, output_mask
 
+    def bind_functions(self, choose: Callable) -> Callable:
+        """Return the site calculation with eligible operations selected."""
+        return self
+
     def forward_common_atomic_graph(
         self,
         graph: NeighborGraph,
@@ -906,6 +913,7 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         *,
         feature_outputs: FeatureOutputs | None = None,
         mat_draws: tuple[Array | None, ...] | None = None,
+        evaluate: Callable | None = None,
     ) -> dict:
         """Predict calibrated atomic outputs on the flat node axis.
 
@@ -940,6 +948,8 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         mat_draws
             Merge-aware training draws in learned-term order. Each expert
             term receives one value per physical frame. Other terms use None.
+        evaluate
+            Bound site equation with its component functions selected.
 
         Returns
         -------
@@ -951,7 +961,9 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         )
         if spin is not None and node_mask is None:
             spin = mask_graph_spin(spin, real)
-        ret_dict = self.forward_atomic_graph(
+        if evaluate is None:
+            evaluate = self.forward_atomic_graph
+        ret_dict = evaluate(
             graph,
             atype_clamped,
             fparam=fparam,
@@ -1474,8 +1486,8 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         if cls is cls._registry_owner:
             target = cls.get_class_by_type(data["type"])
             if data["type"] == "standard":
-                fitting = target.base_fitting_cls.deserialize(data["fitting"])
-                target = cls._lookup(fitting.output_kind) or target
+                fitting = BaseFitting.deserialize(data["fitting"])
+                target = cls._plugins.get(fitting.output_kind) or target
                 data = {**data, "fitting": fitting}
             return target.deserialize(data)
         # A shallow copy preserves the identity of the restored components.

@@ -3,7 +3,7 @@
 
 import torch
 
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     InvarFitting,
 )
 from deepmd.execution.runtime.env import (

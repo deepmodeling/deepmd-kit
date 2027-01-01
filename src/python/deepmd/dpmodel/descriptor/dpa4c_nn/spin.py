@@ -85,13 +85,8 @@ from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
-    set_parameter,
 )
 from deepmd.dpmodel.descriptor.dpa4c_nn.utils import (
     half_gram,
@@ -99,6 +94,11 @@ from deepmd.dpmodel.descriptor.dpa4c_nn.utils import (
 )
 from deepmd.dpmodel.math.cartesian_harmonics import (
     harmonic_blocks,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_buffer,
+    set_parameter,
 )
 from deepmd.dpmodel.nn.parameters import (
     restore_parameters,
@@ -119,8 +119,11 @@ from deepmd.dpmodel.spin import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Iterator,
         Sequence,
     )
+
+    import torch
 
     from deepmd.dpmodel.array_api import (
         Array,
@@ -295,7 +298,7 @@ class SpinLayout:
         )
 
 
-class SpinChannels(SpinLayout, NativeOP):
+class SpinChannels(Module, SpinLayout):
     r"""Accumulate and contract the native spin channels of DPA4C.
 
     The per-atom spin enters through one conditioned node quantity
@@ -823,3 +826,7 @@ class SpinChannels(SpinLayout, NativeOP):
             dtype=self.spin_reference.dtype,
             device=array_api_compat.device(self.spin_reference),
         )
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        yield self.adam_spin_vector_weight, "adam"
+        yield self.adam_spin_quadrupole_weight, "adam"

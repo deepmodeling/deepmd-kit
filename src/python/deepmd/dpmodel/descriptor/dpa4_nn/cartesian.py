@@ -55,17 +55,19 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     xp_asarray_nodetach,
     xp_matmul,
 )
-from deepmd.dpmodel.binding import (
-    module_list,
+from deepmd.dpmodel.nn.module import (
+    Module,
     set_buffer,
 )
 from deepmd.dpmodel.nn.network import (
@@ -199,7 +201,7 @@ def build_edge_cartesian_tensors(
     return a0, s0
 
 
-class _CartesianTensorProduct(NativeOP):
+class _CartesianTensorProduct(Module):
     """
     Shared scaffold for the Cartesian rank-2 tensor-product mixers.
 
@@ -238,8 +240,6 @@ class _CartesianTensorProduct(NativeOP):
 
     _record_name: ClassVar[str]
     _product_options: ClassVar[tuple[str, ...]]
-    _linear_cls = SO3Linear
-    _activation_cls = GatedActivation
 
     def __init__(
         self,
@@ -254,6 +254,7 @@ class _CartesianTensorProduct(NativeOP):
         seed: int | list[int] | None,
         trainable: bool,
     ) -> None:
+        super().__init__()
         if lmax not in (1, 2):
             raise ValueError("`lmax` must be 1 or 2 for the Cartesian tensor product")
         self.lmax = int(lmax)
@@ -280,7 +281,7 @@ class _CartesianTensorProduct(NativeOP):
         # === Step 1. Per-degree channel linears (cross-degree mixing comes from
         # the matrix product, not the linear) ===
         linears = [
-            self._linear_cls(
+            SO3Linear(
                 lmax=self.lmax,
                 in_channels=self.focus_dim,
                 out_channels=self.focus_dim,
@@ -292,15 +293,15 @@ class _CartesianTensorProduct(NativeOP):
             )
             for i in range(self.n_layers)
         ]
-        self.linears = module_list(self, linears)
+        self.linears = ModuleList(linears)
 
         # === Step 2. Gated nonlinearities; the last layer stays linear to mirror
         # the trailing identity of the SO(2) mixing stack ===
-        activations: list[NativeOP] = []
+        activations: list[Module] = []
         for i in range(self.n_layers):
             if i < self.n_layers - 1:
                 activations.append(
-                    self._activation_cls(
+                    GatedActivation(
                         lmax=self.lmax,
                         channels=self.focus_dim,
                         n_focus=self.n_focus,
@@ -314,7 +315,7 @@ class _CartesianTensorProduct(NativeOP):
                 )
             else:
                 activations.append(Identity())
-        self.activations = module_list(self, activations)
+        self.activations = ModuleList(activations)
 
     def _run_layers(
         self,

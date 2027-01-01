@@ -350,7 +350,7 @@ class Trainer:
             )
             with validation_policy(policy):
                 self.tasks = build_tasks(config, configs, bindings, readers=readers)
-            self._initialize(bindings, configs, compile_infer=policy.compiled_infer)
+            self._initialize(bindings, configs, validation=policy)
             for task in self.tasks.values():
                 if self.change_bias_after_training:
                     resources.callback(task.sample.clear)
@@ -418,7 +418,7 @@ class Trainer:
         bindings: TrainingBindings,
         configs: Mapping[str, TrainingTaskConfig],
         *,
-        compile_infer: bool,
+        validation: ValidationPolicy,
     ) -> None:
         """Bind statistics, sampling and execution in parameter dependency order."""
         source = bindings.source
@@ -503,7 +503,7 @@ class Trainer:
         # === Step 3. Bind all consumers to the live parameters ===
         self._bind_optimizer(progress)
         self._bind_checkpointing(configs, parameters, progress)
-        self._bind_execution(compile_infer=compile_infer)
+        self._bind_execution(validation)
         self._resolved_input_path = bindings.output
         self._shared_links = bindings.shared_links
         for validator in (self.full_validator, self.ema_full_validator):
@@ -907,7 +907,7 @@ class Trainer:
             validation_readers=validation_readers,
         )
 
-    def _bind_execution(self, *, compile_infer: bool) -> None:
+    def _bind_execution(self, validation: ValidationPolicy) -> None:
         """Prepare each task's training and validation programs."""
         training_params = self._training
         validating_params = self._validating
@@ -915,11 +915,11 @@ class Trainer:
             self.tasks, training_params.get("neighbor_graph_method", "auto")
         )
         for key, task in self.tasks.items():
+            task.validation_policy = validation
             with self._training_context(key):
                 task.training_evaluator = bind_objective(
                     task, env.DEVICE, training=True, compile=self.enable_compile
                 )
-            task.compile_validation = compile_infer
         share_task_graphs(
             {
                 key: task.executor
@@ -1392,7 +1392,7 @@ class Trainer:
         ):
             self._prefetch = BatchPrefetch(
                 data,
-                task.model,
+                task.training_evaluator,
                 validate_batch=task.validate_batch,
             )
             _close_on_exit(self._step_resources, self._stop_prefetch, "prefetch")

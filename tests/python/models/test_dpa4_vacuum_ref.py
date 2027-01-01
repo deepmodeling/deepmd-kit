@@ -26,6 +26,9 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_neighbor_graph,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -96,13 +99,14 @@ def atom_energies(
     charge_spin: torch.Tensor,
     spin: torch.Tensor,
 ) -> torch.Tensor:
-    return model.call_common(
+    return forward_graph(
+        model,
         coord,
         atype,
         charge_spin=charge_spin,
         spin=spin,
         request=frozenset({"atom_energy"}),
-    )["energy"][..., 0]
+    )["atom_energy"][..., 0]
 
 
 @pytest.mark.parametrize("vacuum_ref", [False, True])
@@ -317,7 +321,7 @@ def test_export_vacuum_reference(numb_fparam: int, tmp_path: Path) -> None:
     ).repeat(2, 1, 1)
     types = torch.tensor([[0, 1, 0, 1]] * 2, device=coord.device)
     frame = coord.new_tensor([[0.3], [-1.1]]) if numb_fparam else None
-    expected = model(coord, types, fparam=frame)
+    expected = forward_graph(model, coord, types, fparam=frame)
     path = tmp_path / "vacuum.pt2"
     outputs = ("energy", "atom_energy", "force", "virial")
     request = execution.Request(outputs=outputs)

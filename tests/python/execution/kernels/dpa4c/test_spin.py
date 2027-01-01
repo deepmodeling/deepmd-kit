@@ -7,21 +7,24 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.binding import (
-    set_buffer,
+from deepmd.dpmodel.descriptor.dpa4c import (
+    DescrptDPA4C,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.compressed import (
+    from_graph,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.profile import (
+    descriptor_profile,
+    supports_compression_profile,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
-from deepmd.execution.descriptors.dpa4c import (
-    DescrptDPA4C,
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
 )
-from deepmd.execution.kernels.dpa4c.profile import (
-    descriptor_profile,
-    supports_compression_profile,
-)
-from deepmd.execution.kernels.dpa4c.reference import (
-    from_graph,
+from deepmd.execution.kernels.dpa4c.selection import (
+    bind_descriptor,
 )
 
 from .support import (
@@ -157,8 +160,11 @@ def _check_spin_compression(
     def run() -> tuple[torch.Tensor, ...]:
         moment = spin.detach().clone().requires_grad_(True)
         edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
-        output = descriptor.call_graph(
-            dataclasses.replace(graph, edge_vec=edge_vec), atype, spin=moment
+        output = bind_descriptor(descriptor)(
+            descriptor,
+            dataclasses.replace(graph, edge_vec=edge_vec),
+            atype,
+            spin=moment,
         ).invariant
         cotangent = _cotangent(output)
         gradients = torch.autograd.grad((output * cotangent).sum(), [edge_vec, moment])
@@ -169,7 +175,7 @@ def _check_spin_compression(
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     assert descriptor.compress
     with pytest.raises(ValueError, match="requires a per-node magnetic moment"):
-        descriptor.call_graph(graph, atype)
+        bind_descriptor(descriptor)(descriptor, graph, atype)
     gradient = (1e-4, 5e-4) if descriptor.contact_clamp is not None else (8e-6, 1e-4)
     tolerances = ((3e-5, 3e-5), gradient, gradient)
 
@@ -215,7 +221,9 @@ def test_spin_magnetic_force_splits_into_onsite_and_neighbour(
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     spin.requires_grad_()
     with _compressed_call():
-        value = descriptor.call_graph(graph, atype, spin=spin).invariant
+        value = bind_descriptor(descriptor)(
+            descriptor, graph, atype, spin=spin
+        ).invariant
     with torch.no_grad():
         spin.add_(0.25)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
@@ -250,7 +258,8 @@ def test_spin_bond_family_couples_the_kernel_to_the_edge_direction(
     )
 
     def run(edge_vec: torch.Tensor, moment: torch.Tensor) -> torch.Tensor:
-        output = descriptor.call_graph(
+        output = bind_descriptor(descriptor)(
+            descriptor,
             dataclasses.replace(graph, edge_vec=edge_vec),
             atype,
             spin=moment,
@@ -308,7 +317,9 @@ def test_exchange_spin_rotates_independently_and_matches_finite_difference(
 
     def evaluate(moment: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         moment = moment.detach().requires_grad_(True)
-        output = descriptor.call_graph(graph, atype, spin=moment).invariant
+        output = bind_descriptor(descriptor)(
+            descriptor, graph, atype, spin=moment
+        ).invariant
         return output, torch.autograd.grad(
             output[:, spin_slice].double().sum(), moment
         )[0]

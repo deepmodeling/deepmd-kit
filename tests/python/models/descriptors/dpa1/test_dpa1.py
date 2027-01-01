@@ -4,13 +4,13 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor import (
+    DescrptSeAttenV2,
+)
 from deepmd.dpmodel.descriptor.attention import (
     build_dpa1_moment_basis,
 )
-from deepmd.execution.descriptors import (
-    DescrptSeAttenV2,
-)
-from deepmd.execution.descriptors.dpa1 import (
+from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
 )
 from deepmd.execution.runtime import (

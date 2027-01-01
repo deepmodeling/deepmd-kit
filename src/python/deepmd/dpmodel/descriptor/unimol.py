@@ -18,6 +18,7 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
@@ -29,8 +30,8 @@ from deepmd.dpmodel.array_api import (
     xp_take_along_axis,
     xp_take_rows,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
+from deepmd.dpmodel.computation import (
+    RowExchange,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
@@ -46,6 +47,11 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     expand_node_values,
     frame_id_from_n_node,
+)
+from deepmd.dpmodel.nn.module import (
+    matching_weights,
+    set_buffer,
+    share_parameters,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -67,6 +73,10 @@ from deepmd.dpmodel.sharing import (
 )
 from deepmd.files.paths import (
     DPPath,
+)
+
+from .base_descriptor import (
+    check_saved_indices,
 )
 
 # Vocabulary order fixes embedding rows, ordered pair indices (t_i * V + t_j)
@@ -153,7 +163,6 @@ class DescrptUniMol(BaseDescriptor):
         Activation of the blocks and heads. Uni-Mol uses the exact GELU.
     dropout, emb_dropout, attention_dropout, activation_dropout : float
         Dropout rates for PyTorch training. Inference is deterministic.
-        The NumPy encoder rejects training with a nonzero dropout rate.
     no_final_head_layer_norm : bool
         Skip layer normalization of the pair update.
     single_precision_basis : bool
@@ -180,10 +189,9 @@ class DescrptUniMol(BaseDescriptor):
         Serialized backbone layers supplied by :meth:`deserialize`.
     """
 
+    finetune_constants = ("type_to_token",)
+
     shared_levels = DESCRIPTOR_SHARING["unimol"]
-    _gaussian_cls = GaussianLayer
-    _projection_cls = NonLinearHead
-    _encoder_cls = TransformerEncoderWithPair
 
     def __init__(
         self,
@@ -211,6 +219,7 @@ class DescrptUniMol(BaseDescriptor):
         ntypes: int | None = None,
         layer_records: dict | None = None,
     ) -> None:
+        super().__init__()
         del ntypes
         self.encoder_layers = encoder_layers
         self.encoder_embed_dim = encoder_embed_dim
@@ -238,9 +247,9 @@ class DescrptUniMol(BaseDescriptor):
 
         if layer_records is not None:
             self.embed_tokens = NativeLayer.deserialize(layer_records["embed_tokens"])
-            self.gbf = self._gaussian_cls.deserialize(layer_records["gbf"])
-            self.gbf_proj = self._projection_cls.deserialize(layer_records["gbf_proj"])
-            self.encoder = self._encoder_cls.deserialize(
+            self.gbf = GaussianLayer.deserialize(layer_records["gbf"])
+            self.gbf_proj = NonLinearHead.deserialize(layer_records["gbf_proj"])
+            self.encoder = TransformerEncoderWithPair.deserialize(
                 {**layer_records["encoder"], "max_seq_len": max_seq_len}
             )
             if (
@@ -261,21 +270,21 @@ class DescrptUniMol(BaseDescriptor):
             precision=precision,
             seed=child_seed(seed, 0),
         )
-        self.gbf = self._gaussian_cls(
+        self.gbf = GaussianLayer(
             gaussian_kernels,
             self.ntokens**2,
             single_precision_basis=single_precision_basis,
             precision=precision,
             seed=child_seed(seed, 1),
         )
-        self.gbf_proj = self._projection_cls(
+        self.gbf_proj = NonLinearHead(
             gaussian_kernels,
             encoder_attention_heads,
             activation_function,
             precision=precision,
             seed=child_seed(seed, 2),
         )
-        self.encoder = self._encoder_cls(
+        self.encoder = TransformerEncoderWithPair(
             encoder_layers=encoder_layers,
             embed_dim=encoder_embed_dim,
             ffn_embed_dim=encoder_ffn_embed_dim,
@@ -581,12 +590,10 @@ class DescrptUniMol(BaseDescriptor):
         bias = self.gbf_proj(self.gbf(dist, edge_type))
         bias = xp.reshape(xp.permute_dims(bias, (0, 3, 1, 2)), (-1, nt, nt))
 
-        # The NumPy reference always evaluates without dropout.
         encoded = self.encoder(
             emb,
             bias,
             padding_mask,
-            training=bool(getattr(self, "training", False)),
             return_pairs=return_tokens,
         )
         if not return_tokens:
@@ -608,7 +615,7 @@ class DescrptUniMol(BaseDescriptor):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         *,
         return_tokens: bool = False,
     ) -> GraphFeatures | dict[str, Array]:
@@ -652,7 +659,7 @@ class DescrptUniMol(BaseDescriptor):
         nlist: Array,
         mapping: Array | None = None,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, None, None, None, None]:
         """Return the per-atom representation.
@@ -713,3 +720,44 @@ class DescrptUniMol(BaseDescriptor):
         names = ("embed_tokens", "gbf", "gbf_proj", "encoder")
         records = {name: data.pop(name) for name in names}
         return cls(**data, layer_records=records)
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        # Element remapping rebuilds this table, so the source has to agree
+        # with the saved vocabulary before any change of type map.
+        check_saved_indices(
+            state_dict,
+            prefix + "type_to_token",
+            self.type_to_token,
+            "Uni-Mol type map and token vocabulary",
+        )
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def _shared_modules(
+        self, base_class: "DescrptUniMol", level: int
+    ) -> tuple[torch.nn.Module, torch.nn.Module]:
+        if type(self) is not type(base_class):
+            raise TypeError("Only Uni-Mol descriptors can share these parameters.")
+        if self.vocabulary != base_class.vocabulary:
+            raise ValueError("Shared Uni-Mol embeddings require the same token order.")
+        if level == 0:
+            return self, base_class
+        if level == 1:
+            return self.embed_tokens, base_class.embed_tokens
+        raise NotImplementedError("Uni-Mol supports sharing levels 0 and 1.")
+
+    def validate_sharing(self, source: "DescrptUniMol", level: int) -> None:
+        """Check the vocabulary and the selected weight slots."""
+        matching_weights(*self._shared_modules(source, level))
+
+    def share_params(
+        self,
+        base_class: "DescrptUniMol",
+        shared_level: int,
+        model_prob: float | None = 1.0,
+        resume: bool = False,
+    ) -> None:
+        """Share token or backbone weights while preserving task dropout rates."""
+        del model_prob, resume
+        share_parameters(*self._shared_modules(base_class, shared_level))

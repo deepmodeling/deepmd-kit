@@ -12,6 +12,13 @@ from numpy.polynomial import (
     Polynomial,
 )
 
+from deepmd.dpmodel.descriptor import (
+    DescrptDPA1,
+    DescrptSeA,
+    DescrptSeR,
+    DescrptSeT,
+    DescrptSeTTebd,
+)
 from deepmd.dpmodel.descriptor.se import (
     project_edges,
 )
@@ -21,12 +28,8 @@ from deepmd.dpmodel.descriptor.se_angular import (
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
 )
-from deepmd.execution.descriptors import (
-    DescrptDPA1,
-    DescrptSeA,
-    DescrptSeR,
-    DescrptSeT,
-    DescrptSeTTebd,
+from deepmd.execution.kernels.matching.operations import (
+    choose,
 )
 from deepmd.execution.runtime.cxx_op import (
     has_op,
@@ -109,6 +112,7 @@ def test_tabulated_contraction(cls: type) -> None:
     gated = cls in (DescrptDPA1, DescrptSeTTebd)
     width = 7
     model = _descriptor(cls, width, angular, gated)
+    evaluate = choose(model, model)
     mean, _ = model.get_stat_mean_and_stddev()
     mean.fill_(0.125)
     xyz = torch.tensor(
@@ -125,7 +129,7 @@ def test_tabulated_contraction(cls: type) -> None:
     with patch.object(
         torch.ops.deepmd, "tabulate_points", wraps=torch.ops.deepmd.tabulate_points
     ) as lookup:
-        result = model.call_graph(graph, types[0])
+        result = evaluate(graph, types[0])
         assert lookup.called
 
     # The triangle contributes two neighbors at each vertex. The fourth

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
-import os
 from unittest import (
     mock,
 )
@@ -11,16 +10,20 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.dpmodel.descriptor.dpa4 import (
+    DescrptDPA4,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
+from deepmd.execution.kernels.dpa4.selection import (
+    select_functions,
 )
 from deepmd.execution.runtime import (
     env,
 )
 from deepmd.execution.runtime.precision import (
+    evaluation_amp,
     precision_scope,
 )
 
@@ -306,14 +309,14 @@ class TestDescrptDPA4(DPA4Frame):
     @pytest.mark.parametrize("infer_amp", [False, True])
     def test_train_and_eval_amp_switches_are_independent(self, infer_amp: bool) -> None:
         """Only the interaction blocks use the active training or inference precision."""
-        with mock.patch.dict(os.environ, {"DP_AMP_INFER": str(int(infer_amp))}):
-            descriptor = make_descriptor(
-                self.nt,
-                self.sel_mix,
-                self.rcut,
-                precision="float32",
-                so3_readout="none",
-            ).to(self.device)
+        descriptor = make_descriptor(
+            self.nt,
+            self.sel_mix,
+            self.rcut,
+            precision="float32",
+            so3_readout="none",
+        ).to(self.device)
+        functions = select_functions(descriptor, device=self.device)
         inputs = self.inputs(torch.float32)
         modes = []
 
@@ -330,8 +333,11 @@ class TestDescrptDPA4(DPA4Frame):
             for training in (True, False):
                 descriptor.train(training)
                 modes.clear()
-                with precision_scope(torch.float32 if infer_amp else torch.bfloat16):
-                    output = descriptor(*inputs)[0]
+                with (
+                    precision_scope(torch.float32 if infer_amp else torch.bfloat16),
+                    evaluation_amp(infer_amp),
+                ):
+                    output = descriptor(*inputs, functions=functions)[0]
                 assert torch.isfinite(output).all()
                 assert modes == [
                     torch.bfloat16 if training != infer_amp else None,

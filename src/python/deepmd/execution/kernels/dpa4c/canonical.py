@@ -15,8 +15,8 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.neighbor.graph import (
-    K_GRID,
+from deepmd.dpmodel.descriptor.dpa4c_nn import (
+    profile,
 )
 from deepmd.execution.kernels.dispatch import (
     fused_energy_force_enabled,
@@ -30,7 +30,7 @@ from deepmd.execution.runtime.target import (
 )
 
 from . import (
-    profile,
+    availability,
 )
 from .readout import (
     composed_energy_force,
@@ -156,7 +156,7 @@ def _canonical_layout(
             f"the analytical pair potential uses {precision} precision "
             "rather than float32"
         )
-    if not profile.cuda_shape_available(descriptor):
+    if not availability.cuda_shape_available(descriptor):
         spin = getattr(descriptor, "spin", None)
         spin_desc = (
             "none" if spin is None else str(getattr(descriptor, "spin_mode", "orbit"))
@@ -272,7 +272,7 @@ def check_canonical(
     as_compressed
         Judge the model in its post-compression state.
     live
-        Respect the inference kernel policy and the original reciprocal grid.
+        Use the source model at its bound charge state.
 
     Returns
     -------
@@ -290,14 +290,6 @@ def check_canonical(
         return CanonicalRoute(status=CanonicalStatus.FALLBACK)
 
     atomic = model.atomic_model
-    # The compact periodic readout uses PME. An explicit reciprocal sum
-    # switches to a mesh only when the model is frozen.
-    if live and K_GRID in atomic.required_topologies():
-        return CanonicalRoute(
-            status=CanonicalStatus.FALLBACK,
-            reason="Explicit reciprocal sums require the ordinary graph. "
-            "Use a PME model for compact evaluation.",
-        )
     if (reason := atomic.compression_feature_error()) is not None:
         return CanonicalRoute(
             status=CanonicalStatus.REJECTED,

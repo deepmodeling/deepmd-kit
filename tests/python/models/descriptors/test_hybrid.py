@@ -7,25 +7,25 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.descriptor import (
+    DescrptSeA,
+    DescrptSeR,
+    DescrptSeTTebd,
+)
+from deepmd.dpmodel.descriptor.dpa1 import (
+    DescrptDPA1,
+)
+from deepmd.dpmodel.descriptor.hybrid import (
+    DescrptHybrid,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExclusions,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
-)
-from deepmd.execution.descriptors import (
-    DescrptSeA,
-    DescrptSeR,
-    DescrptSeTTebd,
-)
-from deepmd.execution.descriptors.dpa1 import (
-    DescrptDPA1,
-)
-from deepmd.execution.descriptors.hybrid import (
-    DescrptHybrid,
-)
-from deepmd.execution.neighbor.exclusions import (
-    PairExclusions,
 )
 from deepmd.execution.programs.graph import (
     forward_graph,

@@ -12,6 +12,10 @@ from typing import (
     Any,
 )
 
+from deepmd.dpmodel.nn.module import (
+    Module,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
         Sequence,
@@ -19,21 +23,22 @@ if TYPE_CHECKING:
 
 import array_api_compat
 import numpy as np
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
 )
-from deepmd.dpmodel.binding import (
-    module_list,
-    set_buffer,
-)
 from deepmd.dpmodel.math.cartesian_harmonics import (
     packed_l2_to_stf,
+)
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -64,7 +69,7 @@ from .utils import (
 )
 
 
-class InvariantReadout(NativeOP):
+class InvariantReadout(Module):
     """Contract degree-wise moments into fixed O(3)-invariant features.
 
     Each non-scalar degree with multiple channels passes through a
@@ -100,6 +105,7 @@ class InvariantReadout(NativeOP):
         trainable: bool = True,
         seed: int | list[int] | None = None,
     ) -> None:
+        super().__init__()
         self.custom_degree_channels = degree_channels is not None
         self.degree_channels = (
             validate_degree_channels(degree_channels)
@@ -119,7 +125,7 @@ class InvariantReadout(NativeOP):
         # derived profiles (width == 1 for l >= 3), this builds identical
         # layers for degrees 1 and 2 only.
         alignment_seed = child_seed(seed, 0)
-        self.channel_alignment = module_list(self, [])
+        self.channel_alignment = ModuleList([])
         self._aligned_degrees: tuple[int, ...] = tuple(
             degree
             for degree in range(1, self.lmax + 1)
@@ -170,7 +176,7 @@ class InvariantReadout(NativeOP):
         # orthonormal when the input has enough channels. A narrower input
         # requires one unit vector per probe to preserve the contraction layout.
         probe_seed = child_seed(seed, 1)
-        self.probe_projections = module_list(self, [])
+        self.probe_projections = ModuleList([])
         for degree, (width, rank) in enumerate(
             zip(self.degree_channels[1:], self.bispectrum_ranks, strict=True),
             start=1,
@@ -497,7 +503,7 @@ class InvariantReadout(NativeOP):
                     zip(layers_to_load, records, strict=True)
                 )
             ]
-            setattr(obj, name, module_list(obj, loaded))
+            setattr(obj, name, ModuleList(loaded))
         return obj
 
 

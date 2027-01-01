@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """DPA1 type embeddings, neighborhood selection and atomic features."""
 
-import warnings
 from collections.abc import (
     Callable,
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
     Optional,
 )
 
 import array_api_compat
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
@@ -21,6 +22,9 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
+)
+from deepmd.dpmodel.computation import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -54,14 +58,12 @@ from .attention import (
 )
 from .base_descriptor import (
     BaseDescriptor,
-    CompressionSettings,
-    SelectableDescriptor,
 )
 from .features import (
     GraphFeatures,
 )
 from .se import (
-    prepare_embedding_tables,
+    AttentionDescriptor,
     remap_type_embedding,
 )
 
@@ -72,7 +74,7 @@ if TYPE_CHECKING:
 
 
 @BaseDescriptor.register("se_atten")
-class DescrptDPA1(SelectableDescriptor):
+class DescrptDPA1(AttentionDescriptor):
     r"""DPA1 descriptor with a type embedding and neighbor attention [1]_.
 
     For center :math:`i`, let :math:`N_c` denote the configured capacity
@@ -180,9 +182,7 @@ class DescrptDPA1(SelectableDescriptor):
        arXiv preprint arXiv:2208.08236.
     """
 
-    _block_cls = DescrptBlockSeAtten
     shared_levels = DESCRIPTOR_SHARING["se_atten"]
-    _tabulate_points = staticmethod(tabulate_points)
 
     def __init__(
         self,
@@ -220,12 +220,13 @@ class DescrptDPA1(SelectableDescriptor):
         seed: int | list[int] | None = None,
         lmax: int = 1,
     ) -> None:
+        super().__init__()
         if spin is not None:
             raise NotImplementedError("DPA1 requires spin=None.")
         if ln_eps is None:
             ln_eps = 1e-5
 
-        self.se_atten = self._block_cls(
+        self.se_atten = DescrptBlockSeAtten(
             rcut,
             rcut_smth,
             sel,
@@ -387,7 +388,7 @@ class DescrptDPA1(SelectableDescriptor):
         nlist: Array,
         mapping: Array | None = None,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, Array, None, None, Array]:
         """Evaluate all slots of an explicit mixed neighbor list.
@@ -440,7 +441,9 @@ class DescrptDPA1(SelectableDescriptor):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
+        *,
+        lookup: Callable = tabulate_points,
     ) -> GraphFeatures:
         """Evaluate the attention block and optional type features on a flat node axis.
 
@@ -490,7 +493,7 @@ class DescrptDPA1(SelectableDescriptor):
             atype,
             type_embedding=type_embedding,
             slots=slots,
-            compression=attention_tables(self),
+            compression=attention_tables(self, lookup),
         )
         if self.concat_output_tebd:
             # The embedding table already resides on the model device.
@@ -503,23 +506,6 @@ class DescrptDPA1(SelectableDescriptor):
     def compression_needs_min_nbor_dist(self) -> bool:
         """Only the radial table depends on the minimum neighbor distance."""
         return self.se_atten.tabulates_radial_embedding()
-
-    def validate_compression(self) -> None:
-        """Check the tabulation prerequisites without binding weights."""
-        if self.compress:
-            raise ValueError("Compression is already enabled.")
-        self.se_atten.validate_compression(check_exclusions=True)
-
-    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
-        """Tabulate stripped type gates and the optional radial embedding."""
-        radial = self.compression_needs_min_nbor_dist()
-        if not radial:
-            warnings.warn(
-                "When attn_layer > 0, only type embedding is compressed.",
-                UserWarning,
-                stacklevel=2,
-            )
-        return prepare_embedding_tables(self, self.se_atten, settings, tabulate=radial)
 
     def _type_options(self) -> dict:
         return {
@@ -560,7 +546,7 @@ class DescrptDPA1(SelectableDescriptor):
         data.pop("@class")
         data.pop("type")
         bounded = data["@variables"].get("graph_lower_disabled", False)
-        state = cls._block_cls.pop_state(data)
+        state = DescrptBlockSeAtten.pop_state(data)
         type_embedding = data.pop("type_embedding")
         compress = data.pop("compress", None)
         # Version 1 type embeddings always include the bias.
@@ -581,3 +567,22 @@ class DescrptDPA1(SelectableDescriptor):
         """Resolve the total attention neighborhood capacity."""
         sel = selector.capacity(config, mixed_type=True)
         return {**config, "sel": sel}
+
+    def _compression_block(self) -> DescrptBlockSeAtten:
+        return self.se_atten
+
+    def graph_output_dtype(self, xp: Any, edge_dtype: torch.dtype) -> torch.dtype:
+        """The full-neighborhood path returns features in the statistics precision."""
+        return self.se_atten.mean.dtype
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        # Some portable-model round trips register the same table on both the
+        # descriptor and its attention block. Both names refer to one parameter.
+        if self.geo_compress:
+            for name in ("compress_data.0", "compress_info.0"):
+                alias = prefix + "se_atten." + name
+                if alias in state_dict:
+                    state_dict.setdefault(prefix + name, state_dict.pop(alias))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)

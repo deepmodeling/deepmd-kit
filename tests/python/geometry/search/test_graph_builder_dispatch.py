@@ -15,20 +15,20 @@ import torch
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.dpmodel.descriptor import (
+    DescrptSeA,
+)
+from deepmd.dpmodel.descriptor.dpa1 import (
+    DescrptDPA1,
+)
+from deepmd.dpmodel.fitting.invar_fitting import (
+    InvarFitting,
+)
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
-)
-from deepmd.execution.descriptors import (
-    DescrptSeA,
-)
-from deepmd.execution.descriptors.dpa1 import (
-    DescrptDPA1,
-)
-from deepmd.execution.heads.invar_fitting import (
-    InvarFitting,
 )
 from deepmd.execution.neighbor.graph_builder import (
     resolve_graph_builder,
@@ -42,6 +42,9 @@ from deepmd.execution.neighbor.ranked import (
 )
 from deepmd.execution.neighbor.vesin.search import (
     is_vesin_torch_available,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -101,17 +104,14 @@ def _eval(
         .expand(nf, 3, 3)
         .clone()
     )
-    ret = model.call_common(coord, atype, box, neighbor_graph_method=method)
-    return ret["energy_redu"], ret["energy_derv_r"], ret["energy_derv_c_redu"]
+    ret = forward_graph(model, coord, atype, box, method=method)
+    return ret["energy"], ret["force"], ret["virial"]
 
 
 def test_runtime_graph_method() -> None:
     """Eager and compiled calls honor the configured search and an eager override."""
     from deepmd.execution.programs.executor import (
         ModelExecutor,
-    )
-    from deepmd.execution.programs.graph import (
-        forward_graph,
     )
 
     model = _make_model().train()
@@ -122,9 +122,9 @@ def test_runtime_graph_method() -> None:
     )
     atype = torch.zeros((1, 2), dtype=torch.int64, device=env.DEVICE)
     with pytest.raises(ValueError, match="invalid_search"):
-        model.call_common(coord, atype)
-    result = model.call_common(coord, atype, neighbor_graph_method="dense")
-    assert torch.isfinite(result["energy_redu"]).all()
+        forward_graph(model, coord, atype)
+    result = forward_graph(model, coord, atype, method="dense")
+    assert torch.isfinite(result["energy"]).all()
     with pytest.raises(ValueError, match="invalid_search"):
         forward_graph(model, coord, atype, executor=compiled)
 
@@ -370,13 +370,13 @@ def test_bounded_search_methods() -> None:
     atype = torch.tensor([[0, 0, 0, 1]], device=env.DEVICE)
     # The two closest neighbors of atom zero are oxygen. Only the first
     # occupies a species slot, leaving the hydrogen slot vacant.
-    pair = model(coord[:, :2], atype[:, :2])["atom_energy"][:, 0]
+    pair = forward_graph(model, coord[:, :2], atype[:, :2])["atom_energy"][:, 0]
     for method in (None, "auto", "dense"):
-        result = model.call_common(coord, atype, neighbor_graph_method=method)
-        torch.testing.assert_close(result["energy"][:, 0], pair)
+        result = forward_graph(model, coord, atype, method=method)
+        torch.testing.assert_close(result["atom_energy"][:, 0], pair)
     for method in ("ase", "vesin", "nv"):
         with pytest.raises(ValueError, match=method):
-            model.call_common(coord, atype, neighbor_graph_method=method)
+            forward_graph(model, coord, atype, method=method)
 
 
 def test_neighbor_strategy_uses_frame_count(monkeypatch: pytest.MonkeyPatch) -> None:

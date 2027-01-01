@@ -19,7 +19,7 @@ from deepmd.components import (
 from deepmd.dpmodel.definition import (
     record_definition,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     BaseFitting,
 )
 
@@ -101,30 +101,17 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
 
     @staticmethod
     def _validate_plugin(cls: type) -> None:
-        """Require a model to implement the graph lower."""
-        graph = getattr(cls, "forward_common_lower_graph", None)
-        if (
-            not callable(graph)
-            or getattr(graph, "__isabstractmethod__", False)
-            or any(
-                callable(getattr(cls, method, None))
-                for method in (
-                    "call_lower",
-                    "call_common_lower",
-                    "forward_lower",
-                    "forward_common_lower",
-                )
-            )
-        ):
-            raise TypeError(
-                f"Model {cls.__name__} must implement forward_common_lower_graph "
-                "without a fixed-width neighbor-list lower."
-            )
+        """Require a model to select a computation for the requested quantities."""
+        select = getattr(cls, "select_computation", None)
+        if not callable(select) or getattr(select, "__isabstractmethod__", False):
+            raise TypeError(f"Model {cls.__name__} must implement select_computation.")
 
     @classmethod
     def for_fitting(cls, fitting: BaseFitting) -> type:
         """Choose a model from the fitted quantity, independent of the fitting name."""
-        return cls._lookup(fitting.output_kind) or cls.get_class_by_type("standard")
+        return cls._plugins.get(fitting.output_kind) or cls.get_class_by_type(
+            "standard"
+        )
 
     @abstractmethod
     def __call__(self, *args: Any, **kwds: Any) -> Any:

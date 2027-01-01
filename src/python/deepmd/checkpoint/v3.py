@@ -61,7 +61,7 @@ def merge_network_aliases(state: dict[str, Any]) -> None:
 
 
 def model_key(key: str) -> str | None:
-    """Map a task weight to its model key, excluding compiled graph artifacts.
+    """Map a task weight to its model key, omitting unused entries.
 
     The wrapper owns only the level directly below the task. A task or a
     submodule of its underlying model can independently use the same names.
@@ -70,6 +70,10 @@ def model_key(key: str) -> str | None:
         return key
     task, _, name = key.removeprefix("model.").partition(".")
     if name.startswith(("compiled_forward_lower.", "_task_")):
+        return None
+    # The DOS readout stored a separate bias_dos buffer but used only
+    # bias_atom_e for prediction. The unused buffer cannot replace it.
+    if name.endswith(".fitting_net.bias_dos"):
         return None
     return f"model.{task}.{name.removeprefix('original_model.')}"
 

@@ -27,7 +27,6 @@ from deepmd.dpmodel.neighbor.exclusions import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
-    PME_MESH,
     KGrid,
     MeshGrid,
     NeighborGraph,
@@ -37,6 +36,7 @@ from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph_ase,
     expand_node_values,
     frame_id_from_n_node,
+    has_periodic_topology,
     pack_molecules,
     prepare_grid,
 )
@@ -65,7 +65,7 @@ from deepmd.dpmodel.precision import (
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.computation import (
-        RowExchange,
+        FrameExchange,
     )
     from deepmd.dpmodel.neighbor.graph.builder import (
         ImageEdges,
@@ -194,7 +194,7 @@ def topology_cell(
     atomic: "BaseAtomicModel", box: Array | None, local_box: Array | None
 ) -> Array | None:
     """Keep the physical lattice for mesh selection across a local geometry cast."""
-    if box is not local_box and PME_MESH in atomic.required_topologies():
+    if box is not local_box and has_periodic_topology(atomic.required_topologies()):
         return box
     return local_box
 
@@ -550,7 +550,7 @@ def prepare_graph_fields(
     spin: Array | None,
     *,
     interactions: bool = True,
-    exchange: "RowExchange | None" = None,
+    exchange: "FrameExchange | None" = None,
 ) -> tuple[Array | None, Array | None, dict[str, Any] | None]:
     """Align atom parameters, spins and additional interactions with the graph.
 

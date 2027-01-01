@@ -17,11 +17,11 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
     )
+    from deepmd.dpmodel.descriptor.dpa4c import (
+        DescrptDPA4C,
+    )
     from deepmd.dpmodel.descriptor.dpa4c_nn.attention import (
         BlockAttention,
-    )
-    from deepmd.execution.descriptors.dpa4c import (
-        DescrptDPA4C,
     )
 
 

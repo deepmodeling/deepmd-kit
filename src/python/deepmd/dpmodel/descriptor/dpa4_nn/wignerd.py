@@ -29,12 +29,16 @@ import array_api_compat
 import numpy as np
 
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     xp_asarray_nodetach,
     xp_matmul,
     xp_take_along_axis,
 )
-from deepmd.dpmodel.binding import (
+from deepmd.dpmodel.descriptor.dpa4_nn.functions import (
+    ARRAY_FUNCTIONS,
+    DPA4Functions,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
     set_buffer,
 )
 from deepmd.dpmodel.precision import (
@@ -347,7 +351,7 @@ def build_edge_quaternion(
     return quaternion_nlerp(q_neg, q_pos, blend, eps=eps)
 
 
-class WignerDCalculator(NativeOP):
+class WignerDCalculator(Module):
     """
     Quaternion-driven Wigner-D blocks for the SeZM packed real spherical basis.
 
@@ -367,6 +371,7 @@ class WignerDCalculator(NativeOP):
         eps: float = 1e-7,
         precision: str = DEFAULT_PRECISION,
     ) -> None:
+        super().__init__()
         self.lmax = int(lmax)
         if self.lmax < 0:
             raise ValueError("`lmax` must be non-negative")
@@ -423,7 +428,9 @@ class WignerDCalculator(NativeOP):
                 kernels.update(self._degree_tables(degree))
             self._set_small_order_kernels(kernels)
 
-    def call(self, edge_quaternion: Any) -> tuple[Any, Any]:
+    def call(
+        self, edge_quaternion: Any, functions: DPA4Functions = ARRAY_FUNCTIONS
+    ) -> tuple[Any, Any]:
         """
         Build packed block-diagonal Wigner-D matrices from edge quaternions.
 
@@ -441,7 +448,9 @@ class WignerDCalculator(NativeOP):
         xp = array_api_compat.array_namespace(edge_quaternion)
         device = array_api_compat.device(edge_quaternion)
         n_edge = edge_quaternion.shape[0]
-        blocks, poly = self._rotation_blocks(edge_quaternion, lmin=0)
+        blocks, poly = self._rotation_blocks(
+            edge_quaternion, lmin=0, functions=functions
+        )
         if poly is not None:
             blocks.append(poly)
 
@@ -465,6 +474,7 @@ class WignerDCalculator(NativeOP):
         self,
         edge_quaternion: Any,
         lmin: int = 1,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> Any:
         """
         Build local ``m=0`` to global coupling for GIE.
@@ -499,7 +509,7 @@ class WignerDCalculator(NativeOP):
                 dtype=get_xp_precision(xp, self.precision),
                 device=array_api_compat.device(edge_quaternion),
             )
-        zonal, poly = self._rotation_blocks(edge_quaternion, lmin)
+        zonal, poly = self._rotation_blocks(edge_quaternion, lmin, functions=functions)
         if poly is not None:
             for degree in range(max(lmin, self.poly_lmin), self.lmax + 1):
                 offset = degree * degree - self.poly_offset
@@ -508,7 +518,10 @@ class WignerDCalculator(NativeOP):
         return xp.concat(zonal, axis=1)
 
     def _rotation_blocks(
-        self, edge_quaternion: Any, lmin: int
+        self,
+        edge_quaternion: Any,
+        lmin: int,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> tuple[list[Any], Any | None]:
         """Evaluate full low-degree blocks or their central rows when lmin > 0."""
         xp = array_api_compat.array_namespace(edge_quaternion)
@@ -525,13 +538,17 @@ class WignerDCalculator(NativeOP):
             vector = self._compute_l1_block(q)
             blocks.append(vector[:, 1, :] if lmin else vector)
         if lmin <= 2 <= self.lmax:
-            blocks.append(self._compute_l2_block(q, zonal=bool(lmin)))
+            blocks.append(
+                self._compute_l2_block(q, zonal=bool(lmin), functions=functions)
+            )
 
         for group in self._groups:
             last = group.degrees[-1]
             if last < lmin:
                 continue
-            monomials = self._monomial_matrix(q, group.exponent_name, 2 * last)
+            monomials = self._monomial_matrix(
+                q, group.exponent_name, 2 * last, functions=functions
+            )
             coeff = xp_asarray_nodetach(
                 xp,
                 getattr(self, f"_small_order_{group.coefficient_name}"),
@@ -576,6 +593,21 @@ class WignerDCalculator(NativeOP):
                 set_buffer(
                     self, f"_small_order_{name}", kernels[name], persistent=False
                 )
+
+        # Flatten the monomial exponent tables to Python constants in
+        # eager context: the fused monomial operator bakes them into the
+        # kernel at compile time, and a trace-time ``.tolist()`` would
+        # create unbacked symbols under ``make_fx`` and abort export.
+        self._monomial_exponents_flat = {
+            "exp_l2": kernels["exp_l2"].reshape(-1).tolist()
+        }
+        for group in self._groups:
+            if group.degrees[-1] <= 6:
+                name = group.exponent_name
+                self._monomial_exponents_flat[name] = kernels[name].reshape(-1).tolist()
+        set_buffer(
+            self, "_l2_monomial_coeff", kernels["C_l2_monomial"], persistent=False
+        )
 
     @staticmethod
     @cache
@@ -704,8 +736,13 @@ class WignerDCalculator(NativeOP):
         edge_quaternion: Any,
         exp_name: str,
         max_power: int,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> Any:
         """Evaluate one degree kernel's monomial basis via the dense power-table chain."""
+        if (operation := functions.layers.get(self)) is not None:
+            values = operation(self, edge_quaternion, exp_name, max_power)
+            if values is not None:
+                return values
         xp = array_api_compat.array_namespace(edge_quaternion)
         device = array_api_compat.device(edge_quaternion)
         powers = self._precompute_powers(edge_quaternion, max_power)
@@ -728,8 +765,23 @@ class WignerDCalculator(NativeOP):
         )
         return rot_perm * sign
 
-    def _compute_l2_block(self, edge_quaternion: Any, *, zonal: bool) -> Any:
+    def _compute_l2_block(
+        self,
+        edge_quaternion: Any,
+        *,
+        zonal: bool,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
+    ) -> Any:
         """Compute the ``l=2`` block from the degree-4 quaternion contraction."""
+        if (operation := functions.layers.get(self)) is not None:
+            values = operation(self, edge_quaternion, "exp_l2", 4)
+            if values is not None:
+                coefficients = self._l2_monomial_coeff.to(values)
+                if zonal:
+                    return xp_matmul(values, coefficients[:, 10:15])
+                return xp_matmul(values, coefficients).reshape(
+                    edge_quaternion.shape[0], 5, 5
+                )
         xp = array_api_compat.array_namespace(edge_quaternion)
         device = array_api_compat.device(edge_quaternion)
         n_edge = edge_quaternion.shape[0]

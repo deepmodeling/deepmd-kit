@@ -14,17 +14,17 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     xp_take_along_axis,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
 )
 from deepmd.dpmodel.elements.type_map import (
     remap_type_rows,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_buffer,
 )
 from deepmd.dpmodel.stats import (
     StatItem,
@@ -53,7 +53,7 @@ def validate_axis_neuron(axis_neuron: int, width: int, name: str) -> None:
         )
 
 
-class DescriptorOp(NativeOP):
+class DescriptorOp(Module):
     """A descriptor or constituent block with graph and neighbor-slot inputs."""
 
     # Statistics merging reads the same two constraints on blocks and descriptors.
@@ -66,7 +66,7 @@ class DescriptorOp(NativeOP):
         """Whether the descriptor supplies a fixed scale instead of fitting it."""
         return self.fix_stat_std != 0.0
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Evaluate a graph or an independently supplied table of neighbor slots."""
         graph = args[0] if args else kwargs.get("graph")
         if isinstance(graph, NeighborGraph):

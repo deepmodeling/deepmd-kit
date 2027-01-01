@@ -24,9 +24,6 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_matmul,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
-)
 from deepmd.dpmodel.nn.activation import (
     get_activation_fn,
 )
@@ -39,6 +36,9 @@ from deepmd.dpmodel.nn.expert_linear import (
 )
 from deepmd.dpmodel.nn.experts import (
     expert_counts,
+)
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -711,6 +711,11 @@ class SeZMEnergyFittingNet(InvarFitting):
             bias_out=bias_out,
             **kwargs,
         )
+
+    def input_projection(self, index: int) -> NativeLayer:
+        """Return the first gated projection or the direct linear readout."""
+        net = self.nets[index]
+        return net.hidden_layers[0] if net.hidden_layers else net.output_layer
 
     def _make_networks(
         self,

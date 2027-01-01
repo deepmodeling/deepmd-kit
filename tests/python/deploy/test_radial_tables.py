@@ -14,13 +14,16 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
-from deepmd.dpmodel.neighbor.graph import (
-    graph_from_dense_quartet,
-)
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptSeA,
     DescrptSeR,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    graph_from_dense_quartet,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -167,29 +170,29 @@ class TestRadialTables:
     def test_missing_radial_distance_is_retryable(self) -> None:
         """A missing table domain leaves the embedding networks intact."""
         model = _attention_model(0)
-        reference = model(self.coord, self.atype)
+        reference = forward_graph(model, self.coord, self.atype)
         with pytest.raises(ValueError, match="min_nbor_dist"):
             model.enable_compression()
         assert not model.get_descriptor().compress
         model.min_nbor_dist = 0.5
         model.enable_compression()
-        observed = model(self.coord, self.atype)
+        observed = forward_graph(model, self.coord, self.atype)
         torch.testing.assert_close(observed, reference, rtol=0, atol=1e-10)
 
     def test_compression_preserves_full_neighborhood(self) -> None:
         """Precomputed gates retain all three keys without a radial statistic."""
         model = _attention_model(2)
-        full = model(self.coord, self.atype)
+        full = forward_graph(model, self.coord, self.atype)
         bounded = deepcopy(model)
         bounded.restore_neighborhood(True)
-        limited = bounded(self.coord, self.atype)
+        limited = forward_graph(bounded, self.coord, self.atype)
         assert not torch.allclose(full["energy"], limited["energy"])
 
         model.enable_compression()
         assert model.get_descriptor().compress
-        observed = model(self.coord, self.atype)
+        observed = forward_graph(model, self.coord, self.atype)
         torch.testing.assert_close(observed["energy"], full["energy"], rtol=0, atol=0)
         # Changing the stored gates must affect full-neighborhood predictions.
         model.get_descriptor().type_embd_data.zero_()
-        perturbed = model(self.coord, self.atype)
+        perturbed = forward_graph(model, self.coord, self.atype)
         assert not torch.allclose(perturbed["energy"], observed["energy"])

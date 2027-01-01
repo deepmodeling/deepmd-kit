@@ -13,6 +13,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.long_range import (
     COULOMB_CONSTANT,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -40,7 +43,7 @@ def test_self_label_bias_adjustment_is_invariant() -> None:
         )
     coord, atype = _batch()
     coord, atype = coord[:1], atype[:1]
-    energy = model(coord, atype)["energy"].detach().cpu().numpy()
+    energy = forward_graph(model, coord, atype)["energy"].detach().cpu().numpy()
     natoms = np.array([[6, 6, 3, 3]], dtype=np.int32)
     sample = [
         {
@@ -57,7 +60,7 @@ def test_self_label_bias_adjustment_is_invariant() -> None:
     torch.testing.assert_close(
         model.atomic_model.out_bias, bias_before, atol=1e-10, rtol=0
     )
-    after = model(coord, atype)["energy"].detach().cpu().numpy()
+    after = forward_graph(model, coord, atype)["energy"].detach().cpu().numpy()
     np.testing.assert_allclose(after, energy, atol=1e-10)
 
 
@@ -67,13 +70,13 @@ def test_parameter_gradients_and_freezing(kernel: str) -> None:
     coord, atype = _batch()
     for constraint in (None, NEUTRAL):
         model = _model(kernel, constraint=constraint).train()
-        _interaction_gradients(model, model(coord, atype))
+        _interaction_gradients(model, forward_graph(model, coord, atype))
 
     for frozen, active in (("kernel", "charge_net"), ("charge_net", "kernel")):
         config = _config(kernel)
         config["long_range"][frozen]["trainable"] = False
         model = build(config).to(env.DEVICE).train()
-        model(coord, atype)["energy"].sum().backward()
+        forward_graph(model, coord, atype)["energy"].sum().backward()
         interaction = model.atomic_model.long_range
         assert not any(
             p.requires_grad for p in getattr(interaction, frozen).parameters()
@@ -218,7 +221,7 @@ def test_shared_les_curvature() -> None:
         if key == "exact":
             prediction = {"hvp": _reference_les_hvp(model, coord, atype, probes)}
         else:
-            prediction = model(coord, atype)
+            prediction = forward_graph(model, coord, atype)
         expected[key], _ = objectives[key](1.0, atype.shape[1], prediction, labels[key])
         expected[key].backward()
     assert single["exact"].atomic_model.long_range.kernel.log_alpha.grad.abs() > 0

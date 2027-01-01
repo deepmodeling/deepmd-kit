@@ -159,7 +159,7 @@ def test_projected_hessian_training(preset: str) -> None:
         return TrainingObjective({task.key: task}).train()
 
     baseline = supervised(0.0, None)
-    center = model(coord, atype)
+    center = forward_graph(model, coord, atype)
     for options, expected, expected_gradient, tol in (
         (None, hessian, full_gradient, 1e-10),
         ({"num_probes": 2}, target, projected_gradient, 1e-10),
@@ -313,8 +313,12 @@ def test_bounded_hvp_reselects_displaced_neighbors(
         delta = coord.new_full(coord.shape, h)
         delta[atype < 0] = 0
         delta[:, 0, 0] = -h
-        minus = model(coord - delta, atype, box=batch.inputs["box"])["force"]
-        plus = model(coord + delta, atype, box=batch.inputs["box"])["force"]
+        minus = forward_graph(model, coord - delta, atype, box=batch.inputs["box"])[
+            "force"
+        ]
+        plus = forward_graph(model, coord + delta, atype, box=batch.inputs["box"])[
+            "force"
+        ]
         assert (minus[:, 0, 0] * plus[:, 0, 0] < 0).all()
         dof = 3 * (atype >= 0).sum(dim=1)
         product = (minus - plus) / (2 * h)
@@ -323,7 +327,7 @@ def test_bounded_hvp_reselects_displaced_neighbors(
             **batch.inputs,
             label=batch.labels,
             cur_lr=1e-3,
-            prepared_batch=batch.geometry(model),
+            prepared_batch=batch.geometry(trainer.tasks["Default"].training_evaluator),
         )
         torch.testing.assert_close(actual, expected)
         parameters = tuple(p for p in model.parameters() if p.requires_grad)

@@ -36,7 +36,12 @@ from .unimol_pretrain import (
     UniMolPretrainFitting,
 )
 
+# Only the original registered classes implement the built-in equations.
+# A subclass may override the forward while retaining the same parameters.
+BUILTIN_FITTINGS = frozenset(BaseFitting.get_plugins().values())
+
 __all__ = [
+    "BUILTIN_FITTINGS",
     "BaseFitting",
     "DOSFittingNet",
     "DensityFittingNet",

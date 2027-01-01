@@ -8,15 +8,15 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c import (
+    DescrptDPA4C,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     graph_from_dense_quartet,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
-)
-from deepmd.execution.descriptors.dpa4c import (
-    DescrptDPA4C,
 )
 from deepmd.execution.runtime import (
     env,

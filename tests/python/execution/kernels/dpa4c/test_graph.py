@@ -6,18 +6,18 @@ import dataclasses
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c_nn.compressed import (
+    from_graph,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.profile import (
+    descriptor_profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+    build_compression_artifacts,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     attach_edge_csr,
-)
-from deepmd.execution.kernels.dpa4c.profile import (
-    descriptor_profile,
-)
-from deepmd.execution.kernels.dpa4c.reference import (
-    from_graph,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
 )
 
 from .support import (

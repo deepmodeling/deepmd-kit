@@ -9,23 +9,23 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.graph.csr import (
-    attach_edge_csr,
-)
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptHybrid,
 )
-from deepmd.execution.descriptors.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.profile import (
+from deepmd.dpmodel.descriptor.dpa4c_nn.profile import (
     SUPPORTED_CHANNELS,
     SUPPORTED_LMAX,
     descriptor_profile,
     supports_compression_profile,
 )
-from deepmd.execution.kernels.dpa4c.tables import (
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
     compression_ineligibility_reason,
+)
+from deepmd.dpmodel.neighbor.graph.csr import (
+    attach_edge_csr,
 )
 from deepmd.execution.runtime import (
     env,
@@ -82,7 +82,6 @@ def test_extension_can_decline_compression() -> None:
     custom = CustomReadout(**{**CONFIG, "precision": "float32"})
     sibling = active_descriptor(precision="float32")
     hybrid = DescrptHybrid(list=[sibling, custom])
-    assert "original moments" in custom.auto_compression_ineligibility_reason()
     for descriptor in (custom, hybrid, CustomHybrid(list=[sibling])):
         with pytest.raises(NotImplementedError, match="original moments"):
             descriptor.enable_compression(0.5)

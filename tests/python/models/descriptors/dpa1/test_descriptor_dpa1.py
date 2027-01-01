@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 import torch
 
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptSeAttenV2,
 )

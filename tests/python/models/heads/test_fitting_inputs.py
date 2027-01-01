@@ -11,10 +11,8 @@ from dargs import (
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel import fitting as heads
 from deepmd.dpmodel.options import fitting as fitting_args
-from deepmd.execution import (
-    heads,
-)
 
 from ....cases.reference.model_predictions import (
     assert_predictions,

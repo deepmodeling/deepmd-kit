@@ -4,22 +4,25 @@
 import pytest
 import torch
 
-from deepmd.dpmodel.binding import (
-    set_buffer,
-)
-from deepmd.execution.descriptors.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.profile import (
-    descriptor_profile,
-)
-from deepmd.execution.kernels.dpa4c.reference import (
+from deepmd.dpmodel.descriptor.dpa4c_nn.compressed import (
     _table_lookup,
 )
-from deepmd.execution.kernels.dpa4c.tables import (
+from deepmd.dpmodel.descriptor.dpa4c_nn.profile import (
+    descriptor_profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
     _radial_knots,
     _radial_tables,
     build_compression_artifacts,
+)
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
+)
+from deepmd.execution.kernels.dpa4c.selection import (
+    bind_descriptor,
 )
 
 from .canonical import (
@@ -244,7 +247,7 @@ def test_output_calibration_matches_uncompressed_descriptor(
     stddev = torch.linspace(0.7, 1.9, width, device="cuda")
     descriptor.set_stat_mean_and_stddev(mean, stddev)
     monkeypatch.setenv("DP_CUDA_INFER", "0")
-    reference = descriptor.call_graph(graph, atype).invariant
+    reference = bind_descriptor(descriptor)(descriptor, graph, atype).invariant
     if not after_compression:
         descriptor.enable_compression(min_nbor_dist=0.5)
         direct, _ = torch.ops.deepmd.dpa4c_graph_compress(
@@ -253,7 +256,7 @@ def test_output_calibration_matches_uncompressed_descriptor(
         torch.testing.assert_close(direct, reference, atol=3e-5, rtol=3e-5)
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     with _compressed_call():
-        actual = descriptor.call_graph(graph, atype).invariant
+        actual = bind_descriptor(descriptor)(descriptor, graph, atype).invariant
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
 
@@ -358,14 +361,14 @@ def test_descriptor_compression_routing_and_serialization(
 ) -> None:
     descriptor = _build_descriptor(64, trainable=False)
     graph, atype = _build_graph(descriptor, canonical=False)
-    reference = descriptor.call_graph(graph, atype).invariant
+    reference = bind_descriptor(descriptor)(descriptor, graph, atype).invariant
     descriptor.enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     with _compressed_call():
-        actual = descriptor.call_graph(graph, atype).invariant
+        actual = bind_descriptor(descriptor)(descriptor, graph, atype).invariant
     restored = DescrptDPA4C.deserialize(descriptor.serialize()).cuda().eval()
     with _compressed_call():
-        restored_output = restored.call_graph(graph, atype).invariant
+        restored_output = bind_descriptor(restored)(restored, graph, atype).invariant
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
     torch.testing.assert_close(restored_output, actual)
     with pytest.raises(RuntimeError, match="immutable inference snapshot"):
@@ -457,8 +460,8 @@ def test_charge_condition_folds_into_the_frozen_tables(
     assert descriptor.get_dim_chg_spin() == 2
     graph, atype = _build_graph(descriptor, canonical=False)
     charged, neutral = [
-        descriptor.call_graph(
-            graph, atype, charge_spin=torch.tensor([state], device="cuda")
+        bind_descriptor(descriptor)(
+            descriptor, graph, atype, charge_spin=torch.tensor([state], device="cuda")
         ).invariant
         for state in ([2.0, 3.0], [0.0, 1.0])
     ]
@@ -468,12 +471,12 @@ def test_charge_condition_folds_into_the_frozen_tables(
     assert descriptor.supports_charge_spin()
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     with _compressed_call():
-        actual = descriptor.call_graph(graph, atype).invariant
+        actual = bind_descriptor(descriptor)(descriptor, graph, atype).invariant
     torch.testing.assert_close(actual, charged, atol=3e-5, rtol=3e-5)
 
     descriptor.apply_charge_state([0.0, 1.0])
     with _compressed_call():
-        updated = descriptor.call_graph(graph, atype).invariant
+        updated = bind_descriptor(descriptor)(descriptor, graph, atype).invariant
     torch.testing.assert_close(updated, neutral, atol=3e-5, rtol=3e-5)
     assert not torch.allclose(actual, updated)
 
@@ -561,7 +564,8 @@ def test_compressed_operator_reads_the_measured_density_floor() -> None:
         graph.edge_vec,
         *arguments,
     )
-    reference = descriptor.call_graph(
+    reference = bind_descriptor(descriptor)(
+        descriptor,
         graph,
         atype,
         type_embedding=descriptor.type_embedding.call(),

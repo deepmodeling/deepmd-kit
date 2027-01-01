@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     DipoleFitting,
     InvarFitting,
     PolarFitting,

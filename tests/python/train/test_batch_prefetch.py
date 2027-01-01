@@ -40,7 +40,7 @@ class TestBatchPrefetch(unittest.TestCase):
         transfers = []
         allocated: list[weakref.ReferenceType[torch.Tensor]] = []
 
-        def fail_graph(batch: Batch, model: torch.nn.Module) -> None:
+        def fail_graph(batch: Batch, evaluate: Mock) -> None:
             allocated.append(weakref.ref(batch.inputs["coord"]))
             raise torch.cuda.OutOfMemoryError("graph allocation failed")
 
@@ -61,7 +61,8 @@ class TestBatchPrefetch(unittest.TestCase):
             patch.object(Batch, "geometry", fail_graph),
             patch.object(batches, "to_device", transfer),
         ):
-            prefetch = BatchPrefetch(data, torch.nn.Identity(), validate_batch=validate)
+            evaluate = Mock(model=torch.nn.Identity())
+            prefetch = BatchPrefetch(data, evaluate, validate_batch=validate)
             self.addCleanup(prefetch.close)
             if gc.isenabled():
                 gc.disable()

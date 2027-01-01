@@ -38,11 +38,6 @@ class DOSFittingNet(InvarFitting):
 
     output_kind: ClassVar[str] = "dos"
 
-    @property
-    def bias_dos(self) -> Array:
-        """Return the DOS bias in the current element order."""
-        return self.bias_atom_e
-
     def __init__(
         self,
         ntypes: int,

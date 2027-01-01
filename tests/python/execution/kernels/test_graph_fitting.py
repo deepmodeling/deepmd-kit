@@ -7,13 +7,13 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.dpmodel.fitting.ener_fitting import EnergyFittingNet as ReferenceFitting
-from deepmd.execution.heads.ener_fitting import (
+from deepmd.dpmodel.fitting import (
     EnergyFittingNet,
 )
 from deepmd.execution.kernels.fitting.graph import (
     ACT_CODES,
     FittingArguments,
+    evaluate_fitting,
     fitting_energy_and_gradient,
     fitting_operator_arguments,
     op_available,
@@ -92,13 +92,13 @@ def test_energy_and_descriptor_gradient(
                 bucket = parameter.new_empty(parameter.numel() + 1)
                 view = bucket[1:].view_as(parameter)
                 parameter.set_(view.copy_(parameter))
-    traced = make_fx(lambda x: fit.call_graph(x, atype)["energy"])(x)
+    traced = make_fx(lambda x: evaluate_fitting(fit, x, atype)["energy"])(x)
     assert any(
         node.target == torch.ops.deepmd.graph_fitting.default
         for node in traced.graph.nodes
     )
     energy = traced(x)
-    expected = ReferenceFitting.call_graph(fit, x, atype.long())["energy"]
+    expected = fit.call_graph(x, atype.long())["energy"]
     seed = torch.linspace(-1, 1, len(x), device=DEVICE, dtype=torch.float64)[:, None]
     (gradient,) = torch.autograd.grad(energy, x, seed)
     (reference,) = torch.autograd.grad(expected, x, seed)
@@ -116,7 +116,7 @@ def test_energy_and_descriptor_gradient(
         torch.testing.assert_close(joint, energy * seed)
         torch.testing.assert_close(dx, reference, atol=1e-5, rtol=1e-5)
         with pytest.raises(TypeError, match="atom types"):
-            fit.call_graph(x, atype.float())
+            evaluate_fitting(fit, x, atype.float())
 
 
 @pytest.mark.native_ci

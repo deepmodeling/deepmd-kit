@@ -15,6 +15,9 @@ from deepmd import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.programs.samples import (
     sample_geometry,
 )
@@ -78,7 +81,9 @@ def test_dynamic_conditions(
         fields = {condition: values}
         cell = box.reshape(nf, 3, 3)
         frames = AtomicFrames(xyz, types, pbc=True, cell=cell, conditions=fields)
-        reference = model(xyz, types, box=cell, do_atomic_virial=True, **fields)
+        reference = forward_graph(
+            model, xyz, types, box=cell, do_atomic_virial=True, **fields
+        )
         result = frozen(frames)
         assert_frame_outputs(result, reference)
         if nf == 3:
@@ -111,4 +116,4 @@ def test_bounded_dpa2_without_site_virials(tmp_path: Path) -> None:
         frames = AtomicFrames(xyz, types, pbc=cell is not None, cell=cell)
         result = frozen(frames)
         assert tuple(result) == outputs
-        assert_frame_outputs(result, model(xyz, types, box=cell))
+        assert_frame_outputs(result, forward_graph(model, xyz, types, box=cell))

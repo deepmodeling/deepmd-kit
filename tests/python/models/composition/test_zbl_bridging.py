@@ -24,6 +24,9 @@ from deepmd.dpmodel.composition import (
     LinearEnergyModel,
     NativeSpinEnergyModel,
 )
+from deepmd.dpmodel.descriptor.dpa4 import (
+    DescrptDPA4,
+)
 from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
@@ -31,8 +34,8 @@ from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_CLAMP,
     DEFAULT_TRUNCATION,
 )
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 
 from ....cases.models.bridging import (
@@ -124,7 +127,7 @@ class TestZBLBridgingTorch:
 
     def _learned_energy(self, coord: torch.Tensor, atype: torch.Tensor) -> float:
         """Energy in eV of the learned model alone in an open box."""
-        out = self.learned(coord, atype, box=None)
+        out = forward_graph(self.learned, coord, atype, box=None)
         return float(out["energy"].detach().reshape(-1)[0])
 
     @pytest.mark.parametrize("scope", ["descriptor", "model", "both"])
@@ -139,17 +142,17 @@ class TestZBLBridgingTorch:
         learned = EnergyModel(atomic_model_=model.atomic_model.models[0]).eval()
         coord, atype = _dimer(0.9)
         reference = ZBL.pair(0.9, 0, 1) if scope == "descriptor" else 0.0
-        expt = model(coord, atype)
+        expt = forward_graph(model, coord, atype)
         # In all three scopes the Ni-O pair is excluded from the learned child,
         # so its baseline is the isolated-atom (edge-free) dimer energy.
-        isolated = learned(*_dimer(10.0))["energy"].item()
+        isolated = forward_graph(learned, *_dimer(10.0))["energy"].item()
         assert expt["energy"].item() - isolated == pytest.approx(reference, abs=1e-9)
         assert (expt["force"].abs().max().item() > 1.0) == (scope == "descriptor")
 
     def test_composition_is_learned_plus_truncated_zbl(self) -> None:
         """Subtract the clamped learned term to isolate open and periodic pair energies."""
-        e_sum = self.torch_model.forward(self.coord, self.atype)["energy"]
-        e_learned = self.learned(self.coord, self.atype)["energy"]
+        e_sum = forward_graph(self.torch_model, self.coord, self.atype)["energy"]
+        e_learned = forward_graph(self.learned, self.coord, self.atype)["energy"]
         ref = ZBL.total(self.coord[0].numpy(), self.atype[0].numpy())
         assert ref > 1e-3
         np.testing.assert_allclose(
@@ -157,8 +160,8 @@ class TestZBLBridgingTorch:
         )
         coord, atype, box, expected = periodic_zbl_dimer()
         xyz, types, cell = (torch.from_numpy(x) for x in (coord, atype, box))
-        total = self.torch_model(xyz, types, box=cell)["energy"]
-        learned = self.learned(xyz, types, box=cell)["energy"]
+        total = forward_graph(self.torch_model, xyz, types, box=cell)["energy"]
+        learned = forward_graph(self.learned, xyz, types, box=cell)["energy"]
         np.testing.assert_allclose(
             (total - learned).item(), expected, rtol=1e-10, atol=1e-10
         )
@@ -183,7 +186,7 @@ class TestZBLBridgingTorch:
         # zone; the learned model reads the same separation at every point.
         r, step = 0.6, 1.0e-5
         coord, atype = _dimer(r)
-        force = self.torch_model(coord, atype, box=None)["force"]
+        force = forward_graph(self.torch_model, coord, atype, box=None)["force"]
         expected = -(ZBL.pair(r + step, 0, 1) - ZBL.pair(r - step, 0, 1)) / (2.0 * step)
         assert force[0, 1, 0].item() == pytest.approx(expected, rel=1e-6)
 
@@ -201,24 +204,24 @@ class TestZBLBridgingTorch:
         isolated = copy.deepcopy(self.learned)
         clamp = isolated.get_descriptor().contact_clamp
         _set_edges(clamp, np.full_like(EDGES, 0.5))
-        lowered = isolated(coord, atype)["energy"].item()
+        lowered = forward_graph(isolated, coord, atype)["energy"].item()
         isolated.get_descriptor().contact_clamp = None
-        unclamped = isolated(coord, atype)["energy"].item()
+        unclamped = forward_graph(isolated, coord, atype)["energy"].item()
         assert abs(reference - unclamped) > 1e-6
         assert lowered == pytest.approx(unclamped, abs=1e-12)
 
     def test_force_matches_finite_difference(self) -> None:
         """F = -dE/dx through the shared-edge-leaf summed autograd."""
         eps = 1e-5
-        out = self.torch_model.forward(self.coord, self.atype, box=self.box)
+        out = forward_graph(self.torch_model, self.coord, self.atype, box=self.box)
         force = out["force"].reshape(-1, 3)
         for atom, comp in ((1, 0), (2, 2)):  # close-pair atom + a far atom
             cp = self.coord.clone()
             cp[0, atom, comp] += eps
-            ep = self.torch_model.forward(cp, self.atype, box=self.box)["energy"]
+            ep = forward_graph(self.torch_model, cp, self.atype, box=self.box)["energy"]
             cm = self.coord.clone()
             cm[0, atom, comp] -= eps
-            em = self.torch_model.forward(cm, self.atype, box=self.box)["energy"]
+            em = forward_graph(self.torch_model, cm, self.atype, box=self.box)["energy"]
             fd = -(ep - em).sum().item() / (2 * eps)
             np.testing.assert_allclose(
                 force[atom, comp].item(), fd, rtol=1e-6, atol=1e-6
@@ -274,8 +277,8 @@ class TestZBLBridgingTorch:
             restored.edges.cpu().numpy(), ContactClamp.initial_edges(TYPE_MAP)
         )
         assert m2.atomic_model.models[1].potential.truncation == TRUNCATION
-        out = self.torch_model.forward(self.coord, self.atype, box=self.box)
-        out2 = m2.forward(self.coord, self.atype, box=self.box)
+        out = forward_graph(self.torch_model, self.coord, self.atype, box=self.box)
+        out2 = forward_graph(m2, self.coord, self.atype, box=self.box)
         torch.testing.assert_close(
             out["energy"], out2["energy"], rtol=1e-12, atol=1e-12
         )
@@ -283,9 +286,7 @@ class TestZBLBridgingTorch:
     @pytest.mark.parametrize("support", [1, 3])
     def test_training_records_the_contacts(self, support: int) -> None:
         """A single frame lowers edges before evaluation only at support one."""
-        from deepmd.execution.neighbor.contact_clamp import (
-            ContactClamp as ContactClampPT,
-        )
+        from deepmd.dpmodel.neighbor.contact_clamp import ContactClamp as ContactClampPT
 
         model = copy.deepcopy(self.torch_model)
         descriptor = model.atomic_model.models[0].descriptor
@@ -310,7 +311,7 @@ class TestZBLBridgingTorch:
             )
 
         def energy(frame: torch.Tensor = coord) -> float:
-            out = model(frame, atype, box=None)
+            out = forward_graph(model, frame, atype, box=None)
             return float(out["energy"].detach().reshape(-1)[0])
 
         # at its initial edges the geometry lies inside the clamp
@@ -318,7 +319,7 @@ class TestZBLBridgingTorch:
         clamped = energy()
         plain = copy.deepcopy(model)
         plain.get_descriptor().contact_clamp = None
-        unclamped = plain(coord, atype)["energy"].item()
+        unclamped = forward_graph(plain, coord, atype)["energy"].item()
         assert abs(clamped - unclamped) > 1e-6
 
         model.train()
@@ -372,7 +373,7 @@ def test_native_spin_with_bridging() -> None:
     """Only the learned term consumes moments, including after a portable reload."""
     model = _make_sensitive_model(_native_spin_zbl_config())
     coord, atype, spin, box = _spin_system()
-    out = model(coord, atype, spin, box=box)
+    out = forward_graph(model, coord, atype, spin=spin, box=box)
     torch.testing.assert_close(out["mask_mag"], (atype == 0).unsqueeze(-1))
     assert out["force_mag"].abs().max() > 1e-8
     learned = (
@@ -382,8 +383,8 @@ def test_native_spin_with_bridging() -> None:
         .cpu()
         .eval()
     )
-    combined = model(coord, atype, spin)
-    baseline = learned(coord, atype, spin)
+    combined = forward_graph(model, coord, atype, spin=spin)
+    baseline = forward_graph(learned, coord, atype, spin=spin)
     delta = (combined["energy"] - baseline["energy"]).item()
     ref = ZBL.total(coord[0].numpy(), atype[0].numpy())
     np.testing.assert_allclose(delta, ref, rtol=1e-10, atol=1e-10)
@@ -394,7 +395,7 @@ def test_native_spin_with_bridging() -> None:
     data = model.serialize()
     assert data["type"] == "native_spin"
     restored = BaseModel.deserialize(data).cpu().eval()
-    actual = restored(coord, atype, spin, box=box)
+    actual = forward_graph(restored, coord, atype, spin=spin, box=box)
     for key in ("energy", "force", "force_mag"):
         assert torch.isfinite(out[key]).all(), key
         torch.testing.assert_close(
@@ -462,7 +463,7 @@ def test_property_contact_geometry(preset: str) -> None:
         assert prop.atomic_model.fused_decomposition()[1] is None
         for model in (energy, prop):
             assert (model.get_descriptor().contact_clamp is not None) == clamp
-        gaps.append(prop(coord, atype)["gap"])
+        gaps.append(forward_graph(prop, coord, atype)["gap"])
     clamped, unbridged, unclamped = gaps
     torch.testing.assert_close(clamped[0], clamped[1])
     torch.testing.assert_close(unbridged, unclamped)

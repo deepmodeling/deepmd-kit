@@ -22,6 +22,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
+from deepmd.dpmodel.computation import (
+    RowExchange,
+)
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
     source_rows_for_target_types,
@@ -76,7 +79,6 @@ from .attention import (
 )
 from .base_descriptor import (
     BaseDescriptor,
-    SelectableDescriptor,
 )
 from .descriptor import (
     DescriptorBlock,
@@ -93,6 +95,7 @@ from .repformers import (
     DescrptBlockRepformers,
 )
 from .se import (
+    AttentionDescriptor,
     refresh_type_table,
 )
 from .se_t_tebd import (
@@ -330,7 +333,7 @@ def _neighborhoods(
 
 
 @BaseDescriptor.register("dpa2")
-class DescrptDPA2(SelectableDescriptor):
+class DescrptDPA2(AttentionDescriptor):
     """The DPA-2 descriptor [1]_.
 
     RepInit builds node features from two-body embeddings and an optional
@@ -375,11 +378,8 @@ class DescrptDPA2(SelectableDescriptor):
        Comput Mater 10, 293 (2024). https://doi.org/10.1038/s41524-024-01493-2
     """
 
-    _repinit_cls = DescrptBlockSeAtten
-    _repinit_three_body_cls = DescrptBlockSeTTebd
-    _repformers_cls = DescrptBlockRepformers
+    _check_compression_exclusions = True
     shared_levels = DESCRIPTOR_SHARING["dpa2"]
-    _tabulate_points = staticmethod(tabulate_points)
 
     def __init__(
         self,
@@ -398,6 +398,7 @@ class DescrptDPA2(SelectableDescriptor):
         use_tebd_bias: bool = False,
         type_map: list[str] | None = None,
     ) -> None:
+        super().__init__()
         self.repinit_args = RepinitArgs.deserialize(repinit, name="repinit")
         self.repformer_args = RepformerArgs.deserialize(repformer, name="repformer")
         self.neighborhoods = _neighborhoods(self.repinit_args, self.repformer_args)
@@ -409,7 +410,7 @@ class DescrptDPA2(SelectableDescriptor):
             "smooth": smooth,
             "trainable": trainable,
         }
-        self.repinit = self._repinit_cls(
+        self.repinit = DescrptBlockSeAtten(
             **self.repinit_args.two_body_options(),
             **block_options,
             attn_layer=0,
@@ -418,12 +419,12 @@ class DescrptDPA2(SelectableDescriptor):
         self.use_three_body = self.repinit_args.use_three_body
         self.repinit_three_body = None
         if self.use_three_body:
-            self.repinit_three_body = self._repinit_three_body_cls(
+            self.repinit_three_body = DescrptBlockSeTTebd(
                 **self.repinit_args.three_body_options(),
                 **block_options,
                 seed=child_seed(seed, 5),
             )
-        self.repformers = self._repformers_cls(
+        self.repformers = DescrptBlockRepformers(
             **self.repformer_args.block_options(),
             **block_options,
             seed=child_seed(seed, 1),
@@ -652,7 +653,7 @@ class DescrptDPA2(SelectableDescriptor):
         nlist: Array,
         mapping: Array | None = None,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, Array, Array, Array, Array]:
         """Evaluate each block on its own fixed-width neighbor list.
@@ -730,7 +731,9 @@ class DescrptDPA2(SelectableDescriptor):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
+        *,
+        lookup: Callable = tabulate_points,
     ) -> GraphFeatures:
         """Evaluate RepInit and Repformer on their respective neighborhoods.
 
@@ -793,7 +796,7 @@ class DescrptDPA2(SelectableDescriptor):
             atype,
             type_embedding=tebd_table,
             slots=repinit_slots,
-            compression=attention_tables(self),
+            compression=attention_tables(self, lookup),
         )
         if self.repinit_three_body is not None:
             three_body = self.repinit_three_body
@@ -936,3 +939,6 @@ class DescrptDPA2(SelectableDescriptor):
                 cutoff="three_body_rcut",
             )
         return {**config, "repinit": repinit, "repformer": repformer}
+
+    def _compression_block(self) -> DescrptBlockSeAtten:
+        return self.repinit

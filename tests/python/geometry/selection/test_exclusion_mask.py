@@ -14,7 +14,7 @@ import torch
 from deepmd.dpmodel.neighbor import (
     exclusions,
 )
-from deepmd.execution.neighbor.exclusions import (
+from deepmd.dpmodel.neighbor.exclusions import (
     AtomExclusions,
     PairExclusions,
 )

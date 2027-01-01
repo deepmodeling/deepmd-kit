@@ -4,9 +4,6 @@
 from dataclasses import (
     replace,
 )
-from typing import (
-    TYPE_CHECKING,
-)
 
 import torch
 
@@ -16,9 +13,7 @@ from deepmd.dpmodel.model.spin_model import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
-)
-from deepmd.dpmodel.neighbor.graph.builder import (
-    ImageEdges,
+    compact_nodes,
 )
 from deepmd.dpmodel.neighbor.region import (
     cell_indices,
@@ -36,14 +31,15 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.geometry.derivatives import (
     bind_edge_geometry,
 )
+from deepmd.execution.neighbor.graph_builder import (
+    pad_frames,
+)
+from deepmd.execution.runtime import (
+    env,
+)
 from deepmd.execution.runtime.fx import (
     stop_gradient,
 )
-
-if TYPE_CHECKING:
-    from deepmd.dpmodel.neighbor.exclusions import (
-        PairExclusions,
-    )
 
 
 def wrap_site_centers(graph: NeighborGraph, box: torch.Tensor) -> None:
@@ -136,46 +132,45 @@ def build_spin_graph(
     return SiteBatchGraph(graph, types, None)
 
 
-def build_site_graph(
+def build_site_batch(
+    model: SpinModelBase,
     coord: torch.Tensor,
     atype: torch.Tensor,
     spin: torch.Tensor,
     box: torch.Tensor | None,
+    n_node: torch.Tensor | None,
     *,
-    virtual_scale: torch.Tensor,
-    wrap_centers: bool,
-    rcut: float,
-    limit: int,
-    pair_excl: "PairExclusions | None",
-    coord_dtype: torch.dtype,
-    edge_dtype: torch.dtype | None,
-    candidates: ImageEdges | None = None,
     method: str = "auto",
     with_csr: bool = False,
 ) -> SiteBatchGraph:
-    """Select both sites of each atom on complete rectangular frames.
+    """Rank both sites in complete frames and retain physical row identities.
 
-    Coordinates and spins have shape (F, N, 3). Both sites share the
-    translation of their physical owner. An external search supplies the
-    physical images with their integer lattice shifts.
+    Spin offsets determine the selected images. Their variation enters the
+    response exactly once on the physical atom axis in project_site_geometry.
     """
-    offset = SpinModelBase.virtual_displacement(spin.detach(), atype, virtual_scale)
+    spin = spin.reshape(*atype.shape, 3)
+    if n_node is not None:
+        coord, atype, spin = pad_frames(coord, atype, n_node, spin)
+    offset = model.virtual_displacement(spin.detach(), atype, model.virtual_scale_mask)
+    atomic = model.atomic_model
     graph, types = rank_site_graph(
         coord,
         atype,
         offset,
-        virtual_scale.shape[0],
-        rcut=rcut,
-        limit=limit,
-        pair_excl=pair_excl,
-        coord_dtype=coord_dtype,
-        edge_dtype=edge_dtype,
-        candidates=candidates,
+        model.ntypes_real,
+        rcut=atomic.get_rcut(),
+        limit=atomic.get_nsel(),
+        pair_excl=atomic.pair_excl,
+        coord_dtype=env.GLOBAL_PT_FLOAT_PRECISION,
+        edge_dtype=env.PRECISION_DICT.get(atomic.ranked_edge_precision()),
         box=box,
         method=method,
         with_csr=with_csr,
     )
-    if wrap_centers and box is not None:
+    if box is not None and atomic.uses_multihop_geometry():
         wrap_site_centers(graph, box)
+    if n_node is not None:
+        graph, keep = compact_nodes(graph, types >= 0)
+        return SiteBatchGraph(graph, types[keep], None)
     physical = torch.arange(atype.numel(), device=atype.device, dtype=torch.int64)
     return SiteBatchGraph(graph, types, physical)

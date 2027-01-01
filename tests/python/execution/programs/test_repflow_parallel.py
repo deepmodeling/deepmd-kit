@@ -12,27 +12,27 @@ from deepmd.dpmodel import (
     build,
 )
 from deepmd.dpmodel.descriptor.dpa2 import (
+    DescrptDPA2,
     RepformerArgs,
     RepinitArgs,
 )
 from deepmd.dpmodel.descriptor.dpa3 import (
+    DescrptDPA3,
     RepFlowArgs,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     NeighborSelection,
 )
-from deepmd.execution.descriptors.dpa2 import (
-    DescrptDPA2,
-)
-from deepmd.execution.descriptors.dpa3 import (
-    DescrptDPA3,
-)
 from deepmd.execution.geometry.spin import (
     build_spin_graph,
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
+)
+from deepmd.execution.runtime.communication import (
+    HostExchange,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -147,14 +147,14 @@ def test_halo_exchange(name: str, exchange: str) -> None:
         comm = _self_comm_dict(send, nlocal=2)
         if name == "repflow-local":
             with pytest.raises(RuntimeError, match="use_loc_mapping=True"):
-                desc.call_graph(graph, atype, comm_dict=comm)
+                desc.call_graph(graph, atype, comm_dict=HostExchange(comm))
             return
     else:
         comm = {"owner_index": owners}
 
     folded = replace(graph, edge_index=torch.stack((owners[src], dst)))
     expected = desc.call_graph(folded, atype)
-    actual = desc.call_graph(graph, atype, comm_dict=comm)
+    actual = desc.call_graph(graph, atype, comm_dict=HostExchange(comm))
     for field in ("invariant", "rot_mat"):
         ref = getattr(expected, field)[local]
         value = getattr(actual, field)[local]
@@ -216,8 +216,13 @@ def test_spin_dpa3_eager_parity() -> None:
         )
         torch.testing.assert_close(result, mapped, atol=1e-12, rtol=0)
         assert bool(result["force_mag"][nloc:].any()) == interacting
-        expected = model(
-            coord[None], atype[None], moment[None], box[None], do_atomic_virial=True
+        expected = forward_graph(
+            model,
+            coord[None],
+            atype[None],
+            spin=moment[None],
+            box=box[None],
+            do_atomic_virial=True,
         )
         for key in ("force", "force_mag", "atom_virial"):
             local, halo = result[key].split(nloc)

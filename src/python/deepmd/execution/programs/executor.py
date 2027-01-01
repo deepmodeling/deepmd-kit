@@ -73,7 +73,7 @@ class _TraceKey(NamedTuple):
     path: str
     request: frozenset[str] | None
     fields: "OutputRequest"
-    precision: tuple[torch.dtype | None, torch.dtype | None, str]
+    precision: tuple[torch.dtype | None, torch.dtype | None, str, bool]
     device: torch.device
     method: str | None
     signature: tuple[tuple[torch.dtype, bool] | None, ...]

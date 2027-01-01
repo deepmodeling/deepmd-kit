@@ -12,7 +12,7 @@ from deepmd.execution.runtime import (
 )
 from deepmd.execution.runtime.communication import (
     BorderPlan,
-    exchange_graph_rows,
+    HostExchange,
     supports_exchange,
 )
 
@@ -31,11 +31,12 @@ from ..support.devices import (
 def test_graph_exchange(paired: bool, local: bool) -> None:
     """Each real or virtual ghost returns its gradient to its own site."""
     if local:
-        comm = {"owner_index": torch.tensor([0, 1, 1, 0, 1], device=env.DEVICE)}
+        tensors = {"owner_index": torch.tensor([0, 1, 1, 0, 1], device=env.DEVICE)}
     else:
         _require_exchange(env.DEVICE.type, compact=False)
         owners = torch.tensor([1, 0, 1], dtype=torch.int32, device="cpu")
-        comm = _self_comm_dict(owners, nlocal=2)
+        tensors = _self_comm_dict(owners, nlocal=2)
+    comm = HostExchange(tensors)
     if paired:
         # Owned real, owned virtual, ghost real, ghost virtual.
         pairs = torch.tensor(
@@ -51,7 +52,7 @@ def test_graph_exchange(paired: bool, local: bool) -> None:
         len(source) * 4, dtype=torch.float64, device=env.DEVICE
     ).reshape(-1, 4)
     rows.requires_grad_()
-    actual = exchange_graph_rows(rows, comm)
+    actual = comm.exchange(rows)
     expected = rows[source]
     torch.testing.assert_close(actual, expected)
     upstream = rows.detach()
@@ -63,7 +64,7 @@ def test_graph_exchange(paired: bool, local: bool) -> None:
 
 def test_exchange_rejects_dense_spin_metadata() -> None:
     with pytest.raises(NotImplementedError, match="dense spin metadata"):
-        exchange_graph_rows(torch.zeros(2, 3), {"has_spin": torch.tensor(True)})
+        HostExchange({"has_spin": torch.tensor(True)})
 
 
 def _require_exchange(device: str, *, compact: bool = True) -> None:

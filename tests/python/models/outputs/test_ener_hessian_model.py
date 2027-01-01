@@ -19,14 +19,17 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.dpmodel.descriptor import (
+    DescrptSeA,
+)
+from deepmd.dpmodel.fitting import (
+    InvarFitting,
+)
 from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
 )
-from deepmd.execution.descriptors import (
-    DescrptSeA,
-)
-from deepmd.execution.heads import (
-    InvarFitting,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -55,11 +58,12 @@ def test_noninteracting_energy(family: str) -> None:
         config = dpa4_model_config()
         config["descriptor"].update(n_blocks=0, use_env_seed=False)
     model = build(config).to(env.DEVICE)
-    model.enable_hessian()
     coord = torch.zeros(2, 2, 3, dtype=dtype, device=env.DEVICE)
     coord[:, 1, 0] = torch.arange(1, 3, device=env.DEVICE)
     atype = torch.tensor([[0, 1], [0, 1]], device=env.DEVICE)
-    result = model(coord, atype, do_atomic_virial=True)
+    result = forward_graph(
+        model, coord, atype, do_atomic_virial=True, compute_hessian=True
+    )
     torch.testing.assert_close(result["energy"][0], result["energy"][1])
     for name in ("force", "virial", "atom_virial", "hessian"):
         assert not torch.count_nonzero(result[name])
@@ -149,9 +153,18 @@ class TestHessianModel:
         )
         # Coordinate gradients provide forces, virials and Hessians.
         coord = coord.requires_grad_(True)
-        plain = model(coord, atype, box=cell, fparam=fparam, aparam=aparam)
-        model.enable_hessian()
-        result = model(coord, atype, box=cell, fparam=fparam, aparam=aparam)
+        plain = forward_graph(
+            model, coord, atype, box=cell, fparam=fparam, aparam=aparam
+        )
+        result = forward_graph(
+            model,
+            coord,
+            atype,
+            box=cell,
+            fparam=fparam,
+            aparam=aparam,
+            compute_hessian=True,
+        )
         torch.testing.assert_close(result["energy"], plain["energy"])
         actual = to_numpy_array(result["hessian"])
         width = natoms * 3
@@ -164,7 +177,8 @@ class TestHessianModel:
                 def expand(value: torch.Tensor) -> torch.Tensor:
                     return value[frame].expand(x.shape[0], *value.shape[1:])
 
-                result = model(
+                result = forward_graph(
+                    model,
                     torch.as_tensor(x, device=atype.device),
                     expand(atype),
                     box=expand(cell),
@@ -180,12 +194,7 @@ class TestHessianModel:
     def test_output_def(self) -> None:
         """Enabling curvature leaves the fitting definition unchanged."""
         model = self._build_model(nv=1)
-        plain = model.atomic_output_def()
-        model.enable_hessian()
-        assert model.atomic_output_def()["energy"].r_hessian
-        assert not plain["energy"].r_hessian
-        assert model.model_output_def()["energy"].r_hessian
-        assert (
-            model.model_output_def()["energy_derv_r_derv_r"].category
-            == OutputVariableCategory.DERV_R_DERV_R
-        )
+        fields = model.model_output_def().translated("ener", hessian=True)
+        assert fields["hessian"].category == OutputVariableCategory.DERV_R_DERV_R
+        assert not model.atomic_output_def()["energy"].r_hessian
+        assert "hessian" not in model.translated_output_def()

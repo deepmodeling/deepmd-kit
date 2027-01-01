@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from deepmd.dpmodel.descriptor.dpa3 import (
+    DescrptDPA3,
     RepFlowArgs,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
@@ -19,9 +20,6 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.stats.env_mat import (
     EnvMatStat,
-)
-from deepmd.execution.descriptors.dpa3 import (
-    DescrptDPA3,
 )
 from deepmd.execution.runtime import (
     env,

@@ -120,38 +120,26 @@ def check_graph_implementation(
 
 
 class PluginRegistry:
-    """Resolve component names within a family of implementations.
+    """Resolve names and aliases for a single family of model components.
 
-    A base class declares a family with ``registry="descriptor"``. A runtime
-    class can use ``registry=BaseDescriptor`` to implement that family's
-    definitions. Each entry in ``_implementations`` binds a definition to
-    one runtime class for all its names. Installed model components
-    provide a declaration shared by schema selection and construction.
+    Each base declares its input category with, for example,
+    ``registry="descriptor"``. Installed components supply the same class to
+    the schema, construction and deserialization paths.
     """
 
     _aliases: ClassVar[dict[str, tuple[str, ...]]] = {}
-    _definitions: ClassVar[type["PluginRegistry"] | None] = None
-    _implementations: ClassVar[dict[type, type]]
     _plugins: ClassVar[dict[str, type]]
     _registry_name: ClassVar[str]
     _registry_owner: ClassVar[type["PluginRegistry"]]
     _validate_plugin: ClassVar[Callable[[type], None] | None] = None
 
-    def __init_subclass__(
-        cls, *, registry: str | type["PluginRegistry"] | None = None, **kwargs: Any
-    ) -> None:
+    def __init_subclass__(cls, *, registry: str | None = None, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         if registry is None:
             return
         cls._registry_owner = cls
         cls._plugins = {}
-        cls._implementations = {}
-        if isinstance(registry, str):
-            cls._registry_name = registry
-            cls._definitions = None
-        else:
-            cls._registry_name = registry._registry_name
-            cls._definitions = registry
+        cls._registry_name = registry
 
     @classmethod
     def register(cls, key: str) -> Callable[[type], type]:
@@ -162,7 +150,7 @@ class PluginRegistry:
                 cls._validate_plugin(component)
             names = (key, *cls._aliases.get(key, ()))
             for name in names:
-                owner = cls._lookup(name)
+                owner = cls._plugins.get(name)
                 if owner is not None and owner is not component:
                     raise ValueError(
                         f"Cannot register {component} for {cls._registry_name} "
@@ -179,23 +167,7 @@ class PluginRegistry:
 
         Use ``register`` to validate a component and install its aliases.
         """
-        if cls._definitions is None:
-            return MappingProxyType(cls._plugins.copy())
-        plugins = {
-            key: component
-            for key, definition in cls._definitions.get_plugins().items()
-            if (component := cls._implementations.get(definition)) is not None
-        }
-        plugins.update(cls._plugins)
-        return MappingProxyType(plugins)
-
-    @classmethod
-    def _lookup(cls, key: str) -> type | None:
-        """Prefer a registered extension, then bind the requested definition."""
-        if cls._definitions is None or key in cls._plugins:
-            return cls._plugins.get(key)
-        definition = cls._definitions._plugins.get(key)
-        return cls._implementations.get(definition) if definition is not None else None
+        return MappingProxyType(cls._plugins.copy())
 
     @classmethod
     def find_class_by_type(cls, class_type: str | None) -> type | None:
@@ -208,7 +180,7 @@ class PluginRegistry:
 
         declaration = installed_component(cls._registry_name, class_type)
         if declaration is None:
-            return cls._lookup(class_type)
+            return cls._plugins.get(class_type)
         return declaration.constructor
 
     @classmethod

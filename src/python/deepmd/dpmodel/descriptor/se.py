@@ -9,9 +9,6 @@ import itertools
 from abc import (
     abstractmethod,
 )
-from contextlib import (
-    nullcontext,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -21,6 +18,7 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
@@ -32,9 +30,6 @@ from deepmd.dpmodel.array_api import (
     xp_index_iota,
     xp_take_along_axis,
     xp_take_rows,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
 )
 from deepmd.dpmodel.compression.records import (
     load_splines,
@@ -65,6 +60,10 @@ from deepmd.dpmodel.neighbor.graph.segment import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     type_slots,
 )
+from deepmd.dpmodel.nn.module import (
+    parameter_list,
+    set_buffer,
+)
 from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
     NetworkCollection,
@@ -83,6 +82,8 @@ from deepmd.dpmodel.stats.env_mat import (
 from .base_descriptor import (
     BaseDescriptor,
     CompressionSettings,
+    EnvironmentDescriptor,
+    SelectableDescriptor,
 )
 from .descriptor import (
     DescriptorBlock,
@@ -109,8 +110,6 @@ if TYPE_CHECKING:
 class TypeEmbeddingBlock(DescriptorBlock):
     """Shared scalar and type networks of attention and three-body blocks."""
 
-    _pair_exclusions_cls = PairExclusions
-    _table_context = staticmethod(nullcontext)
     _vacancy_channels = slice(None)
 
     def uses_first_atom_type(self) -> bool:
@@ -157,7 +156,7 @@ class TypeEmbeddingBlock(DescriptorBlock):
                 ],
             )
 
-        self.emask = self._pair_exclusions_cls(self.ntypes, exclude_types)
+        self.emask = PairExclusions(self.ntypes, exclude_types)
         self.embeddings = embedding(1 + type_width if mode == "concat" else 1, 0)
         self.embeddings_strip = embedding(type_width, 1) if mode == "strip" else None
         self.env_mat = EnvMat(self.rcut, self.rcut_smth, protection=self.env_protection)
@@ -332,7 +331,7 @@ def vacant_neighbor_types(graph: NeighborGraph, atype: Array, owner: Array) -> A
 def refresh_type_table(descriptor: Any, block: TypeEmbeddingBlock) -> None:
     """Rebuild frozen gates after the descriptor changes its type embedding."""
     if descriptor.compress:
-        with block._table_context():
+        with torch.no_grad():
             gates = block.strip_type_table(descriptor.type_embedding())
         set_buffer(descriptor, "type_embd_data", gates)
 
@@ -357,11 +356,71 @@ def remap_type_embedding(
     refresh_type_table(descriptor, block)
 
 
-class SpeciesSE(BaseDescriptor):
-    """Species-indexed scalar networks and normalized slots of SE-A, SE-R and SE-T."""
+class TabulatedSE:
+    """Evaluate SE embeddings using frozen tables on graph edges or edge pairs."""
 
-    _pair_exclusions_cls = PairExclusions
-    _tabulate_points = staticmethod(tabulate_points)
+    _angular = False
+
+    def validate_compression(self) -> None:
+        """Check that the model still holds uncompressed embeddings."""
+        if self.compress:
+            raise ValueError("Compression is already enabled.")
+
+    def tabulated_functions(self) -> Iterator[dict]:
+        """Identify stripped type gates and nonempty scalar spline networks."""
+        if getattr(self, "type_embd_data", None) is not None:
+            yield {"buffer": "type_embd_data", "function": "type_embedding"}
+        for index, bounds in enumerate(getattr(self, "compress_info", ())):
+            if not self.compress_data[index].numel():
+                continue
+            lower, upper, end, fine, coarse = bounds[:5].tolist()
+            yield {
+                "buffer": f"compress_data.{index}",
+                "function": "angular_embedding"
+                if self._angular
+                else "radial_embedding",
+                "grid": {
+                    "start": -end if self._angular else lower,
+                    "end": end,
+                    "fine_bounds": [lower, upper],
+                    "fine_stride": fine,
+                    "coarse_stride": coarse,
+                },
+            }
+
+    def _bind_splines(self, data: list, info: list) -> None:
+        """Keep coefficients with the model and grid metadata on the host."""
+        self.compress_data = parameter_list(self, data, trainable=False).train(
+            self.training
+        )
+        bounds = (torch.as_tensor(row, device="cpu") for row in info)
+        self.compress_info = parameter_list(self, bounds, trainable=False).train(
+            self.training
+        )
+
+
+class AttentionDescriptor(TabulatedSE, SelectableDescriptor):
+    """Bind the type table and optional radial splines of a stripped embedding."""
+
+    _check_compression_exclusions = False
+
+    def validate_compression(self) -> None:
+        """Check the tabulation prerequisites without binding weights."""
+        super().validate_compression()
+        block = self._compression_block()
+        block.validate_compression(check_exclusions=self._check_compression_exclusions)
+
+    @torch.no_grad()
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
+        """Precompute type gates and tabulate radial embeddings without attention."""
+        block = self._compression_block()
+        return prepare_embedding_tables(
+            self, block, settings, tabulate=block.tabulates_radial_embedding()
+        )
+
+
+class SpeciesSE(TabulatedSE, EnvironmentDescriptor):
+    """Species-indexed scalar networks and normalized slots of SE-A, SE-R and SE-T."""
 
     def __init__(
         self,
@@ -383,6 +442,7 @@ class SpeciesSE(BaseDescriptor):
         ndim: int,
         components: int,
     ) -> None:
+        super().__init__()
         self.rcut = rcut
         self.rcut_smth = rcut_smth
         self.sel = sel
@@ -405,7 +465,7 @@ class SpeciesSE(BaseDescriptor):
         self.precision = precision
         self.type_map = type_map
         self.compress = False
-        self.emask = self._pair_exclusions_cls(self.ntypes, exclude_types)
+        self.emask = PairExclusions(self.ntypes, exclude_types)
 
         # The seed enumerates the Cartesian product with the last species
         # varying fastest. NetworkCollection stores the first species fastest.
@@ -587,6 +647,11 @@ class SpeciesSE(BaseDescriptor):
         sel = selector.capacity(config, mixed_type=False)
         return {**config, "sel": sel}
 
+    @torch.no_grad()
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
+        """Tabulate the species networks in checkpoint order."""
+        return prepare_embedding_tables(self, self, settings, angular=self._angular)
+
 
 def prepare_embedding_tables(
     descriptor: BaseDescriptor,
@@ -627,15 +692,6 @@ class RadialEmbeddingSE(SpeciesSE):
             "type_one_side": self.type_one_side,
             "spin": self.spin,
         }
-
-    def validate_compression(self) -> None:
-        """Check the tabulation prerequisites without binding weights."""
-        if self.compress:
-            raise ValueError("Compression is already enabled.")
-
-    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
-        """Tabulate the scalar network for each species or ordered species pair."""
-        return prepare_embedding_tables(self, self, settings)
 
 
 class SeGraphEnv(NamedTuple):
@@ -722,6 +778,7 @@ def se_embedding(
     inputs: Array,
     *,
     angular: bool = False,
+    lookup: Callable = tabulate_points,
 ) -> Array:
     """Evaluate scalar inputs in the species network or its tabulated form."""
     if not descriptor.compress:
@@ -739,7 +796,7 @@ def se_embedding(
             dtype=inputs.dtype,
             device=array_api_compat.device(inputs),
         )
-    values = descriptor._tabulate_points(
+    values = lookup(
         descriptor.compress_data,
         descriptor.compress_info,
         xp.reshape(inputs, (-1, 1)),
@@ -754,6 +811,7 @@ def _embed(
     species: int,
     group: SeGraphEnv,
     atype: Array,
+    lookup: Callable,
 ) -> tuple[Array, Array]:
     """Evaluate each vacant row once, in the same network call as the real edges."""
     xp = array_api_compat.array_namespace(group.env)
@@ -764,7 +822,7 @@ def _embed(
     if descriptor.type_one_side:
         size = ntypes * width
         inputs = xp.concat((xp.reshape(slots, (size, 1)), radial), axis=0)
-        values = se_embedding(descriptor, (species,), inputs)
+        values = se_embedding(descriptor, (species,), inputs, lookup=lookup)
         # The explicit stop keeps the data-dependent edge count in the
         # slice bounds used by the graph compiler.
         real = values[size : values.shape[0], :]
@@ -777,21 +835,14 @@ def _embed(
         device=array_api_compat.device(radial),
     )
     vacant = []
-    # NumPy can select the matching rows before each projection. Device
-    # execution retains a fixed axis to avoid synchronizing on type counts.
-    host = array_api_compat.is_numpy_array(radial)
+    # Keep a fixed edge axis to avoid synchronizing on per-species counts.
     for ti in range(ntypes):
         selected = centers == ti
-        inputs = xp.concat(
-            (slots[ti, :, :], radial[selected] if host else radial), axis=0
-        )
-        values = se_embedding(descriptor, (ti, species), inputs)
+        inputs = xp.concat((slots[ti, :, :], radial), axis=0)
+        values = se_embedding(descriptor, (ti, species), inputs, lookup=lookup)
         vacant.append(values[:width, :])
         occupied = values[width : values.shape[0], :]
-        if host:
-            real[selected] = occupied
-        else:
-            real = xp.where(selected[:, None], occupied, real)
+        real = xp.where(selected[:, None], occupied, real)
     return xp.stack(vacant, axis=0), real
 
 
@@ -877,9 +928,10 @@ def _species_sum(
     group: SeGraphEnv,
     atype: Array,
     radial_only: bool,
+    lookup: Callable,
 ) -> Array:
     """Accumulate occupied rows into each center's vacant-slot contribution."""
-    vacant, real = _embed(descriptor, species, group, atype)
+    vacant, real = _embed(descriptor, species, group, atype, lookup)
     vacant, real = moment_input(vacant), moment_input(real)
     if radial_only:
         return xp_add_at(_vacant_sum(vacant, atype, group.count), group.dst, real)
@@ -895,11 +947,12 @@ def se_graph_sum(
     atype: Array,
     *,
     radial_only: bool,
+    lookup: Callable,
 ) -> Array:
     """Accumulate G for SE-R or GᵀR for SE-A before normalizing by slot count."""
     groups = se_graph_env(descriptor, graph, atype, radial_only=radial_only)
     total = sum(
-        _species_sum(descriptor, tt, group, atype, radial_only)
+        _species_sum(descriptor, tt, group, atype, radial_only, lookup)
         for tt, group in enumerate(groups)
     )
     if radial_only:

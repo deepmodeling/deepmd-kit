@@ -20,6 +20,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 from ....cases.models.bridging import (
     ZBL_CONFIG,
@@ -86,7 +89,10 @@ def test_shorthand_matches_explicit_composition() -> None:
     coord = torch.tensor([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]]], dtype=torch.float64)
     atype = torch.tensor([[0, 1]])
     torch.testing.assert_close(
-        explicit(coord, atype), shorthand(coord, atype), rtol=0, atol=0
+        forward_graph(explicit, coord, atype),
+        forward_graph(shorthand, coord, atype),
+        rtol=0,
+        atol=0,
     )
 
 
@@ -301,7 +307,7 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
         # Activate zero-initialized residuals so separation changes affect the readout.
         record = jitter_zero_arrays(custom.serialize(), np.random.default_rng(13))
         model = type(custom).deserialize(record).cpu().eval()
-        output = model(coord, atype)
+        output = forward_graph(model, coord, atype)
         assert "energy" not in output
         gap = output["gap"]
         torch.testing.assert_close(gap[0], gap[1], rtol=1e-12, atol=1e-12)
@@ -335,9 +341,9 @@ def test_renamed_property_head_bridging(tmp_path: Path, family: str) -> None:
         prepare_finetune_layout(ft_source, tuned, rules["Default"])
         transfer_finetune_weights(ft_source, tuned, updated, rules["Default"])
         torch.testing.assert_close(
-            tuned(coord, 1 - atype)["gap"], gap, rtol=1e-12, atol=1e-12
+            forward_graph(tuned, coord, 1 - atype)["gap"], gap, rtol=1e-12, atol=1e-12
         )
-        assert not torch.allclose(tuned(coord, atype)["gap"], gap)
+        assert not torch.allclose(forward_graph(tuned, coord, atype)["gap"], gap)
 
 
 def test_linear_child_vacuum_reference() -> None:
@@ -362,14 +368,14 @@ def test_linear_child_vacuum_reference() -> None:
     model = build(child).cpu().eval()
     x = torch.zeros((1, 1, 3), dtype=torch.float64)
     oxygen = model.get_type_map().index("O")
-    reference = model(x, torch.tensor([[oxygen]]))["energy"]
+    reference = forward_graph(model, x, torch.tensor([[oxygen]]))["energy"]
     bias = model.get_out_bias()[0, oxygen, 0]
     torch.testing.assert_close(reference.squeeze(), bias, rtol=1e-12, atol=1e-12)
     model.change_type_map(["O"])
     restored = type(model).deserialize(model.serialize()).cpu().eval()
     for candidate in (model, restored):
         torch.testing.assert_close(
-            candidate(x, torch.tensor([[0]]))["energy"],
+            forward_graph(candidate, x, torch.tensor([[0]]))["energy"],
             reference,
             rtol=1e-12,
             atol=1e-12,
@@ -406,8 +412,8 @@ def test_standard_dpa4_default_ener_in_compositions() -> None:
     coord = torch.tensor([[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]]], dtype=torch.float64)
     atype = torch.tensor([[0, 1]])
     torch.testing.assert_close(
-        shorthand_model(coord, atype),
-        explicit_model(coord, atype),
+        forward_graph(shorthand_model, coord, atype),
+        forward_graph(explicit_model, coord, atype),
         rtol=1e-12,
         atol=1e-12,
     )

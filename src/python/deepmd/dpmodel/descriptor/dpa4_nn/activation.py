@@ -14,12 +14,8 @@ import array_api_compat
 import numpy as np
 
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_sigmoid,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
 )
 from deepmd.dpmodel.nn.activation import (
     get_activation_fn,
@@ -30,6 +26,10 @@ from deepmd.dpmodel.nn.expert_linear import (
 )
 from deepmd.dpmodel.nn.experts import (
     expert_counts,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_buffer,
 )
 from deepmd.dpmodel.nn.network import (
     Identity,
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     )
 
 
-class GatedActivation(ExpertContainer, NativeOP):
+class GatedActivation(ExpertContainer, Module):
     """
     Gate spherical coefficients with scalar features.
 
@@ -109,8 +109,6 @@ class GatedActivation(ExpertContainer, NativeOP):
         Random seed for weight initialization.
     """
 
-    _focus_linear_cls = FocusLinear
-
     def __init__(
         self,
         *,
@@ -126,6 +124,7 @@ class GatedActivation(ExpertContainer, NativeOP):
         trainable: bool = True,
         seed: int | list[int] | None = None,
     ) -> None:
+        super().__init__()
         self.lmax = int(lmax)
         self.experts = None if experts is None else expert_counts(experts)
         self.mmax = None if mmax is None else resolve_mmax(self.lmax, mmax)
@@ -147,8 +146,8 @@ class GatedActivation(ExpertContainer, NativeOP):
             else:
                 degree_index = build_m_major_l_index(self.lmax, self.mmax)
                 expand_index = degree_index[1:] - 1
-            self.gate_linear: NativeOP = linear_with_experts(
-                self._focus_linear_cls,
+            self.gate_linear: Module = linear_with_experts(
+                FocusLinear,
                 self.experts,
                 in_channels=self.channels,
                 out_channels=self.lmax * self.channels,

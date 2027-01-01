@@ -17,6 +17,7 @@ from __future__ import (
 
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import torch
@@ -161,8 +162,9 @@ class _TritonSO2ValuePath:
     blocks before tracing. AMP activations use the ordinary stack.
     """
 
-    def __init__(self, conv: SO2Convolution) -> None:
+    def __init__(self, conv: SO2Convolution, infer_level: int) -> None:
         self._conv = conv
+        self._infer_level = infer_level
         self._export_fp16x3 = False
 
     @torch.inference_mode(False)
@@ -172,7 +174,7 @@ class _TritonSO2ValuePath:
         conv = self._conv
         weights = mixing_weights(conv, differentiable=False)
         if (
-            conv.triton_infer_level < 3
+            self._infer_level < 3
             or weights[0].dtype != torch.float32
             or stack_fp16x3_configs(
                 conv.so2_focus_dim, conv.lmax, conv.parity, device=weights[0].device
@@ -199,7 +201,7 @@ class _TritonSO2ValuePath:
             return weights, self._export_fp16x3
         # A graph over live weights cannot specialize on their current range.
         if (
-            conv.triton_infer_level < 3
+            self._infer_level < 3
             or torch.compiler.is_compiling()
             or get_proxy_mode() is not None
             or x.is_meta
@@ -215,6 +217,7 @@ class _TritonSO2ValuePath:
         x: Tensor,
         edge_cache: EdgeCache,
         radial_feat: Tensor,
+        provider: Any = None,
     ) -> tuple[Tensor, Tensor]:
         """Compute the SO(2) local features and radial features via the fused ops.
 
@@ -247,7 +250,7 @@ class _TritonSO2ValuePath:
         # The backward's segment reductions walk the endpoint CSR views,
         # built once per step and kept on the edge cache; a two-source block
         # adds its destination launch (see :func:`_rotate_mix_message`).
-        u0 = _rotate_mix_message(conv, x, edge_cache, kc, cb, rank)
+        u0 = _rotate_mix_message(conv, x, edge_cache, kc, cb, rank, provider)
 
         # === Step 3. Cross-focus competition weight from the l = 0 scalars ===
         apply_alpha = bool(conv.focus_compete and conv.n_focus > 1)
@@ -292,7 +295,9 @@ class _TritonSO2ValuePath:
         )
 
 
-def make_triton_value_path(conv: SO2Convolution) -> _TritonSO2ValuePath | None:
+def make_triton_value_path(
+    conv: SO2Convolution, *, infer_level: int = 2
+) -> _TritonSO2ValuePath | None:
     """Build the fused Triton value-path entry for a convolution block.
 
     Parameters
@@ -311,4 +316,4 @@ def make_triton_value_path(conv: SO2Convolution) -> _TritonSO2ValuePath | None:
     """
     if not TRITON_AVAILABLE or not value_path_supported(conv):
         return None
-    return _TritonSO2ValuePath(conv)
+    return _TritonSO2ValuePath(conv, infer_level)

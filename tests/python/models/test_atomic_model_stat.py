@@ -30,6 +30,12 @@ from deepmd.dpmodel.atomic_model.geometry import (
 from deepmd.dpmodel.composition import (
     BaseModel,
 )
+from deepmd.dpmodel.descriptor import (
+    DescrptSeA,
+)
+from deepmd.dpmodel.fitting import (
+    InvarFitting,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
@@ -41,11 +47,8 @@ from deepmd.dpmodel.stats.cache import (
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
 )
-from deepmd.execution.descriptors import (
-    DescrptSeA,
-)
-from deepmd.execution.heads import (
-    InvarFitting,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.train.input import (
     normalize,
@@ -241,11 +244,11 @@ def test_property_calibration_follows_remapped_atoms(distinguish_types: bool) ->
     atomic.out_std[0, :, 0] = atomic.out_std.new_tensor([3, 4])
     coord = atomic.out_bias.new_tensor([[[0.0, 0, 0], [2.0, 0, 0]]])
     types = torch.tensor([[0, 1]], device=coord.device)
-    reference = model.call_common(coord, types)["property"]
+    reference = forward_graph(model, coord, types)["atom_property"]
     for elements in (["C", "H", "O"], ["H", "O", "C"]):
         model.change_type_map(elements)
         remapped = types.new_tensor([[elements.index("O"), elements.index("H")]])
-        actual = model.call_common(coord, remapped)["property"]
+        actual = forward_graph(model, coord, remapped)["atom_property"]
         torch.testing.assert_close(actual, reference, rtol=1e-12, atol=1e-12)
 
 
@@ -412,9 +415,11 @@ def test_bias_fit_respects_missing_conditions(source: str) -> None:
     neutral = values.copy()
     neutral[:, 0] = 0.0
     coord, types = to_torch_tensor(COORD), to_torch_tensor(TYPES)
-    implicit = to_numpy_array(model(coord, types)["energy"])
+    implicit = to_numpy_array(forward_graph(model, coord, types)["energy"])
     explicit = to_numpy_array(
-        model(coord, types, **{source: to_torch_tensor(neutral)})["energy"]
+        forward_graph(model, coord, types, **{source: to_torch_tensor(neutral)})[
+            "energy"
+        ]
     )
     assert not np.allclose(implicit, explicit)
     for found, inputs, energy in (
@@ -456,7 +461,7 @@ def test_calibrated_energy_roundtrip() -> None:
     inputs = {
         k: to_torch_tensor(row[k]) for k in ("coord", "atype", "fparam", "aparam")
     }
-    expected = model(**inputs)
+    expected = forward_graph(model, **inputs)
     restored = BaseModel.deserialize(model.serialize())
     for current in (model, restored):
         np.testing.assert_allclose(
@@ -465,7 +470,7 @@ def test_calibrated_energy_roundtrip() -> None:
         np.testing.assert_allclose(
             to_numpy_array(current.atomic_model.out_bias).reshape(-1), [1.0, 2.0]
         )
-    actual = restored(**inputs)
+    actual = forward_graph(restored, **inputs)
     torch.testing.assert_close(
         actual["atom_energy"], expected["atom_energy"], rtol=1e-12, atol=1e-12
     )
@@ -475,7 +480,7 @@ def test_calibrated_energy_roundtrip() -> None:
         to_numpy_array(restored.get_fitting_net().fparam_inv_std), 1.0 / 0.123
     )
     restored.atomic_model.change_out_bias(samples)
-    calibrated = restored(**inputs)
+    calibrated = forward_graph(restored, **inputs)
     np.testing.assert_allclose(
         to_numpy_array(calibrated["energy"]), row["energy"], rtol=1e-12, atol=1e-12
     )

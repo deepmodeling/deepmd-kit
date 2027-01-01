@@ -9,6 +9,7 @@ from typing import (
 )
 
 import array_api_compat
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
@@ -16,6 +17,7 @@ from deepmd.components import (
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
+    xp_take_rows,
 )
 from deepmd.dpmodel.charge_state import (
     CHARGE_OFFSET,
@@ -23,6 +25,9 @@ from deepmd.dpmodel.charge_state import (
     MULTIPLICITY_TABLE_ROWS,
     canonicalize_charge_spin,
     validate_charge_state,
+)
+from deepmd.dpmodel.computation import (
+    RowExchange,
 )
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
@@ -251,7 +256,6 @@ class DescrptDPA3(ProjectedTypeDescriptor):
        arXiv preprint arXiv:2506.01686 (2025).
     """
 
-    _repflows_cls = DescrptBlockRepflows
     shared_levels = DESCRIPTOR_SHARING["dpa3"]
 
     def supports_ranked_neighbors(self) -> bool:
@@ -280,7 +284,7 @@ class DescrptDPA3(ProjectedTypeDescriptor):
 
         options = RepFlowArgs.deserialize(repflow, name="repflow")
         self.activation_function = activation_function
-        self.repflows = self._repflows_cls(
+        self.repflows = DescrptBlockRepflows(
             **options.serialize(),
             ntypes=ntypes,
             activation_function=activation_function,
@@ -493,7 +497,7 @@ class DescrptDPA3(ProjectedTypeDescriptor):
         nlist: Array,
         mapping: Array | None = None,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, Array, Array, Array, Array]:
         """Evaluate RepFlow with explicit neighbor slots.
@@ -511,8 +515,8 @@ class DescrptDPA3(ProjectedTypeDescriptor):
             An image without an owner in its frame contributes no edge
             or angular messages.
         comm_dict
-            Reserved for graph communication. For inter-rank exchange, use
-            ``call_graph`` with a backend that supports halo exchange.
+            Reserved for graph communication. Pass a row exchange to
+            ``call_graph`` for inter-rank messages.
         charge_spin
             Supply charge and spin multiplicity with shape (nf, 2) when
             conditioning is enabled.
@@ -560,8 +564,10 @@ class DescrptDPA3(ProjectedTypeDescriptor):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
+        *,
+        gather: Callable = xp_take_rows,
     ) -> GraphFeatures:
         """Evaluate RepFlow on a distance-ordered, bounded neighbor graph.
 
@@ -604,11 +610,14 @@ class DescrptDPA3(ProjectedTypeDescriptor):
                 self._charge_spin_embedding(states), frame, axis=0
             )
 
-        node_ebd, rot_mat = self.repflows(graph, atype, node_input, comm_dict=comm_dict)
+        node_ebd, rot_mat = self.repflows(
+            graph, atype, node_input, comm_dict=comm_dict, gather=gather
+        )
         if self.concat_output_tebd:
             node_ebd = xp.concat([node_ebd, node_input], axis=-1)
         return GraphFeatures.for_fitting(node_ebd, rot_mat)
 
+    @torch.autocast("cuda", enabled=False)
     def _charge_spin_embedding(self, charge_spin: Array) -> Array:
         """Project the per-frame charge and spin condition."""
         xp = array_api_compat.array_namespace(charge_spin)

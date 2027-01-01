@@ -5,13 +5,14 @@ from typing import (
     Any,
 )
 
-import torch
-
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
     DPUniMolAtomicModel,
     DPZBLLinearEnergyAtomicModel,
     LinearEnergyAtomicModel,
+)
+from deepmd.dpmodel.model.atomic_binding import (
+    AtomicModelBinding,
 )
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
@@ -28,33 +29,24 @@ from deepmd.dpmodel.model.ener_model import (
 from deepmd.dpmodel.model.native_spin_model import (
     NativeSpinModelBase,
 )
+from deepmd.dpmodel.model.spin_model import (
+    SpinModelBase,
+)
 from deepmd.dpmodel.model.unimol_pretrain_model import (
     UniMolPretrainOutput,
 )
 from deepmd.dpmodel.nn.module import (
+    Module,
     SharedState,
-)
-from deepmd.execution.bindings.forward import (
-    TorchModel,
-)
-from deepmd.execution.bindings.spin import (
-    VirtualSiteEnergy,
-)
-from deepmd.execution.programs.canonical import (
-    CanonicalEnergy,
-)
-from deepmd.execution.programs.graph import (
-    internal_graph_output,
 )
 
 
 @BaseModel.register("standard")
-class DPModel(DPModelBase, SharedState, TorchModel, BaseModel):
+class DPModel(DPModelBase, SharedState, Module, AtomicModelBinding, BaseModel):
     """Evaluate a fitted quantity on rectangular or frame-segmented inputs."""
 
     graph_exportable = True
     atomic_model_cls = DPAtomicModel
-    forward = DPModelBase.call
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -62,46 +54,9 @@ class DPModel(DPModelBase, SharedState, TorchModel, BaseModel):
         # head's support for training on frame-segmented batches.
         self.ragged_batches = self.full_graph_head
 
-    def forward_ragged(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        n_node: torch.Tensor,
-        box: torch.Tensor | None = None,
-        fparam: torch.Tensor | None = None,
-        aparam: torch.Tensor | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: torch.Tensor | None = None,
-        spin: torch.Tensor | None = None,
-        *,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """Return flat atomic and per-frame predictions for a frame-major batch.
-
-        Ragged inputs accept real atoms only (``atype >= 0``) and nonnegative
-        frame counts in ``n_node`` summing to the flat atom count. Empty frames
-        are allowed.
-        """
-        result = internal_graph_output(
-            self,
-            coord,
-            atype,
-            box,
-            n_node=n_node,
-            fparam=fparam,
-            aparam=aparam,
-            do_atomic_virial=do_atomic_virial,
-            charge_spin=charge_spin,
-            spin=spin,
-            request=request,
-        )
-        return self._translate_eager_call(
-            result, atype, do_atomic_virial=do_atomic_virial, request=request
-        )
-
 
 @BaseModel.register("ener")
-class EnergyModel(CanonicalEnergy, DPModel):
+class EnergyModel(EnergyOutput, DPModel):
     r"""Predict atomic energies and their sum :math:`E = \sum_i E_i`.
 
     Forces and virials are derivatives of the same total energy. For a
@@ -175,49 +130,21 @@ class UniMolPretrainModel(UniMolPretrainOutput, DPModel):
 
 @BaseModel.register("density")
 class DensityModel(DensityModelBase, DPModel):
-    """Use query coordinates at the PyTorch forward boundary."""
-
-    forward = DensityModelBase.call
+    """Predict the density at independent query points."""
 
 
 @BaseModel.register("spin_ener")
-class SpinModel(SharedState, VirtualSiteEnergy, BaseModel):
-    """Restore the virtual-site backbone with differentiable components."""
+class SpinModel(SharedState, Module, SpinModelBase, AtomicModelBinding, BaseModel):
+    """Evaluate the real sites of a paired-site energy model."""
+
+    graph_exportable = True
+    ragged_batches = False
+    forward = DPModelBase.forward
 
 
 @BaseModel.register("native_spin")
 class NativeSpinEnergyModel(NativeSpinModelBase, EnergyModel):
-    """Differentiate the graph energy with respect to positions and native spins."""
-
-    forward = NativeSpinModelBase.call
-
-    def forward_ragged(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        n_node: torch.Tensor,
-        spin: torch.Tensor,
-        box: torch.Tensor | None = None,
-        fparam: torch.Tensor | None = None,
-        aparam: torch.Tensor | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: torch.Tensor | None = None,
-        *,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """Return native-spin predictions on a flat, frame-segmented node axis."""
-        return super().forward_ragged(
-            coord,
-            atype,
-            n_node,
-            box=box,
-            fparam=fparam,
-            aparam=aparam,
-            do_atomic_virial=do_atomic_virial,
-            charge_spin=charge_spin,
-            spin=spin,
-            request=request,
-        )
+    """Condition the energy on the magnetic moments of the physical atoms."""
 
 
 # Extensions can inherit a built-in class while changing its equation.

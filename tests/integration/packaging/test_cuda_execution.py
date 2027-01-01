@@ -18,6 +18,9 @@ from torch.profiler import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 from ...cases.models.dpa4 import (
     dpa4_model_config,
@@ -68,7 +71,9 @@ def _force_step(
     """Fit a harmonic force field and predict a second geometry after the update."""
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-4, eps=1e-3)
     next_coord = coord * 0.9
-    previous_force = model.eval()(next_coord, types)["force"].detach().clone()
+    previous_force = (
+        forward_graph(model.eval(), next_coord, types)["force"].detach().clone()
+    )
     with _check_launches(
         enabled,
         {
@@ -76,7 +81,7 @@ def _force_step(
             "deepmd::sezm_so2_value_bwd": "rotate_mix_bwd_kernel",
         },
     ):
-        output = model.train()(coord, types)
+        output = forward_graph(model.train(), coord, types)
     assert output["force"].abs().max() > 0
     loss = (output["force"] + coord).square().mean()
     assert torch.isfinite(loss) and loss > 0
@@ -97,7 +102,7 @@ def _force_step(
             "deepmd::dpa4_zonal_scatter_backward": "zonal_scatter_bwd_kernel",
         },
     ):
-        prediction = model.eval()(next_coord, types)
+        prediction = forward_graph(model.eval(), next_coord, types)
     assert not torch.allclose(prediction["force"], previous_force)
     return {
         f"{stage}/{name}": values[name].detach()

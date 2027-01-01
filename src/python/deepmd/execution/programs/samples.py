@@ -166,7 +166,7 @@ def _bounded_batch(
     """Construct ranked rows for complete frames or one partition with a halo."""
     nodes = atype.numel()
     owned = nodes - 2
-    if single_frame and spin is not None and hasattr(type(model), "build_site_graph"):
+    if single_frame and spin is not None and model.site_offsets is not None:
         from deepmd.execution.geometry.spin import (
             build_spin_graph,
         )

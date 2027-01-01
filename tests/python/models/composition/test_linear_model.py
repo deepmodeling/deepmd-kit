@@ -43,6 +43,9 @@ from deepmd.execution.geometry.candidates import (
 from deepmd.execution.neighbor.statistics import (
     UpdateSel,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -116,7 +119,7 @@ class TestLinearModel(unittest.TestCase):
         model = self._make_model(weights=weights).to(self.device).eval()
         coord, atype, box = periodic_geometry([0, 0, 0, 1, 1], self.device)
         box = box.reshape(1, 9)
-        expected = model(coord, atype, box)
+        expected = forward_graph(model, coord, atype, box)
 
         record = model.serialize()
         record["weights"][:] = [0.6, 1.4]
@@ -127,8 +130,8 @@ class TestLinearModel(unittest.TestCase):
         restored = (
             LinearEnergyModel.deserialize(model.serialize()).to(self.device).eval()
         )
-        actual = restored(coord, atype, box)
-        scaled = edited(coord, atype, box)
+        actual = forward_graph(restored, coord, atype, box)
+        scaled = forward_graph(edited, coord, atype, box)
         for key in ("energy", "atom_energy", "force", "virial"):
             torch.testing.assert_close(
                 actual[key], expected[key], rtol=1e-10, atol=1e-10
@@ -154,7 +157,7 @@ class TestLinearModel(unittest.TestCase):
         )
         offsets, source, shifts = build_candidates(frames, model.get_rcut())
         actual = evaluate(frames, offsets=offsets, source=source, image_shifts=shifts)
-        expected = model(coord, atype, box, do_atomic_virial=True)
+        expected = forward_graph(model, coord, atype, box, do_atomic_virial=True)
         assert_energy_response(actual, expected)
         assert_predictions(
             "linear-ranked", {"atom_energy": actual["atom_energy"].reshape(-1, 1)}
@@ -195,7 +198,8 @@ class TestLinearEnerWeights(unittest.TestCase):
         def evaluate(
             model: torch.nn.Module, builder: DefaultNeighborList | None
         ) -> dict[str, torch.Tensor]:
-            return model(
+            return forward_graph(
+                model,
                 coord.clone().requires_grad_(),
                 atype,
                 box=box,
@@ -243,8 +247,8 @@ class TestLinearEnerWeights(unittest.TestCase):
         )
         coord, atype, box = periodic_geometry([0, 0, 0, 1, 1, 1], self.device, seed=20)
         box = box.reshape(1, 9)
-        expected = child(coord, atype, box=box)
-        actual = model(coord, atype, box=box)
+        expected = forward_graph(child, coord, atype, box=box)
+        actual = forward_graph(model, coord, atype, box=box)
         for key in ("energy", "atom_energy", "force", "virial"):
             torch.testing.assert_close(
                 actual[key], expected[key], rtol=1e-10, atol=1e-10
@@ -266,12 +270,12 @@ class TestLinearEnerWeights(unittest.TestCase):
         )
         coord, atype, box = periodic_geometry([0, 1, 0, 1], self.device, seed=20)
         box = box.reshape(1, 9)
-        expected = child(coord, 1 - atype, box)
+        expected = forward_graph(child, coord, 1 - atype, box)
         self.assertTrue(torch.all(expected["atom_energy"][atype == 1] == 0.0))
         self.assertTrue(torch.all(expected["atom_energy"][atype == 0] != 0.0))
         model.atomic_model.out_bias[0, 1, 0] = 2.0
         self.assertEqual(model.get_sel_type(), [])
-        actual = model(coord, atype, box)
+        actual = forward_graph(model, coord, atype, box)
         self.assertTrue(torch.all(actual["mask"] == 1))
         torch.testing.assert_close(actual["energy"], expected["energy"] + 4.0)
         bias = 2.0 * atype[..., None].to(actual["atom_energy"])
@@ -280,7 +284,9 @@ class TestLinearEnerWeights(unittest.TestCase):
         )
         model.atomic_model.reinit_atom_exclude([0])
         self.assertEqual(model.get_sel_type(), [1])
-        torch.testing.assert_close(model(coord, atype, box)["atom_energy"], bias)
+        torch.testing.assert_close(
+            forward_graph(model, coord, atype, box)["atom_energy"], bias
+        )
 
         model.atomic_model.reinit_atom_exclude([1])
         self.assertEqual(model.get_sel_type(), [0])
@@ -289,7 +295,7 @@ class TestLinearEnerWeights(unittest.TestCase):
         )
         restored.change_type_map(["H", "O", "B"])
         self.assertEqual(restored.get_sel_type(), [1, 2])
-        masked = restored(coord, 1 - atype, box)
+        masked = forward_graph(restored, coord, 1 - atype, box)
         for key in ("energy", "atom_energy", "force", "virial", "mask"):
             torch.testing.assert_close(
                 masked[key], expected[key], rtol=1e-10, atol=1e-10
@@ -326,11 +332,11 @@ class TestLinearEnerWeights(unittest.TestCase):
         atype = torch.tensor([[0, 1, 2, 0, 0, 2]], device=self.device)
         # The central O selects H, B, O, O. Removing H leaves B, O, O.
         # The short child sees B, O and excludes the B in its own numbering.
-        actual = model(coord, atype)["atom_energy"][0, 0]
+        actual = forward_graph(model, coord, atype)["atom_energy"][0, 0]
         short_types = atype.new_tensor([[1, 1]])
-        left = short(coord[:, [0, 3]], short_types)["atom_energy"][0, 0]
+        left = forward_graph(short, coord[:, [0, 3]], short_types)["atom_energy"][0, 0]
         keep = [0, 2, 3, 4]
-        right = wide(coord[:, keep], atype[:, keep])["atom_energy"][0, 0]
+        right = forward_graph(wide, coord[:, keep], atype[:, keep])["atom_energy"][0, 0]
         torch.testing.assert_close(actual, left + right, atol=1e-10, rtol=1e-10)
 
     def test_molecular_and_local_terms(self) -> None:
@@ -382,9 +388,9 @@ class TestLinearEnerWeights(unittest.TestCase):
         )
         coord[0, :, 0] = coord.new_tensor([0.0, 0.75, 2.25, 3.25])
         types = torch.tensor([[0, 1, 0, 1]], device=self.device)
-        whole = molecule(coord, types)
-        pairs = local(coord.reshape(2, 2, 3), 1 - types.reshape(2, 2))
-        actual = model(coord, types)
+        whole = forward_graph(molecule, coord, types)
+        pairs = forward_graph(local, coord.reshape(2, 2, 3), 1 - types.reshape(2, 2))
+        actual = forward_graph(model, coord, types)
         for key in ("atom_energy", "force"):
             expected = 0.5 * (whole[key] + pairs[key].reshape_as(whole[key]))
             torch.testing.assert_close(actual[key], expected)

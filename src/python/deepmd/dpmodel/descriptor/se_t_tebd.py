@@ -11,6 +11,7 @@ from typing import (
 )
 
 import array_api_compat
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
@@ -20,15 +21,15 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
     xp_take_rows,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
-)
 from deepmd.dpmodel.compression.records import (
     load_splines,
     spline_variables,
 )
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
+)
+from deepmd.dpmodel.computation import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -39,6 +40,9 @@ from deepmd.dpmodel.neighbor.graph.env import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     TypeSlots,
     mixed_slots,
+)
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -61,6 +65,7 @@ from deepmd.files.paths import (
 
 from .base_descriptor import (
     BaseDescriptor,
+    CompressionSettings,
     ProjectedTypeDescriptor,
 )
 from .descriptor import (
@@ -70,7 +75,9 @@ from .features import (
     GraphFeatures,
 )
 from .se import (
+    TabulatedSE,
     TypeEmbeddingBlock,
+    prepare_embedding_tables,
     remap_type_embedding,
     vacant_neighbor_types,
 )
@@ -150,8 +157,6 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
         If the parameters are trainable.
     """
 
-    _angular_matrix = staticmethod(angular_matrix)
-
     # Only the angular channels enter the three-body dot products.
     _vacancy_channels = slice(1, None)
 
@@ -174,6 +179,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
         seed: int | list[int] | None = None,
         trainable: bool = True,
     ) -> None:
+        super().__init__()
         self.rcut = rcut
         self.rcut_smth = rcut_smth
         self.neuron = neuron
@@ -354,7 +360,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
         directions = dmatrix[..., 1:] * xp.astype(keep[..., None], dmatrix.dtype)
         directions = xp.reshape(directions, (nf * nloc, nnei, 3))
         # The ordered square of a mixed neighborhood includes its diagonal.
-        dot = self._angular_matrix(directions, directions)
+        dot = angular_matrix(directions, directions)
         neighbor = self._slot_type_inputs(nlist, valid, atype_ext, atype_embd_ext)
         if self.tebd_input_mode == "concat":
             shape = (nf * nloc, nnei, nnei, self.tebd_dim)
@@ -410,7 +416,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
 
 
 @BaseDescriptor.register("se_e3_tebd")
-class DescrptSeTTebd(ProjectedTypeDescriptor):
+class DescrptSeTTebd(TabulatedSE, ProjectedTypeDescriptor):
     r"""Embed the ordered neighbor pairs of each center.
 
     Let :math:`\boldsymbol{u}_{ij}` be the three angular components of
@@ -474,9 +480,9 @@ class DescrptSeTTebd(ProjectedTypeDescriptor):
 
     """
 
-    _block_cls = DescrptBlockSeTTebd
+    _angular = True
+
     shared_levels = DESCRIPTOR_SHARING["se_e3_tebd"]
-    _tabulate_points = staticmethod(tabulate_points)
 
     def supports_ranked_neighbors(self) -> bool:
         """Evaluate a distance-ranked mixed neighborhood."""
@@ -505,7 +511,8 @@ class DescrptSeTTebd(ProjectedTypeDescriptor):
         use_tebd_bias: bool = False,
         smooth: bool = True,
     ) -> None:
-        self.se_ttebd = self._block_cls(
+        super().__init__()
+        self.se_ttebd = DescrptBlockSeTTebd(
             rcut,
             rcut_smth,
             sel,
@@ -646,7 +653,7 @@ class DescrptSeTTebd(ProjectedTypeDescriptor):
         nlist: Array,
         mapping: Array | None = None,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, None, None, None, Array]:
         """Return the descriptor, three None entries and neighbor switches.
@@ -672,20 +679,22 @@ class DescrptSeTTebd(ProjectedTypeDescriptor):
             grrg = xp.concat([grrg, atype_embd_ext[:, : nlist.shape[1], :]], axis=-1)
         return grrg, None, None, None, sw
 
-    def _angular_lookup(self) -> Callable[[Array], Array] | None:
+    def _angular_lookup(
+        self, lookup: Callable = tabulate_points
+    ) -> Callable[[Array], Array] | None:
         """Bind the tabulated angular network for each ordered pair."""
         if not self.compress:
             return None
-        return partial(
-            self._tabulate_points, self.compress_data, self.compress_info, angular=True
-        )
+        return partial(lookup, self.compress_data, self.compress_info, angular=True)
 
     def call_graph(
         self,
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
+        *,
+        lookup: Callable = tabulate_points,
     ) -> GraphFeatures:
         """Return invariant node features over the selected mixed neighborhood.
 
@@ -703,7 +712,7 @@ class DescrptSeTTebd(ProjectedTypeDescriptor):
             atype,
             type_embedding,
             slots,
-            angular_lookup=self._angular_lookup(),
+            angular_lookup=self._angular_lookup(lookup),
             type_table=self.type_embd_data,
         )
         if self.concat_output_tebd:
@@ -745,7 +754,7 @@ class DescrptSeTTebd(ProjectedTypeDescriptor):
         check_version_compatibility(data.pop("@version"), 2, 1)
         data.pop("@class")
         data.pop("type")
-        state = cls._block_cls.pop_embedding_variables(data)
+        state = DescrptBlockSeTTebd.pop_embedding_variables(data)
         type_embedding = data.pop("type_embedding")
         compress = data.pop("compress", None)
         obj = cls(**data)
@@ -763,3 +772,18 @@ class DescrptSeTTebd(ProjectedTypeDescriptor):
         """Resolve the total three-body neighborhood capacity."""
         sel = selector.capacity(config, mixed_type=True)
         return {**config, "sel": sel}
+
+    def validate_compression(self) -> None:
+        """Check the tabulation prerequisites without binding weights."""
+        super().validate_compression()
+        if self.se_ttebd.tebd_input_mode != "strip":
+            raise NotImplementedError(
+                "SE-T-TEBD compression requires tebd_input_mode='strip'."
+            )
+
+    @torch.no_grad()
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
+        """Tabulate angular features and the ordered type-pair gates."""
+        return prepare_embedding_tables(
+            self, self.se_ttebd, settings, angular=self._angular
+        )

@@ -16,7 +16,7 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.descriptors.dpa4 import (
+from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
 

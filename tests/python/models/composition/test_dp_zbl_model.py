@@ -26,6 +26,9 @@ from deepmd.execution.geometry.batch import (
 from deepmd.execution.geometry.candidates import (
     build_candidates,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -93,7 +96,7 @@ class TestDPZBLModel:
         coord[0, :, 0] = coord.new_tensor([0.0, 1.125, 6.0])
         atype = torch.tensor([[0, 1, 2]], device=self.device)
         dp, tab = (
-            EnergyModel(atomic_model_=child).eval()(coord, atype)
+            forward_graph(EnergyModel(atomic_model_=child).eval(), coord, atype)
             for child in (learned, table)
         )
         # At the midpoint the switch is 1/2 and its slope is -15/(8 Δr).
@@ -104,7 +107,7 @@ class TestDPZBLModel:
         correction = -15.0 / 8.0 * delta.sum()
         force[0, 0, 0] += correction
         force[0, 1, 0] -= correction
-        actual = model(coord, atype)
+        actual = forward_graph(model, coord, atype)
         torch.testing.assert_close(actual["atom_energy"], expected)
         torch.testing.assert_close(actual["force"], force)
 
@@ -151,7 +154,9 @@ class TestDPZBLModel:
                 with subtests.test(periodic=cell is not None):
                     box = cell.cpu().numpy() if cell is not None else None
                     frames = AtomicFrames(coord, atype, pbc=cell is not None, cell=box)
-                    expected = model(xyz, types, cell, do_atomic_virial=True)
+                    expected = forward_graph(
+                        model, xyz, types, cell, do_atomic_virial=True
+                    )
                     assert_predictions(
                         "zbl-open" if cell is None else "zbl-periodic",
                         {key: expected[key] for key in ("energy", "atom_energy")},
@@ -183,5 +188,5 @@ class TestDPZBLModel:
         )
         offsets, source, shifts = build_candidates(frames, model.get_rcut())
         actual = evaluate(frames, offsets=offsets, source=source, image_shifts=shifts)
-        expected = model(coord, atype, box, do_atomic_virial=True)
+        expected = forward_graph(model, coord, atype, box, do_atomic_virial=True)
         assert_energy_response(actual, expected)

@@ -11,6 +11,7 @@ import torch
 
 from deepmd.dpmodel.long_range import (
     COULOMB_CONSTANT,
+    LESKernel,
 )
 from deepmd.dpmodel.long_range.reciprocal import (
     kspace_energy,
@@ -22,8 +23,8 @@ from deepmd.dpmodel.neighbor.graph import (
     build_fixed_k_grid,
     build_k_grid,
 )
-from deepmd.execution.layers.radial import (
-    LESKernel,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -68,7 +69,9 @@ def test_periodic_energy_matches_kspace_reference(
     )
     _set_constant_charges(model.atomic_model, CHARGES[kernel])
     coord, atype, box = _periodic_case()
-    out = model(_tensor(coord), _tensor(atype, torch.int64), box=_tensor(box))
+    out = forward_graph(
+        model, _tensor(coord), _tensor(atype, torch.int64), box=_tensor(box)
+    )
     charge = CHARGES[kernel][atype[0]]
     expected = _kspace_reference(coord[0], charge, box[0], kernel, tolerance or 1e-8)
     if tolerance is not None:
@@ -116,10 +119,10 @@ def test_periodic_frames_are_independent(
     atype[1, 0] = 1  # The two frames must induce different latent charges.
     model = _periodic_model(kernel, mode, boxes=cells, **options)
     coord, types, box = _tensor(positions), _tensor(atype, torch.int64), _tensor(cells)
-    batched = model(coord, types, box=box)
+    batched = forward_graph(model, coord, types, box=box)
     for index in range(len(types)):
         frame = slice(index, index + 1)
-        alone = model(coord[frame], types[frame], box=box[frame])
+        alone = forward_graph(model, coord[frame], types[frame], box=box[frame])
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(
                 alone[key][0], batched[key][index], rtol=1e-10, atol=1e-10
@@ -143,7 +146,7 @@ def test_empty_frame_gradients(kernel: str, mode: str) -> None:
     mixed = torch.cat((types[:1], empty[1:]))
     for cell in (None, cells):
         for batch in (mixed, empty):
-            out = model(positions, batch, box=cell)
+            out = forward_graph(model, positions, batch, box=cell)
             fields = [out[k] for k in ("energy", "atom_energy", "force", "virial")]
             for value in fields:
                 assert not value[1].count_nonzero()
@@ -191,21 +194,21 @@ def test_periodic_serialization_round_trip(kernel: str, mode: str) -> None:
     assert reference.atomic_model.long_range.k_grid_mode == mode
     args = (_tensor(coord), _tensor(atype, torch.int64))
     cell = _tensor(box)
-    expected = model(*args, box=cell)
+    expected = forward_graph(model, *args, box=cell)
     if mode == "pme":
-        mixed = model(args[0].float(), args[1], box=cell)
+        mixed = forward_graph(model, args[0].float(), args[1], box=cell)
         torch.testing.assert_close(mixed["energy"], expected["energy"])
     if mode == "fixed":
         # Loading the state dict sizes a fresh grid without input statistics.
         restored = _periodic_model(kernel, mode)
         with pytest.raises(ValueError, match="compute_input_stats"):
-            restored(*args, box=cell)
+            forward_graph(restored, *args, box=cell)
         restored.load_state_dict(model.state_dict())
-        got = restored(*args, box=cell)
+        got = forward_graph(restored, *args, box=cell)
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(got[key], expected[key], rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(
-        reference(*args, box=cell), expected, rtol=1e-9, atol=1e-9
+        forward_graph(reference, *args, box=cell), expected, rtol=1e-9, atol=1e-9
     )
 
 
@@ -223,8 +226,8 @@ def test_periodic_fixed_grid_matches_ragged(kernel: str) -> None:
         _tensor(atype, torch.int64),
         _tensor(box),
     )
-    expected = ragged(coord_t, atype_t, box=box_t)
-    got = fixed(coord_t, atype_t, box=box_t)
+    expected = forward_graph(ragged, coord_t, atype_t, box=box_t)
+    got = forward_graph(fixed, coord_t, atype_t, box=box_t)
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(got[key], expected[key], rtol=1e-9, atol=1e-12)
     # Masked modes must not propagate the singular transform at k = 0.
@@ -243,7 +246,9 @@ def test_periodic_fixed_grid_truncates_oversized_cells() -> None:
     _set_constant_charges(model.atomic_model, CHARGES["les"])
     big_box = box * 3.0
     with pytest.warns(UserWarning, match="truncated"):
-        out = model(_tensor(coord), _tensor(atype, torch.int64), box=_tensor(big_box))
+        out = forward_graph(
+            model, _tensor(coord), _tensor(atype, torch.int64), box=_tensor(big_box)
+        )
     bounds = model.atomic_model.long_range.k_grid_bounds.detach().cpu().numpy()
     charge = CHARGES["les"][atype[0]]
     expected = _kspace_reference(coord[0], charge, big_box[0], "les", bounds=bounds)
@@ -272,7 +277,7 @@ def test_periodic_decoupled_grid_ignores_kernel_drift(kernel: str) -> None:
     )
     build = model.atomic_model.build_topologies
     before = build(*grid_args, atype=atype_t.reshape(-1))["k_grid"]
-    energy_before = model(coord_t, atype_t, box=box_t)["energy"]
+    energy_before = forward_graph(model, coord_t, atype_t, box=box_t)["energy"]
     # The parameter change is large enough to move a coupled grid.
     with torch.no_grad():
         if kernel == "les":
@@ -282,7 +287,7 @@ def test_periodic_decoupled_grid_ignores_kernel_drift(kernel: str) -> None:
     after = build(*grid_args, atype=atype_t.reshape(-1))["k_grid"]
     torch.testing.assert_close(after.vec, before.vec)
     torch.testing.assert_close(after.mask, before.mask)
-    out = model(coord_t, atype_t, box=box_t)
+    out = forward_graph(model, coord_t, atype_t, box=box_t)
     assert not torch.allclose(out["energy"], energy_before)
     _interaction_gradients(model, out)
 
@@ -303,8 +308,8 @@ def test_periodic_pme_serves_non_periodic_batches(
     plain.load_state_dict(model.state_dict())
     coord, atype = _batch()
     monkeypatch.setattr(reciprocal, "_stencil", unexpected_stencil)
-    mesh_out = model(coord, atype)
-    plain_out = plain(coord, atype)
+    mesh_out = forward_graph(model, coord, atype)
+    plain_out = forward_graph(plain, coord, atype)
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(mesh_out[key], plain_out[key])
 
@@ -315,8 +320,8 @@ def test_periodic_pme_serves_non_periodic_batches(
     explicit.load_state_dict(model.state_dict())
     coord, atype, box = _periodic_case()
     inputs = (_tensor(coord), _tensor(atype, torch.int64))
-    expected = explicit(*inputs, box=_tensor(box))
-    periodic = model(*inputs, box=_tensor(box))
+    expected = forward_graph(explicit, *inputs, box=_tensor(box))
+    periodic = forward_graph(model, *inputs, box=_tensor(box))
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(periodic[key], expected[key])
 

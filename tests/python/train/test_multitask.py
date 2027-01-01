@@ -51,6 +51,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -1136,8 +1139,8 @@ def test_shared_periodic_potential(
     losses = []
     for key, weight in (("model_1", 0.4), ("model_2", 0.6)):
         model = trainer.tasks[key].model
-        expected = single[key](coord, atype, box=cells[key])
-        actual = model(coord, atype, box=cells[key])
+        expected = forward_graph(single[key], coord, atype, box=cells[key])
+        actual = forward_graph(model, coord, atype, box=cells[key])
         torch.testing.assert_close(actual, expected)
         torch.testing.assert_close(
             model.atomic_model.long_range.k_grid_bounds,

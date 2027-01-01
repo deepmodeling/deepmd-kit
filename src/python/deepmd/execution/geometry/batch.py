@@ -5,6 +5,10 @@ from collections.abc import (
     Callable,
     Mapping,
 )
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from typing import (
     TYPE_CHECKING,
     NamedTuple,
@@ -17,6 +21,7 @@ from deepmd.atomistic.cell import (
     validate_cells,
 )
 from deepmd.dpmodel.array_api import (
+    xp_check_all,
     xp_type_indices,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
@@ -60,6 +65,12 @@ from deepmd.execution.neighbor.ranked import build_ranked_graph as device_ranked
 if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
+    )
+    from deepmd.execution.binding import (
+        Evaluator,
+    )
+    from deepmd.structures import (
+        AtomicFrames,
     )
 
 
@@ -156,6 +167,57 @@ class BatchGraph(NamedTuple):
         order = torch.argsort(graph.edge_index[1], stable=True)
         return self._replace(graph=ordered_edge_view(graph, order))
 
+    def reconnect(
+        self, positions: torch.Tensor, strain: torch.Tensor | None
+    ) -> "BatchGraph":
+        """Attach the current Cartesian and strain pullbacks to selected edges.
+
+        A lattice image has the same Cartesian increment as its source.
+        Its strain increment uses the original image position, including
+        the cell translation. Keeping the two endpoint values separate
+        preserves each descriptor's rounding before subtraction.
+        """
+        graph = self.graph
+        index = self.node_index
+        if (
+            index is None
+            or graph.coord is not None
+            or len(index) != positions.numel() // 3
+        ):
+            raise ValueError("Frame pullbacks require one selected row per atom slot")
+        source, center = graph.edge_index
+        delta = (positions - positions.detach()).reshape(-1, 3)[index]
+
+        def deform(
+            value: torch.Tensor, shift: torch.Tensor, row: torch.Tensor
+        ) -> torch.Tensor:
+            value = value + shift.to(value.dtype)
+            if strain is None:
+                return value
+            transform = strain[row // positions.shape[1]].to(value.dtype)
+            return value + (transform @ value.unsqueeze(-1)).squeeze(-1)
+
+        selection = graph.selection
+        shift = delta[source] - delta[center]
+        rows = index[center]
+        vectors = deform(graph.edge_vec, shift, rows)
+        if selection is not None:
+            sources = selection.sources
+            if sources is not None:
+                sources = deform(sources, delta[source], rows)
+            displacements = selection.displacements
+            if displacements is not None:
+                displacements = deform(displacements, shift, rows)
+            selection = replace(
+                selection,
+                centers=deform(selection.centers, delta, index),
+                sources=sources,
+                displacements=displacements,
+            )
+        return self._replace(
+            graph=replace(graph, edge_vec=vectors, selection=selection)
+        )
+
     def bind_molecular_edges(
         self, graph: NeighborGraph, atype: torch.Tensor
     ) -> "BatchGraph":
@@ -202,6 +264,62 @@ class BatchGraph(NamedTuple):
             None if box is None else box.reshape(self.graph.n_node.shape[0], 9),
             atype=self.atype,
         )
+
+
+def _geometry_inputs(frames: "AtomicFrames") -> tuple[torch.Tensor, ...]:
+    return (
+        frames.positions,
+        frames.atom_types,
+        *((frames.cell,) if frames.pbc else ()),
+        *(value.values for value in frames.conditions.values() if value is not None),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedGraph:
+    """Central geometry and the binding and input views that selected it."""
+
+    owner: "Evaluator"
+    batch: BatchGraph
+    inputs: tuple[tuple[torch.Tensor, int], ...]
+    offsets: torch.Tensor | None
+
+    @classmethod
+    def capture(
+        cls, owner: "Evaluator", frames: "AtomicFrames", batch: BatchGraph
+    ) -> "PreparedGraph":
+        tensors = _geometry_inputs(frames)
+        if any(value.is_inference() for value in tensors):
+            raise ValueError("Graph preparation requires versioned input tensors")
+        return cls(
+            owner,
+            batch,
+            tuple((value, value._version) for value in tensors),
+            frames.slot_offsets,
+        )
+
+    def consume(self, owner: "Evaluator", frames: "AtomicFrames") -> BatchGraph:
+        tensors = _geometry_inputs(frames)
+        if (
+            owner is not self.owner
+            or len(tensors) != len(self.inputs)
+            or (self.offsets is None) != (frames.slot_offsets is None)
+            or any(
+                not current.is_set_to(original) or original._version != version
+                for current, (original, version) in zip(
+                    tensors, self.inputs, strict=True
+                )
+            )
+        ):
+            raise ValueError(
+                "Prepared graph belongs to a different binding or frame batch"
+            )
+        if self.offsets is not None:
+            xp_check_all(
+                self.offsets == frames.slot_offsets,
+                "Prepared graph requires the same frame boundaries",
+            )
+        return self.batch
 
 
 class SiteBatchGraph(BatchGraph):
@@ -364,9 +482,17 @@ def build_batch_graph(
     spec = BoundedGeometry.from_atomic(atomic, has_grid=model.has_grid())
     if spin is not None and spec.complete_frames:
         raise ValueError("Molecular frames do not support spin.")
-    if spin is not None and hasattr(type(model), "build_site_graph"):
-        return model.build_site_graph(
-            coord, atype, spin, box, n_node, method=method, with_csr=with_csr
+    if model.site_offsets is not None:
+        from deepmd.execution.geometry.spin import (
+            build_site_batch,
+        )
+
+        if spin is None:
+            raise ValueError(
+                "Virtual sites require spin vectors for the physical atoms."
+            )
+        return build_site_batch(
+            model, coord, atype, spin, box, n_node, method=method, with_csr=with_csr
         )
     edge_dtype = (
         get_xp_precision(torch, spec.edge_precision)

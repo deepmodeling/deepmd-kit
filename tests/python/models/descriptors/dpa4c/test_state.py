@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
 from deepmd.execution.runtime import (

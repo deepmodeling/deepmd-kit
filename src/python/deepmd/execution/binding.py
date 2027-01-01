@@ -38,8 +38,8 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.computation import (
         Computation,
         DirectValues,
+        FrameExchange,
         Model,
-        RowExchange,
     )
     from deepmd.execution.compilers import (
         Program,
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     )
     from deepmd.execution.geometry.batch import (
         BatchGraph,
+        PreparedGraph,
     )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
@@ -74,18 +75,27 @@ class Target:
 
     Padded frames use the model's search. Candidate rows describe directed
     images of complete frames. Domain rows require a partition and exchange.
+    Geometry uses the interface precision unless a session fixes its own
+    floating-point dtype for coordinates, neighbor selection and forces.
     """
 
     device: torch.device
     layout: Literal["padded", "candidates", "domain"] = "padded"
+    geometry_dtype: torch.dtype | None = None
 
     def __post_init__(self) -> None:
+        import torch
+
         from deepmd.device import (
             resolve_device,
         )
 
         if self.layout not in ("padded", "candidates", "domain"):
             raise ValueError(f"Unknown execution layout {self.layout!r}")
+        if self.geometry_dtype not in (None, torch.float32, torch.float64):
+            raise ValueError(
+                f"Expected float32 or float64 geometry, got {self.geometry_dtype}"
+            )
         object.__setattr__(self, "device", resolve_device(self.device))
 
 
@@ -110,6 +120,7 @@ class Evaluator:
     computation: Computation
     responses: Requirements
     precision: MatmulPrecisionPolicy | None
+    amp: bool
     graph_method: str | None = None
     plan: GraphPlan | None = None
     executor: ModelExecutor | None = None
@@ -120,6 +131,42 @@ class Evaluator:
     @property
     def frame_requirements(self) -> FrameRequirements:
         return self.computation.frame_requirements
+
+    def prepare_graph(self, frames: AtomicFrames) -> PreparedGraph:
+        """Prepare the central neighborhood without observing training history."""
+        import torch
+
+        from deepmd.execution.geometry.batch import (
+            BatchGraph,
+            PreparedGraph,
+            build_batch_graph,
+        )
+        from deepmd.execution.response.differentiate import (
+            _prepare_frames,
+        )
+
+        if self.computation.neighborhood is None or self.target.layout != "padded":
+            raise ValueError("Preparing a graph requires an internal neighborhood")
+        with torch.no_grad():
+            original = frames
+            frames = _prepare_frames(
+                frames, self.computation, packed=self.plan is not None
+            )
+            if self.plan is None:
+                batch = BatchGraph(*self.computation.neighborhood(frames))
+                return PreparedGraph.capture(self, original, batch)
+            conditions = frames.conditions
+            batch = build_batch_graph(
+                self.plan.model,
+                self.graph_method,
+                frames.positions,
+                frames.atom_types,
+                frames.cell.reshape(frames.nframes, 9) if frames.pbc else None,
+                frames.slot_offsets.diff() if frames.slot_offsets is not None else None,
+                spin=conditions["spin"].values if "spin" in conditions else None,
+                grid=conditions["grid"].values if "grid" in conditions else None,
+            )
+            return PreparedGraph.capture(self, original, batch)
 
     @property
     def supports_candidates(self) -> bool:
@@ -209,7 +256,7 @@ class Evaluator:
         *,
         hvp_probe: torch.Tensor | None = None,
         mat_draws: tuple[torch.Tensor | None, ...] | None = None,
-        prepared_batch: BatchGraph | None = None,
+        prepared_batch: PreparedGraph | None = None,
         geometries: list[BatchGraph] | None = None,
         offsets: torch.Tensor | None = None,
         source: torch.Tensor | None = None,
@@ -247,18 +294,25 @@ class Evaluator:
             exchange = FeatureExchange(
                 partition, offsets.shape[0] - 1, frames.positions.shape[-2]
             )
-        results = self._local(
-            frames,
-            hvp_probe=hvp_probe,
-            mat_draws=mat_draws,
-            prepared_batch=prepared_batch,
-            geometries=geometries,
-            offsets=offsets,
-            source=source,
-            image_shifts=image_shifts,
-            stable_ids=stable_ids,
-            exchange=exchange,
+        from deepmd.execution.runtime.precision import (
+            evaluation_amp,
         )
+
+        with evaluation_amp(self.amp):
+            results = self._local(
+                frames,
+                hvp_probe=hvp_probe,
+                mat_draws=mat_draws,
+                prepared_batch=prepared_batch.consume(self, frames)
+                if prepared_batch is not None
+                else None,
+                geometries=geometries,
+                offsets=offsets,
+                source=source,
+                image_shifts=image_shifts,
+                stable_ids=stable_ids,
+                exchange=exchange,
+            )
         if partition is None:
             return results
         return return_outputs(
@@ -277,7 +331,7 @@ class Evaluator:
         source: torch.Tensor | None = None,
         image_shifts: torch.Tensor | None = None,
         stable_ids: torch.Tensor | None = None,
-        exchange: RowExchange | None = None,
+        exchange: FrameExchange | None = None,
     ) -> ModelOutputs | Prediction:
         """Compute a local share including unreturned endpoint contributions."""
         from deepmd.execution.response.differentiate import (
@@ -362,6 +416,7 @@ class Evaluator:
             frames,
             hvp_probe,
             self.precision,
+            geometry_dtype=self.target.geometry_dtype,
             kernel=selected.kernel,
             plan=self.plan,
             graph_method=self.graph_method,
@@ -413,9 +468,15 @@ class Evaluator:
         return outputs
 
 
-def _resolve(model: Model, request: Request, target: Target) -> Evaluator:
+def _resolve(
+    model: Model, request: Request, target: Target, *, deployment: bool = False
+) -> Evaluator:
     from deepmd.execution.kernels import (
         match,
+    )
+    from deepmd.execution.runtime.precision import (
+        MatmulPrecisionPolicy,
+        evaluation_amp_enabled,
     )
 
     needs = requirements(model, request)
@@ -428,14 +489,12 @@ def _resolve(model: Model, request: Request, target: Target) -> Evaluator:
         raise ValueError("Force differences require a deterministic computation")
     precision = None
     if needs.hessian is not None or needs.hvp is not None:
-        from deepmd.execution.runtime.precision import (
-            MatmulPrecisionPolicy,
-        )
-
         precision = MatmulPrecisionPolicy(
             enable_tf32=False, device=target.device, eval_precision="highest"
         )
-    result = Evaluator(model, request, target, selected, needs, precision)
+    result = Evaluator(
+        model, request, target, selected, needs, precision, evaluation_amp_enabled()
+    )
     if target.layout == "domain" and not result.supports_domain:
         raise ValueError("This calculation cannot use a spatial partition")
     if target.layout == "candidates" and not result.supports_candidates:
@@ -452,7 +511,33 @@ def _resolve(model: Model, request: Request, target: Target) -> Evaluator:
         result = replace(
             result, computation=replace(selected, frame_requirements=frames)
         )
-    return match(model, result)
+    result = match(model, result)
+    compute = result.computation.compute
+    if result.kernel is not None or not hasattr(compute, "bind_functions"):
+        return result
+    from deepmd.execution.kernels.matching.operations import (
+        choose,
+    )
+
+    observe = result.computation.observe_contacts
+    if observe is not None and observe == getattr(
+        getattr(model, "atomic_model", None), "observe_contacts", None
+    ):
+        from deepmd.execution.kernels.matching.contact import (
+            record_edges,
+        )
+
+        observe = partial(observe, record=record_edges)
+    return replace(
+        result,
+        computation=replace(
+            result.computation,
+            observe_contacts=observe,
+            compute=compute.bind_functions(
+                partial(choose, device=target.device, deployment=deployment)
+            ),
+        ),
+    )
 
 
 def bind(
@@ -482,15 +567,35 @@ def bind(
 
         return bind_search(evaluator)
     if evaluator.computation.neighborhood is not None:
+        from deepmd.dpmodel.model.dp_model import (
+            AtomicEvaluation,
+        )
         from deepmd.execution.programs.graph import (
             graph_plan,
         )
 
-        if request.features:
-            raise ValueError("Feature requests require a direct frame computation")
-        evaluator = replace(
-            evaluator, graph_method=graph_method, plan=graph_plan(evaluator)
-        )
+        computation = evaluator.computation
+        compute = computation.compute
+        # The compact graph program implements the selected atomic reduction.
+        # A different callable can add terms even with identical parameters.
+        if (
+            type(compute) is AtomicEvaluation
+            and compute.model is model
+            and compute.neighborhood is computation.neighborhood
+            and not compute.features
+        ):
+            evaluator = replace(
+                evaluator, graph_method=graph_method, plan=graph_plan(evaluator)
+            )
+        else:
+            from deepmd.execution.geometry.candidates import (
+                bind_search,
+            )
+
+            method = graph_method or "auto"
+            evaluator = bind_search(
+                replace(evaluator, graph_method=method), method=method
+            )
     if compile:
         from deepmd.execution.compilers import (
             compile_callable,
@@ -509,10 +614,15 @@ def build_entry(
     from deepmd.execution.compilers import (
         deployment_programs,
     )
+    from deepmd.execution.runtime.precision import (
+        evaluation_amp,
+    )
 
     if request.parameter_gradients or request.feature_gradients:
         raise ValueError("Deployment cannot retain training gradients")
-    evaluate = _resolve(model, request, target)
+    evaluate = _resolve(model, request, target, deployment=True)
     if target.layout == "domain" and not evaluate.supports_domain_program:
         raise ValueError("This program cannot exchange remote long-range sources")
-    return deployment_programs(evaluate)
+
+    with evaluation_amp(evaluate.amp):
+        return deployment_programs(evaluate)

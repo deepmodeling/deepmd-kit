@@ -19,6 +19,9 @@ DEFAULT_CLAMP = 0.75
 """Fraction of a pair's data edge at and below which the learned part reads a
 frozen separation."""
 
+#: Bin width for per-frame minima in Å.
+CONTACT_RESOLUTION = 1e-6
+
 DEFAULT_SUPPORT = 3
 """Number of occupied distance bins needed to set a pair data edge."""
 

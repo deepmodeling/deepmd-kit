@@ -25,7 +25,7 @@ import torch
 from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     compact_degree_kernel_size,
 )
-from deepmd.execution.descriptors.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     SO2Convolution,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
@@ -117,13 +117,13 @@ def test_two_source_projection_and_destination_operand(
         replace,
     )
 
+    from deepmd.dpmodel.descriptor.dpa4_nn.block import (
+        SeZMInteractionBlock,
+    )
     from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
         EdgeCache,
     )
     from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Convolution as DPConvolution
-    from deepmd.execution.descriptors.dpa4_nn.block import (
-        SeZMInteractionBlock,
-    )
 
     from ....cases.models.dpa4 import (
         jitter_zero_arrays,

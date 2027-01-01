@@ -33,6 +33,9 @@ from deepmd.deploy.package import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -344,11 +347,11 @@ def contact_program(
         "box": torch.as_tensor(cells, device=device),
         **{key: torch.as_tensor(value, device=device) for key, value in extra.items()},
     }
-    initial = model(**inputs)["energy"]
+    initial = forward_graph(model, **inputs)["energy"]
     edges = model.atomic_model.models[0].descriptor.contact_clamp.edges
     with torch.no_grad():
         edges[:2, :2] = edges.new_tensor([[1.0, 1.9], [1.9, 1.5]])
-    expected = model(**inputs, do_atomic_virial=True)
+    expected = forward_graph(model, **inputs, do_atomic_virial=True)
     assert (initial - expected["energy"]).abs().max() > 1e-6
 
     checkpoint = tmp_path / "model.pt"

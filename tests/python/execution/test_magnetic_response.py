@@ -23,6 +23,9 @@ from deepmd.execution.geometry.candidates import (
     build_candidates,
     with_candidates,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -113,7 +116,9 @@ def test_coincident_sites_and_shared_moments() -> None:
     torch.testing.assert_close(total, torch.zeros_like(total), rtol=0, atol=1e-9)
     assert not output["force"].requires_grad
     assert output["force_mag"].requires_grad
-    reference = model(coord, types.expand(2, -1), spin.expand_as(coord))
+    reference = forward_graph(
+        model, coord, types.expand(2, -1), spin=spin.expand_as(coord)
+    )
     for name in ("force", "force_mag"):
         torch.testing.assert_close(output[name], reference[name], atol=1e-9, rtol=1e-12)
 

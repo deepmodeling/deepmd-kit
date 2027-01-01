@@ -725,11 +725,11 @@ class TestDPA4CEmbedding:
             with (
                 mock.patch.dict(os.environ, DP_CUDA_INFER="1"),
                 mock.patch(
-                    "deepmd.execution.heads.ener_fitting.fused_fitting_available",
+                    "deepmd.execution.kernels.fitting.graph.op_available",
                     return_value=True,
                 ),
                 mock.patch(
-                    "deepmd.execution.heads.ener_fitting.fitting_layout",
+                    "deepmd.execution.kernels.fitting.graph.fitting_layout",
                     side_effect=AssertionError("Embedding must skip fused fitting"),
                 ),
             ):

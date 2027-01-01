@@ -4,11 +4,14 @@ import torch
 from deepmd.dpmodel.composition import (
     DPModel,
 )
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptSeA,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     PropertyFittingNet,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 
 
@@ -29,10 +32,10 @@ def test_padding_atoms_consistency() -> None:
     )
     model = DPModel(ds, ft, type_map=["foo", "bar"]).cpu().eval()
     name = model.get_var_name()
-    result = model(coord, atype, cell)
+    result = forward_graph(model, coord, atype, cell)
     for i, size in enumerate((3, 2)):
-        single = model(
-            coord[i : i + 1, :size], atype[i : i + 1, :size], cell[i : i + 1]
+        single = forward_graph(
+            model, coord[i : i + 1, :size], atype[i : i + 1, :size], cell[i : i + 1]
         )
         expected = single[f"atom_{name}"][0].mean(dim=0)
         torch.testing.assert_close(single[name][0], expected, atol=1e-12, rtol=1e-12)

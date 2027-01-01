@@ -13,11 +13,14 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4 import (
+from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
-from deepmd.execution.descriptors.dpa4_nn.ffn import (
+from deepmd.dpmodel.descriptor.dpa4_nn.ffn import (
     EquivariantFFN,
+)
+from deepmd.execution.kernels.dpa4.selection import (
+    prepare_cuda_freeze,
 )
 from deepmd.execution.runtime import (
     env,
@@ -234,7 +237,7 @@ def test_prepare_cuda_freeze_folds_every_branch_ffn(
     disable_kernel_levels(monkeypatch)
     # The export prepares a CPU copy before tracing.
     descriptor = DescrptDPA4(**_descriptor_options("float32", 12, 4.0))
-    descriptor.to("cpu").eval().prepare_cuda_freeze()
+    prepare_cuda_freeze(descriptor.to("cpu").eval())
     ffns = _branch_ffns(descriptor)
     assert ffns
     assert all(ffn._folded_weight is not None for ffn in ffns)

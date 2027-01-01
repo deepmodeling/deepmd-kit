@@ -22,6 +22,9 @@ from deepmd.deploy.package import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -57,7 +60,7 @@ def test_dpa4c_site_responses(tmp_path: Path, compress: bool) -> None:
         dtype=torch.float64,
     )
     types = torch.tensor([[0, 1, 0]])
-    expected = model(coord, types, do_atomic_virial=True)
+    expected = forward_graph(model, coord, types, do_atomic_virial=True)
     model.train()
     state = torch.random.get_rng_state()
     frozen = freeze_frames(
@@ -91,7 +94,9 @@ def test_dynamic_charge_spin(tmp_path: Path) -> None:
     default = frozen(AtomicFrames(coord, types))
     states = torch.tensor([[0, 1], [2, 3]], dtype=torch.int64)
     for charge in (states, states.flip(0), states):
-        expected = model(coord, types, charge_spin=charge, do_atomic_virial=True)
+        expected = forward_graph(
+            model, coord, types, charge_spin=charge, do_atomic_virial=True
+        )
         result = frozen(AtomicFrames(coord, types, conditions={"charge_spin": charge}))
         assert_frame_outputs(result, expected, rtol=1e-4, atol=8e-6)
         charged = charge[:, 0] == 2
@@ -116,7 +121,7 @@ def test_rejected_reference_fold(tmp_path: Path) -> None:
         assert not torch.allclose(atomic.vacuum_descriptor(), zero_mean)
     types = torch.tensor([[0], [1]])
     xyz = torch.zeros(2, 1, 3, dtype=torch.float64)
-    expected = model(xyz, types)
+    expected = forward_graph(model, xyz, types)
     target = execution.Target(torch.device("cpu"))
     request = execution.Request(ENERGY[:3])
     path = tmp_path / "published.pt2"
@@ -136,7 +141,7 @@ def test_rejected_reference_fold(tmp_path: Path) -> None:
     assert model.training and atomic.descriptor is descriptor
     assert atomic.fitting_net.needs_vacuum_descriptor()
     assert path.read_bytes() == prior and list(tmp_path.iterdir()) == [path]
-    torch.testing.assert_close(model.eval()(xyz, types), expected)
+    torch.testing.assert_close(forward_graph(model.eval(), xyz, types), expected)
 
 
 def test_compiler_error_preserves_source(

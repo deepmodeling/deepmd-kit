@@ -16,16 +16,18 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
-)
-from deepmd.dpmodel.binding import (
-    AtomicComponent,
 )
 from deepmd.dpmodel.elements.output_bias import (
     add_type_bias,
 )
+from deepmd.dpmodel.nn.module import (
+    Module,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
+)
+from deepmd.dpmodel.registry import (
+    AtomicComponent,
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
@@ -35,7 +37,7 @@ from deepmd.files.paths import (
 )
 
 
-class BaseFitting(NativeOP, AtomicComponent, registry="fitting"):
+class BaseFitting(Module, AtomicComponent, registry="fitting"):
     """Define the features, outputs and state of an atomic fitting network."""
 
     _aliases = FITTING_TYPE_ALIASES
@@ -81,6 +83,10 @@ class BaseFitting(NativeOP, AtomicComponent, registry="fitting"):
     def needs_vacuum_descriptor(self) -> bool:
         """Whether the head needs a descriptor for each isolated reference atom."""
         return False
+
+    @abstractmethod
+    def forward(self, *args: Any, **kwargs: Any) -> dict[str, Array]:
+        """Predict the quantities declared by this fitting network."""
 
     @abstractmethod
     def output_def(self) -> FittingOutputDef:

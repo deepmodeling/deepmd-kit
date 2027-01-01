@@ -6,12 +6,11 @@ from unittest import (
 import pytest
 import torch
 
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     EnergyFittingNet,
-    ener_fitting,
 )
-from deepmd.execution.kernels.fitting.graph import (
-    op_available,
+from deepmd.execution.kernels.fitting import (
+    graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -71,7 +70,7 @@ def test_shared_reference_survives_type_remapping() -> None:
 
 @pytest.mark.native_ci
 @pytest.mark.skipif(
-    not op_available(),
+    not graph.op_available(),
     reason="the fused fitting operator is unavailable",
 )
 @pytest.mark.parametrize("activation", ["tanh", "silu"])  # activation_function
@@ -115,14 +114,12 @@ def test_fused_fitting_matches_tensor_layers(
         vacuum = None
 
     kwargs = {"vacuum_descriptor": vacuum}
-    with mock.patch.object(
-        ener_fitting, "graph_fitting", wraps=ener_fitting.graph_fitting
-    ) as fused:
-        actual = fitting.call_graph(descriptor, atype, **kwargs)["energy"]
+    with mock.patch.object(graph, "graph_fitting", wraps=graph.graph_fitting) as fused:
+        actual = graph.evaluate_fitting(fitting, descriptor, atype, **kwargs)["energy"]
         fused.assert_called_once()
         features = {}
-        reference = fitting.call_graph(
-            descriptor, atype, feature_outputs=features, **kwargs
+        reference = graph.evaluate_fitting(
+            fitting, descriptor, atype, feature_outputs=features, **kwargs
         )
     fused.assert_called_once()
     hidden = fitting.nets[0].call_until_last(descriptor)

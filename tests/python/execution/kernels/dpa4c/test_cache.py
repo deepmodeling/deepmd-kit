@@ -8,15 +8,15 @@ from typing import (
 import pytest
 import torch
 
-from deepmd.execution.kernels.dpa4c.graph_compress import (
-    dpa4c_graph_compress,
-)
-from deepmd.execution.kernels.dpa4c.reference import (
+from deepmd.dpmodel.descriptor.dpa4c_nn.compressed import (
     from_graph,
 )
-from deepmd.execution.kernels.dpa4c.tables import (
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
     build_compression_artifacts,
     contact_edges_input,
+)
+from deepmd.execution.kernels.dpa4c.graph_compress import (
+    dpa4c_graph_compress,
 )
 
 from .support import (

@@ -26,11 +26,11 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     to_numpy_array,
     xp_take_along_axis,
 )
-from deepmd.dpmodel.binding import (
+from deepmd.dpmodel.nn.module import (
+    Module,
     parameter_list,
 )
 from deepmd.dpmodel.nn.network import (
@@ -90,7 +90,7 @@ def restore_projection[T](layer: T, record: dict, path: str) -> T:
     return restored
 
 
-class MessagePassingLayer(NativeOP):
+class MessagePassingLayer(Module):
     """Store projections and residual weights in their declared order.
 
     The constructor binds each active projection to its implementation and
@@ -225,7 +225,7 @@ def local_feature_mapping(
     if mapping is None and nall != nloc:
         raise ValueError(
             "Provide mapping for extended neighbor indices. For inter-rank "
-            "exchange, use call_graph with a backend that supports halo exchange."
+            "exchange, supply a row exchange to call_graph."
         )
     return mapping
 

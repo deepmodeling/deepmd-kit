@@ -16,6 +16,9 @@ from deepmd.dpmodel.elements.output_bias import (
 from deepmd.dpmodel.elements.type_map import (
     source_rows_for_target_types,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 
 class TestRecoverNonfinitePresetBias(unittest.TestCase):
@@ -214,7 +217,8 @@ def test_residual_bias_fit_for_unequal_compositions(descriptor: str) -> None:
             "find_energy": np.float32(1.0),
         }
         samples.append(sample)
-        prediction = model(
+        prediction = forward_graph(
+            model,
             torch.as_tensor(sample["coord"], device=DEVICE),
             torch.as_tensor(sample["atype"], device=DEVICE),
         )

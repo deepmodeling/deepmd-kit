@@ -19,6 +19,7 @@ from deepmd.device import (
     parameter_placement,
 )
 from deepmd.dpmodel.descriptor.unimol import (
+    DescrptUniMol,
     unimol_vocabulary,
 )
 from deepmd.dpmodel.fitting.unimol_pretrain import (
@@ -36,9 +37,6 @@ from deepmd.dpmodel.precision import (
 )
 from deepmd.execution.bindings.unimol import (
     apply_unimol_backbone,
-)
-from deepmd.execution.descriptors.unimol import (
-    DescrptUniMol,
 )
 from deepmd.train.loss.unimol import (
     UniMolLoss,
@@ -211,10 +209,10 @@ class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
     )
 
     def test_scaled_queries_round_trip(self) -> None:
-        layer = SelfMultiheadAttention(4, 2, scaling_factor=4, seed=17)
+        layer = SelfMultiheadAttention(4, 2, scaling_factor=4, seed=17).eval()
         query = torch.arange(12, dtype=torch.float64).reshape(1, 3, 4) / 12
         bias = torch.zeros((2, 3, 3), dtype=torch.float64)
-        restored = SelfMultiheadAttention.deserialize(layer.serialize())
+        restored = SelfMultiheadAttention.deserialize(layer.serialize()).eval()
         for expected, actual in zip(
             layer(query, bias), restored(query, bias), strict=True
         ):

@@ -11,24 +11,39 @@ from __future__ import (
     annotations,
 )
 
+import dataclasses
+from contextvars import (
+    copy_context,
+)
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import array_api_compat
 import numpy as np
+import torch
+from torch.nn import (
+    ModuleList,
+)
+from torch.utils.checkpoint import (
+    checkpoint,
+)
 
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
 )
-from deepmd.dpmodel.binding import (
-    module_list,
-    parameter_list,
+from deepmd.dpmodel.descriptor.dpa4_nn.functions import (
+    ARRAY_FUNCTIONS,
+    DPA4Functions,
 )
 from deepmd.dpmodel.nn.experts import (
     expert_counts,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    parameter_list,
 )
 from deepmd.dpmodel.nn.network import (
     Identity,
@@ -69,11 +84,16 @@ from .variables import (
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
+        Iterator,
         Sequence,
     )
 
     from deepmd.dpmodel.array_api import (
         Array,
+    )
+    from deepmd.dpmodel.computation import (
+        RowExchange,
     )
     from deepmd.dpmodel.nn.expert_route import (
         UnitRoute,
@@ -84,7 +104,19 @@ if TYPE_CHECKING:
     )
 
 
-class SeZMInteractionBlock(NativeOP):
+def _checkpoint(operation: Callable[..., torch.Tensor], *inputs: Any) -> torch.Tensor:
+    """Recompute under the forward call's device and derivative policies."""
+    context = copy_context()
+
+    def run(*args: Any) -> torch.Tensor:
+        # The caller may differentiate after leaving the evaluation scope.
+        # A fresh context permits independent pullbacks on a retained graph.
+        return context.copy().run(operation, *args)
+
+    return checkpoint(run, *inputs, use_reentrant=False, preserve_rng_state=True)
+
+
+class SeZMInteractionBlock(Module):
     """
     SeZM interaction block with SO(2) message passing and equivariant FFN stack.
 
@@ -103,11 +135,6 @@ class SeZMInteractionBlock(NativeOP):
     The descriptor owns the interaction schedule and the construction
     settings. Each block records only the variables of its active units.
     """
-
-    _equivariant_norm_cls = EquivariantRMSNorm
-    _convolution_cls = SO2Convolution
-    _ffn_cls = EquivariantFFN
-    _depth_attention_cls = DepthAttnRes
 
     def __init__(
         self,
@@ -169,6 +196,7 @@ class SeZMInteractionBlock(NativeOP):
         seed: int | list[int] | None,
         trainable: bool,
     ) -> None:
+        super().__init__()
         self.trainable = bool(trainable)
         self.experts = None if experts is None else expert_counts(experts)
         self.lmax = int(lmax)
@@ -208,7 +236,7 @@ class SeZMInteractionBlock(NativeOP):
             self.so2_post_norm, self.lmax, eps=so2_post_norm_eps
         )
 
-        self.so2_conv = self._convolution_cls(
+        self.so2_conv = SO2Convolution(
             parity=parity,
             lmax=self.lmax,
             mmax=mmax,
@@ -250,15 +278,15 @@ class SeZMInteractionBlock(NativeOP):
         )
 
         # === Step 2. FFN subblock sequence ===
-        pre_ffn_norms: list[NativeOP] = []
-        post_ffn_norms: list[NativeOP] = []
+        pre_ffn_norms: list[Module] = []
+        post_ffn_norms: list[Module] = []
         ffns: list[EquivariantFFN] = []
 
         for i in range(self.ffn_blocks):
             pre_ffn_norms.append(self._residual_norm(ffn_pre_norm, self.node_lmax))
             post_ffn_norms.append(self._residual_norm(ffn_post_norm, self.node_lmax))
             ffns.append(
-                self._ffn_cls(
+                EquivariantFFN(
                     parity=parity,
                     lmax=self.node_lmax,
                     channels=self.channels,
@@ -279,9 +307,9 @@ class SeZMInteractionBlock(NativeOP):
                 )
             )
 
-        self.pre_ffn_norms = module_list(self, pre_ffn_norms)
-        self.post_ffn_norms = module_list(self, post_ffn_norms)
-        self.ffns = module_list(self, ffns)
+        self.pre_ffn_norms = ModuleList(pre_ffn_norms)
+        self.post_ffn_norms = ModuleList(post_ffn_norms)
+        self.ffns = ModuleList(ffns)
 
         # Optional per-channel LayerScale on each FFN residual branch
         if self.layer_scale:
@@ -303,10 +331,10 @@ class SeZMInteractionBlock(NativeOP):
             self.block_attn_res_mode, seed_block_attn
         )
 
-    def _residual_norm(self, enabled: bool, lmax: int, eps: float = 1e-5) -> NativeOP:
+    def _residual_norm(self, enabled: bool, lmax: int, eps: float = 1e-5) -> Module:
         if not enabled:
             return Identity()
-        return self._equivariant_norm_cls(
+        return EquivariantRMSNorm(
             lmax,
             self.channels,
             n_focus=1,
@@ -321,7 +349,7 @@ class SeZMInteractionBlock(NativeOP):
         if mode == "none":
             return None, None
         projections = [
-            self._depth_attention_cls(
+            DepthAttnRes(
                 channels=self.channels,
                 input_dependent=mode == "dependent",
                 eps=self.eps,
@@ -332,7 +360,7 @@ class SeZMInteractionBlock(NativeOP):
             )
             for i in range(self.ffn_blocks + 1)
         ]
-        return projections[0], module_list(self, projections[1:])
+        return projections[0], ModuleList(projections[1:])
 
     def call(
         self,
@@ -340,8 +368,9 @@ class SeZMInteractionBlock(NativeOP):
         edge_cache: EdgeCache,
         radial_feat: Array,
         unit_history: list[Array] | None = None,
-        comm_dict: dict[str, Array] | None = None,
+        comm_dict: RowExchange | None = None,
         ffn_routes: Sequence[UnitRoute] | None = None,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> tuple[Array, list[Array]]:
         """
         Parameters
@@ -375,10 +404,12 @@ class SeZMInteractionBlock(NativeOP):
             attention records their sum. Residual shortcuts need no history.
         """
         if not self.use_full_attn_res and not self.use_block_attn_res:
-            x = x + self._run_so2_unit(x, edge_cache, radial_feat, comm_dict)
+            x = x + self._run_so2_unit(
+                x, edge_cache, radial_feat, comm_dict, functions=functions
+            )
             for i in range(self.ffn_blocks):
                 route = None if ffn_routes is None else ffn_routes[i]
-                x = x + self._run_ffn_unit(x, i, route)
+                x = x + self._run_ffn_unit(x, i, route, functions=functions)
             return x, []
 
         if self.use_full_attn_res:
@@ -390,51 +421,65 @@ class SeZMInteractionBlock(NativeOP):
         source = attention(
             sources=unit_history, scalar_extractor=node_scalar, current_x=x
         )
-        x = self._run_so2_unit(source, edge_cache, radial_feat, comm_dict)
+        x = self._run_so2_unit(
+            source, edge_cache, radial_feat, comm_dict, functions=functions
+        )
         # Unit attention extends the history after each update. Block
         # attention keeps a running sum in its single unfinished entry.
         history = [*unit_history, x]
         for i, layer in enumerate(ffn_attention):
             source = layer(sources=history, scalar_extractor=node_scalar, current_x=x)
             route = None if ffn_routes is None else ffn_routes[i]
-            x = self._run_ffn_unit(source, i, route)
+            x = self._run_ffn_unit(source, i, route, functions=functions)
             if self.use_full_attn_res:
                 history.append(x)
             else:
                 history[-1] = history[-1] + x
         return x, history[len(unit_history) :]
 
-    def _exchange_features(self, x: Array, comm_dict: dict[str, Array]) -> Array:
-        """Copy global-basis coefficients row by row to preserve equivariance."""
-        raise NotImplementedError(
-            "Multi-rank feature exchange requires the PyTorch execution backend."
-        )
+    def _exchange_features(
+        self, x: torch.Tensor, comm_dict: RowExchange
+    ) -> torch.Tensor:
+        """Exchange each node's multipole coefficients as a single row.
+
+        All ranks use the same Cartesian frame. The adjoint accumulates
+        the ghost coefficients' gradients on their owners.
+        """
+        rows = x.flatten(start_dim=1)
+        return comm_dict.exchange(rows.contiguous()).reshape(x.shape)
 
     def _run_so2_unit(
         self,
         x: Array,
         edge_cache: EdgeCache,
         radial_feat: Array,
-        comm_dict: dict[str, Array] | None = None,
+        comm_dict: RowExchange | None = None,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> Array:
         """Project both endpoints and exchange the source halo before convolution."""
         pre = x if self.node_lmax == self.lmax else x[:, : self.mp_ebed_dim, :, :]
         if self.so2_pre_norm:
-            pre = self.pre_so2_norm(pre)
+            pre = functions.apply(self.pre_so2_norm, pre)
         source, edge_cache = self.so2_conv.project_endpoints(pre, edge_cache)
         if comm_dict is not None:
             source = self._exchange_features(source, comm_dict)
-        return self._run_projected_so2(source, edge_cache, radial_feat)
+        return self._run_projected_so2(
+            source, edge_cache, radial_feat, functions=functions
+        )
 
-    def _run_projected_so2(
-        self, source: Array, edge_cache: EdgeCache, radial_feat: Array
+    def _projected_so2(
+        self,
+        source: Array,
+        edge_cache: EdgeCache,
+        radial_feat: Array,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> Array:
         """Apply the convolution to the projected node features."""
         xp = array_api_compat.array_namespace(source)
-        update = self.so2_conv(source, edge_cache, radial_feat)
+        update = self.so2_conv(source, edge_cache, radial_feat, functions=functions)
         update = update[:, :, None, :]
         if self.so2_post_norm:
-            update = self.post_so2_norm(update)
+            update = functions.apply(self.post_so2_norm, update)
         if self.node_lmax == self.lmax:
             return update
         padding = xp.zeros(
@@ -444,11 +489,12 @@ class SeZMInteractionBlock(NativeOP):
         )
         return xp.concat([update, padding], axis=1)
 
-    def _run_ffn_unit(
+    def _ffn_unit(
         self,
         x: Array,
         unit_idx: int,
         route: UnitRoute | None = None,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> Array:
         """
         Run one FFN subblock without the outer unit-level residual shortcut.
@@ -467,9 +513,9 @@ class SeZMInteractionBlock(NativeOP):
         Array
             FFN unit output with shape `(N, D, 1, C)`.
         """
-        x_pre = self.pre_ffn_norms[unit_idx](x)
-        y: Array = self.ffns[unit_idx](x_pre, route)
-        y = self.post_ffn_norms[unit_idx](y)
+        x_pre = functions.apply(self.pre_ffn_norms[unit_idx], x)
+        y: Array = self.ffns[unit_idx](x_pre, route, functions=functions)
+        y = functions.apply(self.post_ffn_norms[unit_idx], y)
         if self.layer_scale:
             xp = array_api_compat.array_namespace(x)
             device = array_api_compat.device(x)
@@ -504,3 +550,55 @@ class SeZMInteractionBlock(NativeOP):
         )
         if self.adam_ffn_layer_scales is not None:
             restore_parameter_list(self, variables, "adam_ffn_layer_scales")
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        if self.adam_ffn_layer_scales is not None:
+            for scale in self.adam_ffn_layer_scales:
+                yield scale, "adam"
+
+    def _use_infer_activation_checkpoint(
+        self, functions: DPA4Functions, *tensors: torch.Tensor
+    ) -> bool:
+        return (
+            not self.training
+            and functions.checkpoint
+            and torch.is_grad_enabled()
+            and any(tensor.requires_grad for tensor in tensors)
+        )
+
+    def _run_projected_so2(
+        self,
+        source: torch.Tensor,
+        edge_cache: EdgeCache,
+        radial_feat: torch.Tensor,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
+    ) -> torch.Tensor:
+        if self._use_infer_activation_checkpoint(functions, source, radial_feat):
+            # The halo exchange precedes this call, so recomputing the
+            # convolution never issues a second exchange in backward. The
+            # packed Wigner runs are differentiable and shared across blocks
+            # of one degree; populate them outside the checkpoint so the first
+            # pass and its replay see the same cached tensors.
+            if (conv := functions.layers.get(self.so2_conv)) is not None:
+                conv.prepare_checkpoint_runs(self.so2_conv, edge_cache)
+            cache = dataclasses.replace(
+                edge_cache,
+                D_to_m_cache=None,
+                Dt_from_m_cache=None,
+            )
+            return _checkpoint(
+                self._projected_so2, source, cache, radial_feat, functions
+            )
+        return self._projected_so2(source, edge_cache, radial_feat, functions=functions)
+
+    def _run_ffn_unit(
+        self,
+        x: torch.Tensor,
+        unit_idx: int,
+        route: Any = None,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
+    ) -> torch.Tensor:
+        run_ffn = self._ffn_unit
+        if self._use_infer_activation_checkpoint(functions, x):
+            return _checkpoint(run_ffn, x, unit_idx, route, functions)
+        return run_ffn(x, unit_idx, route, functions)

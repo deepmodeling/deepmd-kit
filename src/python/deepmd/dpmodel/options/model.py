@@ -17,10 +17,8 @@ from deepmd.components import (
 from deepmd.dpmodel.elements.output_bias import (
     bundled_preset_out_bias_tables,
 )
-from deepmd.dpmodel.neighbor.contact_clamp import (
-    CONTACT_RESOLUTION,
-)
 from deepmd.dpmodel.neighbor.short_range import (
+    CONTACT_RESOLUTION,
     DEFAULT_CLAMP,
     DEFAULT_INNER_MODE,
     DEFAULT_SMIN_ALPHA,

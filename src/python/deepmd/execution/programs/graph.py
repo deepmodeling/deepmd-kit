@@ -2,6 +2,7 @@
 """Geometry, conditions and requested outputs for graph models."""
 
 from collections.abc import (
+    Callable,
     Iterator,
 )
 from contextlib import (
@@ -16,21 +17,17 @@ from typing import (
     NamedTuple,
 )
 
+import array_api_compat
 import torch
 
 from deepmd.dpmodel.atomic_model.geometry import (
     grid_input_coordinates,
     topology_cell,
 )
-from deepmd.dpmodel.charge_state import (
-    CHARGE_STATE_WIDTH,
-    check_charge_state_rows,
-)
 from deepmd.dpmodel.conditions import (
     _check_atom_conditions,
     bind_frame_parameters,
     bind_model_charge_spin,
-    bind_model_conditions,
 )
 from deepmd.dpmodel.model.base_model import (
     model_output_kind,
@@ -42,8 +39,13 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.output_def import (
     OutputRequest,
-    get_deriv_name_mag,
-    get_hessian_name,
+    translate_output,
+)
+from deepmd.dpmodel.precision import (
+    coordinate_dtype,
+)
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
 )
 from deepmd.execution.geometry.batch import (
     BatchGraph,
@@ -60,10 +62,14 @@ from deepmd.execution.response.curvature import (
     assemble_hessian,
     physical_hessians,
 )
+from deepmd.execution.runtime import (
+    env,
+)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.computation import (
         DirectValues,
+        RowExchange,
     )
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
@@ -73,9 +79,6 @@ if TYPE_CHECKING:
     )
     from deepmd.execution.programs.executor import (
         ModelExecutor,
-    )
-    from deepmd.execution.runtime.communication import (
-        RowExchange,
     )
     from deepmd.structures import (
         AtomicFrames,
@@ -129,6 +132,8 @@ class GraphCall(NamedTuple):
     request: frozenset[str] | None
     fields: OutputRequest
     mask_only: bool = False
+    sites: Callable | None = None
+    observe: Callable | None = None
 
     @classmethod
     def from_model(
@@ -154,7 +159,18 @@ class GraphCall(NamedTuple):
             and request is not None
             and request.issubset({"mask"})
         )
-        return cls(model, request, fields, mask_only)
+        from deepmd.execution.kernels.matching.operations import (
+            choose,
+        )
+
+        return cls(
+            model,
+            request,
+            fields,
+            mask_only,
+            model.atomic_model.bind_functions(choose),
+            model.atomic_model.observe_contacts if model.training else None,
+        )
 
 
 class GraphPlan(NamedTuple):
@@ -192,13 +208,21 @@ def graph_plan(evaluate: "Evaluator") -> GraphPlan:
         keys = keys | {"mask_mag"}
     if request.step is not None:
         keys = keys - {"hvp"}
-    center = GraphCall(model, keys, fields, mask_only=not needs.center)
+    sites = evaluate.computation.compute.sites
+    center = GraphCall(
+        model,
+        keys,
+        fields,
+        mask_only=not needs.center,
+        sites=sites,
+        observe=evaluate.computation.observe_contacts,
+    )
     displaced = None
     if request.step is not None:
         displaced = GraphCall(
             model,
             frozenset({"force"}),
-            OutputRequest(
+            fields=OutputRequest(
                 atomic=False,
                 reduced=False,
                 force=True,
@@ -207,6 +231,7 @@ def graph_plan(evaluate: "Evaluator") -> GraphPlan:
                 magnetic=False,
                 second=False,
             ),
+            sites=sites,
         )
     return GraphPlan(model, names, center, displaced)
 
@@ -343,21 +368,17 @@ class GraphInputs(NamedTuple):
         comm_dict: "dict[str, torch.Tensor] | RowExchange | None" = None,
         n_global: torch.Tensor | None = None,
         input_precision: torch.dtype | None = None,
-        internal: bool = False,
         compute_virial: bool = True,
         fields: OutputRequest | None = None,
+        sites: Callable | None = None,
         mat_draws: tuple[torch.Tensor | None, ...] | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Evaluate the model's generic graph lower and apply its output contract.
-
-        The model's internal API restores its own fields before translating
-        them. Program dispatch lives outside this method so traced functions
-        lower directly into the tensor calculation.
-        """
+        """Compute the graph responses and expose the requested physical fields."""
         inputs = self
         if n_global is not None and n_global is not self.graph.n_global:
             inputs = self._replace(graph=replace(self.graph, n_global=n_global))
-        result = model.forward_common_lower_graph(
+        result = evaluate_graph_outputs(
+            model,
             inputs,
             topologies=topologies,
             hvp_probes=probes,
@@ -367,15 +388,27 @@ class GraphInputs(NamedTuple):
             comm_dict=comm_dict,
             compute_virial=compute_virial,
             fields=fields,
+            sites_fn=sites,
             mat_draws=mat_draws,
         )
-        if internal:
-            return result
+        definition = model.model_output_def()
         if input_precision is not None:
-            result = model._output_type_cast(result, input_precision)
-        return model._translate_eager_call(
+            for name, value in result.items():
+                field = definition.get(name)
+                if field is not None and field.is_reduced():
+                    result[name] = value.to(env.GLOBAL_PT_ENER_FLOAT_PRECISION)
+                elif value.is_floating_point():
+                    result[name] = value.to(input_precision)
+        if (
+            model.has_spin()
+            and model.site_offsets is None
+            and (request is None or "mask_mag" in request)
+        ):
+            result["mask_mag"] = model.magnetic_mask(self.atype)
+        return translate_output(
+            definition,
             result,
-            self.atype,
+            model_output_kind(model),
             do_atomic_virial=do_atomic_virial,
             request=request,
         )
@@ -390,7 +423,6 @@ def evaluate_graph(
     hessian_layout: tuple[torch.Tensor, int] | None = None,
     input_precision: torch.dtype | None = None,
     executor: "ModelExecutor | None" = None,
-    internal: bool = False,
     mat_draws: tuple[torch.Tensor | None, ...] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Dispatch one bound request according to the actual batch layout."""
@@ -402,7 +434,6 @@ def evaluate_graph(
         # A trace with dynamic attention pairs cannot lower an indexed
         # read from an empty node axis, even if the index is empty.
         and inputs.atype.numel() > 0
-        and not internal
     ):
 
         def run(
@@ -454,8 +485,8 @@ def evaluate_graph(
         do_atomic_virial=call.fields.atom_virial,
         request=call.request,
         input_precision=input_precision,
-        internal=internal,
         fields=call.fields,
+        sites=call.sites,
         mat_draws=mat_draws,
     )
 
@@ -488,6 +519,7 @@ def _prepare_batch(
     prepared_batch: BatchGraph | None = None,
     displaced: bool = False,
     needs_derivatives: bool = False,
+    geometry_dtype: torch.dtype | None = None,
 ) -> tuple[BatchGraph, GraphInputs, torch.Tensor, torch.Tensor | None, torch.dtype]:
     """Build a physical graph outside the trace and align its input fields."""
     if neighbor_list is not None and method is not None:
@@ -510,8 +542,28 @@ def _prepare_batch(
                 grid,
             )
         )
-    coord, local_box, fparam, aparam, charge_spin, spin, precision = (
-        model._input_type_cast(coord, box, fparam, aparam, charge_spin, spin)
+    precision = coordinate_dtype(array_api_compat.array_namespace(coord), coord.dtype)
+    dtype = geometry_dtype or env.GLOBAL_PT_FLOAT_PRECISION
+    if model.site_offsets is not None:
+        if spin is None:
+            raise ValueError(
+                "Virtual sites require spin vectors for the physical atoms."
+            )
+        # Displace a site in the joint precision of its owner and offset.
+        # Rounding the owner before displacement can change distance ties.
+        spin = spin.to(torch.promote_types(spin.dtype, model.virtual_scale_mask.dtype))
+        precision = torch.promote_types(precision, spin.dtype)
+        coord = coord.to(precision)
+    else:
+        coord = coord.to(dtype)
+        if spin is not None:
+            spin = spin.to(precision).to(dtype)
+
+    def cast(value: torch.Tensor | None) -> torch.Tensor | None:
+        return None if value is None else value.to(precision).to(dtype)
+
+    local_box, fparam, aparam, charge_spin = map(
+        cast, (box, fparam, aparam, charge_spin)
     )
     positions = coord.reshape(*atype.shape, 3)
     nframes = atype.shape[0] if n_node is None else n_node.shape[0]
@@ -535,8 +587,6 @@ def _prepare_batch(
         )
     else:
         batch = batch.for_evaluation()
-    if not displaced:
-        model.observe_contacts(batch.graph, batch.atype)
     inputs = GraphInputs.from_batch(
         model,
         batch,
@@ -548,93 +598,6 @@ def _prepare_batch(
     )
     cell = topology_cell(model.atomic_model, box, local_box)
     return batch, inputs, coord, cell, precision
-
-
-def internal_graph_output(
-    model: torch.nn.Module,
-    coord: torch.Tensor,
-    atype: torch.Tensor,
-    box: torch.Tensor | None = None,
-    *,
-    n_node: torch.Tensor | None = None,
-    grid: torch.Tensor | None = None,
-    fparam: torch.Tensor | None = None,
-    aparam: torch.Tensor | None = None,
-    charge_spin: torch.Tensor | None = None,
-    spin: torch.Tensor | None = None,
-    do_atomic_virial: bool = False,
-    neighbor_list: Any | None = None,
-    neighbor_graph_method: str | None = None,
-    request: frozenset[str] | None = None,
-) -> dict[str, torch.Tensor]:
-    """Return model fields before the head translates public names and shapes."""
-    nframes = atype.shape[0] if n_node is None else n_node.shape[0]
-    fparam, charge_spin = bind_model_conditions(
-        model.atomic_model,
-        atype,
-        nframes,
-        fparam=fparam,
-        aparam=aparam,
-        charge_spin=charge_spin,
-        spin=spin,
-    )
-    definition = model.atomic_output_def()
-    hessian = (request is None or "hessian" in request) and any(
-        field.r_hessian for field in definition.values()
-    )
-    if hessian and n_node is not None:
-        raise NotImplementedError(_HESSIAN_AXIS_ERROR)
-    coord, box, grid = grid_input_coordinates(coord, box, grid, aparam)
-    call = GraphCall.from_model(
-        model,
-        request=request,
-        do_atomic_virial=do_atomic_virial,
-        magnetic=spin is not None,
-        second_derivatives=hessian,
-    )
-
-    # Drop graph storage before allocating outputs in the original precision.
-    def evaluate() -> tuple[dict[str, torch.Tensor], torch.dtype]:
-        batch, inputs, positions, cell, precision = _prepare_batch(
-            model,
-            coord,
-            atype,
-            box,
-            n_node,
-            fparam,
-            aparam,
-            charge_spin,
-            spin,
-            grid=grid,
-            method=neighbor_graph_method,
-            neighbor_list=neighbor_list,
-            needs_derivatives=call.fields.needs_derivatives,
-        )
-        width = atype.shape[1] if n_node is None else 0
-        result = evaluate_graph(
-            call,
-            inputs,
-            batch.topologies(model.atomic_model, positions, cell),
-            internal=True,
-            hessian_layout=(batch.node_index, width) if hessian else None,
-        )
-        # A bare backbone can receive spin before a head declares magnetic fields.
-        extra = ()
-        if spin is not None and not model.has_spin():
-            extra = tuple(
-                get_deriv_name_mag(key)
-                for key, field in definition.items()
-                if field.r_differentiable
-            )
-        output_fields = model.model_output_def() if n_node is None else {}
-        result = batch.restore(
-            result, output_fields, width, extra_nodes=extra, grid=grid
-        )
-        return result, precision
-
-    with _derivative_mode(call.fields.needs_derivatives):
-        result, precision = evaluate()
-    return model._output_type_cast(result, precision)
 
 
 def forward_graph(
@@ -655,8 +618,16 @@ def forward_graph(
     prepared_batch: BatchGraph | None = None,
     compute_hessian: bool = False,
     do_atomic_virial: bool = False,
+    neighbor_list: Any | None = None,
+    method: str | None = None,
 ) -> dict[str, torch.Tensor]:
     """Prepare compact geometry outside the trace and restore the input layout."""
+    if model.has_spin() and spin is None:
+        raise ValueError("Provide spin values for all physical atoms")
+    if model.has_grid() and grid is None:
+        raise ValueError("Grid density requires grid coordinates for each frame.")
+    if grid is not None and neighbor_list is not None:
+        raise ValueError("Grid queries do not accept an external neighbor_list.")
     call = GraphCall.from_model(
         model,
         request=request,
@@ -679,6 +650,8 @@ def forward_graph(
         probes=probes,
         prepared_batch=prepared_batch,
         compute_hessian=compute_hessian,
+        neighbor_list=neighbor_list,
+        method=method,
     )
 
 
@@ -700,7 +673,9 @@ def evaluate_batch(
     geometries: list[BatchGraph] | None = None,
     displaced: bool = False,
     compute_hessian: bool = False,
+    geometry_dtype: torch.dtype | None = None,
     method: str | None = None,
+    neighbor_list: Any | None = None,
     mat_draws: tuple[torch.Tensor | None, ...] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Evaluate a selected graph call on a padded or packed batch."""
@@ -714,17 +689,8 @@ def evaluate_batch(
     nloc = atype.shape[1] if n_node is None else 0
     _check_atom_conditions(model.atomic_model, atype, aparam, spin)
     fparam = bind_frame_parameters(model.atomic_model, nframes, fparam)
-    if charge_spin is not None:
-        if model.get_dim_chg_spin() <= 0:
-            charge_spin = bind_model_charge_spin(
-                model.atomic_model, nframes, charge_spin
-            )
-        else:
-            real = charge_spin.is_floating_point() or (
-                not charge_spin.is_complex() and charge_spin.dtype != torch.bool
-            )
-            rows = check_charge_state_rows(charge_spin.shape, nframes, real=real)
-            charge_spin = charge_spin.reshape(rows, CHARGE_STATE_WIDTH)
+    # Resolve folded states and table indices before any working-precision cast.
+    charge_spin = bind_model_charge_spin(model.atomic_model, nframes, charge_spin)
     if probes is not None and (
         probes.ndim < 2
         or probes.shape[-1] <= 0
@@ -753,8 +719,12 @@ def evaluate_batch(
             prepared_batch=prepared_batch,
             displaced=displaced,
             needs_derivatives=fields.needs_derivatives,
+            geometry_dtype=geometry_dtype,
             method=method,
+            neighbor_list=neighbor_list,
         )
+        if not displaced and call.observe is not None:
+            call.observe(batch.graph, batch.atype)
         if geometries is not None:
             # Participation follows the actual selected edges, including those
             # entering or leaving the cutoff at displaced probe coordinates.
@@ -785,15 +755,12 @@ def evaluate_batch(
                 topologies,
                 request=empty_request,
                 fields=fields._replace(atomic=True, second=False),
+                sites=call.sites,
                 do_atomic_virial=do_atomic_virial,
                 input_precision=input_precision,
                 mat_draws=mat_draws,
             )
-            hessian_key = get_hessian_name("energy")
-            zero = result["atom_energy"].sum().to(force_dtype(inputs.graph))
-            zero = model._output_type_cast({hessian_key: zero}, input_precision)[
-                hessian_key
-            ]
+            zero = result["atom_energy"].sum().to(input_precision)
             energy_shape = model.atomic_output_def()["energy"].shape
             components = () if energy_shape == [1] else tuple(energy_shape)
             result["hessian"] = zero.expand(nframes, *components, 3 * nloc, 3 * nloc)
@@ -866,6 +833,7 @@ def evaluate_frames(
             prepared_batch=prepared if center else None,
             displaced=not center,
             geometries=geometries,
+            geometry_dtype=coord.dtype,
             compute_hessian=full and center,
             probes=None if full else probes,
             mat_draws=mat_draws,

@@ -7,6 +7,7 @@ from __future__ import (
 
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import torch
@@ -158,7 +159,7 @@ def value_radial_inputs(
     return rad_feat, kc, basis.flatten(), rank
 
 
-def value_wigner_operand(conv: SO2Convolution, edge_cache: EdgeCache) -> Tensor:
+def value_wigner_operand(edge_cache: EdgeCache, provider: Any) -> Tensor:
     """Wigner operand of the value and attention streams.
 
     General rotations and zonal gathers can address arbitrary entries of the
@@ -169,8 +170,6 @@ def value_wigner_operand(conv: SO2Convolution, edge_cache: EdgeCache) -> Tensor:
 
     Parameters
     ----------
-    conv : SO2Convolution
-        The convolution block whose value stream is being evaluated.
     edge_cache : EdgeCache
         The step's edge feature cache.
 
@@ -188,7 +187,6 @@ def value_wigner_operand(conv: SO2Convolution, edge_cache: EdgeCache) -> Tensor:
     """
     if edge_cache.D_full is not None:
         return edge_cache.D_full
-    provider = conv.wigner_provider()
     if provider is None:
         raise RuntimeError(
             "the value stream has no Wigner operand: the dense blocks were "

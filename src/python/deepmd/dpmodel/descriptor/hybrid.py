@@ -4,9 +4,6 @@ from collections.abc import (
     Callable,
     Iterator,
 )
-from contextlib import (
-    nullcontext,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -16,6 +13,9 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.components import (
     canonical_descriptor_type,
@@ -26,9 +26,8 @@ from deepmd.dpmodel.array_api import (
     xp_take_along_axis,
     xp_take_first_n,
 )
-from deepmd.dpmodel.binding import (
-    buffer_list,
-    module_list,
+from deepmd.dpmodel.computation import (
+    RowExchange,
 )
 from deepmd.dpmodel.conditions import (
     collect_folded_charge_states,
@@ -59,6 +58,9 @@ from deepmd.dpmodel.neighbor.nlist import (
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
+from deepmd.dpmodel.nn.module import (
+    buffer_list,
+)
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
@@ -71,6 +73,10 @@ from deepmd.dpmodel.stats.samples import (
 )
 from deepmd.files.paths import (
     DPPath,
+)
+
+from .base_descriptor import (
+    check_saved_indices,
 )
 
 if TYPE_CHECKING:
@@ -167,8 +173,7 @@ class DescrptHybrid(BaseDescriptor):
         A parent slot carries the neighbor type even outside the child radius.
     """
 
-    _descriptor_base = BaseDescriptor
-    _descriptor_amp_context = staticmethod(nullcontext)
+    manages_amp = True
 
     def __init__(
         self,
@@ -190,7 +195,7 @@ class DescrptHybrid(BaseDescriptor):
                 config = child.copy()
                 config.setdefault("type_map", type_map)
                 config.setdefault("ntypes", ntypes)
-                child = self._descriptor_base(**config)
+                child = BaseDescriptor(**config)
             elif not isinstance(child, BaseDescriptor):
                 raise TypeError(
                     f"Hybrid child {index} must be a descriptor or configuration dictionary."
@@ -210,7 +215,7 @@ class DescrptHybrid(BaseDescriptor):
                     )
                 names = order
             children.append(child)
-        self.descrpt_list = module_list(self, children)
+        self.descrpt_list = ModuleList(children)
         if any(
             getattr(child, "contact_clamp", None) is not None
             for child in self.descrpt_list
@@ -667,7 +672,7 @@ class DescrptHybrid(BaseDescriptor):
         nlist: Array,
         mapping: Array | None = None,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[
         Array,
@@ -741,7 +746,7 @@ class DescrptHybrid(BaseDescriptor):
             child_types = (
                 atype_ext if descrpt.requires_complete_frames() else local_types
             )
-            with self._descriptor_amp_context(descrpt):
+            with descrpt.autocast(descrpt.training):
                 invariant, rotation = descrpt(
                     coord_ext, child_types, nl, mapping, **kwargs
                 )[:2]
@@ -755,9 +760,10 @@ class DescrptHybrid(BaseDescriptor):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
         condition: "ExpertCondition | None" = None,
+        children: tuple[Callable, ...] | None = None,
     ) -> GraphFeatures:
         """Evaluate each child on the shared nodes and its own neighborhood.
 
@@ -784,7 +790,10 @@ class DescrptHybrid(BaseDescriptor):
             full_views = full_graph_views(graph, parent_rcut, radii)
         features = []
         views = {}
-        for child, radius in zip(self.descrpt_list, radii, strict=True):
+        operations = self.descrpt_list if children is None else children
+        for child, radius, evaluate in zip(
+            self.descrpt_list, radii, operations, strict=True
+        ):
             view = graph
             if full_views is not None:
                 view = full_views[radius]
@@ -802,8 +811,8 @@ class DescrptHybrid(BaseDescriptor):
                 kwargs["charge_spin"] = charge_spin
             if condition is not None and child.has_experts():
                 kwargs["condition"] = condition
-            with self._descriptor_amp_context(child):
-                output = child(
+            with child.autocast(child.training):
+                output = evaluate(
                     view,
                     atype,
                     type_embedding=child.graph_type_embedding_table(),
@@ -829,7 +838,7 @@ class DescrptHybrid(BaseDescriptor):
     def update_sel(cls, config: dict, selector: UpdateSel) -> dict:
         """Resolve each child with its own cutoff and type grouping."""
         children = [
-            cls._descriptor_base.resolve_selection(child, selector.child("list", i))
+            BaseDescriptor.resolve_selection(child, selector.child("list", i))
             for i, child in enumerate(config["list"])
         ]
         return {**config, "list": children}
@@ -853,6 +862,66 @@ class DescrptHybrid(BaseDescriptor):
         version = data["@version"]
         check_version_compatibility(version, 2, 1)
         return cls(
-            list=[cls._descriptor_base.deserialize(ii) for ii in data["list"]],
+            list=[BaseDescriptor.deserialize(ii) for ii in data["list"]],
             slot_cutoff="parent" if version == 1 else "child",
         )
+
+    @property
+    def finetune_constants(self) -> tuple[str, ...]:
+        """Slot indices follow the target descriptor's ordered quotas."""
+        if self.nlist_cut_idx is None:
+            return ()
+        return tuple(f"nlist_cut_idx.{i}" for i in range(len(self.nlist_cut_idx)))
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        # Equal table lengths do not imply equal per-species slot assignments.
+        for name in self.finetune_constants:
+            check_saved_indices(
+                state_dict,
+                prefix + name,
+                self.get_buffer(name),
+                "hybrid descriptor's neighbor quotas",
+            )
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def _shared_children(
+        self, source: "DescrptHybrid", level: int
+    ) -> Iterator[tuple[BaseDescriptor, BaseDescriptor]]:
+        """Pair child descriptors at corresponding positions in the hierarchy."""
+        if type(self) is not type(source):
+            raise TypeError("Only descriptors of the same type can share parameters.")
+        if level != 0:
+            raise NotImplementedError(
+                f"Hybrid descriptors support only shared_level=0, got {level}."
+            )
+        if len(self.descrpt_list) != len(source.descrpt_list):
+            raise ValueError(
+                "Shared hybrids require the same number of descriptors, "
+                f"got {len(self.descrpt_list)} and {len(source.descrpt_list)}."
+            )
+        return zip(self.descrpt_list, source.descrpt_list, strict=True)
+
+    def validate_sharing(self, source: "DescrptHybrid", level: int) -> None:
+        """Validate each child before sampling any task statistics."""
+        for child, base in self._shared_children(source, level):
+            validate = getattr(child, "validate_sharing", None)
+            if validate is not None:
+                validate(base, level)
+
+    def bind_calibration_parameters(self, source: "DescrptHybrid") -> None:
+        """Use each shared feature map for the corresponding child's calibration."""
+        for child, base in self._shared_children(source, 0):
+            child.bind_calibration_parameters(base)
+
+    def share_params(
+        self,
+        base_class: Any,
+        shared_level: int,
+        model_prob: float | None = 1.0,
+        resume: bool = False,
+    ) -> None:
+        """Share all child parameters in descriptor order."""
+        for child, base in self._shared_children(base_class, shared_level):
+            child.share_params(base, shared_level, model_prob=model_prob, resume=resume)

@@ -873,13 +873,7 @@ class SO2ValueTrainCuda:
         self._conv = conv
 
         run_coeff, run_exponents = wigner_run_tables(conv.lmax).host
-        # The table is a non-persistent buffer of the convolution: it moves
-        # with the module and every trace captures it as a real tensor.
-        conv.register_buffer(
-            "_cuda_run_coeff",
-            run_coeff.to(device=next(conv.parameters()).device),
-            persistent=False,
-        )
+        self.run_coeff = run_coeff.to(device=next(conv.parameters()).device)
         self._run_exponents = [int(value) for value in run_exponents.reshape(-1)]
 
     @torch.amp.autocast("cuda", enabled=False)
@@ -892,7 +886,7 @@ class SO2ValueTrainCuda:
         monomials = wigner_monomials(
             quaternion, self._run_exponents, 2 * self._conv.lmax
         )
-        coeff = self._conv._cuda_run_coeff.to(dtype=monomials.dtype)
+        coeff = self.run_coeff.to(dtype=monomials.dtype)
         return torch.matmul(monomials, coeff.transpose(0, 1))
 
     def edge_runs(self, edge_cache: EdgeCache) -> Tensor:

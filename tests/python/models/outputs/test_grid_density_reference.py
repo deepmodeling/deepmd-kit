@@ -20,6 +20,9 @@ from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     open_stat_file,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.infer import (
     Session,
     evaluate_dataset,
@@ -103,7 +106,7 @@ def test_density_objective(sample: GridSample) -> None:
     _check(mean[:, 0], RECORD["statistics"]["davg"])
     _check(stddev[:, 0], RECORD["statistics"]["dstd"])
     loss = build_loss(RECORD["loss"], model, start_lr=1.0)
-    output = model(**inputs)
+    output = forward_graph(model, **inputs)
     density = output["density"]
     _check(density[..., 0], EXPECTED["density"])
     assert output["mask"].shape == density.shape[:2]
@@ -121,7 +124,10 @@ def test_density_objective(sample: GridSample) -> None:
         _check(parameter.grad, values)
 
     model.atomic_model.reinit_pair_exclude([(0, model.get_ntypes() - 1)])
-    _check(model(**inputs)["density"][..., 0], EXPECTED["exclude_oxygen_grid_pair"])
+    _check(
+        forward_graph(model, **inputs)["density"][..., 0],
+        EXPECTED["exclude_oxygen_grid_pair"],
+    )
 
 
 def test_density_point_order(sample: GridSample) -> None:

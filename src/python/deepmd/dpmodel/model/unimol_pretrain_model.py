@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Uni-Mol v1 self-supervised pretraining on complete molecules."""
 
+from functools import (
+    partial,
+)
+
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
@@ -46,37 +50,6 @@ class UniMolPretrainOutput:
             name for name in direct_outputs if self.output_specs[name].row_axis == 0
         )
 
-        def compute(frames: AtomicFrames) -> DirectValues:
-            if frames.pbc is True:
-                raise ValueError("Uni-Mol requires nonperiodic molecules")
-            if not isinstance(frames.pbc, bool):
-                xp_check_all(~frames.pbc, "Uni-Mol requires nonperiodic molecules")
-            if frames.slot_offsets is not None:
-                raise ValueError("Uni-Mol requires padded molecular frames")
-            types = frames.atom_types
-            xp = array_api_compat.array_namespace(types)
-            real = types >= 0
-            values = DirectValues()
-            values.outputs = atomic.forward_atomic(
-                frames.positions,
-                types,
-                outputs=direct_outputs,
-                features=values.features if features else None,
-            )
-            if rows:
-                valid = atomic._exclude_atoms(real, xp.where(real, types, 0))
-                for name in rows:
-                    values.outputs[name] = xp.where(
-                        valid[..., None], values.outputs[name], 0.0
-                    )
-                    values.output_validity[name] = valid
-            if features:
-                values.features["descriptor"] = xp.where(
-                    real[..., None], values.features["descriptor"], 0.0
-                )
-                values.feature_validity["descriptor"] = real
-            return values
-
         # The encoder evaluates both norm penalties in float32. A
         # single-precision Gaussian basis or distance also feeds each head.
         descriptor = atomic.descriptor
@@ -84,7 +57,7 @@ class UniMolPretrainOutput:
             descriptor.single_precision_basis or descriptor.single_precision_distance
         )
         return Computation(
-            compute,
+            partial(self, outputs=direct_outputs, rows=rows, features=features),
             single_precision_outputs=frozenset(
                 name
                 for name in direct_outputs
@@ -97,3 +70,43 @@ class UniMolPretrainOutput:
             deterministic=not getattr(self, "training", False),
             type_map=tuple(self.get_type_map()),
         )
+
+    def forward(
+        self,
+        frames: AtomicFrames,
+        *,
+        outputs: tuple[str, ...],
+        rows: tuple[str, ...],
+        features: tuple[str, ...],
+    ) -> DirectValues:
+        """Evaluate the selected predictions on complete nonperiodic molecules."""
+        atomic = self.atomic_model
+        if frames.pbc is True:
+            raise ValueError("Uni-Mol requires nonperiodic molecules")
+        if not isinstance(frames.pbc, bool):
+            xp_check_all(~frames.pbc, "Uni-Mol requires nonperiodic molecules")
+        if frames.slot_offsets is not None:
+            raise ValueError("Uni-Mol requires padded molecular frames")
+        types = frames.atom_types
+        xp = array_api_compat.array_namespace(types)
+        real = types >= 0
+        values = DirectValues()
+        values.outputs = atomic.forward_atomic(
+            frames.positions,
+            types,
+            outputs=outputs,
+            features=values.features if features else None,
+        )
+        if rows:
+            valid = atomic._exclude_atoms(real, xp.where(real, types, 0))
+            for name in rows:
+                values.outputs[name] = xp.where(
+                    valid[..., None], values.outputs[name], 0.0
+                )
+                values.output_validity[name] = valid
+        if features:
+            values.features["descriptor"] = xp.where(
+                real[..., None], values.features["descriptor"], 0.0
+            )
+            values.feature_validity["descriptor"] = real
+        return values

@@ -22,6 +22,9 @@ from deepmd.dpmodel.tasks import (
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.execution.runtime.policy import (
+    validation_policy,
+)
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
 )
@@ -49,6 +52,7 @@ if TYPE_CHECKING:
     )
     from deepmd.execution.geometry.batch import (
         BatchGraph,
+        PreparedGraph,
     )
     from deepmd.train.tasks import (
         TrainingTask,
@@ -81,12 +85,50 @@ def bind_objective(
         if hvp is not None and hvp.method == "finite_difference"
         else None,
     )
-    return execution.bind(
-        task.model,
-        request,
-        execution.Target(device),
-        graph_method=getattr(task.model, "neighbor_graph_method", "dense"),
-        compile=compile,
+    with validation_policy(task.validation_policy):
+        return execution.bind(
+            task.model,
+            request,
+            execution.Target(device),
+            graph_method=getattr(task.model, "neighbor_graph_method", "dense"),
+            compile=compile,
+        )
+
+
+def training_frames(
+    model: torch.nn.Module,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    *,
+    spin: torch.Tensor | None = None,
+    box: torch.Tensor | None = None,
+    fparam: torch.Tensor | None = None,
+    aparam: torch.Tensor | None = None,
+    charge_spin: torch.Tensor | None = None,
+    grid: torch.Tensor | None = None,
+    n_node: torch.Tensor | None = None,
+) -> AtomicFrames:
+    """Align one training batch for both graph preparation and evaluation."""
+    conditions = {}
+    if spin is not None:
+        conditions["spin"] = spin.reshape(*atype.shape, 3)
+    if aparam is not None:
+        conditions["aparam"] = aparam.reshape(*atype.shape, model.get_dim_aparam())
+    if grid is not None:
+        conditions["grid"] = grid.reshape(atype.shape[0], -1, 3)
+    if fparam is not None:
+        conditions["fparam"] = fparam
+    if charge_spin is not None:
+        conditions["charge_spin"] = charge_spin
+    return AtomicFrames(
+        coord.detach().reshape(*atype.shape, 3),
+        atype,
+        pbc=box is not None,
+        cell=box.detach().reshape(-1, 3, 3) if box is not None else None,
+        conditions=conditions,
+        slot_offsets=torch.cat((n_node.new_zeros(1), n_node.cumsum(0)))
+        if n_node is not None
+        else None,
     )
 
 
@@ -95,7 +137,7 @@ def predict(
     frames: AtomicFrames,
     *,
     probe: torch.Tensor | None = None,
-    prepared_batch: BatchGraph | None = None,
+    prepared_batch: PreparedGraph | None = None,
     geometries: list[BatchGraph] | None = None,
     mat_draws: tuple[torch.Tensor | None, ...] | None = None,
 ) -> LossInputs:
@@ -223,7 +265,7 @@ class TrainingObjective(TaskModels):
         charge_spin: torch.Tensor | None = None,
         grid: torch.Tensor | None = None,
         n_node: torch.Tensor | None = None,
-        prepared_batch: BatchGraph | None = None,
+        prepared_batch: PreparedGraph | None = None,
         geometries: list[BatchGraph] | None = None,
         collect_metrics: Literal["step", "totals"] | None = None,
     ) -> tuple[
@@ -242,32 +284,23 @@ class TrainingObjective(TaskModels):
                 task,
                 coord.device,
                 training=self.training,
-                compile=task.compile_validation if not self.training else False,
+                compile=not self.training and task.validation_policy.compiled_infer,
             )
             if self.training:
                 task.training_evaluator = evaluate
             else:
                 task.validation_evaluator = evaluate
-        conditions = {}
-        if spin is not None:
-            conditions["spin"] = spin.reshape(*atype.shape, 3)
-        if aparam is not None:
-            conditions["aparam"] = aparam.reshape(*atype.shape, model.get_dim_aparam())
-        if grid is not None:
-            conditions["grid"] = grid.reshape(atype.shape[0], -1, 3)
-        if fparam is not None:
-            conditions["fparam"] = fparam
-        if charge_spin is not None:
-            conditions["charge_spin"] = charge_spin
-        frames = AtomicFrames(
-            coord.detach().reshape(*atype.shape, 3),
+        frames = training_frames(
+            model,
+            coord,
             atype,
-            pbc=box is not None,
-            cell=box.detach().reshape(-1, 3, 3) if box is not None else None,
-            conditions=conditions,
-            slot_offsets=torch.cat((n_node.new_zeros(1), n_node.cumsum(0)))
-            if n_node is not None
-            else None,
+            spin=spin,
+            box=box,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            grid=grid,
+            n_node=n_node,
         )
         if evaluate.responses.hvp is not None:
             probe = label["hvp_probe"]

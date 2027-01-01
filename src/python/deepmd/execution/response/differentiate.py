@@ -69,7 +69,11 @@ if TYPE_CHECKING:
 
 
 def _prepare_frames(
-    frames: AtomicFrames, computation: Computation, *, packed: bool = False
+    frames: AtomicFrames,
+    computation: Computation,
+    *,
+    geometry_dtype: torch.dtype | None = None,
+    packed: bool = False,
 ) -> AtomicFrames:
     """Expose one explicit frame axis and discard inactive coordinates before AD."""
     positions = frames.positions
@@ -79,7 +83,19 @@ def _prepare_frames(
         raise TypeError(f"Expected floating-point positions, got {positions.dtype}")
     if types.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"Expected integer atom types, got {types.dtype}")
+    if cell is not None:
+        if cell.is_complex() or cell.dtype == torch.bool:
+            raise TypeError(f"Expected a real cell, got {cell.dtype}")
+        if not cell.is_floating_point():
+            cell = cell.double()
     if computation.neighborhood is not None:
+        from deepmd.execution.runtime.env import (
+            GLOBAL_PT_FLOAT_PRECISION,
+        )
+
+        positions = positions.to(geometry_dtype or GLOBAL_PT_FLOAT_PRECISION)
+        if cell is not None and not has_periodic_topology(computation.topologies):
+            cell = cell.to(positions.dtype)
         if frames.slot_offsets is not None and not packed:
             raise ValueError("The selected neighborhood requires padded frames")
         if not isinstance(frames.pbc, bool):
@@ -101,11 +117,14 @@ def _prepare_frames(
         valid = valid & (types < len(names))
     # Only the selected consumers determine which conditions are read. Include
     # their finite-value checks in the same device reduction as the geometry.
-    for name, spec in computation.frame_requirements.conditions.items():
-        if name not in ("fparam", "aparam"):
-            continue
+    requested = computation.frame_requirements.conditions
+    for name, spec in requested.items():
         supplied = frames.conditions.get(name)
         if supplied is None:
+            continue
+        if supplied.frame_present is not None or supplied.row_present is not None:
+            raise ValueError(f"Resolve missing {name} values before evaluation")
+        if name not in ("fparam", "aparam", "grid", "charge_spin"):
             continue
         values = supplied.values
         if (
@@ -124,7 +143,7 @@ def _prepare_frames(
             valid = valid & (
                 (types < 0) | torch.isfinite(values.reshape(rows)).all(dim=-1)
             )
-        else:
+        elif name == "fparam":
             valid = valid & torch.isfinite(values).all()
     # The strain pullback multiplies every gradient by its original position.
     # A nonfinite vacant row would contaminate the sum even with zero force.
@@ -132,13 +151,11 @@ def _prepare_frames(
     positions = torch.where(real, positions, 0.0)
     valid = valid & torch.isfinite(positions).all(dim=-1)
     conditions = frames.conditions
+    if "grid" in requested and (query := conditions.get("grid")) is not None:
+        conditions = {**conditions, "grid": query.values.to(positions.dtype)}
     if computation.magnetic_mask is not None:
         observed = conditions.get("spin")
-        if (
-            observed is None
-            or observed.frame_present is not None
-            or observed.row_present is not None
-        ):
+        if observed is None:
             raise ValueError("Provide spin values for all physical atoms")
         spin = observed.values
         if (
@@ -165,6 +182,8 @@ def _prepare_frames(
         )
 
         reciprocal = has_periodic_topology(computation.topologies)
+        if cell.dtype != positions.dtype and computation.neighborhood is not None:
+            validate_cells(cell.to(positions.dtype))
         if cell.is_cuda and not is_fake(cell):
             # Keep a single device reduction for the entire input, even on
             # a partition with zero atoms. Only ambiguous cells reach the host.
@@ -191,12 +210,30 @@ def _prepare_frames(
 
 
 def _neighborhood(
-    computation: Computation, frames: AtomicFrames, *, center: bool
+    computation: Computation,
+    frames: AtomicFrames,
+    *,
+    center: bool,
+    prepared: "BatchGraph | None" = None,
+    geometries: "list[BatchGraph] | None" = None,
 ) -> tuple[()] | tuple[NeighborGraph, torch.Tensor, torch.Tensor]:
     """Only the measured geometry contributes contact observations."""
     if computation.neighborhood is None:
         return ()
-    graph, nodes, index = computation.neighborhood(frames)
+    # Reciprocal modes use the original cell. Local images and endpoints
+    # use the coordinate precision fixed by the binding.
+    if frames.pbc and frames.cell.dtype != frames.positions.dtype:
+        frames = replace(frames, cell=frames.cell.to(frames.positions.dtype))
+    if prepared is None:
+        graph, nodes, index = computation.neighborhood(frames)
+    else:
+        graph, nodes, index = prepared
+    if geometries is not None:
+        from deepmd.execution.geometry.batch import (
+            BatchGraph,
+        )
+
+        geometries.append(BatchGraph(graph, nodes, index))
     if center and computation.observe_contacts is not None:
         with torch.no_grad():
             computation.observe_contacts(graph, nodes)
@@ -292,6 +329,8 @@ def _evaluate_at(
     strain: torch.Tensor | None,
     magnetic: bool,
     site: str | None = None,
+    prepared: "BatchGraph | None" = None,
+    geometries: "list[BatchGraph] | None" = None,
     create_graph: bool,
     retain_graph: bool,
 ) -> tuple[DirectValues, dict[str, torch.Tensor]]:
@@ -302,10 +341,14 @@ def _evaluate_at(
         variables["force"] = frames.positions
     if magnetic:
         variables["force_mag"] = frames.conditions["spin"].values
+    if prepared is not None and (coordinates or strain is not None):
+        prepared = prepared.reconnect(frames.positions, strain)
     if strain is not None:
         frames = _deform(frames, strain)
         variables["virial"] = strain
-    local = _neighborhood(computation, frames, center=center)
+    local = _neighborhood(
+        computation, frames, center=center, prepared=prepared, geometries=geometries
+    )
     sites = None
     if site is not None:
         graph, nodes, index = local
@@ -430,6 +473,7 @@ def _force_difference(
     displaced: tuple[torch.Tensor, torch.Tensor],
     step: float,
     create_graph: bool,
+    geometries: "list[BatchGraph] | None",
 ) -> torch.Tensor:
     """Evaluate both displaced configurations, rebuilding each neighborhood."""
 
@@ -439,6 +483,7 @@ def _force_difference(
             replace(frames, positions=positions),
             source,
             center=False,
+            geometries=geometries,
             coordinates=True,
             strain=None,
             magnetic=False,
@@ -473,6 +518,7 @@ def evaluate(
     probe: torch.Tensor | None,
     precision: MatmulPrecisionPolicy | None,
     *,
+    geometry_dtype: torch.dtype | None = None,
     kernel: Callable[..., DirectValues] | None = None,
     plan: "GraphPlan | None" = None,
     graph_method: str | None = None,
@@ -492,13 +538,19 @@ def evaluate(
         parameter_gradient_scope() if retain else nullcontext(),
         precision.projected(method) if precision is not None else nullcontext(),
     ):
-        frames = _prepare_frames(frames, computation, packed=plan is not None)
+        if probe is not None and probe.dtype != frames.positions.dtype:
+            raise ValueError(
+                f"Expected hvp_probe in {frames.positions.dtype}, got {probe.dtype}"
+            )
+        frames = _prepare_frames(
+            frames, computation, geometry_dtype=geometry_dtype, packed=plan is not None
+        )
         positions = frames.positions
         rows = offsets = directions = displaced = None
         if needs.hessian is not None or probe is not None:
             rows, offsets = _real_rows(frames)
         if probe is not None:
-            directions = _directions(probe, rows, positions)
+            directions = _directions(probe.to(positions.dtype), rows, positions)
             if request.step is None:
                 xp_check_all(torch.isfinite(probe), "Expected finite hvp_probe values")
             else:
@@ -525,8 +577,8 @@ def evaluate(
                 mat_draws=mat_draws,
             )
             return results, offsets if probe is not None else None
-        if prepared_batch is not None:
-            raise ValueError("Bind a graph method before supplying a prepared graph")
+        if prepared_batch is not None and computation.neighborhood is None:
+            raise ValueError("A frame-only computation cannot consume a graph")
 
         if kernel is not None:
             args = {}
@@ -550,6 +602,18 @@ def evaluate(
             for side in displaced:
                 side.requires_grad_(True)
         counts = offsets.diff().tolist() if needs.hessian is not None else None
+        if (
+            frame_program is not None
+            and prepared_batch is None
+            and computation.neighborhood is not None
+            and needs.center
+        ):
+            from deepmd.execution.geometry.batch import (
+                BatchGraph,
+            )
+
+            with torch.no_grad():
+                prepared_batch = BatchGraph(*computation.neighborhood(frames))
         program = frame_program or frame_response
         # A compiled source remains part of the tensor program's return.
         # Its tape must survive the internal gradient until the binding
@@ -567,6 +631,8 @@ def evaluate(
             strain=strain,
             exact=exact,
             retain=retain or frame_program is not None,
+            prepared=prepared_batch,
+            geometries=geometries,
         )
         return values, offsets if probe is not None else None
 
@@ -585,6 +651,8 @@ def frame_response(
     strain: torch.Tensor | None,
     exact: bool,
     retain: bool,
+    prepared: "BatchGraph | None" = None,
+    geometries: "list[BatchGraph] | None" = None,
 ) -> DirectValues:
     """Evaluate the selected direct values and all tensor pullbacks together."""
     outer = request.parameter_gradients
@@ -600,6 +668,8 @@ def frame_response(
             strain=strain,
             magnetic=needs.force_mag is not None,
             site=needs.site,
+            prepared=prepared,
+            geometries=geometries,
             create_graph=exact
             or any(
                 name in outer
@@ -628,7 +698,13 @@ def frame_response(
     else:
         results = DirectValues()
         if computation.observe_contacts is not None:
-            _neighborhood(computation, frames, center=True)
+            _neighborhood(
+                computation,
+                frames,
+                center=True,
+                prepared=prepared,
+                geometries=geometries,
+            )
     if not exact and directions is None:
         return results
 
@@ -659,6 +735,7 @@ def frame_response(
             displaced,
             request.step,
             needs.hvp in outer,
+            geometries,
         )
     results.outputs[needs.hvp] = hvp
     return results

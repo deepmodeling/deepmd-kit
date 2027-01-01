@@ -21,7 +21,6 @@ from threading import (
 )
 from typing import (
     TYPE_CHECKING,
-    Any,
     NamedTuple,
 )
 
@@ -37,6 +36,9 @@ from deepmd.execution.runtime.policy import (
     infer_activation_checkpointing,
     infer_amp_enabled,
     infer_matmul_precision,
+)
+from deepmd.execution.runtime.target import (
+    use_amp_infer,
 )
 
 if TYPE_CHECKING:
@@ -151,9 +153,6 @@ def training_dtype() -> torch.dtype | None:
 @contextmanager
 def precision_scope(dtype: torch.dtype | None) -> Iterator[None]:
     """Bind a training schedule or force full precision for one computation."""
-    if dtype is None:
-        yield
-        return
     token = _training_dtype.set(dtype)
     try:
         yield
@@ -173,12 +172,34 @@ def amp_device_error(dtype: torch.dtype, device: torch.device) -> str | None:
     return f"{mode} requires CUDA compute capability {minimum}.0 or higher. {hint}"
 
 
-def resolve_amp_mode(descriptor: Any) -> torch.dtype | None:
+_evaluation_amp: ContextVar[bool | None] = ContextVar("evaluation_amp", default=None)
+
+
+@contextmanager
+def evaluation_amp(enabled: bool) -> Iterator[None]:
+    """Apply one evaluator's precision without mutating a shared module."""
+    token = _evaluation_amp.set(enabled)
+    try:
+        yield
+    finally:
+        _evaluation_amp.reset(token)
+
+
+@torch.compiler.assume_constant_result
+def evaluation_amp_enabled() -> bool:
+    """Use the bound evaluation policy or resolve an unbound invocation."""
+    if hvp_method() is not None:
+        return False
+    enabled = _evaluation_amp.get()
+    return use_amp_infer() if enabled is None else enabled
+
+
+def _autocast_dtype(training: bool) -> torch.dtype | None:
     """Use the training schedule or the independently bound evaluation mode."""
+    if not training:
+        return torch.bfloat16 if evaluation_amp_enabled() else None
     if hvp_method() is not None:
         return None
-    if not descriptor.training:
-        return torch.bfloat16 if descriptor.use_amp_infer else None
     dtype = training_dtype()
     return None if dtype is torch.float32 else dtype
 
@@ -195,18 +216,11 @@ def supports_block_kernels(training: bool) -> bool:
     return hvp_method() != "exact" and training_dtype() is not torch.float16
 
 
-def active_triton_level(module: Any) -> int:
-    """Select the bound Triton level for the current mode and derivative order."""
-    if not supports_block_kernels(module.training):
-        return 0
-    return module.triton_train_level if module.training else module.triton_infer_level
-
-
-def descriptor_amp_context(descriptor: Any) -> AbstractContextManager:
-    """Autocast the descriptor alone for models without a narrower precision region."""
-    if not descriptor.training or descriptor.manages_amp:
+def _descriptor_autocast(training: bool) -> AbstractContextManager[None]:
+    """Apply training autocast to a descriptor with no narrower precision region."""
+    if not training:
         return nullcontext()
-    dtype = resolve_amp_mode(descriptor)
+    dtype = _autocast_dtype(training)
     if dtype is None:
         return nullcontext()
     return torch.autocast("cuda", dtype=dtype)

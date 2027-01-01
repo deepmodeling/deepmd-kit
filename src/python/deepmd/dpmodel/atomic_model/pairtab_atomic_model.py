@@ -16,15 +16,15 @@ from deepmd.dpmodel.array_api import (
     xp_take_first_n,
     xp_take_rows,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
-)
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_sqrt,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     segment_sum,
+)
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,

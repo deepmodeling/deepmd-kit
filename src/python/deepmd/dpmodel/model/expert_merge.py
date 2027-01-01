@@ -36,11 +36,11 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.atomic_model.dp_atomic_model import (
         DPAtomicModel,
     )
-    from deepmd.dpmodel.binding import (
-        AtomicComponent,
-    )
     from deepmd.dpmodel.nn.expert_route import (
         ExpertScenario,
+    )
+    from deepmd.dpmodel.registry import (
+        AtomicComponent,
     )
 
 

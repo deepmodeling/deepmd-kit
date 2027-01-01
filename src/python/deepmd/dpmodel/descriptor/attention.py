@@ -3,6 +3,7 @@
 
 from collections.abc import (
     Callable,
+    Iterator,
 )
 from functools import (
     partial,
@@ -14,25 +15,26 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+import torch
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     to_numpy_array,
     xp_take_first_n,
     xp_take_rows,
 )
-from deepmd.dpmodel.binding import (
-    module_list,
-    set_buffer,
-    set_parameter,
-)
 from deepmd.dpmodel.compression.records import (
     load_splines,
     spline_variables,
+)
+from deepmd.dpmodel.compression.tabulate import (
+    tabulate_points,
 )
 from deepmd.dpmodel.math.cartesian_harmonics import (
     harmonic_blocks,
@@ -61,6 +63,11 @@ from deepmd.dpmodel.neighbor.graph.env import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     TypeSlots,
     vacant_rows,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_buffer,
+    set_parameter,
 )
 from deepmd.dpmodel.nn.network import (
     LayerNorm,
@@ -118,14 +125,16 @@ def load_attention_tables(descriptor: Any, compress: dict) -> None:
     descriptor.compress = True
 
 
-def attention_tables(descriptor: Any) -> AttentionTables | None:
+def attention_tables(
+    descriptor: Any, lookup: Callable = tabulate_points
+) -> AttentionTables | None:
     """Bind the embedding tables shared by DPA1 and the DPA2 RepInit block."""
     if not descriptor.compress:
         return None
     radial = None
     if descriptor.geo_compress:
         radial = partial(
-            descriptor._tabulate_points,
+            lookup,
             descriptor.compress_data,
             descriptor.compress_info,
         )
@@ -325,7 +334,7 @@ def _validate_mask(do_mask: bool) -> None:
         raise NotImplementedError("DPA1 requires attn_mask=False.")
 
 
-class GatedAttentionLayer(NativeOP):
+class GatedAttentionLayer(Module):
     r"""Single-head gated self-attention with an optional angular weight.
 
     The layer returns the projected output and the attention weights.
@@ -533,7 +542,7 @@ class GatedAttentionLayer(NativeOP):
         return cls(**data, _projections=(in_proj, out_proj))
 
 
-class NeighborGatedAttentionLayer(NativeOP):
+class NeighborGatedAttentionLayer(Module):
     r"""Single gated neighbor-attention residual layer.
 
     For neighbor features :math:`\mathbf X`, the layer applies gated attention,
@@ -548,8 +557,6 @@ class NeighborGatedAttentionLayer(NativeOP):
     :math:`\mathbf R` and :math:`\mathbf S` supply directional and switching
     information.
     """
-
-    _attention_cls = GatedAttentionLayer
 
     def __init__(
         self,
@@ -573,10 +580,10 @@ class NeighborGatedAttentionLayer(NativeOP):
         super().__init__()
         _validate_mask(do_mask)
         if _layers is not None:
-            self.attention_layer = self._attention_cls.deserialize(_layers[0])
+            self.attention_layer = GatedAttentionLayer.deserialize(_layers[0])
             self.attn_layer_norm = LayerNorm.deserialize(_layers[1])
             return
-        self.attention_layer = self._attention_cls(
+        self.attention_layer = GatedAttentionLayer(
             nnei,
             embed_dim,
             hidden_dim,
@@ -634,10 +641,8 @@ class NeighborGatedAttentionLayer(NativeOP):
         return cls(**data, _layers=children)
 
 
-class NeighborGatedAttention(NativeOP):
+class NeighborGatedAttention(Module):
     """Apply the residual attention layers in order."""
-
-    network_type = NeighborGatedAttentionLayer
 
     def __init__(
         self,
@@ -681,7 +686,7 @@ class NeighborGatedAttention(NativeOP):
         }
         if _layers is None:
             children = [
-                self.network_type(
+                NeighborGatedAttentionLayer(
                     **options,
                     smooth=smooth,
                     seed=child_seed(seed, i),
@@ -690,8 +695,10 @@ class NeighborGatedAttention(NativeOP):
                 for i in range(layer_num)
             ]
         else:
-            children = [self.network_type.deserialize(layer) for layer in _layers]
-        self.attention_layers = module_list(self, children)
+            children = [
+                NeighborGatedAttentionLayer.deserialize(layer) for layer in _layers
+            ]
+        self.attention_layers = ModuleList(children)
         if not children:
             self._empty_options = {**options, "do_mask": False}
 
@@ -801,8 +808,6 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         are 1 through 4.
     """
 
-    _attention_cls = NeighborGatedAttention
-
     def __init__(
         self,
         rcut: float,
@@ -834,6 +839,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         trainable: bool = True,
         lmax: int = 1,
     ) -> None:
+        super().__init__()
         _validate_mask(attn_mask)
         validate_axis_neuron(axis_neuron, neuron[-1], "neuron[-1]")
         self.rcut = rcut
@@ -879,7 +885,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         )
         type_width = self.tebd_dim if self.type_one_side else self.tebd_dim * 2
         self._init_environment(exclude_types, type_width, seed, self.trainable)
-        self.dpa1_attention = self._attention_cls(
+        self.dpa1_attention = NeighborGatedAttention(
             self.attn_layer,
             self.nnei,
             self.neuron[-1],
@@ -1371,7 +1377,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
             raise ValueError(
                 f"Expected {self.attn_layer} attention layers, got {attention['layer_num']}."
             )
-        self.dpa1_attention = self._attention_cls.deserialize(attention)
+        self.dpa1_attention = NeighborGatedAttention.deserialize(attention)
 
     def _restore_embeddings(
         self, variables: dict, embeddings: dict, embeddings_strip: dict | None
@@ -1397,3 +1403,8 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         obj = cls(**data)
         obj.restore_state(*state)
         return obj
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        """Optimize the scale of each higher angular degree with Adam."""
+        if self.adam_degree_gain_raw is not None:
+            yield self.adam_degree_gain_raw, "adam"

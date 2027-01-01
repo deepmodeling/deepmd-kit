@@ -17,6 +17,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -112,7 +115,7 @@ def test_finetune_vacuum_bias(tmp_path: Path) -> None:
         coord = torch.zeros((2, 1, 3), device=DEVICE, dtype=torch.float64)
         atype = torch.arange(2, device=DEVICE).reshape(2, 1)
         tuned.change_out_bias([{"atype": atype}])
-        energy = tuned(coord, atype)["energy"].reshape(-1)
+        energy = forward_graph(tuned, coord, atype)["energy"].reshape(-1)
         expected = bias.flatten() + bias.new_tensor([2.0, -1.0])
         torch.testing.assert_close(energy, expected.to(energy), rtol=1e-12, atol=1e-12)
 

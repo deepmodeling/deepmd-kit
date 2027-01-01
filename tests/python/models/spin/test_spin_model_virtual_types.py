@@ -25,6 +25,7 @@ from deepmd.dpmodel.neighbor.spin import (
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 
 MODEL_CONFIG = {
@@ -96,9 +97,11 @@ def test_spin_predictions_ignore_padding(model: SpinModel) -> None:
     spin = torch.ones_like(coord)
     box = 8.0 * torch.eye(3, dtype=coord.dtype)[None]
     physical = [0, 2]
-    reference = model(coord[:, physical], atype[:, physical], spin[:, physical], box)
+    reference = forward_graph(
+        model, coord[:, physical], atype[:, physical], spin=spin[:, physical], box=box
+    )
     spin[:, 1] = torch.nan
-    prediction = model(coord, atype, spin, box)
+    prediction = forward_graph(model, coord, atype, spin=spin, box=box)
     torch.testing.assert_close(prediction["energy"], reference["energy"])
     for name in ("atom_energy", "force", "force_mag", "mask_mag"):
         assert not prediction[name][:, 1].count_nonzero()
@@ -113,7 +116,7 @@ def test_magnetic_activity_is_independent_of_scale(scale: float) -> None:
     atype = torch.tensor([[0, -1, 2]], dtype=torch.int32)
     coord = torch.arange(9, dtype=torch.float64).reshape(1, 3, 3)
     spin = torch.ones_like(coord)
-    prediction = model(coord, atype, spin)
+    prediction = forward_graph(model, coord, atype, spin=spin)
     torch.testing.assert_close(prediction["mask_mag"], (atype == 2)[..., None])
     shift = model.virtual_displacement(spin, atype, model.virtual_scale_mask)
     torch.testing.assert_close(shift, scale * (atype == 2)[..., None] * spin)
@@ -144,10 +147,10 @@ def test_virtual_sites_follow_the_element_order() -> None:
         [[[0.0, 0.0, 0.0], [1.6, 0.0, 0.0], [0.0, 1.3, 0.0]]], dtype=torch.float64
     )
     moments = coord.new_tensor([[[0.2, 1.0, 0.1], [0.1, -0.3, 0.2], [0.2, 0.3, 0.4]]])
-    before = model(coord, torch.tensor([[0, 1, 2]]), moments)
+    before = forward_graph(model, coord, torch.tensor([[0, 1, 2]]), spin=moments)
 
     def check_permutation(target: SpinModel, types: list[int]) -> None:
-        mapped = target(coord, torch.tensor([types]), moments)
+        mapped = forward_graph(target, coord, torch.tensor([types]), spin=moments)
         for key in ("energy", "force", "force_mag", "mask_mag"):
             torch.testing.assert_close(mapped[key], before[key], rtol=1e-10, atol=1e-12)
 
@@ -170,7 +173,7 @@ def test_virtual_sites_follow_the_element_order() -> None:
     for target in (model, SpinModel.deserialize(model.serialize()).cpu().eval()):
         check_permutation(target, [2, 0, 3])
         np.testing.assert_allclose(target.spin.virtual_scale, [0.0, 0.1, 0.2, -0.7])
-        result = target(isolated, torch.tensor([[1]]), isolated)
+        result = forward_graph(target, isolated, torch.tensor([[1]]), spin=isolated)
         assert result["energy"].abs().max() <= 1e-12
         atomic = target.atomic_model
         assert set(atomic.atom_exclude_types) == {0, 4, 5, 6, 7}

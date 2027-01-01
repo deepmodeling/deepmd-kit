@@ -6,10 +6,10 @@ import numpy as np
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     InvarFitting,
 )
 

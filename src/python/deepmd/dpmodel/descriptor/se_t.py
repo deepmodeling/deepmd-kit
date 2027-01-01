@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import itertools
+from collections.abc import (
+    Callable,
+)
 
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+)
+from deepmd.dpmodel.compression.tabulate import (
+    tabulate_points,
+)
+from deepmd.dpmodel.computation import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -89,7 +98,7 @@ class DescrptSeT(SpeciesSE):
             The number of species, if given, must equal ``len(sel)``.
     """
 
-    _angular_matrix = staticmethod(angular_matrix)
+    _angular = True
 
     def __init__(
         self,
@@ -152,7 +161,7 @@ class DescrptSeT(SpeciesSE):
         nlist: Array,
         mapping: Array | None = None,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, None, None, None, Array]:
         """Return invariants, three None entries and switches.
@@ -185,7 +194,7 @@ class DescrptSeT(SpeciesSE):
             left = directions[:, sec[ti] : sec[ti + 1], :]
             right = directions[:, sec[tj] : sec[tj + 1], :]
             # Same-species blocks retain both orientations and the diagonal.
-            dot = self._angular_matrix(left, right)
+            dot = angular_matrix(left, right)
             values = se_embedding(
                 self, (ti, tj), xp.reshape(dot, (-1, 1)), angular=True
             )
@@ -201,7 +210,9 @@ class DescrptSeT(SpeciesSE):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
+        *,
+        lookup: Callable = tabulate_points,
     ) -> GraphFeatures:
         """Sum angular embeddings over the species blocks of each center."""
         xp = array_api_compat.array_namespace(graph.edge_vec)
@@ -230,7 +241,9 @@ class DescrptSeT(SpeciesSE):
         ]
         result = 0
         for ti, tj, pairs in blocks:
-            embedding = se_embedding(self, (ti, tj), pairs.dot, angular=True)
+            embedding = se_embedding(
+                self, (ti, tj), pairs.dot, angular=True, lookup=lookup
+            )
             scale = self._pair_scale(ti, tj)
             result = result + pairs.reduce(embedding, atype.shape[0]) * scale
         dtype = get_xp_precision(xp, self.precision)

@@ -12,13 +12,13 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4 import (
+from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
-from deepmd.execution.descriptors.dpa4_nn import (
+from deepmd.dpmodel.descriptor.dpa4_nn import (
     block,
 )
-from deepmd.execution.descriptors.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     DynamicRadialDegreeMixer,
     SO2Convolution,
 )
@@ -37,6 +37,9 @@ from deepmd.execution.runtime.precision import (
 from ....cases.models.dpa4 import (
     dpa4_model_config,
     jitter_zero_arrays,
+)
+from ...support.dpa4_kernels import (
+    selected,
 )
 from ...support.dpa4_parity import (
     DPA4Frame,
@@ -77,6 +80,7 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
         ) -> tuple[torch.Tensor, torch.Tensor]:
             monkeypatch.setenv("DP_ACT_INFER", str(int(enabled)))
             model = DescrptDPA4.deserialize(data).cpu().train(training)
+            functions = selected(model)
             positions, *neighbors = self.inputs()
             routes = []
             convolution = next(
@@ -91,7 +95,9 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
                 patch.object(block, "checkpoint", wraps=block.checkpoint) as checkpoint,
             ):
                 with parameter_gradient_scope():
-                    output = model(positions.requires_grad_(), *neighbors)[0]
+                    output = model(
+                        positions.requires_grad_(), *neighbors, functions=functions
+                    )[0]
                 assert checkpoint.called is recompute
                 (gradient,) = torch.autograd.grad(output.sum(), positions)
             if recompute:
@@ -112,7 +118,7 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
             torch.testing.assert_close(actual, baseline, rtol=1e-12, atol=1e-14)
         monkeypatch.setenv("DP_ACT_INFER", "invalid")
         with pytest.raises(ValueError, match="DP_ACT_INFER"):
-            DescrptDPA4.deserialize(data)
+            selected(DescrptDPA4.deserialize(data))
 
     @pytest.mark.parametrize("mmax", [1, 2], ids=["block", "dense"])
     def test_triton_eager_fallback_parity(
@@ -124,12 +130,13 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
         eager = DescrptDPA4.deserialize(data).cpu().eval()
         monkeypatch.setenv("DP_TRITON_INFER", "1")
         model = DescrptDPA4.deserialize(data).cpu().eval()
+        functions = selected(model)
         so2 = next(x for x in model.modules() if isinstance(x, SO2Convolution))
-        assert so2.use_triton_infer
-        assert so2._rotate_to_local_fn is not None
-        assert so2._rotate_back_fn is not None
+        assert functions.layers[so2].target.infer >= 1
+        assert functions.layers[so2].rotate_to_local_fn is not None
+        assert functions.layers[so2].rotate_back_fn is not None
         mixers = [x for x in model.modules() if isinstance(x, DynamicRadialDegreeMixer)]
-        assert mixers and all(x.triton_infer_level >= 1 for x in mixers)
+        assert mixers and all(x in functions.layers for x in mixers)
 
         inputs = self.inputs()
         positions = inputs[0].requires_grad_()
@@ -138,11 +145,11 @@ class TestDPA4RuntimeFeatures(DPA4Frame):
             # A copied dense rotation must read the copy's coefficient indices.
             copied = deepcopy(model)
             so2.coeff_index_m = so2.coeff_index_m.flip(0)
-            altered = model(*inputs)[0]
-            out = copied(*inputs)[0]
+            altered = model(*inputs, functions=functions)[0]
+            out = copied(*inputs, functions=selected(copied))[0]
             assert not torch.allclose(altered, out)
         else:
-            out = model(*inputs)[0]
+            out = model(*inputs, functions=functions)[0]
 
         torch.testing.assert_close(out, reference, rtol=1e-12, atol=1e-14)
         (gradient,) = torch.autograd.grad(out.sum(), positions)

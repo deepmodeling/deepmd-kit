@@ -11,6 +11,7 @@ from dargs import (
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel import descriptor as descriptors
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -28,9 +29,6 @@ from deepmd.dpmodel.options.descriptor import (
 )
 from deepmd.dpmodel.options.descriptor.dpa4 import (
     descrpt_se_zm_args,
-)
-from deepmd.execution import (
-    descriptors,
 )
 from deepmd.execution.runtime.env import (
     PRECISION_DICT,

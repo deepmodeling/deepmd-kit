@@ -40,6 +40,9 @@ from deepmd.dpmodel.model.expert_merge import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -177,10 +180,12 @@ def _check_geometric_projection(
     inputs: dict[str, torch.Tensor],
     spin: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
-    expected = source(**inputs, do_atomic_virial=True)
+    expected = forward_graph(source, **inputs, do_atomic_virial=True)
     assert expected["force"].abs().max() > 1e-8
     for scale in (0.0, 1.0, 2.0):
-        actual = target(**inputs, spin=scale * spin, do_atomic_virial=True)
+        actual = forward_graph(
+            target, **inputs, spin=scale * spin, do_atomic_virial=True
+        )
         for key in ("energy", "force", "virial", "atom_virial"):
             torch.testing.assert_close(
                 actual[key], expected[key], rtol=1e-11, atol=1e-11
@@ -194,7 +199,7 @@ def _check_geometric_projection(
 def _check_magnetic_activation(
     target: torch.nn.Module, inputs: dict[str, torch.Tensor], spin: torch.Tensor
 ) -> dict[str, torch.Tensor]:
-    trained = target(**inputs, spin=spin)
+    trained = forward_graph(target, **inputs, spin=spin)
     assert trained["force_mag"].abs().max() > 1e-10
     assert torch.count_nonzero(trained["force_mag"][:, 1]) == 0
     return trained
@@ -354,8 +359,8 @@ def test_native_spin_statistics_preserve_pretrained_geometry(magnitude: float) -
     for key, value in descriptor.state_dict().items():
         if key != "spin.spin_reference":
             torch.testing.assert_close(value, initial[key], rtol=0, atol=0)
-    actual = target(**inputs)
-    expected = source(coord=inputs["coord"], atype=inputs["atype"])
+    actual = forward_graph(target, **inputs)
+    expected = forward_graph(source, coord=inputs["coord"], atype=inputs["atype"])
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-11, atol=1e-11)
     assert torch.count_nonzero(actual["force_mag"]) == 0
@@ -427,8 +432,8 @@ def test_dpa4c_auto_width_inherits_source_architecture(
     target.load_state_dict(get_native_spin_finetune_state(target, source))
     inputs = _inputs()
     spin = inputs.pop("spin")
-    expected = source(**inputs)
-    actual = target(**inputs, spin=spin)
+    expected = forward_graph(source, **inputs)
+    actual = forward_graph(target, **inputs, spin=spin)
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-11, atol=1e-11)
 
@@ -523,7 +528,7 @@ def test_dpa4c_transfer_fitting_input_projection(
     trained = _check_magnetic_activation(target, inputs, spin)
 
     restored = type(target).deserialize(target.serialize()).to(DEVICE)
-    reloaded = restored(**inputs, spin=spin)
+    reloaded = forward_graph(restored, **inputs, spin=spin)
     for key in ("energy", "force", "virial", "force_mag"):
         torch.testing.assert_close(reloaded[key], trained[key], rtol=1e-11, atol=1e-11)
 
@@ -646,13 +651,15 @@ def test_dpa4c_spin_transfer_preserves_fitting_parameter_tail(
     inputs["aparam"] = torch.tensor(
         [[[0.3], [0.5], [0.7]]], dtype=torch.float64, device=DEVICE
     )
-    expected = source(**inputs)
-    actual = target(**inputs, spin=spin)
+    expected = forward_graph(source, **inputs)
+    actual = forward_graph(target, **inputs, spin=spin)
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-11, atol=1e-11)
     if "dim_case_embd" in conditioning:
         _learned(target).set_case_embd(0)
-        assert (target(**inputs, spin=spin)["energy"] - actual["energy"]).abs() > 1e-8
+        assert (
+            forward_graph(target, **inputs, spin=spin)["energy"] - actual["energy"]
+        ).abs() > 1e-8
 
 
 @pytest.mark.parametrize("grade", ["nano", "air"])
@@ -671,8 +678,8 @@ def test_dpa4c_preset_spin_free_transfer(grade: str) -> None:
         [[source.get_type_map().index(name) for name in ("Fe", "C", "Fe")]],
         device=DEVICE,
     )
-    expected = source(**inputs)
-    actual = target(**inputs, spin=spin)
+    expected = forward_graph(source, **inputs)
+    actual = forward_graph(target, **inputs, spin=spin)
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(actual[key], expected[key], rtol=2e-5, atol=2e-5)
     assert torch.count_nonzero(actual["force_mag"]) == 0
@@ -726,7 +733,7 @@ def test_shared_spin_finetune_restart(
     )
     inputs = _inputs()
     geometry = {key: value for key, value in inputs.items() if key != "spin"}
-    expected = source(**geometry)
+    expected = forward_graph(source, **geometry)
     assert expected["force"][0, 1].norm() > 1e-8
     _write_spin_system(Path("data"), plain["type_map"], inputs, expected)
 
@@ -796,8 +803,8 @@ def test_shared_spin_finetune_restart(
     )
     for name in tasks:
         sample = geometry if name == "plain" else inputs
-        before = continuous.restore(name).eval()(**sample)
-        after = resumed.restore(name).eval()(**sample)
+        before = forward_graph(continuous.restore(name).eval(), **sample)
+        after = forward_graph(resumed.restore(name).eval(), **sample)
         assert before["force"][0, 1].norm() == 0
         assert before["force"][0, 0].norm() > 1e-8
         torch.testing.assert_close(before, after)
@@ -831,7 +838,7 @@ def _prepare_spin_transfer(
     torch.save(checkpoint, "pretrained.pt")
     inputs = _inputs()
     geometry = {key: value for key, value in inputs.items() if key != "spin"}
-    expected = source(**geometry)
+    expected = forward_graph(source, **geometry)
     system = Path("data") / "data_0"
     _write_spin_system(system, params["type_map"], inputs, expected)
 
@@ -926,7 +933,9 @@ def test_random_spin_head_initialization(
             initial = _learned(_build(config["model"])).fitting_net
             fresh = dict(initial.named_parameters())
             torch.testing.assert_close(fitting, fresh, rtol=0, atol=0)
-            assert torch.count_nonzero(trained(**inputs)["force_mag"]) == 0
+            assert (
+                torch.count_nonzero(forward_graph(trained, **inputs)["force_mag"]) == 0
+            )
 
 
 @pytest.mark.parametrize(
@@ -961,7 +970,9 @@ def test_spin_free_native_finetune_cli(
     expected_bias_sum = source_energy.new_tensor(1.75)
     if descriptor == "dpa4" and not bridged:
         projected = _reflection_even_source(source)
-        projected_energy = projected(**inputs)["energy"].detach().reshape(())
+        projected_energy = (
+            forward_graph(projected, **inputs)["energy"].detach().reshape(())
+        )
         expected_bias_sum = expected_bias_sum + (source_energy - projected_energy)
     if inherit:
         target["descriptor"]["channels"] *= 2
@@ -1012,7 +1023,7 @@ def test_spin_free_native_finetune_cli(
             rtol=1e-11,
             atol=1e-11,
         )
-    assert trained(**inputs, spin=spin)["force_mag"].abs().max() > 1e-10
+    assert forward_graph(trained, **inputs, spin=spin)["force_mag"].abs().max() > 1e-10
 
 
 @pytest.mark.parametrize("descriptor", _NATIVE_SPIN_DESCRIPTORS)
@@ -1073,12 +1084,12 @@ def test_magnetic_force_is_live_after_finetune(
         task = trainer.tasks["Default"]
         inputs, _ = trainer.next_batch()
         nickel = inputs["atype"] == 0
-        before = task.model(**inputs)
+        before = forward_graph(task.model, **inputs)
         torch.testing.assert_close(before["mask_mag"], nickel.unsqueeze(-1))
         assert not before["force_mag"].count_nonzero()
         result = trainer.train_step(task, 0)
         assert result.step_applied
-        magnetic = task.model(**inputs)["force_mag"]
+        magnetic = forward_graph(task.model, **inputs)["force_mag"]
         assert magnetic[nickel].abs().max() > 0
         assert not magnetic[~nickel].count_nonzero()
     finally:

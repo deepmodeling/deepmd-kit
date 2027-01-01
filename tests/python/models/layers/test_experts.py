@@ -9,6 +9,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
+    ChannelLinear,
+    FocusLinear,
+    SO3Linear,
+)
 from deepmd.dpmodel.nn.expert_linear import (
     MAP_EXPERT_ATTRS,
     ExpertWeights,
@@ -22,11 +27,6 @@ from deepmd.dpmodel.nn.expert_route import (
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
-)
-from deepmd.execution.descriptors.dpa4_nn.so3 import (
-    ChannelLinear,
-    FocusLinear,
-    SO3Linear,
 )
 
 

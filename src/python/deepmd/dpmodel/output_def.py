@@ -475,7 +475,6 @@ def translate_output(
     output_kind: str,
     *,
     do_atomic_virial: bool = False,
-    keep_missing_derivatives: bool = False,
     request: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Expose the requested outputs on the current node layout.
@@ -490,8 +489,6 @@ def translate_output(
         Physical model category, independent of user-defined names.
     do_atomic_virial
         Whether to include the site contributions to the virial.
-    keep_missing_derivatives
-        Preserve unavailable derivatives as None for native-spin reference outputs.
     request
         Public local names, or None for all available outputs.
         Partial results include mask and n_node when available.
@@ -507,8 +504,6 @@ def translate_output(
             continue
         value = model_ret.get(source)
         if value is None:
-            if keep_missing_derivatives and check_deriv(field):
-                result[target] = None
             continue
         # The fitting axis precedes one Cartesian axis for first
         # derivatives and two for the Hessian.

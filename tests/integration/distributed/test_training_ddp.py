@@ -135,7 +135,7 @@ def _worker_epoch_schedule(rank: int, data: tuple[str, str]) -> dict:
 
 
 def _synchronize_contacts(rank: int) -> None:
-    from deepmd.execution.neighbor.contact_clamp import (
+    from deepmd.dpmodel.neighbor.contact_clamp import (
         ContactClamp,
     )
     from deepmd.train.update.distributed import (

@@ -109,7 +109,7 @@ def _check_descriptor() -> None:
     from deepmd import (
         checkpoint,
     )
-    from deepmd.execution.descriptors import (
+    from deepmd.dpmodel.descriptor import (
         BaseDescriptor,
         DescrptSeA,
     )
@@ -132,6 +132,9 @@ def _check_descriptor() -> None:
     )
     from deepmd.dpmodel.composition import (
         BaseModel,
+    )
+    from deepmd.execution.programs.graph import (
+        forward_graph,
     )
 
     # Folding the isolated-atom reference preserves the extension and leaves
@@ -158,20 +161,20 @@ def _check_descriptor() -> None:
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device=device
     )
     atype = torch.zeros((1, 2), dtype=torch.int64, device=device)
-    expected = model(coord, atype)
-    torch.testing.assert_close(restored(coord, atype), expected)
+    expected = forward_graph(model, coord, atype)
+    torch.testing.assert_close(forward_graph(restored, coord, atype), expected)
     model.min_nbor_dist = 0.5
     path = Path("external.pt")
     checkpoint.write(path, model)
     restored.fold_vacuum_reference()
     assert not restored.atomic_model.fitting_net.vacuum_ref
-    torch.testing.assert_close(restored(coord, atype), expected)
+    torch.testing.assert_close(forward_graph(restored, coord, atype), expected)
     with torch.inference_mode():
         recovered = checkpoint.read(path).restore().eval().to(device)
     assert type(recovered.get_descriptor()) is type(external)
     assert recovered.atomic_model.fitting_net.vacuum_ref
     assert recovered.get_min_nbor_dist() == 0.5
-    torch.testing.assert_close(recovered(coord, atype), expected)
+    torch.testing.assert_close(forward_graph(recovered, coord, atype), expected)
     recovered.load_state_dict(model.state_dict())
 
     class MissingGraph(DescrptSeA):
@@ -323,6 +326,9 @@ if __name__ == "__main__":
         from deepmd.dpmodel import (
             build,
         )
+        from deepmd.execution.programs.graph import (
+            forward_graph,
+        )
 
         path = "model.ckpt-1.pt"
         source = read(path)
@@ -345,6 +351,6 @@ if __name__ == "__main__":
         coords = np.load("samples/set.000/coord.npy").reshape(2, 2, 3)
         coord = torch.as_tensor(coords, device=device)
         atype = torch.tensor([[0, 1], [0, 1]], device=device)
-        prediction = model(coord, atype)["responses"]
+        prediction = forward_graph(model, coord, atype)["responses"]
         np.save("predictions.npy", prediction.detach().cpu().numpy())
         main(["test", "-m", path, "-s", "samples", "-d", "result"])

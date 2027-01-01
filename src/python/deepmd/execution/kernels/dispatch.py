@@ -182,13 +182,6 @@ def cuda_infer_level() -> int:
     return _kernel_level("DP_CUDA_INFER", (0, 1, 2))
 
 
-def set_dpa4_export_device(model: torch.nn.Module, device: torch.device) -> None:
-    """Select DPA4 kernels for the deployment device while tracing on CPU."""
-    for module in model.modules():
-        if (bind := getattr(module, "set_export_device", None)) is not None:
-            bind(device)
-
-
 def _fused_inference_enabled(cuda_level: int) -> bool:
     if not supports_inference_kernels():
         return False

@@ -15,14 +15,14 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
-from deepmd.dpmodel.tasks import (
-    TaskModels,
-)
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptSeA,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     EnergyFittingNet,
+)
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,

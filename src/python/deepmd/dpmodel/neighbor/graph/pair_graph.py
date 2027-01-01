@@ -54,7 +54,7 @@ if TYPE_CHECKING:
         Array,
     )
     from deepmd.dpmodel.computation import (
-        RowExchange,
+        FrameExchange,
     )
     from deepmd.dpmodel.neighbor.exclusions import (
         PairExclusions,
@@ -69,7 +69,7 @@ class DomainPairs:
     """The owned coordinates and source exchange of one open frame."""
 
     positions: Array
-    exchange: RowExchange
+    exchange: FrameExchange
     pair_excl: PairExclusions | None
 
 

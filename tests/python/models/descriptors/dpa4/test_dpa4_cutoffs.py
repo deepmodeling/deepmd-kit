@@ -15,11 +15,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4 import (
+    DescrptDPA4,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
-)
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
 )
 from deepmd.execution.kernels.dispatch import (
     triton_available,
@@ -45,6 +45,7 @@ from ....support.dpa4_kernels import (
     assert_gradients_close,
     disable_kernel_levels,
     parameter_gradients,
+    selected,
     trace_so2,
 )
 
@@ -567,6 +568,7 @@ def test_compact_fused_paths(
     config.update(precision="float32", channels=32, focus_dim=32)
     data = sensitive_data(config, jitter_seed=41)
     reference = DescrptDPA4.deserialize(data).to(env.DEVICE).train(training)
+    reference_functions = selected(reference)
     suffix = "TRAIN" if training else "INFER"
     if "cuda" in path:
         monkeypatch.setenv(f"DP_CUDA_{suffix}", "1" if training else "2")
@@ -575,10 +577,13 @@ def test_compact_fused_paths(
     fused = DescrptDPA4.deserialize(data).to(env.DEVICE).train(training)
     calls = trace_so2(monkeypatch, fused)
     outputs, forces, gradients = [], [], []
-    for descriptor in (reference, fused):
+    for descriptor, functions in (
+        (reference, reference_functions),
+        (fused, selected(fused)),
+    ):
         coord, atype, nlist = system()
         coord = coord.to(torch.float32).detach().requires_grad_(True)
-        output = descriptor(coord, atype, nlist)[0]
+        output = descriptor(coord, atype, nlist, functions=functions)[0]
         force = torch.autograd.grad(
             output.square().sum(), coord, create_graph=training
         )[0]

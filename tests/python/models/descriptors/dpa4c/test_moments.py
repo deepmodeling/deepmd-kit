@@ -9,6 +9,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c import (
+    DescrptDPA4C,
+)
 from deepmd.dpmodel.descriptor.dpa4c_nn import (
     build_bispectrum_layout,
     enumerate_degree_triples,
@@ -19,9 +22,6 @@ from deepmd.dpmodel.math.cartesian_harmonics import (
 )
 from deepmd.dpmodel.math.lebedev import (
     load_lebedev_rule,
-)
-from deepmd.execution.descriptors.dpa4c import (
-    DescrptDPA4C,
 )
 
 from .support import (

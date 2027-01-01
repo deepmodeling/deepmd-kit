@@ -3,11 +3,9 @@
 import pytest
 
 from deepmd.dpmodel.descriptor.dpa2 import (
+    DescrptDPA2,
     RepformerArgs,
     RepinitArgs,
-)
-from deepmd.execution.descriptors.dpa2 import (
-    DescrptDPA2,
 )
 from deepmd.execution.runtime import (
     env,

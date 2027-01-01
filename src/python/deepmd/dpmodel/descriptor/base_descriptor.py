@@ -8,6 +8,10 @@ from collections.abc import (
     Callable,
     Iterable,
     Iterator,
+    Mapping,
+)
+from contextlib import (
+    nullcontext,
 )
 from typing import (
     TYPE_CHECKING,
@@ -18,17 +22,21 @@ from typing import (
 )
 
 import array_api_compat
+import torch
 
 from deepmd.components import (
     DESCRIPTOR_TYPE_ALIASES,
     check_graph_implementation,
     j_get_type,
 )
+from deepmd.device import (
+    parameter_device,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.dpmodel.binding import (
-    AtomicComponent,
+from deepmd.dpmodel.computation import (
+    RowExchange,
 )
 from deepmd.dpmodel.conditions import (
     common_default,
@@ -47,6 +55,10 @@ from deepmd.dpmodel.elements.type_map import (
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
+from deepmd.dpmodel.nn.module import (
+    matching_weights,
+    share_parameters,
+)
 from deepmd.dpmodel.nn.type_embed import (
     validate_econf_types,
 )
@@ -54,6 +66,9 @@ from deepmd.dpmodel.precision import (
     PRECISION_DICT,
     RESERVED_PRECISION_DICT,
     get_xp_precision,
+)
+from deepmd.dpmodel.registry import (
+    AtomicComponent,
 )
 
 if TYPE_CHECKING:
@@ -66,6 +81,23 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.stats.env_mat import (
         ParentNeighborhood,
     )
+
+
+def check_saved_indices(
+    state: Mapping[str, Any], key: str, expected: torch.Tensor, definition: str
+) -> None:
+    """Validate an archived index table against its defining configuration."""
+    if key not in state:
+        return
+    saved = state[key]
+    if (
+        not isinstance(saved, torch.Tensor)
+        or saved.dtype != expected.dtype
+        or not torch.equal(saved, expected.to(saved.device))
+    ):
+        raise ValueError(
+            f"Checkpoint indices at {key!r} disagree with the {definition}."
+        )
 
 
 class CompressionUnavailable(ValueError):
@@ -118,7 +150,7 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
     @staticmethod
     def _validate_plugin(cls: type) -> None:
         check_graph_implementation(
-            cls, "call_graph", ("call", "forward"), delegate=DescriptorOp.__call__
+            cls, "call_graph", ("call", "forward"), delegate=DescriptorOp.forward
         )
 
     @abstractmethod
@@ -284,7 +316,7 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         atype: Array,
         *,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         **kwargs: Any,
     ) -> GraphFeatures:
         """Evaluate the selected neighborhood on the flat node axis.
@@ -568,7 +600,7 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         mapping: Array | None = None,
         *,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, Array | None, Array | None, Array | None, Array | None]:
         """Evaluate explicitly supplied neighbor slots when supported.
@@ -626,8 +658,71 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """
         return config
 
+    autocast = staticmethod(nullcontext)
 
-class ProjectedTypeDescriptor(BaseDescriptor):
+    @staticmethod
+    def autocast_dtype(training: bool) -> torch.dtype | None:
+        """Select reduced precision for an internal part of the descriptor."""
+        return None
+
+    def bind_calibration_parameters(self, source: "BaseDescriptor") -> None:
+        """Environment statistics use the input geometry alone by default."""
+
+
+class EnvironmentDescriptor(BaseDescriptor):
+    """Share SE and attention weights with pooled environment statistics."""
+
+    def element_tables(self) -> Iterator[torch.Tensor]:
+        """Yield state with one row per atom type in the descriptor's order."""
+        if 1 in self.shared_levels and not self.type_embedding.use_econf_tebd:
+            yield self.type_embedding.embedding_net[0].w
+        for block in self._environment_blocks():
+            yield from block.get_stat_mean_and_stddev()
+
+    def _shared_modules(
+        self, source: "EnvironmentDescriptor", level: int
+    ) -> tuple[torch.nn.Module, torch.nn.Module]:
+        """Identify the target and source weights for sampling and binding."""
+        if type(self) is not type(source):
+            raise TypeError("Only descriptors of the same type can share parameters.")
+        if level == 0:
+            return self, source
+        if level == 1 and 1 in self.shared_levels:
+            return self.type_embedding, source.type_embedding
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support shared_level={level}."
+        )
+
+    def validate_sharing(self, source: "EnvironmentDescriptor", level: int) -> None:
+        """Verify the shared slots without attaching the source buffers."""
+        matching_weights(*self._shared_modules(source, level))
+
+    def share_params(
+        self,
+        base_class: "EnvironmentDescriptor",
+        shared_level: int,
+        model_prob: float | None = 1.0,
+        resume: bool = False,
+    ) -> None:
+        """Bind weights and normalization while keeping each task's exclusions.
+
+        Level zero shares all weights. Level one shares only the type embedding
+        when present. Each compatible block shares its owner's buffers. The
+        task group pools raw moments once, except during restart.
+        """
+        share_parameters(*self._shared_modules(base_class, shared_level))
+        if shared_level != 0:
+            return
+        for block, base in zip(
+            self._environment_blocks(), base_class._environment_blocks(), strict=True
+        ):
+            # Independently selected quotas have distinct slot layouts.
+            if block.get_sel() != base.get_sel():
+                continue
+            block.set_stat_mean_and_stddev(*base.get_stat_mean_and_stddev())
+
+
+class ProjectedTypeDescriptor(EnvironmentDescriptor):
     """Descriptor with a learned projection of the species rows."""
 
     def type_embeddings(
@@ -648,6 +743,15 @@ class SelectableDescriptor(ProjectedTypeDescriptor):
     """Attention descriptors with a choice of full or ranked neighborhoods."""
 
     _ranked_neighbors = False
+    _state_key = "graph_lower_disabled"
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Tracing uses the plain flag even when this persistent value is a fake tensor.
+        self.register_buffer(
+            self._state_key,
+            torch.tensor(False, device=parameter_device(), dtype=torch.bool),
+        )
 
     @abstractmethod
     def supports_full_neighbors(self) -> bool:
@@ -664,6 +768,7 @@ class SelectableDescriptor(ProjectedTypeDescriptor):
     def select_ranked_neighbors(self) -> None:
         """Retain bounded neighbor ranks across serialization."""
         self._ranked_neighbors = True
+        self.graph_lower_disabled.fill_(True)
 
     def supports_graph_vacuum(self) -> bool:
         """Only a ranked graph retains the normalized rows of vacant slots."""
@@ -692,3 +797,23 @@ class SelectableDescriptor(ProjectedTypeDescriptor):
             invariant = xp.astype(invariant, dtype)
             rotation = xp.astype(rotation, dtype)
         return GraphFeatures(invariant, rotation)
+
+    @staticmethod
+    def ranked_paths(state_dict: Mapping[str, Any], task: str) -> set[str]:
+        """Return task-relative descriptor paths using ranked neighbors."""
+        prefix = f"model.{task}."
+        suffix = "." + SelectableDescriptor._state_key
+        return {
+            name.removeprefix(prefix).removesuffix(suffix)
+            for name, value in state_dict.items()
+            if name.startswith(prefix) and name.endswith(suffix) and value
+        }
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        key = prefix + self._state_key
+        if key not in state_dict:
+            state_dict[key] = getattr(self, self._state_key).detach().clone()
+        self._ranked_neighbors = bool(state_dict[key])
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)

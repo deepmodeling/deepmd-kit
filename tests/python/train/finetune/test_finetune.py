@@ -46,6 +46,9 @@ from deepmd.dpmodel.neighbor.contact_clamp import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -274,7 +277,7 @@ def test_hybrid_finetune_slot_cutoff(tmp_path: Path) -> None:
     def predict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
         coord = torch.tensor(coords.reshape(2, 2, 3), device=DEVICE)
         types = torch.tensor([[0, 1], [0, 1]], device=DEVICE)
-        result = model(coord, types)
+        result = forward_graph(model, coord, types)
         energy = result["energy"].detach()
         return {
             "energy_difference": energy[1] - energy[0],
@@ -337,7 +340,9 @@ class TestEnergyModelDPA1(unittest.TestCase):
                 [model.get_type_map().index(name) for name in data_types], device=DEVICE
             )
             model.eval()
-            return model(coords.clone().requires_grad_(True), indices[types], box=box)
+            return forward_graph(
+                model, coords.clone().requires_grad_(True), indices[types], box=box
+            )
 
         # The graph path uses unordered atomic additions on CUDA.
         tol = 1e-10 if DEVICE.type == "cpu" else 1e-5
@@ -654,7 +659,9 @@ def test_finetune_new_element_statistics() -> None:
             model = trainer.tasks[key].model
             assert model.get_out_bias().flatten().tolist() == expected
             carbon = torch.tensor([[2]], device=DEVICE)
-            result = model(model.get_out_bias().new_zeros((1, 1, 3)), carbon)
+            result = forward_graph(
+                model, model.get_out_bias().new_zeros((1, 1, 3)), carbon
+            )
             assert result["energy"].item() == pytest.approx(-7.0)
 
 
@@ -700,7 +707,7 @@ def test_compound_transfer_retains_child_element_rows(family: str) -> None:
     values[:-1].add_(0.25)
     coords = values.new_tensor([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]])
     types = torch.tensor([[0, 1, 1]], device=DEVICE)
-    reference = model.eval()(coords.clone().requires_grad_(), types)
+    reference = forward_graph(model.eval(), coords.clone().requires_grad_(), types)
     composed = {
         "type": "linear_ener",
         "type_map": ["C", "Fe"],
@@ -722,7 +729,9 @@ def test_compound_transfer_retains_child_element_rows(family: str) -> None:
             rows.append(3)
         actual = model.get_descriptor().get_buffer(prior)
         torch.testing.assert_close(actual, values[rows], rtol=0, atol=0)
-        prediction = model.eval()(coords.clone().requires_grad_(), indices)
+        prediction = forward_graph(
+            model.eval(), coords.clone().requires_grad_(), indices
+        )
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(prediction[key], reference[key])
 
@@ -795,7 +804,7 @@ class TestFinetuneComposition(unittest.TestCase):
         bias[0, :, 0] = bias.new_tensor([3.0, 5.0])
         coords = bias.new_tensor([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]])
         types = torch.tensor([[0, 1, 1]], device=DEVICE)
-        reference = model(coords.clone().requires_grad_(), types)
+        reference = forward_graph(model, coords.clone().requires_grad_(), types)
 
         # Cross both model boundaries and change a child's order in place.
         params = plain
@@ -812,7 +821,7 @@ class TestFinetuneComposition(unittest.TestCase):
             model = build(params).to(DEVICE).eval()
             transfer_finetune_weights(source, model, params, rules["Default"])
             torch.testing.assert_close(model.atomic_model.out_bias, bias)
-            result = model(coords.clone().requires_grad_(), types)
+            result = forward_graph(model, coords.clone().requires_grad_(), types)
             for key in ("energy", "force", "virial"):
                 torch.testing.assert_close(result[key], reference[key])
 
@@ -845,7 +854,7 @@ class TestFinetuneComposition(unittest.TestCase):
         )
         coord = original.get_out_bias().new_tensor([[[0, 0, 0], [1, 0, 0]]])
         types = torch.zeros((1, 2), dtype=torch.long, device=DEVICE)
-        prior = original(coord, types)
+        prior = forward_graph(original, coord, types)
 
         def transfer(target: dict) -> dict[str, torch.Tensor]:
             params, rules = get_finetune_rules(
@@ -853,7 +862,7 @@ class TestFinetuneComposition(unittest.TestCase):
             )
             tuned = build(params).to(DEVICE).eval()
             transfer_finetune_weights(source, tuned, params, rules["Default"])
-            return tuned(coord, types)
+            return forward_graph(tuned, coord, types)
 
         # Only the O-O column changes. Each of the two terms has weight 1/2.
         values[:, 1] *= 3
@@ -891,10 +900,10 @@ class TestFinetuneComposition(unittest.TestCase):
 
         coords = learned.out_bias.new_tensor([[[0, 0, 0], [0, 3.5, 0], [1.2, 0, 0]]])
         types = torch.tensor([[0, 1, 0]], device=DEVICE)
-        expected = original(coords, types)
+        expected = forward_graph(original, coords, types)
         self.assertEqual(expected["atom_energy"][0, 1, 0].item(), 1.0)
         self.assertGreater(expected["force"].abs().max().item(), 1e-8)
-        actual = model(coords, types)
+        actual = forward_graph(model, coords, types)
         for key in ("atom_energy", "energy", "force", "virial"):
             torch.testing.assert_close(actual[key], expected[key])
 
@@ -1126,7 +1135,9 @@ class TestFinetuneComposition(unittest.TestCase):
                         readout.k_grid_bounds.cpu().numpy(), expected.max(axis=0)
                     )
                 results.append(
-                    model(coords.reshape(2, -1, 3), types.expand(2, -1), box)
+                    forward_graph(
+                        model, coords.reshape(2, -1, 3), types.expand(2, -1), box
+                    )
                 )
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(results[0][key], results[1][key])

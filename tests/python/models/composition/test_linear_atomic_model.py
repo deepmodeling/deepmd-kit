@@ -24,15 +24,18 @@ from deepmd.dpmodel.atomic_model import (
 from deepmd.dpmodel.composition import (
     LinearEnergyModel,
 )
+from deepmd.dpmodel.descriptor import (
+    DescrptDPA1,
+)
+from deepmd.dpmodel.fitting import (
+    InvarFitting,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
     build_neighbor_graph,
 )
-from deepmd.execution.descriptors import (
-    DescrptDPA1,
-)
-from deepmd.execution.heads import (
-    InvarFitting,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.files.paths import (
     DPPath,
@@ -305,7 +308,8 @@ class TestLinearWeights(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 provider = FixedNeighbors(
                     self.coord_ext, self.atype_ext, self.nlist, self.mapping
                 )
-                lower = LinearEnergyModel(atomic_model_=atomic)(
+                lower = forward_graph(
+                    LinearEnergyModel(atomic_model_=atomic),
                     inputs[0].reshape(self.nf, self.nall, 3)[:, : self.nloc],
                     inputs[1][:, : self.nloc],
                     neighbor_list=provider,
@@ -499,11 +503,13 @@ class TestChangeTypeMap(unittest.TestCase):
         x = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
         atype = np.array([[0, 0]])
         x, atype = map(to_torch_tensor, (x, atype))
-        before = model(x, atype)["energy"]
+        before = forward_graph(model, x, atype)["energy"]
         with self.assertRaisesRegex(ValueError, "cutoff"):
             model.change_type_map(["O", "Ni", "Cs"])
         self.assertEqual(model.get_type_map(), types)
-        torch.testing.assert_close(model(x, atype)["energy"], before, rtol=0, atol=0)
+        torch.testing.assert_close(
+            forward_graph(model, x, atype)["energy"], before, rtol=0, atol=0
+        )
 
     def test_rejected_transfer_preserves_predictions(self) -> None:
         types = ["O", "H"]
@@ -519,14 +525,14 @@ class TestChangeTypeMap(unittest.TestCase):
         for mixed, message in ((True, "statistics"), (False, "per-element")):
             parts = [_energy_model(types), _energy_model(types, mixed_types=mixed)]
             model = LinearEnergyModel(models=parts, type_map=types, weights="sum")
-            before = model(coord, atype)["energy"]
+            before = forward_graph(model, coord, atype)["energy"]
             with self.assertRaisesRegex(ValueError, message):
                 model.change_type_map(target, source if mixed else None)
             for child in parts:
                 self.assertEqual(child.descriptor.get_type_map(), types)
                 self.assertEqual(child.fitting_net.get_type_map(), types)
             torch.testing.assert_close(
-                model(coord, atype)["energy"], before, rtol=0, atol=0
+                forward_graph(model, coord, atype)["energy"], before, rtol=0, atol=0
             )
 
     def test_rebuilds_submodel_type_mappings(self) -> None:

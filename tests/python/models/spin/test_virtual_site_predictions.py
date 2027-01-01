@@ -34,6 +34,7 @@ from deepmd.execution.geometry.spin import (
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 
 from ....cases.data.water import (
@@ -95,10 +96,11 @@ def test_conditioned_spin_predictions() -> None:
     assert set(_FIELDS) <= model.translated_output_def().keys()
     coord, atype, box, spin = _spin_inputs()
     frame, atom = _conditions(config, atype, np.random.default_rng(42))
-    output = model(
+    output = forward_graph(
+        model,
         to_torch_tensor(coord),
         to_torch_tensor(atype),
-        to_torch_tensor(spin),
+        spin=to_torch_tensor(spin),
         box=to_torch_tensor(box),
         fparam=to_torch_tensor(frame),
         aparam=to_torch_tensor(atom),
@@ -156,10 +158,11 @@ def test_external_candidates_include_displaced_site() -> None:
     )
     output = inputs.evaluate(model, {})
     assert_predictions("spin-images", {key: output[key] for key in _FIELDS})
-    direct = model(
+    direct = forward_graph(
+        model,
         to_torch_tensor(coord),
         to_torch_tensor(atype),
-        to_torch_tensor(spin),
+        spin=to_torch_tensor(spin),
         box=to_torch_tensor(box),
         fparam=to_torch_tensor(frame),
         aparam=to_torch_tensor(atom),

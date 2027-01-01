@@ -12,20 +12,7 @@ from deepmd.config.multi_task import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
-from deepmd.dpmodel.descriptor.dpa2 import (
-    RepformerArgs,
-    RepinitArgs,
-)
-from deepmd.dpmodel.descriptor.dpa3 import (
-    RepFlowArgs,
-)
-from deepmd.dpmodel.stats import (
-    StatItem,
-)
-from deepmd.dpmodel.tasks import (
-    TaskModels,
-)
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptDPA2,
     DescrptDPA3,
@@ -36,8 +23,21 @@ from deepmd.execution.descriptors import (
     DescrptSeT,
     DescrptSeTTebd,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.descriptor.dpa2 import (
+    RepformerArgs,
+    RepinitArgs,
+)
+from deepmd.dpmodel.descriptor.dpa3 import (
+    RepFlowArgs,
+)
+from deepmd.dpmodel.fitting import (
     EnergyFittingNet,
+)
+from deepmd.dpmodel.stats import (
+    StatItem,
+)
+from deepmd.dpmodel.tasks import (
+    TaskModels,
 )
 from deepmd.execution.runtime import (
     env,

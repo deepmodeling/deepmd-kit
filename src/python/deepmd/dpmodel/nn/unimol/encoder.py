@@ -31,15 +31,15 @@ from typing import (
 )
 
 import array_api_compat
+import torch
+from torch.nn.functional import (
+    dropout,
+)
 
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     xp_matmul,
     xp_softmax,
-)
-from deepmd.dpmodel.binding import (
-    module_list,
 )
 from deepmd.dpmodel.nn.network import (
     LayerNorm,
@@ -50,13 +50,6 @@ from deepmd.dpmodel.nn.seed import (
 )
 
 UNIMOL_PI = 3.14159
-
-
-def _inference_dropout(x: Array, p: float, training: bool) -> Array:
-    """Keep inference deterministic and reject a missing training operation."""
-    if training and p > 0.0:
-        raise NotImplementedError("Training with dropout requires the PyTorch model.")
-    return x
 
 
 def norm_loss(x: Array, eps: float = 1e-10, tolerance: float = 1.0) -> Array:
@@ -83,7 +76,7 @@ def masked_mean(
     return num / den
 
 
-class _LayerGroup(NativeOP):
+class _LayerGroup(torch.nn.Module):
     """Read and write named projections in checkpoint order.
 
     The constructor supplies the scalar configuration in both paths. A
@@ -125,6 +118,7 @@ class NonLinearHead(_LayerGroup):
         *,
         _layer_records: dict | None = None,
     ) -> None:
+        super().__init__()
         hidden = hidden or input_dim
         self.input_dim = input_dim
         self.out_dim = out_dim
@@ -149,7 +143,7 @@ class NonLinearHead(_LayerGroup):
             seed=child_seed(seed, 1),
         )
 
-    def call(self, x: Array) -> Array:
+    def forward(self, x: Array) -> Array:
         return self.linear2(self.linear1(x))
 
     def serialize(self) -> dict:
@@ -182,6 +176,7 @@ class GaussianLayer(_LayerGroup):
         *,
         _layer_records: dict | None = None,
     ) -> None:
+        super().__init__()
         self.k = k
         self.edge_types = edge_types
         self.single_precision_basis = single_precision_basis
@@ -203,7 +198,7 @@ class GaussianLayer(_LayerGroup):
             edge_types, 1, bias=False, precision=precision, seed=child_seed(seed, 3)
         )
 
-    def call(self, dist: Array, edge_type: Array) -> Array:
+    def forward(self, dist: Array, edge_type: Array) -> Array:
         """Expand ``dist`` (nf x nt x nt) into ``k`` Gaussians per atom pair."""
         xp = array_api_compat.array_namespace(dist)
         flat = xp.reshape(edge_type, (-1,))
@@ -244,7 +239,6 @@ class SelfMultiheadAttention(_LayerGroup):
     """
 
     _layer_names = ("in_proj", "out_proj")
-    _apply_dropout = staticmethod(_inference_dropout)
 
     def __init__(
         self,
@@ -258,6 +252,7 @@ class SelfMultiheadAttention(_LayerGroup):
         *,
         _layer_records: dict | None = None,
     ) -> None:
+        super().__init__()
         if num_heads <= 0 or embed_dim <= 0 or embed_dim % num_heads:
             raise ValueError(
                 f"Expected a positive embed_dim divisible by num_heads, got {embed_dim} and {num_heads}."
@@ -291,9 +286,7 @@ class SelfMultiheadAttention(_LayerGroup):
             seed=child_seed(seed, 1),
         )
 
-    def call(
-        self, query: Array, attn_bias: Array, training: bool = False
-    ) -> tuple[Array, Array]:
+    def forward(self, query: Array, attn_bias: Array) -> tuple[Array, Array]:
         """Return the attended values and the biased pre-softmax logits.
 
         Parameters
@@ -329,7 +322,7 @@ class SelfMultiheadAttention(_LayerGroup):
         # The biased logits become the next layer's pair bias. BOS remains
         # visible to every query, so no softmax row is fully masked.
         attn_weights = attn_weights + attn_bias
-        attn = self._apply_dropout(xp_softmax(attn_weights), self.dropout, training)
+        attn = dropout(xp_softmax(attn_weights), self.dropout, self.training)
         o = xp_matmul(attn, v)
         o = xp.reshape(o, (nf, self.num_heads, nt, self.head_dim))
         o = xp.permute_dims(o, (0, 2, 1, 3))
@@ -361,8 +354,6 @@ class TransformerEncoderLayer(_LayerGroup):
         "fc2",
         "final_layer_norm",
     )
-    _apply_dropout = staticmethod(_inference_dropout)
-    _attention_cls = SelfMultiheadAttention
 
     def __init__(
         self,
@@ -378,6 +369,7 @@ class TransformerEncoderLayer(_LayerGroup):
         *,
         _layer_records: dict | None = None,
     ) -> None:
+        super().__init__()
         self.embed_dim = embed_dim
         self.ffn_embed_dim = ffn_embed_dim
         self.attention_heads = attention_heads
@@ -389,7 +381,7 @@ class TransformerEncoderLayer(_LayerGroup):
         if _layer_records is not None:
             self._restore_layers(
                 _layer_records,
-                self_attn=self._attention_cls,
+                self_attn=SelfMultiheadAttention,
                 self_attn_layer_norm=LayerNorm,
                 final_layer_norm=LayerNorm,
             )
@@ -404,7 +396,7 @@ class TransformerEncoderLayer(_LayerGroup):
                     f"and {attention_heads} attention heads."
                 )
             return
-        self.self_attn = self._attention_cls(
+        self.self_attn = SelfMultiheadAttention(
             embed_dim,
             attention_heads,
             dropout=attention_dropout,
@@ -432,20 +424,18 @@ class TransformerEncoderLayer(_LayerGroup):
             embed_dim, precision=precision, seed=child_seed(seed, 4)
         )
 
-    def call(
-        self, x: Array, attn_bias: Array, training: bool = False
-    ) -> tuple[Array, Array]:
+    def forward(self, x: Array, attn_bias: Array) -> tuple[Array, Array]:
         residual = x
         x = self.self_attn_layer_norm(x)
-        x, attn_weights = self.self_attn(x, attn_bias=attn_bias, training=training)
-        x = self._apply_dropout(x, self.dropout, training)
+        x, attn_weights = self.self_attn(x, attn_bias=attn_bias)
+        x = dropout(x, self.dropout, self.training)
         x = residual + x
 
         residual = x
         x = self.final_layer_norm(x)
         # The first projection includes the activation.
-        x = self._apply_dropout(self.fc1(x), self.activation_dropout, training)
-        x = self._apply_dropout(self.fc2(x), self.dropout, training)
+        x = dropout(self.fc1(x), self.activation_dropout, self.training)
+        x = dropout(self.fc2(x), self.dropout, self.training)
         x = residual + x
         return x, attn_weights
 
@@ -463,7 +453,7 @@ class TransformerEncoderLayer(_LayerGroup):
         }
 
 
-class TransformerEncoderWithPair(NativeOP):
+class TransformerEncoderWithPair(torch.nn.Module):
     """Stack of pre-layer-norm blocks with a running pair representation.
 
     Each block's pre-softmax logits bias the next block. The pair update is
@@ -471,9 +461,6 @@ class TransformerEncoderWithPair(NativeOP):
     Sequence length comes from the embeddings. The standalone record retains
     ``max_seq_len`` as metadata for the descriptor's nominal cutoff.
     """
-
-    _apply_dropout = staticmethod(_inference_dropout)
-    _block_cls = TransformerEncoderLayer
 
     def __init__(
         self,
@@ -493,6 +480,7 @@ class TransformerEncoderWithPair(NativeOP):
         *,
         _layer_records: dict | None = None,
     ) -> None:
+        super().__init__()
         self.encoder_layers = encoder_layers
         self.embed_dim = embed_dim
         self.ffn_embed_dim = ffn_embed_dim
@@ -539,8 +527,8 @@ class TransformerEncoderWithPair(NativeOP):
                 raise ValueError(
                     f"Expected {encoder_layers} encoder layers, got {len(blocks)}."
                 )
-            self.layers = module_list(
-                self, [self._block_cls.deserialize(block) for block in blocks]
+            self.layers = torch.nn.ModuleList(
+                TransformerEncoderLayer.deserialize(block) for block in blocks
             )
             for block in self.layers:
                 if (
@@ -566,7 +554,7 @@ class TransformerEncoderWithPair(NativeOP):
             )
         )
         blocks = [
-            self._block_cls(
+            TransformerEncoderLayer(
                 embed_dim=embed_dim,
                 ffn_embed_dim=ffn_embed_dim,
                 attention_heads=attention_heads,
@@ -580,7 +568,7 @@ class TransformerEncoderWithPair(NativeOP):
             )
             for index in range(encoder_layers)
         ]
-        self.layers = module_list(self, blocks)
+        self.layers = torch.nn.ModuleList(blocks)
 
     @property
     def active_dropout_options(self) -> set[str]:
@@ -597,12 +585,11 @@ class TransformerEncoderWithPair(NativeOP):
                 options.add("activation_dropout")
         return options
 
-    def call(
+    def forward(
         self,
         emb: Array,
         attn_mask: Array,
         padding_mask: Array,
-        training: bool = False,
         *,
         return_pairs: bool = True,
     ) -> Array | tuple[Array, Array, Array, Array, Array]:
@@ -628,7 +615,7 @@ class TransformerEncoderWithPair(NativeOP):
         """
         xp = array_api_compat.array_namespace(emb)
         nf, nt = emb.shape[0], emb.shape[1]
-        x = self._apply_dropout(self.emb_layer_norm(emb), self.emb_dropout, training)
+        x = dropout(self.emb_layer_norm(emb), self.emb_dropout, self.training)
         pad = xp.astype(padding_mask, x.dtype)
         x = x * (1 - pad[..., None])
 
@@ -642,7 +629,7 @@ class TransformerEncoderWithPair(NativeOP):
         attn_mask = xp.reshape(attn_mask, (-1, nt, nt))
 
         for layer in self.layers:
-            x, attn_mask = layer(x, attn_bias=attn_mask, training=training)
+            x, attn_mask = layer(x, attn_bias=attn_mask)
 
         normalized = self.final_layer_norm(x)
         if not return_pairs:

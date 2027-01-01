@@ -18,6 +18,9 @@ from deepmd.dpmodel.composition import (
 from deepmd.dpmodel.spin import (
     Spin,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -97,14 +100,14 @@ def test_native_spin_child_uses_element_identity(child_types: list[str]) -> None
     # A DPA4 term without its own preset retains the unfixed reference.
     assert not model.get_fitting_net().vacuum_ref
     coord, types, spin, _ = map(torch.from_numpy, four_atom_spin_inputs())
-    prediction = model(coord, types, spin)
+    prediction = forward_graph(model, coord, types, spin=spin)
     active = types == 0
     torch.testing.assert_close(prediction["mask_mag"].squeeze(-1), active)
     assert prediction["force_mag"][active].norm() > 1e-6
     assert torch.count_nonzero(prediction["force_mag"][~active]) == 0
     spin[~active] *= 2
     torch.testing.assert_close(
-        model(coord, types, spin)["energy"], prediction["energy"]
+        forward_graph(model, coord, types, spin=spin)["energy"], prediction["energy"]
     )
 
     # A standard fitting inherits the external table, including its conditions.
@@ -183,8 +186,8 @@ def test_native_scheme_builds_and_serializes_mode(
     coord, atype, spin, _ = (
         torch.as_tensor(value, device=env.DEVICE) for value in four_atom_spin_inputs()
     )
-    before = model(coord, atype, spin)
-    unpolarized = model(coord, atype, 0 * spin)
+    before = forward_graph(model, coord, atype, spin=spin)
+    unpolarized = forward_graph(model, coord, atype, spin=0 * spin)
     assert abs((before["energy"] - unpolarized["energy"]).item()) > 1e-10
     assert model.atomic_model.descriptor.spin_mode == expected
     model.change_type_map(["C", "Fe"])
@@ -195,7 +198,7 @@ def test_native_scheme_builds_and_serializes_mode(
     for current in (model, restored):
         assert current.get_type_map() == ["C", "Fe"]
         assert current.ntypes_real == 2
-        output = current(coord, 1 - atype, spin)
+        output = forward_graph(current, coord, 1 - atype, spin=spin)
         assert output["mask_mag"].tolist() == (atype == 0)[..., None].tolist()
         torch.testing.assert_close(output["energy"], before["energy"])
         torch.testing.assert_close(output["force_mag"], before["force_mag"])

@@ -14,24 +14,26 @@ from typing import (
 import array_api_compat
 import numpy as np
 import torch
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
-)
-from deepmd.dpmodel.binding import (
-    module_list,
-    set_parameter,
 )
 from deepmd.dpmodel.neighbor.cutoff import (
     C3CutoffEnvelope,
 )
 from deepmd.dpmodel.nn.activation import (
     get_activation_fn,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_parameter,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -69,7 +71,7 @@ class _ScalarActivation(torch.nn.Module):
         return get_activation_fn(self.activation_function)(x)
 
 
-class RadialMLP(NativeOP):
+class RadialMLP(Module):
     """
     Radial MLP with optional channel RMSNorm and configurable activation.
 
@@ -101,8 +103,6 @@ class RadialMLP(NativeOP):
     Set ``radial_norm=False`` to omit this normalization.
     """
 
-    _norm_cls = RMSNorm
-
     def __init__(
         self,
         mlp_layers: list[int],
@@ -113,6 +113,7 @@ class RadialMLP(NativeOP):
         radial_norm: bool = True,
         seed: int | list[int] | None = None,
     ) -> None:
+        super().__init__()
         if len(mlp_layers) < 2:
             raise ValueError("`mlp_layers` must have at least 2 elements")
         self.mlp_layers = list(mlp_layers)
@@ -138,7 +139,7 @@ class RadialMLP(NativeOP):
                 break
             if self.radial_norm:
                 modules.append(
-                    self._norm_cls(
+                    RMSNorm(
                         channels=mlp_layers[i + 1],
                         precision=self.precision,
                         trainable=trainable,
@@ -146,7 +147,7 @@ class RadialMLP(NativeOP):
                 )
             modules.append(_ScalarActivation(self.activation_function))
 
-        self.net = module_list(self, modules)
+        self.net = ModuleList(modules)
 
     def call(self, x: Any) -> Any:
         """
@@ -247,7 +248,7 @@ def parse_basis_type(basis_type: str) -> tuple[str, bool]:
     return family, suffix == "fix"
 
 
-class RadialBasis(NativeOP):
+class RadialBasis(Module):
     """
     Radial basis with an optional C^3 cutoff envelope.
 
@@ -296,8 +297,6 @@ class RadialBasis(NativeOP):
         Whether to train the frequencies or centers of a non-fixed basis.
     """
 
-    _envelope_cls = C3CutoffEnvelope
-
     def __init__(
         self,
         rcut: float,
@@ -308,6 +307,7 @@ class RadialBasis(NativeOP):
         *,
         trainable: bool = True,
     ) -> None:
+        super().__init__()
         self.rcut = float(rcut)
         if self.rcut <= 0.0:
             raise ValueError("`rcut` must be positive")
@@ -332,7 +332,7 @@ class RadialBasis(NativeOP):
         self.gaussian_coeff = -0.5 / (gaussian_width * gaussian_width)
 
         self.envelope = (
-            self._envelope_cls(rcut=self.rcut, exponent=self.exponent)
+            C3CutoffEnvelope(rcut=self.rcut, exponent=self.exponent)
             if self.exponent != 0
             else None
         )
@@ -438,3 +438,6 @@ class RadialBasis(NativeOP):
         if version >= 2 or variables is not None:
             obj._load_variables(variables if variables is not None else {})
         return obj
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        yield self.adam_freqs, "adam"

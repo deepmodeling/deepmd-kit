@@ -160,7 +160,7 @@ so that graph evaluation uses the same equation.
 import torch
 
 from deepmd.dpmodel import Component, lookup
-from deepmd.execution.descriptors import DescrptDPA4C
+from deepmd.dpmodel.descriptor import DescrptDPA4C
 
 
 class BoundedCenter(DescrptDPA4C):

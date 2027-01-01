@@ -19,14 +19,14 @@ import array_api_compat
 import numpy as np
 
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
     xp_contiguous,
     xp_matmul,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
+from deepmd.dpmodel.descriptor.dpa4_nn.functions import (
+    ARRAY_FUNCTIONS,
+    DPA4Functions,
 )
 from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
@@ -35,6 +35,10 @@ from deepmd.dpmodel.nn.expert_linear import (
 )
 from deepmd.dpmodel.nn.experts import (
     expert_counts,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_buffer,
 )
 from deepmd.dpmodel.nn.network import (
     split_pair,
@@ -76,7 +80,7 @@ if TYPE_CHECKING:
     )
 
 
-class EquivariantFFN(ExpertContainer, NativeOP):
+class EquivariantFFN(ExpertContainer, Module):
     """
     Full equivariant FFN operating on all spherical harmonic degrees.
 
@@ -147,11 +151,6 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         Random seed for weight initialization.
     """
 
-    _linear_cls = SO3Linear
-    _so3_grid_cls = SO3GridNet
-    _s2_grid_cls = S2GridNet
-    _gated_activation_cls = GatedActivation
-
     def __init__(
         self,
         *,
@@ -173,6 +172,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         trainable: bool = True,
         seed: int | list[int] | None = None,
     ) -> None:
+        super().__init__()
         self.parity = bool(parity)
         self.lmax = int(lmax)
         self.experts = None if experts is None else expert_counts(experts)
@@ -214,7 +214,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
                 else self.hidden_channels
             )
         self.so3_linear_1 = linear_with_experts(
-            self._linear_cls,
+            SO3Linear,
             self.experts,
             lmax=self.lmax,
             in_channels=self.channels,
@@ -245,10 +245,10 @@ class EquivariantFFN(ExpertContainer, NativeOP):
                 "seed": seed_act,
             }
             if self.ffn_so3_grid:
-                self.act = self._so3_grid_cls(kmax=self.kmax, **grid_args)
+                self.act = SO3GridNet(kmax=self.kmax, **grid_args)
             else:
                 method = "lebedev" if self.lebedev_quadrature else "e3nn"
-                self.act = self._s2_grid_cls(
+                self.act = S2GridNet(
                     grid_method=method,
                     grid_resolution_list=full_s2_grid_resolution(
                         self.lmax, method=method
@@ -256,7 +256,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
                     **grid_args,
                 )
         else:
-            self.act = self._gated_activation_cls(
+            self.act = GatedActivation(
                 lmax=self.lmax,
                 channels=self.hidden_channels,
                 precision=self.compute_precision,
@@ -271,7 +271,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         # === Second SO3Linear for channel mixing ===
         # Zero-initialized so residual path starts near-identity.
         self.so3_linear_2 = linear_with_experts(
-            self._linear_cls,
+            SO3Linear,
             self.experts,
             lmax=self.lmax,
             in_channels=self.grid_n_frames * self.hidden_channels,
@@ -290,7 +290,9 @@ class EquivariantFFN(ExpertContainer, NativeOP):
     def _expert_members(self) -> list[str]:
         return list(self._VARIABLE_MODULES)
 
-    def call(self, x: Any, route: Any = None) -> Any:
+    def call(
+        self, x: Any, route: Any = None, functions: DPA4Functions = ARRAY_FUNCTIONS
+    ) -> Any:
         """
         Parameters
         ----------
@@ -306,9 +308,11 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         Array
             Output with shape (N, D, F, C).
         """
-        return self._forward(x, route, scalar_only=False)
+        return self._forward(x, route, scalar_only=False, functions=functions)
 
-    def call_scalar(self, x: Any, route: Any = None) -> Any:
+    def call_scalar(
+        self, x: Any, route: Any = None, functions: DPA4Functions = ARRAY_FUNCTIONS
+    ) -> Any:
         """Evaluate the FFN for the ``l=0`` output only.
 
         Parameters
@@ -324,13 +328,22 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         Array
             Scalar output with shape ``(N, 1, F, C)``.
         """
-        return self._forward(x, route, scalar_only=True)
+        return self._forward(x, route, scalar_only=True, functions=functions)
 
-    def _forward(self, x: Any, route: Any, *, scalar_only: bool) -> Any:
+    def _forward(
+        self,
+        x: Any,
+        route: Any,
+        *,
+        scalar_only: bool,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
+    ) -> Any:
         """Run the network on the rows of its route, for all or the scalar output."""
         if route is not None:
             x = route.enter(x)
-        hidden = self._activate_hidden(x, route, scalar_only=scalar_only)
+        hidden = self._activate_hidden(
+            x, route, scalar_only=scalar_only, functions=functions
+        )
 
         # === Step 3. Per-degree output projection ===
         project = self.so3_linear_2.call_scalar if scalar_only else self.so3_linear_2
@@ -343,10 +356,13 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         route: Any = None,
         *,
         scalar_only: bool,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> Any:
         """Apply the input projection and equivariant nonlinearity."""
-        if self._folded_weight is not None and not getattr(self, "training", False):
-            return self._activate_folded(xp_contiguous(x), scalar_only=scalar_only)
+        if self._folded_weight is not None and not self.training:
+            return self._activate_folded(
+                xp_contiguous(x), scalar_only=scalar_only, functions=functions
+            )
 
         # === Step 1. Input up projection ===
         x = self.so3_linear_1(x, *map_args(route, 0))
@@ -356,15 +372,15 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         act_route = None if route is None else route.maps(1, -1)
         if self.use_grid_net:
             x = (
-                self.act.call_scalar(x, route=act_route)
+                self.act.call_scalar(x, route=act_route, functions=functions)
                 if scalar_only
-                else self.act(x, route=act_route)
+                else self.act(x, route=act_route, functions=functions)
             )
         elif self.glu_activation:
             x_val, x_gate = split_pair(x)
-            x = self.act(x_val, gate=x_gate, route=act_route)
+            x = functions.apply(self.act, x_val, gate=x_gate, route=act_route)
         else:
-            x = self.act(x, route=act_route)
+            x = functions.apply(self.act, x, route=act_route)
 
         if scalar_only and not self.use_grid_net:
             x = x[:, 0:1, :, :]
@@ -400,7 +416,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         RuntimeError
             If the network is in training mode.
         """
-        if getattr(self, "training", False):
+        if self.training:
             raise RuntimeError("folded FFN weights require evaluation mode")
         self._clear_folded_weights()
         if not self._has_foldable_input():
@@ -451,7 +467,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
     def _has_foldable_input(self) -> bool:
         """Whether the branch input projections compose with ``so3_linear_1``."""
         return (
-            type(self.so3_linear_1) is self._linear_cls
+            type(self.so3_linear_1) is SO3Linear
             and self.use_grid_net
             and self.use_grid_branch
             and self.experts is None
@@ -466,7 +482,9 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         set_buffer(self, "_folded_scalar_weight", None, persistent=False)
         set_buffer(self, "_folded_scalar_bias", None, persistent=False)
 
-    def _activate_folded(self, x: Any, *, scalar_only: bool) -> Any:
+    def _activate_folded(
+        self, x: Any, *, scalar_only: bool, functions: DPA4Functions = ARRAY_FUNCTIONS
+    ) -> Any:
         """Evaluate the branch grid nonlinearity through the composed input map.
 
         Parameters
@@ -519,6 +537,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
             operands[1],
             scalar_pair,
             scalar_only=scalar_only,
+            functions=functions,
         )
 
     _VARIABLE_MODULES = ("so3_linear_1", "act", "so3_linear_2")
@@ -567,3 +586,9 @@ class EquivariantFFN(ExpertContainer, NativeOP):
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
+
+    def _clear_inference_weights(self) -> None:
+        """Discard projections composed from the input and branch weights."""
+        super()._clear_inference_weights()
+        if self._folded_weight is not None:
+            self._clear_folded_weights()

@@ -6,20 +6,14 @@ from typing import (
     Self,
 )
 
-from deepmd.dpmodel.array_api import (
-    Array,
-)
 from deepmd.dpmodel.atomic_model import (
     BaseAtomicModel,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
 )
 from deepmd.dpmodel.model.ener_model import (
     MagneticEnergyOutput,
 )
-from deepmd.dpmodel.output_def import (
-    translate_output,
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
 )
 from deepmd.dpmodel.spin import (
     Spin,
@@ -63,60 +57,6 @@ class NativeSpinModelBase(MagneticEnergyOutput):
         spin = self.spin.remap(self.get_type_map(), type_map)
         super().change_type_map(type_map, model_with_new_type_stat)
         self._set_spin(spin)
-
-    def _translate_eager_call(
-        self,
-        model_ret: dict[str, Array | None],
-        atype: Array,
-        do_atomic_virial: bool = False,
-        *,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, Array | None]:
-        """Supply the activity mask for the requested native-spin outputs."""
-        if request is None or "mask_mag" in request:
-            model_ret["mask_mag"] = self.magnetic_mask(atype)
-        return translate_output(
-            self.model_output_def(),
-            model_ret,
-            self.output_kind,
-            do_atomic_virial=do_atomic_virial,
-            keep_missing_derivatives=True,
-            request=request,
-        )
-
-    def call(
-        self,
-        coord: Array,
-        atype: Array,
-        spin: Array,
-        box: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: Array | None = None,
-        *,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, Array | None]:
-        """Evaluate positions and magnetic moments with shape (nf, nloc, 3).
-
-        Each spin belongs to a physical atom. Its negative energy gradient
-        gives the magnetic force. The optional frame condition is independent
-        of the per-atom moments. NumPy leaves response fields unset.
-        """
-        model_ret = self.call_common(
-            coord,
-            atype,
-            box=box,
-            fparam=fparam,
-            aparam=aparam,
-            do_atomic_virial=do_atomic_virial,
-            spin=spin,
-            charge_spin=charge_spin,
-            request=request,
-        )
-        return self._translate_eager_call(
-            model_ret, atype, do_atomic_virial=do_atomic_virial, request=request
-        )
 
     def serialize(self) -> dict:
         data = super().serialize()

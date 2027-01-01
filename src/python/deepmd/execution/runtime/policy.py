@@ -31,7 +31,7 @@ BOOL_ENV_VALUES = {
 
 
 class ValidationPolicy(NamedTuple):
-    """Settings shared by the trainer and the descriptors it constructs."""
+    """Compilation and precision settings for a training run and its validation."""
 
     compiled_infer: bool
     matmul_precision: str

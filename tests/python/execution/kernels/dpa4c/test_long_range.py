@@ -14,6 +14,9 @@ from deepmd.execution.contract import (
     resolve_canonical_lower,
 )
 from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
+from deepmd.execution.programs.canonical import (
+    evaluate_canonical,
+)
 
 from ....support.long_range import (
     _fused_config,
@@ -60,7 +63,8 @@ def _evaluate(
     do_atomic_virial: bool = True,
     **border: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
-    return model.forward_lower_canonical_graph(
+    return evaluate_canonical(
+        model,
         atype_t,
         graph.n_node,
         graph.n_local,

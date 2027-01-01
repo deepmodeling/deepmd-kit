@@ -22,13 +22,19 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
     xp_erf,
 )
-from deepmd.dpmodel.binding import (
+from deepmd.dpmodel.nn.module import (
+    Module,
+    matching_weights,
     set_parameter,
+    share_parameters,
+)
+from deepmd.dpmodel.nn.parameters import (
+    restore_parameters,
+    serialize_parameters,
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
@@ -38,7 +44,7 @@ COULOMB_CONSTANT = 14.3996454784255
 r"""Coulomb constant :math:`e^2 / (4 \pi \varepsilon_0)` in eV Å."""
 
 
-class BaseInteractionKernel(NativeOP, PluginRegistry, registry="interaction_kernel"):
+class BaseInteractionKernel(Module, PluginRegistry, registry="interaction_kernel"):
     """Pair interaction kernel :math:`K(r)` in Å⁻¹ with its own parameters.
 
     Parameters
@@ -51,15 +57,38 @@ class BaseInteractionKernel(NativeOP, PluginRegistry, registry="interaction_kern
     """
 
     TYPE: str | None = None
-    PARAMETER_NAMES: tuple[str, ...] = ()
+    parameter_names: tuple[str, ...] = ()
     """Attributes holding the trainable parameters of the kernel."""
 
     def __init__(self, trainable: bool = True, precision: str = "default") -> None:
+        super().__init__()
         self.trainable = bool(trainable)
         self.precision = precision
         self.prec = PRECISION_DICT[precision.lower()]
 
-    def call(
+    def _check_kernel(self, source: "BaseInteractionKernel", level: int) -> None:
+        if level != 0 or type(self) is not type(source):
+            raise ValueError(
+                "Shared long-range kernels require matching types at level 0."
+            )
+
+    def validate_sharing(self, source: "BaseInteractionKernel", level: int) -> None:
+        """Check the radial law and the precision and trainability of its weights."""
+        self._check_kernel(source, level)
+        matching_weights(self, source)
+
+    def share_params(
+        self,
+        base_class: "BaseInteractionKernel",
+        shared_level: int,
+        model_prob: float | None = 1.0,
+        resume: bool = False,
+    ) -> None:
+        """Bind only radial parameters. Summation grids belong to each task."""
+        self._check_kernel(base_class, shared_level)
+        share_parameters(self, base_class)
+
+    def forward(
         self, r_sq: Array, *, pair_nodes: tuple[Array, int] | None = None
     ) -> Array:
         """Evaluate the kernel on squared pair distances.
@@ -101,8 +130,22 @@ class BaseInteractionKernel(NativeOP, PluginRegistry, registry="interaction_kern
         raise NotImplementedError
 
     def pair_coefficients(self, r_sq: Array, src: Array, n: int) -> dict[str, Array]:
-        """Return coefficients for pairs or broadcastable over the pair axis."""
-        return self.coefficients(r_sq)
+        """Distribute the reduction over source nodes for symbolic pair counts."""
+        import torch
+
+        coefficients = self.coefficients(r_sq)
+        # A graph traced for a symbolic pair count plans the reduction of the
+        # coefficient gradients over the pairs before it sees a batch. In
+        # training the coefficients therefore reach the pairs through the node
+        # axis, which turns that reduction into a scatter over the pairs and a
+        # sum over the nodes, parallel in the pair count of every batch. A
+        # concrete pair count is reduced directly.
+        if not (self.training and isinstance(r_sq.shape[0], torch.SymInt)):
+            return coefficients
+        return {
+            name: value.expand(n, *value.shape)[src]
+            for name, value in coefficients.items()
+        }
 
     def evaluate_multipole(
         self, r_sq: Array, coefficients: dict[str, Array]
@@ -212,10 +255,7 @@ class BaseInteractionKernel(NativeOP, PluginRegistry, registry="interaction_kern
             "@version": 1,
             "trainable": self.trainable,
             "precision": self.precision,
-            "@variables": {
-                name: to_numpy_array(getattr(self, name))
-                for name in self.PARAMETER_NAMES
-            },
+            "@variables": serialize_parameters(self),
         }
 
     @classmethod
@@ -228,12 +268,13 @@ class BaseInteractionKernel(NativeOP, PluginRegistry, registry="interaction_kern
         data.pop("type")
         variables = data.pop("@variables")
         obj = cls(**data, **cls._shape_kwargs(variables))
-        for name in cls.PARAMETER_NAMES:
-            value = np.array(variables[name], dtype=obj.prec, copy=True)
-            target = getattr(obj, name)
-            if value.ndim == 0 and getattr(target, "shape", ()) == (1,):
-                value = value.reshape(1)
-            set_parameter(obj, name, value, trainable=obj.trainable)
+        # A scalar inverse width occupies one parameter slot.
+        if "log_alpha" in variables and np.ndim(variables["log_alpha"]) == 0:
+            variables = {
+                **variables,
+                "log_alpha": np.reshape(variables["log_alpha"], (1,)),
+            }
+        restore_parameters(obj, variables)
         return obj
 
     @classmethod
@@ -269,7 +310,7 @@ class LESKernel(BaseInteractionKernel):
     """
 
     TYPE = "les"
-    PARAMETER_NAMES = ("log_alpha",)
+    parameter_names = ("log_alpha",)
 
     def __init__(
         self, alpha: float = 1.0, trainable: bool = True, precision: str = "default"
@@ -397,7 +438,7 @@ class SOGKernel(BaseInteractionKernel):
     """
 
     TYPE = "sog"
-    PARAMETER_NAMES = ("amplitude", "log_width")
+    parameter_names = ("amplitude", "log_width")
 
     def __init__(
         self,

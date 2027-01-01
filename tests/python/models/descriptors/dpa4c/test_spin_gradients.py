@@ -7,15 +7,18 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.descriptor.dpa4c import (
+    DescrptDPA4C,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.profile import (
+    supports_compression_profile,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_neighbor_graph,
 )
-from deepmd.execution.descriptors.dpa4c import (
-    DescrptDPA4C,
-)
-from deepmd.execution.kernels.dpa4c.profile import (
-    supports_compression_profile,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -318,7 +321,7 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
                 graph, atype.reshape(-1), spin=spin.reshape(-1, 3)
             ).invariant
         )
-        energies.append(model(coord, atype, spin=spin)["energy"])
+        energies.append(forward_graph(model, coord, atype, spin=spin)["energy"])
 
     # The retained neighbour self-Gram follows the on-site/neighbour cross
     # Gram. Its equal radial weights give 4 rho^2 and 16 rho^2, respectively.
@@ -358,7 +361,7 @@ def test_inline_spin_preset_round_trip_trains_the_spin_gate() -> None:
     coord = torch.tensor([[[0.0, 0.0, 0.0], [2.1, 0.0, 0.0]]], dtype=torch.float32)
     atype = torch.tensor([[0, 1]], dtype=torch.int64)
     spin = torch.tensor([[[1.5, 0.0, 0.0], [0.0, 0.0, 0.0]]], dtype=torch.float32)
-    out = restored(coord, atype, spin=spin)
+    out = forward_graph(restored, coord, atype, spin=spin)
     (out["energy"].sum() + out["force"].square().sum()).backward()
     gradient = descriptor.spin.spin_gate.grad
     assert gradient is not None and torch.isfinite(gradient).all()

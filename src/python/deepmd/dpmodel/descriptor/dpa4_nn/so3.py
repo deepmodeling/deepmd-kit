@@ -13,6 +13,7 @@ from __future__ import (
 
 import math
 from typing import (
+    TYPE_CHECKING,
     Any,
     ClassVar,
     Self,
@@ -25,18 +26,18 @@ from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
     xp_einsum,
     xp_matmul,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
-    set_parameter,
-)
 from deepmd.dpmodel.nn.expert_linear import (
     ExpertWeights,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_buffer,
+    set_parameter,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -57,6 +58,13 @@ from .variables import (
     check_layout,
     restore_weights,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+    import torch
 
 
 def _channel_weight(
@@ -100,7 +108,7 @@ def mix_degree_channels(x: Any, weight: Any, bias: Any, expand_index: Any) -> An
     return xp.concat([scalar, out[:, 1:, :, :]], axis=1)
 
 
-class _AffineMap(NativeOP):
+class _AffineMap(Module):
     """Shared affine state with focus folded into the output axis."""
 
     _record_name: ClassVar[str]
@@ -148,6 +156,15 @@ class _AffineMap(NativeOP):
         obj = cls(**data["config"])
         obj._load_variables(data["@variables"])
         return obj
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        if self.bias is not None:
+            yield self.bias, "adam"
+        if isinstance(self, ExpertWeights):
+            if self.element_bias is not None:
+                yield self.element_bias, "adam"
+            if self.expert_bias is not None:
+                yield self.expert_bias, "adam"
 
 
 class FocusLinear(_AffineMap):
@@ -198,6 +215,7 @@ class FocusLinear(_AffineMap):
         seed: int | list[int] | None = None,
         init_std: float | None = None,
     ) -> None:
+        super().__init__()
         self.in_channels = int(in_channels)
         self.out_channels = int(out_channels)
         self.n_focus = int(n_focus)
@@ -285,6 +303,7 @@ class ChannelLinear(_AffineMap):
         seed: int | list[int] | None = None,
         init_std: float | None = None,
     ) -> None:
+        super().__init__()
         self.in_channels = int(in_channels)
         self.out_channels = int(out_channels)
         self.precision = precision
@@ -374,6 +393,7 @@ class SO3Linear(_AffineMap):
         seed: int | list[int] | None = None,
         init_std: float | None = None,
     ) -> None:
+        super().__init__()
         self.lmax = int(lmax)
         self.in_channels = int(in_channels)
         self.out_channels = int(out_channels)

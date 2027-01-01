@@ -8,9 +8,12 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.layers.radial import (
+from deepmd.dpmodel.long_range import (
     LESKernel,
     SOGKernel,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -64,8 +67,8 @@ def test_force_virial_hessian_match_finite_differences(
         displaced = coord.copy()
         displaced[0, 0, 0] += 0.07
         types = _tensor(atype, torch.int64)
-        energy = model(_tensor(coord), types)["energy"]
-        shift = model(_tensor(displaced), types)["energy"] - energy
+        energy = forward_graph(model, _tensor(coord), types)["energy"]
+        shift = forward_graph(model, _tensor(displaced), types)["energy"] - energy
         assert shift.abs().item() > 1e-4
     _assert_energy_derivatives(
         model,

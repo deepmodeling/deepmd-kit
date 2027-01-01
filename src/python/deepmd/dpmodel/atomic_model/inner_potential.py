@@ -21,9 +21,6 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_asarray_nodetach,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
-)
 from deepmd.dpmodel.elements import (
     atomic_number,
 )
@@ -41,6 +38,7 @@ from deepmd.dpmodel.neighbor.short_range import (
 )
 from deepmd.dpmodel.nn.module import (
     Module,
+    set_buffer,
 )
 from deepmd.dpmodel.options.interactions import (
     SUPPORTED_INNER_MODES,

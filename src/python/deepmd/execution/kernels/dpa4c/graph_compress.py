@@ -29,6 +29,19 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c_nn import (
+    profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.compressed import (
+    compressed_features,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+    SCALAR_COUNT,
+    SPIN_ARGUMENT_SLOT,
+    TABLE_COUNT,
+    check_split_tensors,
+    compressed_operator_arguments,
+)
 from deepmd.dpmodel.neighbor.graph import (
     attach_edge_csr,
 )
@@ -46,21 +59,11 @@ from deepmd.execution.runtime.target import (
 )
 
 from . import (
-    profile,
-)
-from .reference import (
-    ReferenceInputs,
+    availability,
 )
 from .shapes import (
-    SCALAR_COUNT,
-    SPIN_ARGUMENT_SLOT,
-    TABLE_COUNT,
     backward_shapes,
-    check_split_tensors,
     descriptor_shapes,
-)
-from .tables import (
-    compressed_operator_arguments,
 )
 
 if TYPE_CHECKING:
@@ -141,7 +144,7 @@ def graph_layout_supported(descriptor: Any) -> bool:
 
 def graph_operator_eligible(descriptor: Any) -> bool:
     """Check both the descriptor layout and the compiled operator shapes."""
-    return graph_layout_supported(descriptor) and profile.cuda_shape_available(
+    return graph_layout_supported(descriptor) and availability.cuda_shape_available(
         descriptor
     )
 
@@ -410,18 +413,7 @@ def dpa4c_graph_compress(
         and op_available(spin is not None)
     )
     if not fused:
-        inputs = ReferenceInputs.from_tables(
-            graph.edge_vec,
-            graph.edge_index,
-            graph.edge_mask,
-            atype,
-            *compressed_operator_arguments(descriptor, spin),
-            int(descriptor.lmax),
-            *descriptor._compression_scalars,
-            blocks_record=descriptor.compress_blocks,
-            exchange=exchange,
-        )
-        return inputs.descriptor().to(graph.edge_vec.dtype)
+        return compressed_features(descriptor, graph, atype, spin, exchange=exchange)
 
     # Group active edges after pair exclusions and cutoff selection.
     if (

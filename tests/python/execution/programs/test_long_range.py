@@ -14,6 +14,9 @@ from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
     build_pair_graph,
 )
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
+)
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
@@ -72,8 +75,11 @@ def test_node_capacity_outside_frames() -> None:
     )
 
     def predict(atype: torch.Tensor) -> dict[str, torch.Tensor]:
-        values = model.forward_common_lower_graph(
-            GraphInputs(graph, atype), topologies=topologies, do_atomic_virial=True
+        values = evaluate_graph_outputs(
+            model,
+            GraphInputs(graph, atype),
+            topologies=topologies,
+            do_atomic_virial=True,
         )
         return values | model.atomic_model.forward_common_embedding_graph(graph, atype)
 
@@ -110,7 +116,8 @@ def test_direct_sum_ownership_and_periodic_virial() -> None:
         box: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         n_node = types.new_tensor([types.numel()])
-        return model.forward_common_lower_graph(
+        return evaluate_graph_outputs(
+            model,
             GraphInputs(
                 dataclasses.replace(graph, n_node=n_node, n_local=n_local), types
             ),
@@ -170,6 +177,7 @@ def test_coordinate_evaluation_matches_pair_graph(
     exercise the frame sums of the constraint.
     """
     from deepmd.execution.kernels.long_range import (
+        latent_charge_response,
         op_available,
     )
 
@@ -194,8 +202,8 @@ def test_coordinate_evaluation_matches_pair_graph(
     atype = _tensor(rng.integers(0, 2, 17), torch.int64)
 
     with torch.no_grad():
-        result = long_range.energy_force_from_coord(
-            descriptor, atype, node_mask, n_node, coord
+        result = latent_charge_response(
+            long_range, descriptor, atype, node_mask, n_node, coord
         )
     atom_energy, descriptor_gradient, force, _, _ = result
     assert descriptor_gradient.dtype == descriptor.dtype
@@ -266,7 +274,7 @@ def test_compiled_matches_eager() -> None:
     compiled = ModelExecutor(model)
     for training in (True, False):
         model.train(training)
-        reference = model(coord, atype)
+        reference = forward_graph(model, coord, atype)
         result = forward_graph(model, coord, atype, executor=compiled)
         assert result["energy"].requires_grad == training
         torch.testing.assert_close(result["energy"], reference["energy"])
@@ -360,7 +368,7 @@ def test_compiled_long_range_partial_derivatives() -> None:
 
 def test_reciprocal_readout_without_pair_inputs() -> None:
     """A grid-only program keeps its geometry and feature pullbacks independent."""
-    from deepmd.execution.interactions import (
+    from deepmd.dpmodel.long_range import (
         BaseLongRange,
     )
     from deepmd.execution.programs.compiler import (
@@ -380,7 +388,7 @@ def test_reciprocal_readout_without_pair_inputs() -> None:
         def serialize(self) -> dict:
             return {"type": "grid_energy"}
 
-        def call(
+        def forward(
             self,
             descriptor: torch.Tensor,
             atype: torch.Tensor,
@@ -433,7 +441,7 @@ def _assert_periodic_training(
     box: torch.Tensor | None,
 ) -> None:
     """Compare periodic predictions and long-range gradients of a joint loss."""
-    reference = model(coord, atype, box=box)
+    reference = forward_graph(model, coord, atype, box=box)
     out = forward_graph(model, coord, atype, box=box, executor=runner)
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(out[key], reference[key], rtol=1e-6, atol=1e-8)
@@ -711,10 +719,10 @@ def test_supports_invariant_head_rejects_zero_ref_exclude_and_non_fp32() -> None
     """Invariant CUDA training head checks zero reference, exclusions and tensor dtype."""
     import copy
 
-    from deepmd.execution.heads.dpa4_ener import (
+    from deepmd.dpmodel.fitting.dpa4_ener import (
         SeZMEnergyFittingNet,
     )
-    from deepmd.execution.heads.ener_fitting import (
+    from deepmd.dpmodel.fitting.ener_fitting import (
         EnergyFittingNet,
     )
     from deepmd.execution.kernels.train.gpu.nv.model import (

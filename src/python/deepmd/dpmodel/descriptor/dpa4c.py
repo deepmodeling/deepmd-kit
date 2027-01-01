@@ -25,16 +25,26 @@ from __future__ import (
 import dataclasses
 import itertools
 import math
+import warnings
+from collections.abc import (
+    Callable,
+    Iterator,
+)
 from functools import (
     partial,
 )
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
 )
 
 import array_api_compat
 import numpy as np
+import torch
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.components import (
     check_version_compatibility,
@@ -42,11 +52,8 @@ from deepmd.components import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
     xp_asarray_nodetach,
+    xp_take_rows,
     xp_type_indices,
-)
-from deepmd.dpmodel.binding import (
-    module_list,
-    set_buffer,
 )
 from deepmd.dpmodel.charge_state import (
     CHARGE_STATE_WIDTH,
@@ -71,6 +78,11 @@ from deepmd.dpmodel.neighbor.exclusions import (
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_SUPPORT,
     drop_retired_descriptor_options,
+)
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
+    share_parameters,
+    unshare_parameters,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -102,6 +114,8 @@ from . import (
 )
 from .base_descriptor import (
     BaseDescriptor,
+    CompressionSettings,
+    CompressionUnavailable,
 )
 from .dpa4_nn import (
     radial,
@@ -133,11 +147,15 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
+        Mapping,
         Sequence,
     )
 
     from deepmd.dpmodel.array_api import (
         Array,
+    )
+    from deepmd.dpmodel.computation import (
+        RowExchange,
     )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
@@ -300,12 +318,13 @@ class DescrptDPA4C(BaseDescriptor):
         If ``spin`` is given.
     """
 
+    manages_amp: ClassVar[bool] = True
+    _COMPRESSION_BUFFER_DTYPES: ClassVar[dict[str, torch.dtype]] = {
+        "info": torch.float64,
+        "coupling_meta": torch.int32,
+        "coupling_entry": torch.int32,
+    }
     accepts_native_spin = True
-    _components = dpa4c_nn
-    _type_tables = type_tables
-    _radial = radial
-    _contact_clamp_cls = ContactClamp
-    _pair_exclusions_cls = PairExclusions
     _ENVELOPE_EXPONENT = 5
     # Only relative floors need a stored envelope mass.
     _DEGREE_NORM_FLOOR = 0.25
@@ -372,6 +391,7 @@ class DescrptDPA4C(BaseDescriptor):
         periodic_prior: np.ndarray | None = None,
     ) -> None:
         # === Step 1. Validate the public architecture contract ===
+        super().__init__()
         if spin is not None:
             raise NotImplementedError(
                 "Set `use_spin` to select magnetic atom types in DPA4C. "
@@ -421,7 +441,7 @@ class DescrptDPA4C(BaseDescriptor):
         self.trainable = bool(trainable)
         # Resolve the profile in the readout. Register it after the pair
         # encoder to retain the checkpoint's optimizer parameter order.
-        readout = self._components.InvariantReadout(
+        readout = dpa4c_nn.InvariantReadout(
             channels,
             lmax,
             degree_channels=degree_channels,
@@ -479,7 +499,7 @@ class DescrptDPA4C(BaseDescriptor):
         # role-conditioned amplitude, preserving a single C³ cutoff factor.
         #
         # Each trainable component has a distinct, fixed child seed index.
-        self.type_embedding = self._type_tables.SeZMTypeEmbedding(
+        self.type_embedding = type_tables.SeZMTypeEmbedding(
             ntypes=self.ntypes,
             embed_dim=self.channels,
             precision=self.precision,
@@ -487,7 +507,7 @@ class DescrptDPA4C(BaseDescriptor):
             trainable=self.trainable,
             padding=True,
         )
-        self.radial_basis = self._radial.RadialBasis(
+        self.radial_basis = radial.RadialBasis(
             rcut=self.rcut,
             basis_type=self.basis_type,
             n_radial=self.n_radial,
@@ -515,20 +535,20 @@ class DescrptDPA4C(BaseDescriptor):
             if self.radial_modes > 0
             else None
         )
-        self.edge_envelope = self._radial.C3CutoffEnvelope(
+        self.edge_envelope = radial.C3CutoffEnvelope(
             rcut=self.rcut,
             exponent=self._ENVELOPE_EXPONENT,
         )
         self.contact_clamp = (
             None
             if contact_clamp is None
-            else self._contact_clamp_cls(
+            else ContactClamp(
                 self.type_map, inner=contact_clamp, support=contact_support
             )
         )
         if self.contact_clamp is not None:
             self.contact_clamp.check_cutoff(min(self.block_rcut))
-        self.pair_film = self._components.OrderedPairFiLM(
+        self.pair_film = dpa4c_nn.OrderedPairFiLM(
             self.channels,
             radial_modes=self.radial_modes,
             spin_channels=self.spin_channels,
@@ -543,7 +563,7 @@ class DescrptDPA4C(BaseDescriptor):
         self.spin = (
             None
             if self.use_spin is None
-            else self._components.SpinChannels(
+            else dpa4c_nn.SpinChannels(
                 self.ntypes,
                 self.degree_channels,
                 self.use_spin,
@@ -554,7 +574,7 @@ class DescrptDPA4C(BaseDescriptor):
             )
         )
         self.charge_spin_embedding = (
-            self._components.ChargeStateEmbedding(
+            dpa4c_nn.ChargeStateEmbedding(
                 self.channels,
                 self.pair_film.pair_hidden_width,
                 swiglu_width_multiple=self.swiglu_width_multiple,
@@ -570,10 +590,9 @@ class DescrptDPA4C(BaseDescriptor):
         # previous block, spin invariants included.
         descriptor_dim = self.get_dim_out()
         attention_seed = child_seed(seed, 7)
-        self.attentions = module_list(
-            self,
+        self.attentions = ModuleList(
             [
-                self._components.BlockAttention(
+                dpa4c_nn.BlockAttention(
                     self.degree_channels,
                     descriptor_dim,
                     precision=self.precision,
@@ -583,10 +602,9 @@ class DescrptDPA4C(BaseDescriptor):
                 for block in range(1, self.n_blocks)
             ],
         )
-        self.block_envelopes = module_list(
-            self,
+        self.block_envelopes = ModuleList(
             [
-                self._radial.C3CutoffEnvelope(
+                radial.C3CutoffEnvelope(
                     rcut=block_cutoff,
                     exponent=self._ENVELOPE_EXPONENT,
                 )
@@ -621,16 +639,19 @@ class DescrptDPA4C(BaseDescriptor):
             # Number of atoms the measured mass averages; it weights the
             # masses of replicas merged by ``share_params``.
             self.envelope_count = 0.0
-        self.emask = self._pair_exclusions_cls(
+        self.emask = PairExclusions(
             self.ntypes, () if exclude_types is None else exclude_types
         )
+
+        self._apply_autocast_policy()
+        self.register_load_state_dict_post_hook(self._refresh_compression_tables)
 
     def _degree_floor(self) -> Any:
         """Floor of the two neighborhood normalizers.
 
         With ``density_floor`` set, the floor is that multiple of the measured
         mean envelope mass; zero keeps the absolute default of the record. The
-        mass stays a backend array so that a forward pass reads it without a
+        mass stays on the device so that a forward pass reads it without a
         host synchronization.
         """
         if self.density_floor == 0.0:
@@ -648,10 +669,13 @@ class DescrptDPA4C(BaseDescriptor):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         spin: Array | None = None,
         charge_spin: Array | None = None,
         return_l1: bool = False,
+        *,
+        compressed_graph: Callable | None = None,
+        edge_dtype: torch.dtype | None = None,
     ) -> GraphFeatures:
         """Evaluate DPA4C on a flat neighbor graph.
 
@@ -669,11 +693,9 @@ class DescrptDPA4C(BaseDescriptor):
             ``(ntypes + 1, channels)``. If omitted, the descriptor
             evaluates its type-embedding module.
         comm_dict
-            Border-exchange tensors of a domain-decomposed graph whose nodes
-            are the owned atoms followed by ghost images. A single-block
-            descriptor reads no source-node feature and ignores it; every
-            further block refreshes the ghost rows of the source features
-            from their owners through it.
+            Row exchange for a domain with owned atoms followed by ghost
+            images. Each block after the first refreshes the ghost rows of
+            its source features from their owners.
         spin
             Per-node spin vectors with shape ``(N, 3)`` on the same flat node
             axis as ``atype``, including ghost and padding rows. Mandatory
@@ -686,6 +708,10 @@ class DescrptDPA4C(BaseDescriptor):
             which then falls back to ``default_chg_spin`` if this is absent.
         return_l1
             Include the degree-one moments before the invariant readout.
+        compressed_graph
+            Selected implementation of the compressed invariant features.
+        edge_dtype
+            Autocast precision of the spin-free edge network on CUDA.
 
         Returns
         -------
@@ -701,6 +727,18 @@ class DescrptDPA4C(BaseDescriptor):
             If the descriptor is spin conditioned and ``spin`` is absent, or
             charge conditioned with neither ``charge_spin`` nor a default.
         """
+        if self.compress and not return_l1 and type_embedding is None:
+            from .dpa4c_nn.compressed import (
+                compressed_features,
+            )
+
+            bind_model_charge_spin(self, graph.n_node.shape[0], charge_spin)
+            raw_spin = None if self.spin is None else self.require_spin(spin)
+            exchange = None if comm_dict is None else comm_dict.exchange
+            compute = compressed_graph or compressed_features
+            return GraphFeatures(
+                compute(self, graph, atype, raw_spin, exchange=exchange)
+            )
         if type_embedding is None:
             type_embedding = self.type_embedding()
         xp = array_api_compat.array_namespace(graph.edge_vec)
@@ -720,6 +758,7 @@ class DescrptDPA4C(BaseDescriptor):
                 charge_spin, graph.n_node.shape[0], graph.edge_vec
             ),
             comm_dict=comm_dict,
+            edge_dtype=edge_dtype,
         )
         vectors = None
         if return_l1:
@@ -806,13 +845,13 @@ class DescrptDPA4C(BaseDescriptor):
         nlist: Array,
         mapping: Array | None = None,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, None, None, None, Array]:
         """Evaluate a complete neighborhood padded to a common width.
 
         Native spin requires ``call_graph(..., spin=...)``. For cross-rank
-        feature exchange, use the PyTorch graph interface.
+        feature exchange, pass a row exchange to ``call_graph``.
 
         Parameters
         ----------
@@ -858,8 +897,7 @@ class DescrptDPA4C(BaseDescriptor):
         del fparam
         if comm_dict is not None:
             raise NotImplementedError(
-                "For cross-rank feature exchange, pass `comm_dict` to "
-                "`call_graph` on the PyTorch DPA4C descriptor."
+                "For cross-rank feature exchange, pass `comm_dict` to `call_graph`."
             )
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         nf, nloc, nnei = nlist.shape
@@ -904,8 +942,9 @@ class DescrptDPA4C(BaseDescriptor):
         type_embedding: Array,
         spin: Array | None = None,
         charge_spin: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         *,
+        edge_dtype: torch.dtype | None = None,
         normalize: bool = True,
         pair_tables: PairHeads | tuple[Array, Array] | None = None,
         calibration_observer: Any = None,
@@ -966,8 +1005,7 @@ class DescrptDPA4C(BaseDescriptor):
 
         # === Step 1. Prepare type indices and the table in the graph namespace ===
         atype = xp_type_indices(atype)
-        # A NumPy-defined descriptor can receive a graph in another namespace.
-        # A table already in the graph namespace requires no conversion.
+        # An externally supplied table can use a different array namespace.
         type_namespace = array_api_compat.array_namespace(type_embedding)
         if type_namespace is not xp:
             type_embedding = xp.asarray(
@@ -987,12 +1025,11 @@ class DescrptDPA4C(BaseDescriptor):
         if self.charge_spin_embedding is not None:
             type_shift, pair_hidden_bias = self.charge_spin_embedding(charge_spin)
             frame_index = frame_id_from_n_node(graph.n_node, n_total)
-            edge_hidden_bias = self.gather_rows(
+            edge_hidden_bias = xp_take_rows(
                 pair_hidden_bias,
-                self.gather_rows(frame_index, dst, xp),
-                xp,
+                xp_take_rows(frame_index, dst),
             )
-            type_shift = self.gather_rows(type_shift, frame_index, xp)
+            type_shift = xp_take_rows(type_shift, frame_index)
 
         center_type_embedding = self.build_center_type_features(
             type_embedding,
@@ -1019,6 +1056,7 @@ class DescrptDPA4C(BaseDescriptor):
             pair_tables,
             edge_hidden_bias,
             conditioned_spin,
+            dtype=edge_dtype,
         )
 
         # === Step 5. Reduce the degree-wise moments ===
@@ -1074,7 +1112,7 @@ class DescrptDPA4C(BaseDescriptor):
         amplitude: Array,
         basis: Array,
         envelope: Array,
-        comm_dict: dict | None,
+        comm_dict: RowExchange | None,
         *,
         normalize: bool,
     ) -> Array:
@@ -1130,7 +1168,7 @@ class DescrptDPA4C(BaseDescriptor):
             )
             sources, centers = attention.node_features(moments, invariants)
             if comm_dict is not None:
-                sources = self.exchange_ghost_rows(sources, comm_dict)
+                sources = comm_dict.exchange(sources.contiguous())
             block_env_val = xp.astype(
                 block_envelope(distance), envelope.dtype, copy=False
             )
@@ -1185,7 +1223,7 @@ class DescrptDPA4C(BaseDescriptor):
             Centre type features with shape ``(N, channels)``.
         """
         xp = array_api_compat.array_namespace(type_embedding)
-        features = self.gather_rows(type_embedding, atype, xp)
+        features = xp_take_rows(type_embedding, atype)
         if type_shift is None:
             return features
         real_type = xp.astype(atype < self.ntypes, features.dtype)
@@ -1231,13 +1269,13 @@ class DescrptDPA4C(BaseDescriptor):
             pre_activation, base_shift = pair_latent
             if edge_hidden_bias is not None:
                 return self.pair_film.heads(
-                    self.gather_rows(pre_activation, pair_index) + edge_hidden_bias,
-                    self.gather_rows(base_shift, pair_index),
+                    xp_take_rows(pre_activation, pair_index) + edge_hidden_bias,
+                    xp_take_rows(base_shift, pair_index),
                 )
             pair_latent = self.pair_film.heads(pre_activation, base_shift)
         return PairHeads(
             *(
-                None if table is None else self.gather_rows(table, pair_index)
+                None if table is None else xp_take_rows(table, pair_index)
                 for table in pair_latent
             )
         )
@@ -1249,6 +1287,8 @@ class DescrptDPA4C(BaseDescriptor):
         pair_latent: PairHeads | tuple[Array, Array],
         edge_hidden_bias: Array | None = None,
         conditioned_spin: Array | None = None,
+        *,
+        dtype: torch.dtype | None = None,
     ) -> tuple[Array, Array, Array, Array | None, Array]:
         r"""Build the enveloped edge amplitudes, harmonics, and spin payload.
 
@@ -1284,6 +1324,8 @@ class DescrptDPA4C(BaseDescriptor):
         conditioned_spin
             Conditioned per-node spin with shape ``(N, 3)``, or
             ``None`` for a spin-free descriptor.
+        dtype
+            Autocast precision for the spin-free edge network on CUDA.
 
         Returns
         -------
@@ -1300,6 +1342,34 @@ class DescrptDPA4C(BaseDescriptor):
             Regularized radial distances with shape ``(E,)`` shared by all
             block envelopes. Clamping leaves the edge directions unchanged.
         """
+        if dtype is not None and graph.edge_vec.is_cuda:
+            if self.spin is None:
+                with torch.autocast("cuda", dtype=dtype):
+                    features = self._edge_features(
+                        graph, atype, pair_latent, edge_hidden_bias, conditioned_spin
+                    )
+                return tuple(
+                    None if feature is None else feature.to(graph.edge_vec.dtype)
+                    for feature in features
+                )
+            if self.training:
+                warnings.warn(
+                    "Spin-conditioned DPA4C uses full precision for training.",
+                    stacklevel=2,
+                )
+        return self._edge_features(
+            graph, atype, pair_latent, edge_hidden_bias, conditioned_spin
+        )
+
+    def _edge_features(
+        self,
+        graph: NeighborGraph,
+        atype: Array,
+        pair_latent: PairHeads | tuple[Array, Array],
+        edge_hidden_bias: Array | None,
+        conditioned_spin: Array | None,
+    ) -> tuple[Array, Array, Array, Array | None, Array]:
+        """Evaluate the per-edge terms at the selected working precision."""
         from deepmd.dpmodel.neighbor.graph import (
             apply_pair_exclusion,
         )
@@ -1308,8 +1378,8 @@ class DescrptDPA4C(BaseDescriptor):
         graph = apply_pair_exclusion(graph, atype, self.emask)
         xp = array_api_compat.array_namespace(graph.edge_vec)
         src, dst = graph.edge_index[0], graph.edge_index[1]
-        center_type = self.gather_rows(atype, dst, xp)
-        neighbor_type = self.gather_rows(atype, src, xp)
+        center_type = xp_take_rows(atype, dst)
+        neighbor_type = xp_take_rows(atype, src)
 
         # === Step 2. Build regularized distances and directions ===
         # The squared regularizer is smaller than the least positive float16
@@ -1634,62 +1704,6 @@ class DescrptDPA4C(BaseDescriptor):
             axis=-1,
         )
 
-    # === Backend primitives ===
-    # A backend wrapper overrides these to reach native kernels; the equations
-    # above stay array-API neutral.
-
-    def exchange_ghost_rows(self, values: Array, comm_dict: dict) -> Array:
-        """Refresh the ghost rows of a node feature from their owner ranks.
-
-        Parameters
-        ----------
-        values
-            Node features with shape ``(N, W)``, the owned rows leading.
-        comm_dict
-            Border-exchange tensors of the domain decomposition.
-
-        Returns
-        -------
-        Array
-            ``values`` with every ghost row replaced by its owner's row.
-
-        Raises
-        ------
-        NotImplementedError
-            Always in the backend-neutral reference, which runs on one
-            process.
-        """
-        raise NotImplementedError(
-            "Multi-rank DPA4C message passing (comm_dict) is not supported in "
-            "the dpmodel backend."
-        )
-
-    def gather_rows(
-        self,
-        values: Array,
-        index: Array,
-        xp: Any | None = None,
-    ) -> Array:
-        """Gather rows along the leading axis.
-
-        Parameters
-        ----------
-        values
-            Source array with shape ``(N, ...)``.
-        index
-            Row indices with arbitrary shape.
-        xp
-            Optional array namespace for ``values``.
-
-        Returns
-        -------
-        Array
-            Gathered values with shape ``index.shape + values.shape[1:]``.
-        """
-        if xp is None:
-            xp = array_api_compat.array_namespace(values)
-        return xp.take(values, index, axis=0)
-
     # === Parameter sharing and statistics ===
 
     def validate_sharing(self, base_class: Any, shared_level: int) -> None:
@@ -1758,19 +1772,12 @@ class DescrptDPA4C(BaseDescriptor):
             self.envelope_count = base_class.envelope_count
 
     def bind_calibration_parameters(self, source: DescrptDPA4C) -> None:
-        """Use the same learned layers to measure each task's outputs."""
-        # Modules with element-indexed state retain their own row order.
-        for name in (*self._MODULES, "attentions"):
-            if name not in ("type_embedding", "pair_film"):
-                setattr(self, name, getattr(source, name))
-        self.type_embedding.adam_type_embedding = (
-            source.type_embedding.adam_type_embedding
-        )
-        for field in ("network", *self.pair_film.parameter_names):
-            setattr(self.pair_film, field, getattr(source.pair_film, field))
-        if self.spin is not None:
-            for field in self.spin.parameter_names:
-                setattr(self.spin, field, getattr(source.spin, field))
+        """Share feature weights without transferring calibrated or folded state."""
+        if self.compress or source.compress:
+            raise RuntimeError(
+                "Compressed DPA4C snapshots cannot participate in parameter sharing."
+            )
+        share_parameters(self, source)
 
     def structure_signature(self) -> dict[str, Any]:
         """Return the settings that determine the meaning of shared weights.
@@ -1810,7 +1817,7 @@ class DescrptDPA4C(BaseDescriptor):
     def _type_selection(self, type_map: list[str]) -> type_tables.TypeSelection:
         if self.compress:
             raise ValueError("Change the DPA4C type map before compression.")
-        return self._type_tables.TypeSelection(self.type_map, type_map)
+        return type_tables.TypeSelection(self.type_map, type_map)
 
     def change_type_map(
         self,
@@ -1836,6 +1843,8 @@ class DescrptDPA4C(BaseDescriptor):
             if self._spin_moments is not None:
                 self._spin_moments = self._spin_moments[selection.padded]
 
+    @torch.inference_mode(False)
+    @torch.no_grad()
     def set_stat_mean_and_stddev(self, mean: Array, stddev: Array) -> None:
         """Store fixed output calibration arrays.
 
@@ -1891,6 +1900,15 @@ class DescrptDPA4C(BaseDescriptor):
             xp, stored_stddev, dtype=self.stddev.dtype, device=device
         )
 
+        if self.compress:
+            from .dpa4c_nn.tables import (
+                output_calibration,
+            )
+
+            mu, inv_std = output_calibration(self, self.compress_output_mean.device)
+            set_buffer(self, "compress_output_mean", mu)
+            set_buffer(self, "compress_output_inv_std", inv_std)
+
     def get_stat_mean_and_stddev(self) -> tuple[Array, Array]:
         """Return interface-compatible descriptor statistics.
 
@@ -1903,6 +1921,7 @@ class DescrptDPA4C(BaseDescriptor):
         """
         return self.mean, self.stddev
 
+    @torch.no_grad()
     def compute_input_stats(
         self,
         merged: Callable[[], list[dict]] | list[dict],
@@ -2009,8 +2028,7 @@ class DescrptDPA4C(BaseDescriptor):
                     self.serialize(), self.geometry_precision
                 )
             )
-            if array_api_compat.is_torch_array(self.stddev):
-                evaluator = evaluator.to(device=array_api_compat.device(self.stddev))
+            evaluator.to(device=self.stddev.device)
 
         type_table = evaluator.type_embedding()
         # The weights are fixed within a calibration pass. A frame condition
@@ -2156,7 +2174,7 @@ class DescrptDPA4C(BaseDescriptor):
         # apply separately when the edge amplitudes are evaluated.
         exclusions = system.get("pair_exclude_types")
         pair_excl = (
-            self._pair_exclusions_cls(self.ntypes, exclusions, like=self.stddev)
+            PairExclusions(self.ntypes, exclusions, like=self.stddev)
             if exclusions is not None and len(exclusions)
             else None
         )
@@ -2296,6 +2314,7 @@ class DescrptDPA4C(BaseDescriptor):
         return data
 
     @classmethod
+    @torch.inference_mode(False)
     def deserialize(cls, data: dict) -> DescrptDPA4C:
         """Deserialize a DPA4C descriptor.
 
@@ -2332,7 +2351,7 @@ class DescrptDPA4C(BaseDescriptor):
             ),
         )
         if contact_clamp is not None:
-            clamp = cls._contact_clamp_cls.deserialize(contact_clamp)
+            clamp = ContactClamp.deserialize(contact_clamp)
             if clamp.type_map != obj.contact_clamp.type_map:
                 raise ValueError(
                     "DPA4C contact_clamp must match the descriptor type_map."
@@ -2348,9 +2367,7 @@ class DescrptDPA4C(BaseDescriptor):
             if name == "radial_basis":
                 # The radial record stores fixed basis families. Freezing the
                 # entire descriptor is a separate choice made by its owner.
-                basis = cls._radial.RadialBasis.deserialize(
-                    record, trainable=obj.trainable
-                )
+                basis = radial.RadialBasis.deserialize(record, trainable=obj.trainable)
                 # Format 1 can disable the envelope independently of its
                 # exponent. Compare the effective basis after decoding.
                 for field in ("basis_type", "rcut", "n_radial", "exponent"):
@@ -2378,8 +2395,8 @@ class DescrptDPA4C(BaseDescriptor):
                 f"blocks, but `n_blocks` = {len(obj.attentions) + 1} needs "
                 f"{len(obj.attentions)}."
             )
-        obj.attentions = module_list(
-            obj, [cls._components.BlockAttention.deserialize(r) for r in attentions]
+        obj.attentions = ModuleList(
+            [dpa4c_nn.BlockAttention.deserialize(r) for r in attentions]
         )
         obj.set_stat_mean_and_stddev(
             variables["mean"],
@@ -2396,6 +2413,7 @@ class DescrptDPA4C(BaseDescriptor):
                     size=1,
                 ),
             )
+        obj._apply_autocast_policy()
         if compression is not None:
             obj._load_compression(compression)
         return obj
@@ -2427,10 +2445,14 @@ class DescrptDPA4C(BaseDescriptor):
         }
 
     def _load_compression(self, compression: dict) -> None:
-        """Restore the compressed-inference artifact payload."""
-        for name, value in self._compression_variables(compression).items():
-            setattr(self, f"compress_{name}", value)
-        self.compress = True
+        """Restore the compressed payload on the descriptor's device."""
+        from .dpa4c_nn.tables import (
+            validate_compression_layout,
+        )
+
+        artifacts = self._compression_variables(compression)
+        validate_compression_layout(self, artifacts)
+        self._set_compression(artifacts)
 
     # === Common descriptor ABI ===
 
@@ -2609,3 +2631,272 @@ class DescrptDPA4C(BaseDescriptor):
     ) -> None:
         """Rebuild the symmetric type-pair exclusion mask."""
         self.emask.reinit(self.ntypes, () if exclude_types is None else exclude_types)
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        """Mark the first radial projection as a sparse-input layer."""
+        for parameter in self.radial_embedding.layers[0].parameters():
+            yield parameter, "sparse"
+
+    def _apply_autocast_policy(self) -> None:
+        """Let the layers inside the autocast region emit reduced precision.
+
+        ``NativeLayer`` restores the dtype of its input after the affine map,
+        which would undo autocast at every layer of the radial network. Only
+        the radial trunk and the mode head sit inside the region, so only they
+        are opted out of that restoration. The per-call precision policy
+        selects whether autocast is active.
+        """
+        enabled = self.spin is None
+        for layer in self.radial_embedding.layers:
+            layer.autocast_output = enabled
+        if self.radial_mode_head is not None:
+            self.radial_mode_head.autocast_output = enabled
+
+    def _refresh_compression_tables(
+        self, module: torch.nn.Module, incompatible_keys: Any
+    ) -> None:
+        """Rebuild derived tables after loading all of the descriptor's children."""
+        if self.compress:
+            self._cache_compression_tables()
+
+    def _cache_compression_tables(self) -> None:
+        """Derive operator scalars and contact edges from the current snapshot."""
+        from .dpa4c_nn.tables import (
+            contact_edges_input,
+        )
+
+        self._compression_scalars = (
+            *self.compress_info.detach().cpu().tolist(),
+            0.0 if self.contact_clamp is None else float(self.contact_clamp.inner),
+        )
+        with torch.inference_mode(False), torch.no_grad():
+            set_buffer(
+                self,
+                "compress_contact_edges",
+                contact_edges_input(self),
+                persistent=False,
+            )
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        if self.compress:
+            from .dpa4c_nn.tables import (
+                validate_compression_layout,
+            )
+
+            validate_compression_layout(self, state_dict, prefix + "compress_")
+            # Without snapshot metadata the configured condition must match
+            # the tables. It cannot be inferred from a learned projection.
+            if "default_chg_spin" in local_metadata:
+                self.default_chg_spin = validate_charge_state(
+                    local_metadata["default_chg_spin"]
+                )
+        # The angular reduction uses broadcasting and needs no stored gather
+        # indices. Accept checkpoints containing these derived tables.
+        for name in ("angular_channel_index", "angular_harmonic_index"):
+            state_dict.pop(prefix + name, None)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, *args, **kwargs
+        )
+        # The CPU kernel prepares these immutable tables once per storage.
+        # A state load normally copies into their existing storage; assign=True
+        # can also restore aliases of it. Rebind after loading so either path
+        # starts a new snapshot, without consulting tensor version counters.
+        # Do not create inference tensors here: a later ordinary load must
+        # still be able to copy into the buffers.
+        with torch.inference_mode(False), torch.no_grad():
+            for name in ("compress_data", "compress_pair_film", "compress_pair_mixing"):
+                value = getattr(self, name, None)
+                if prefix + name in state_dict and value is not None:
+                    set_buffer(self, name, value.clone())
+
+    def _set_compression(
+        self,
+        artifacts: Mapping[str, torch.Tensor | np.ndarray],
+    ) -> None:
+        """Bind the snapshot and derive operator constants from its tables.
+
+        Table metadata retains the cutoff and stride in double precision.
+        Operator scalars and contact edges are reconstructed on load and
+        omitted from the state dictionary.
+        """
+        device = self.stddev.device
+        for name in self._COMPRESSION_BUFFER_NAMES:
+            dtype = self._COMPRESSION_BUFFER_DTYPES.get(name, torch.float32)
+            value = artifacts[name]
+            # A restored table owns its storage, including empty optional
+            # tables. An empty NumPy view can have a non-null storage address
+            # and a null tensor address, which invalidates archive offsets.
+            if isinstance(value, torch.Tensor):
+                value = value.to(device=device, dtype=dtype)
+            else:
+                value = torch.tensor(value, device=device, dtype=dtype)
+            set_buffer(self, f"compress_{name}", value.contiguous())
+        self._cache_compression_tables()
+        self.compress = True
+        self.eval().requires_grad_(False)
+        if self.charge_spin_embedding is not None:
+            self.register_state_dict_post_hook(self._save_charge_state)
+
+    @staticmethod
+    def _save_charge_state(
+        module: DescrptDPA4C,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+    ) -> None:
+        """Keep the condition for untabulated features with the folded tables."""
+        local_metadata["default_chg_spin"] = tuple(module.default_chg_spin)
+
+    def charge_state_constants(self) -> tuple[torch.Tensor, ...]:
+        """Return the folded constants in the order produced by the charge encoder."""
+        if not self.compress or self.charge_spin_embedding is None:
+            return ()
+        from .dpa4c_nn.tables import (
+            CHARGE_STATE_ARTIFACTS,
+        )
+
+        return tuple(
+            getattr(self, f"compress_{name}") for name in CHARGE_STATE_ARTIFACTS
+        )
+
+    def rebuild_charge_state(
+        self, charge_spin: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        """Compute the tables in charge_state_constants order on the target device."""
+        from .dpa4c_nn.tables import (
+            CHARGE_STATE_ARTIFACTS,
+            charge_state_artifacts,
+        )
+
+        artifacts = charge_state_artifacts(self, charge_spin)
+        return tuple(artifacts[name] for name in CHARGE_STATE_ARTIFACTS)
+
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def apply_charge_state(self, charge_spin: Any) -> None:
+        """Rebuild the four charge-dependent tables when the frame condition changes.
+
+        Each update evaluates all ``(T + 1) ** 2`` ordered type pairs. The
+        radial table, readout projections, angular couplings, per-type spin
+        scalars and output calibration remain unchanged.
+
+        The PyTorch state dictionary stores the condition in module metadata.
+        Preserve this metadata or use ``serialize`` when transferring a snapshot
+        across conditions. Bare tensors require a matching default condition.
+
+        Parameters
+        ----------
+        charge_spin
+            Frame condition ``[charge, multiplicity]``.
+
+        Raises
+        ------
+        RuntimeError
+            If the descriptor is not a compressed snapshot, or carries no
+            charge conditioning.
+        """
+        if not self.compress:
+            raise RuntimeError(
+                "For an uncompressed DPA4C model with charge conditioning, "
+                "pass `charge_spin` to the forward call."
+            )
+        if self.charge_spin_embedding is None:
+            raise RuntimeError(
+                "This DPA4C was not built with `add_chg_spin_ebd`, so it has "
+                "no charge state to apply."
+            )
+        from .dpa4c_nn.tables import (
+            build_charge_state_artifacts,
+        )
+
+        state, artifacts = build_charge_state_artifacts(self, charge_spin)
+        for name, value in artifacts.items():
+            set_buffer(self, f"compress_{name}", value)
+        self.default_chg_spin = state
+
+    def train(self, mode: bool = True) -> DescrptDPA4C:
+        """Set training mode while preserving compression immutability."""
+        if mode and self.compress:
+            raise RuntimeError(
+                "A compressed DPA4C descriptor is an immutable inference "
+                "snapshot and cannot re-enter training mode."
+            )
+        return super().train(mode)
+
+    def compression_needs_min_nbor_dist(self) -> bool:
+        """The radial table spans the full interval from zero to the cutoff."""
+        return False
+
+    def tabulated_functions(self) -> Iterator[dict]:
+        """Identify the uniform radial spline and the physical cutoff in Å."""
+        stride, end, cutoff, _, _ = self._compression_scalars[:5]
+        yield {
+            "buffer": "compress_data",
+            "function": "radial_basis",
+            "grid": {"start": 0.0, "end": end, "stride": stride, "unit": "Å"},
+            "cutoff": cutoff,
+        }
+
+    def validate_compression(self) -> None:
+        """Check the descriptor profile and charge state before building tables."""
+        from .dpa4c_nn.tables import (
+            compression_ineligibility_reason,
+        )
+
+        reason = compression_ineligibility_reason(self)
+        if reason is not None:
+            raise CompressionUnavailable(reason)
+
+    def enable_compression(
+        self,
+        min_nbor_dist: float,
+        table_extrapolate: float = 1.0,
+        table_stride_1: float = 0.002,
+        table_stride_2: float = 0.002,
+        check_frequency: int = -1,
+    ) -> None:
+        """Tabulate the radial basis from zero to the cutoff.
+
+        The uniform spline spacing is ``table_stride_1`` in Å. A
+        charge-conditioned descriptor requires ``default_chg_spin``. The
+        snapshot folds this state into its type and pair tables. Use
+        :meth:`apply_charge_state` to select a different condition.
+        """
+        super().enable_compression(
+            min_nbor_dist,
+            table_extrapolate,
+            table_stride_1,
+            table_stride_2,
+            check_frequency,
+        )
+
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
+        from .dpa4c_nn.tables import (
+            build_compression_artifacts,
+        )
+
+        return partial(
+            self._freeze_compression,
+            build_compression_artifacts(self, settings.stride_1),
+        )
+
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def _freeze_compression(self, artifacts: dict[str, torch.Tensor]) -> None:
+        # Untabulated features and charge updates must read the same weights
+        # and pooled calibration as the tables, even if a sibling task reloads.
+        unshare_parameters(self)
+        if self.spin is not None:
+            self.spin.spin_reference = self.spin.spin_reference.clone()
+        if self.density_floor > 0.0:
+            self.envelope_mass = self.envelope_mass.clone()
+        self._set_compression(artifacts)

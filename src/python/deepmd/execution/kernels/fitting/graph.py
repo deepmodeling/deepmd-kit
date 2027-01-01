@@ -19,6 +19,7 @@ from dataclasses import (
     dataclass,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     NamedTuple,
 )
@@ -27,6 +28,7 @@ import torch
 
 from deepmd.execution.kernels.dispatch import (
     bind_operator,
+    fused_operators_enabled,
     native_atom_types,
     operator_available,
 )
@@ -37,9 +39,15 @@ from deepmd.execution.runtime.target import (
     backend_device_type,
 )
 
+if TYPE_CHECKING:
+    from deepmd.dpmodel.fitting import (
+        EnergyFittingNet,
+    )
+
 __all__ = [
     "FittingArguments",
     "FittingLayout",
+    "evaluate_fitting",
     "fitting_energy_and_gradient",
     "fitting_layout",
     "fitting_operator_arguments",
@@ -123,7 +131,6 @@ def fitting_layout(fit: Any, *, gated: bool | None = None) -> FittingLayout | st
     head. Its float32 hidden layers share one activation and have widths
     aligned to four floats. Identity residuals are allowed on elementwise
     layers. Layers with a learned timestep use the reference implementation.
-    Each fitting head decides whether to use the operator.
 
     Parameters
     ----------
@@ -133,18 +140,18 @@ def fitting_layout(fit: Any, *, gated: bool | None = None) -> FittingLayout | st
         Require SwiGLU when true or an elementwise activation when false.
         The standalone operators accept either layout.
     """
+    from deepmd.dpmodel.fitting import (
+        BUILTIN_FITTINGS,
+        LatentChargeFitting,
+    )
     from deepmd.dpmodel.fitting.dpa4_ener import (
         GLUFittingNet,
-    )
-    from deepmd.execution.heads import (
-        BaseFitting,
-        LatentChargeFitting,
     )
     from deepmd.execution.programs.compiler import (
         has_module_hooks,
     )
 
-    if type(fit) not in (*BaseFitting._implementations.values(), LatentChargeFitting):
+    if type(fit) not in BUILTIN_FITTINGS and type(fit) is not LatentChargeFitting:
         return "the fitting network uses a custom subclass"
     if has_module_hooks(*fit.modules()):
         return "the fitting network carries module hooks"
@@ -427,6 +434,58 @@ def fitting_energy_and_gradient(
     return energy * seed[:, None], descriptor
 
 
+def evaluate_fitting(
+    fit: "EnergyFittingNet",
+    descriptor: torch.Tensor,
+    atype: torch.Tensor,
+    gr: torch.Tensor | None = None,
+    g2: torch.Tensor | None = None,
+    h2: torch.Tensor | None = None,
+    fparam: torch.Tensor | None = None,
+    aparam: torch.Tensor | None = None,
+    vacuum_descriptor: torch.Tensor | None = None,
+    feature_outputs: dict[str, torch.Tensor] | None = None,
+    condition: Any = None,
+    node_mask: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Evaluate an eligible inference network with the fused fitting operator.
+
+    Resolve the layout for the deployment device. The operator accepts
+    a bias per type, including an isolated reference shared by that type.
+    Node-specific references and requests for intermediate activations
+    require the ordinary network.
+    """
+    if (
+        not fit.training
+        and feature_outputs is None
+        and fparam is None
+        and aparam is None
+        and (vacuum_descriptor is None or vacuum_descriptor.ndim == 2)
+        and fused_operators_enabled()
+        and op_available()
+        and isinstance(layout := fitting_layout(fit), FittingLayout)
+    ):
+        atom_bias = fit.bias_atom_e
+        if fit.vacuum_ref:
+            atom_bias = atom_bias - fit.vacuum_property(vacuum_descriptor).to(
+                atom_bias.dtype
+            )
+        return graph_fitting(fit, descriptor, atype, atom_bias, layout=layout)
+    return fit.call_graph(
+        descriptor,
+        atype,
+        gr=gr,
+        g2=g2,
+        h2=h2,
+        fparam=fparam,
+        aparam=aparam,
+        vacuum_descriptor=vacuum_descriptor,
+        feature_outputs=feature_outputs,
+        condition=condition,
+        node_mask=node_mask,
+    )
+
+
 def graph_fitting(
     fit: Any,
     descriptor: torch.Tensor,
@@ -437,9 +496,8 @@ def graph_fitting(
 ) -> dict[str, torch.Tensor]:
     """Fused energy fitting on the flat node axis.
 
-    The fitting head supplies the validated layers from its eligibility
-    check. The registered backward supplies the descriptor gradient for
-    force and virial assembly.
+    The registered backward supplies the descriptor gradient for force
+    and virial assembly.
 
     Parameters
     ----------
@@ -452,7 +510,7 @@ def graph_fitting(
     atom_bias : torch.Tensor
         Per-type energy bias added to the network output, shape (ntypes, 1).
     layout : FittingLayout, optional
-        Validated layers from the fitting head's eligibility check. Direct
+        Validated layers from the operator eligibility check. Direct
         calls without a layout validate the network before packing.
 
     Returns

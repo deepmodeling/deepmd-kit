@@ -135,12 +135,8 @@ def _contact(gap: float) -> np.ndarray:
 
 
 @pytest.mark.parametrize("gap", [0.4, 1.9], ids=["frozen", "transition"])
-def test_bridged_exchange(gap: float, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bridged_exchange(gap: float) -> None:
     """A cross-boundary pair samples both parts of the contact clamp."""
-    from deepmd.execution.descriptors.dpa4_nn import (
-        block,
-    )
-
     model = _bridged_model()
     folded, images, owner = _graphs(_contact(gap))
     reference = folded.evaluate(model, {}, do_atomic_virial=True)
@@ -152,8 +148,7 @@ def test_bridged_exchange(gap: float, monkeypatch: pytest.MonkeyPatch) -> None:
         images.evaluate(model, {}, comm_dict=comm, do_atomic_virial=True),
         owner,
     )
-    monkeypatch.setattr(block, "exchange_graph_rows", lambda rows, comm_dict: rows)
-    stale = images.evaluate(model, {}, comm_dict=comm)
+    stale = images.evaluate(model, {})
     assert (stale["energy"] - reference["energy"]).abs().max() > 1e-6
 
 
@@ -188,12 +183,7 @@ def test_bridged_spin_exchange() -> None:
     [(False, 2, False), (True, 2, True), (True, 3, False), (True, 3, True)],
     ids=["plain", "bridged", "three_blocks_op", "three_blocks_plan"],
 )
-def test_dpa4c_exchange(
-    bridged: bool, blocks: int, plan: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from deepmd.execution.descriptors.dpa4c import (
-        DescrptDPA4C,
-    )
+def test_dpa4c_exchange(bridged: bool, blocks: int, plan: bool) -> None:
 
     model = _dpa4c_model(bridged=bridged, blocks=blocks)
     coord = np.array(
@@ -210,8 +200,5 @@ def test_dpa4c_exchange(
         force_tolerance=1e-11,
     )
     if bridged and blocks == 2:
-        monkeypatch.setattr(
-            DescrptDPA4C, "exchange_ghost_rows", lambda self, values, comm_dict: values
-        )
-        stale = images.evaluate(model, {}, comm_dict=comm)
+        stale = images.evaluate(model, {})
         assert (stale["energy"] - reference["energy"]).abs().max() > 1e-6

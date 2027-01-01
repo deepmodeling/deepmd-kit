@@ -153,7 +153,7 @@ class DipoleFitting(GeneralFitting):
         )
 
     @cast_precision
-    def call(
+    def forward(
         self,
         descriptor: Array,
         atype: Array,

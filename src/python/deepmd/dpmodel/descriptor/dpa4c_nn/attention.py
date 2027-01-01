@@ -7,30 +7,33 @@ from __future__ import (
 
 import itertools
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
 import array_api_compat
 import numpy as np
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     xp_asarray_nodetach,
     xp_sigmoid,
-)
-from deepmd.dpmodel.binding import (
-    module_list,
-    set_buffer,
-    set_parameter,
 )
 from deepmd.dpmodel.neighbor.graph import (
     segment_sum,
 )
 from deepmd.dpmodel.nn.activation import (
     softplus_t,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_buffer,
+    set_parameter,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -63,8 +66,15 @@ from .utils import (
     soft_saturate,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
 
-class BlockAttention(NativeOP):
+    import torch
+
+
+class BlockAttention(Module):
     r"""Attention of one further message-passing block.
 
     Block :math:`k` reads the moments :math:`X^{(k-1)}` and the calibrated
@@ -173,6 +183,7 @@ class BlockAttention(NativeOP):
         trainable: bool = True,
         seed: int | list[int] | None = None,
     ) -> None:
+        super().__init__()
         self.degree_channels = [int(width) for width in degree_channels]
         self.descriptor_dim = int(descriptor_dim)
         self.precision = str(precision)
@@ -233,8 +244,7 @@ class BlockAttention(NativeOP):
 
         # === Step 3. Transport of the neighbor keys ===
         self.transport_radial = layer(channels, heads, zero=False)
-        self.transport_outputs = module_list(
-            self,
+        self.transport_outputs = ModuleList(
             [
                 layer(heads, self.degree_channels[degree], zero=True)
                 for degree in range(1, n_degree + 1)
@@ -252,7 +262,7 @@ class BlockAttention(NativeOP):
         # softplus(0.5413) = 1 gives the null the mass of one full edge.
         self.null_mass.set_weight("b", np.full(heads, 0.5413, dtype=dtype))
         # The checkpoint places the per-degree keys after the null-mass head.
-        self.key_projections = module_list(self, key_projections)
+        self.key_projections = ModuleList(key_projections)
 
         # === Step 4. Head assignment and reflection signs ===
         # Amplitude channel c follows head c mod H. The fields read the bond
@@ -559,6 +569,9 @@ class BlockAttention(NativeOP):
                 deserialize_projection(layer, item, f"BlockAttention.{name}.{index}")
                 for index, (layer, item) in enumerate(zip(target, record, strict=True))
             ]
-            setattr(obj, name, module_list(obj, loaded))
+            setattr(obj, name, ModuleList(loaded))
         restore_parameters(obj, variables)
         return obj
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        yield self.adam_field_gain, "adam"

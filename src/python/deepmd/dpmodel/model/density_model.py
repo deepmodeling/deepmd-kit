@@ -33,9 +33,6 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     prepare_grid,
 )
-from deepmd.dpmodel.neighbor.neighbor_list import (
-    NeighborList,
-)
 from deepmd.files.paths import (
     DPPath,
 )
@@ -198,34 +195,3 @@ class DensityModelBase:
             stat_file_path,
             preset_observed_type=preset_observed_type,
         )
-
-    def call(
-        self,
-        coord: Array,
-        atype: Array,
-        box: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: Array | None = None,
-        neighbor_list: NeighborList | None = None,
-        *,
-        grid: Array,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, Array]:
-        """Evaluate density on a grid with shape (nframes, ngrid, 3)."""
-        if grid is None:
-            raise ValueError("Grid density requires grid coordinates for each frame.")
-        if neighbor_list is not None:
-            raise ValueError("Grid queries do not accept an external neighbor_list.")
-        result = self.call_common(
-            coord,
-            atype,
-            box,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin,
-            request=request,
-            grid=grid,
-        )
-        return self._translate_eager_call(result, atype, request=request)

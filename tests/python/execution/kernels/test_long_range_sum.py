@@ -32,6 +32,8 @@ import torch
 
 from deepmd.dpmodel.long_range import (
     COULOMB_CONSTANT,
+    LESKernel,
+    SOGKernel,
 )
 from deepmd.dpmodel.long_range.latent_charge import (
     PME_SPACING_FRACTION,
@@ -46,10 +48,6 @@ from deepmd.execution.kernels.long_range import (
     _reference,
     kernel_operator_arguments,
     latent_charge_sum,
-)
-from deepmd.execution.layers.radial import (
-    LESKernel,
-    SOGKernel,
 )
 from deepmd.execution.runtime.device import (
     is_nvidia,

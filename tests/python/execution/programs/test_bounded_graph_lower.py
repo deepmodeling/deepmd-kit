@@ -9,18 +9,18 @@ import torch
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
-from deepmd.dpmodel.descriptor.dpa3 import (
-    RepFlowArgs,
-)
-from deepmd.dpmodel.neighbor.graph import (
-    attach_edge_csr,
-)
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptDPA3,
     DescrptSeA,
     DescrptSeR,
     DescrptSeT,
     DescrptSeTTebd,
+)
+from deepmd.dpmodel.descriptor.dpa3 import (
+    RepFlowArgs,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    attach_edge_csr,
 )
 from deepmd.execution.geometry.batch import (
     BatchGraph,
@@ -151,7 +151,9 @@ def test_se_r_compiled_force_training() -> None:
     ):
         # Each training step uses one backward pass on the same compiled graph.
         for field in ("force", "atom_virial"):
-            expected = model(positions, atype, request=request, do_atomic_virial=True)
+            expected = forward_graph(
+                model, positions, atype, request=request, do_atomic_virial=True
+            )
             actual = forward_graph(
                 model,
                 positions,
@@ -178,10 +180,10 @@ def test_compressed_vacancy_statistics() -> None:
     mean[:, 2, 0] = 0.25
     coord = mean.new_tensor([[[0, 0, 0], [1, 0, 0]]])
     atype = torch.zeros((1, 2), device=env.DEVICE, dtype=torch.int64)
-    expected = model(coord, atype)
+    expected = forward_graph(model, coord, atype)
     model.min_nbor_dist = 0.5
     model.enable_compression(2, 0.01, 0.1)
-    actual = model(coord, atype)
+    actual = forward_graph(model, coord, atype)
     for key in ("atom_energy", "force", "virial"):
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-12, atol=1e-12)
 
@@ -225,9 +227,11 @@ def test_se_graph_energy(
 
     # A pair exclusion restricts center-neighbor interactions. It does
     # not invalidate a network for a pair of neighbors of another center.
-    expected = model(coord, atype)
+    expected = forward_graph(model, coord, atype)
     model = EnergyModel.deserialize(model.serialize()).to(env.DEVICE)
-    torch.testing.assert_close(model(coord, atype), expected, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(
+        forward_graph(model, coord, atype), expected, rtol=1e-12, atol=1e-12
+    )
 
     batch = _reversed_center_blocks(model, coord, atype)
     _assert_bounded_physics(model, coord, atype, prepared_batch=batch)
@@ -332,8 +336,8 @@ def test_dpa3_angle_cutoff_precision() -> None:
         [[[4 + 2**-23, 0, 0], [6, 0, 0]]], dtype=torch.float64, device=env.DEVICE
     )
     atype = torch.zeros((1, 2), dtype=torch.long, device=env.DEVICE)
-    graph = model(coord, atype)
-    exact = model(coord.float().double(), atype)
+    graph = forward_graph(model, coord, atype)
+    exact = forward_graph(model, coord.float().double(), atype)
     torch.testing.assert_close(graph["force"], exact["force"], rtol=0, atol=0)
     assert graph["force"].abs().max() > 0
     virial = graph["force"].transpose(1, 2) @ coord
@@ -365,7 +369,7 @@ def test_dpa3_exponential_cutoff_force() -> None:
         device=env.DEVICE,
     )
     atype = torch.zeros((1, 2), dtype=torch.long, device=env.DEVICE)
-    result = model(coord, atype)
+    result = forward_graph(model, coord, atype)
     torch.testing.assert_close(result["force"], torch.zeros_like(coord))
     result["force"].square().sum().backward()
     gradients = [p.grad for p in model.parameters() if p.grad is not None]

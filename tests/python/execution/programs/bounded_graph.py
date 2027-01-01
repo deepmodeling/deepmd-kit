@@ -4,6 +4,9 @@ import torch
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.dpmodel.fitting import (
+    InvarFitting,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -19,9 +22,6 @@ from deepmd.dpmodel.neighbor.nlist import (
 )
 from deepmd.execution.geometry.batch import (
     BatchGraph,
-)
-from deepmd.execution.heads import (
-    InvarFitting,
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
@@ -286,7 +286,7 @@ def _assert_compressed_physics(
         saved = table.clone()
         try:
             table.add_(0.25)
-            changed = model(coord, atype, do_atomic_virial=True)
+            changed = forward_graph(model, coord, atype, do_atomic_virial=True)
             reference, _ = _slot_prediction(model, coord, atype)
             for key, value in reference.items():
                 torch.testing.assert_close(changed[key], value, **tol)

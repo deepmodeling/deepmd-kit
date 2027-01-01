@@ -12,17 +12,21 @@ import torch
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.dpmodel.descriptor.dpa1 import (
+    DescrptDPA1,
+)
+from deepmd.dpmodel.fitting import (
+    EnergyFittingNet,
+)
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
-from deepmd.execution.descriptors.dpa1 import (
-    DescrptDPA1,
-)
-from deepmd.execution.heads import (
-    EnergyFittingNet,
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -61,9 +65,9 @@ def _compare_energy(
     method: str,
 ) -> dict:
     dense = atomic_energy_reference(model, coord, atype, box)
-    graph = model.call_common(coord, atype, box, neighbor_graph_method=method)
-    for name in ("energy_redu", "energy"):
-        torch.testing.assert_close(graph[name], dense[name], rtol=1e-12, atol=1e-12)
+    graph = forward_graph(model, coord, atype, box, method=method)
+    for name, source in (("energy", "energy_redu"), ("atom_energy", "energy")):
+        torch.testing.assert_close(graph[name], dense[source], rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(graph["mask"], dense["mask"])
     return graph
 
@@ -96,9 +100,9 @@ def test_energy_parity_non_binding_sel(
     graph = _compare_energy(model, coord, atype, box, method)
     if periodic:
         opened = atomic_energy_reference(model, coord, atype, None)
-        assert torch.all(graph["energy"][:, 0] != opened["energy"][:, 0])
+        assert torch.all(graph["atom_energy"][:, 0] != opened["energy"][:, 0])
     if frames > 1:
-        assert not torch.equal(graph["energy_redu"][0], graph["energy_redu"][1])
+        assert not torch.equal(graph["energy"][0], graph["energy"][1])
 
 
 def test_virtual_atom_masked() -> None:
@@ -108,7 +112,7 @@ def test_virtual_atom_masked() -> None:
     )
     atype = torch.tensor([[0, 1, -1, 1, 0, 1]], dtype=torch.int64, device=env.DEVICE)
     graph = _compare_energy(_make_model([200]), coord, atype, None, "dense")
-    assert not torch.count_nonzero(graph["energy"][0, 2])
+    assert not torch.count_nonzero(graph["atom_energy"][0, 2])
     torch.testing.assert_close(graph["mask"], (atype >= 0).to(graph["mask"].dtype))
 
 
@@ -124,17 +128,21 @@ def test_binding_sel_preserves_neighbor_selection() -> None:
     model = _make_model([4])
 
     bounded = atomic_energy_reference(model, coord, atype, box)
-    full = model.call_common(coord, atype, box, neighbor_graph_method="dense")
-    assert not torch.allclose(full["energy_redu"], bounded["energy_redu"])
-    torch.testing.assert_close(model(coord, atype)["energy"], full["energy_redu"])
-    supplied = model.call_common(coord, atype, box, neighbor_list=DefaultNeighborList())
+    full = forward_graph(model, coord, atype, box, method="dense")
+    assert not torch.allclose(full["energy"], bounded["energy_redu"])
     torch.testing.assert_close(
-        supplied["energy"], bounded["energy"], rtol=1e-12, atol=1e-12
+        forward_graph(model, coord, atype)["energy"], full["energy"]
+    )
+    supplied = forward_graph(
+        model, coord, atype, box, neighbor_list=DefaultNeighborList()
+    )
+    torch.testing.assert_close(
+        supplied["atom_energy"], bounded["energy"], rtol=1e-12, atol=1e-12
     )
 
     model.get_descriptor().select_ranked_neighbors()
     restored = EnergyModel.deserialize(model.serialize())
-    ranked = restored(coord, atype)
+    ranked = forward_graph(restored, coord, atype)
     torch.testing.assert_close(
         ranked["energy"], bounded["energy_redu"], rtol=1e-12, atol=1e-12
     )
@@ -152,12 +160,13 @@ def test_neighbor_list_conflicts_with_graph_method() -> None:
     model = _make_model([200])
 
     with pytest.raises(ValueError, match=r"neighbor_list.*graph search"):
-        model.call_common(
+        forward_graph(
+            model,
             coord,
             atype,
             None,
             neighbor_list=DefaultNeighborList(),
-            neighbor_graph_method="dense",
+            method="dense",
         )
 
 
@@ -177,8 +186,8 @@ def test_graph_lower_invariant_to_charge_spin() -> None:
 
     ng = build_neighbor_graph(coord, atype, box, model.get_rcut())
     inputs = GraphInputs(ng, atype.flatten())
-    base = model.forward_common_lower_graph(inputs)
-    with_cs = model.forward_common_lower_graph(
-        inputs._replace(charge_spin=coord.new_tensor([[1.0, 2.0]]))
+    base = evaluate_graph_outputs(model, inputs)
+    with_cs = evaluate_graph_outputs(
+        model, inputs._replace(charge_spin=coord.new_tensor([[1.0, 2.0]]))
     )
     torch.testing.assert_close(with_cs, base, rtol=0, atol=0)

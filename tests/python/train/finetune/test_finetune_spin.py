@@ -17,6 +17,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.composition import (
     SpinModel,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 from ....cases.seed import (
     GLOBAL_SEED,
@@ -79,16 +82,21 @@ def test_change_out_bias(sample: dict[str, np.ndarray], source: str) -> None:
         np.testing.assert_array_equal(sample[name], value)
 
 
-def test_fparam_injected(sample: dict[str, np.ndarray]) -> None:
+@pytest.mark.parametrize("flat", [False, True])
+def test_fparam_injected(sample: dict[str, np.ndarray], flat: bool) -> None:
     """Residual fitting without frame labels uses the explicit reference condition."""
     default = [0.5, 1.0]
     model = _make_spin_model(default)
-    reference = model(
+    reference = forward_graph(
+        model,
         to_torch_tensor(sample["coord"]),
         to_torch_tensor(sample["atype"]),
-        to_torch_tensor(sample["spin"]),
+        spin=to_torch_tensor(sample["spin"]),
         fparam=to_torch_tensor(np.tile(default, (2, 1))),
     )
+    if flat:
+        for key in ("coord", "spin"):
+            sample[key] = sample[key].reshape(len(sample["atype"]), -1)
     sample["energy"] = reference["energy"].detach().cpu().numpy()
     bias = model.get_out_bias().clone()
     bias[0, :2, 0] = bias.new_tensor([1.0, -2.0])

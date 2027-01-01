@@ -11,6 +11,9 @@ def test_query_vacancies() -> None:
     from deepmd.dpmodel import (
         build,
     )
+    from deepmd.execution.programs.graph import (
+        forward_graph,
+    )
 
     model = build(
         {
@@ -52,12 +55,14 @@ def test_query_vacancies() -> None:
     sample = {**inputs, "coord": inputs["coord"].long()}
     sample["box"] = (10 * torch.eye(3, device=device)).expand(2, -1, -1)
     model.compute_or_load_stat(lambda: [sample])
-    density = model(**inputs)["density"]
+    density = forward_graph(model, **inputs)["density"]
     torch.testing.assert_close(density[0], density[1], rtol=0, atol=1e-11)
 
     # Integral atom positions preserve the query locations and their gradients.
     grid = inputs["grid"].clone().requires_grad_()
-    integer = model(**{**inputs, "coord": inputs["coord"].long(), "grid": grid})
+    integer = forward_graph(
+        model, **{**inputs, "coord": inputs["coord"].long(), "grid": grid}
+    )
     torch.testing.assert_close(integer["density"], density, rtol=0, atol=1e-11)
     (grad,) = torch.autograd.grad(integer["density"].sum(), grid)
     assert torch.isfinite(grad).all() and grad[:, 0].abs().sum() > 0
@@ -73,7 +78,7 @@ def test_query_vacancies() -> None:
     assert model.get_type_map() == ["O", "H", "X"]
     restored = type(model).deserialize(model.serialize()).to(device).eval()
     torch.testing.assert_close(
-        restored(**inputs)["density"], density, rtol=0, atol=1e-11
+        forward_graph(restored, **inputs)["density"], density, rtol=0, atol=1e-11
     )
 
     from deepmd import (

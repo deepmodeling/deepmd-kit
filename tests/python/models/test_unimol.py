@@ -27,6 +27,9 @@ from deepmd.dpmodel.composition import (
     BaseModel,
     UniMolPretrainModel,
 )
+from deepmd.dpmodel.descriptor.unimol import (
+    DescrptUniMol,
+)
 from deepmd.execution import (
     Request,
     Target,
@@ -36,9 +39,6 @@ from deepmd.execution.bindings.unimol import (
     apply_unimol_backbone,
     descriptor_from_unimol_checkpoint,
     split_unimol_state_dict,
-)
-from deepmd.execution.descriptors.unimol import (
-    DescrptUniMol,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
@@ -320,7 +320,7 @@ class TestUniMolTorch(unittest.TestCase):
         self.assertGreater(gap, 0)
         for rows in (coord, atype, *labels.values()):
             rows[frame, 1:] = rows[frame, 1:].roll(gap, dims=0)
-        ret = model(coord, atype)
+        ret = forward_graph(model, coord, atype)
         labels = {k: v.to(ret["token_logits"].device) for k, v in labels.items()}
 
         total, more = UniMolLoss()(1.0, 0, ret, labels)
@@ -401,13 +401,13 @@ class TestUniMolTorch(unittest.TestCase):
             ),
         }
         objective = UniMolLoss.from_config(model, 1e-3)
-        single = model(coord[:1], atype[:1])
+        single = forward_graph(model, coord[:1], atype[:1])
         loss, expected = objective(
             1.0, nloc, single, {key: value[:1] for key, value in labels.items()}
         )
         expected_grad = torch.autograd.grad(loss, coord)[0]
         self.assertGreater(expected_grad[0].abs().max(), 0)
-        prediction = model(coord, atype)
+        prediction = forward_graph(model, coord, atype)
         for include in (True, False):
             labels["frame_mask"] = (torch.arange(len(coord)) == 0) & include
             total, observed = objective(1.0, nloc, prediction, labels)
@@ -494,7 +494,7 @@ class TestUniMolTorch(unittest.TestCase):
         model = self.build_torch_model(coord.shape[1])
         valid = atype >= 0
         counts = valid.sum(dim=1)
-        padded = model(coord.flatten(1), atype)
+        padded = forward_graph(model, coord.flatten(1), atype)
         flat = forward_graph(model, coord[valid], atype[valid], n_node=counts)
         torch.testing.assert_close(flat["n_node"], counts)
         for name, value in padded.items():
@@ -542,7 +542,7 @@ class TestUniMolTorch(unittest.TestCase):
                     width,
                 )
                 torch.testing.assert_close(
-                    actual, model(xyz, types), rtol=1e-10, atol=1e-10
+                    actual, forward_graph(model, xyz, types), rtol=1e-10, atol=1e-10
                 )
 
     def test_molecular_export(self) -> None:
@@ -562,7 +562,7 @@ class TestUniMolTorch(unittest.TestCase):
                 with self.subTest(frames=count, width=width):
                     xyz, types = coord[:count, :width], atype[:count, :width]
                     actual = evaluate(AtomicFrames(xyz, types))
-                    expected = model(xyz, types)
+                    expected = forward_graph(model, xyz, types)
                     real = expected.pop("mask").bool()
                     for name in ("token_logits", "coord_update", "pair_dist"):
                         torch.testing.assert_close(actual.valid(name), real)
@@ -580,7 +580,7 @@ class TestUniMolTorch(unittest.TestCase):
         model = self.build_torch_model(coord.shape[1])
         box = torch.eye(3, dtype=coord.dtype).reshape(1, 9) * 20.0
         with self.assertRaisesRegex(ValueError, "periodic"):
-            model(coord[:1], atype[:1], box)
+            forward_graph(model, coord[:1], atype[:1], box)
         with self.assertRaisesRegex(ValueError, "periodic"):
             forward_graph(model, coord[:1], atype[:1], box)
         for size in (0, 1):
@@ -608,10 +608,13 @@ class TestUniMolTorch(unittest.TestCase):
             device=device,
         )
         atype = torch.tensor([[0, 1, 2]], device=device)
-        pred = model(coord, atype, do_atomic_virial=True)
+        pred = forward_graph(model, coord, atype, do_atomic_virial=True)
         torch.testing.assert_close(pred["atom_virial"].sum(1), pred["virial"])
-        torch.testing.assert_close(model(coord, atype)["virial"], pred["virial"])
-        padded = model(
+        torch.testing.assert_close(
+            forward_graph(model, coord, atype)["virial"], pred["virial"]
+        )
+        padded = forward_graph(
+            model,
             torch.nn.functional.pad(coord, (0, 0, 0, 1), value=torch.nan),
             torch.nn.functional.pad(atype, (0, 1), value=-1),
             do_atomic_virial=True,
@@ -625,8 +628,8 @@ class TestUniMolTorch(unittest.TestCase):
         # Only atom 1 has nonzero y, so a zy shear moves it along z by eps.
         delta = torch.zeros_like(coord)
         delta[..., 2] = eps * coord[..., 1]
-        plus = model(coord + delta, atype)
-        minus = model(coord - delta, atype)
+        plus = forward_graph(model, coord + delta, atype)
+        minus = forward_graph(model, coord - delta, atype)
         derivative = ((minus["energy"] - plus["energy"]) / (2 * eps)).squeeze()
         assert derivative.abs() > 1e-6
         for value in (pred["force"][0, 1, 2], pred["virial"][0, 7]):

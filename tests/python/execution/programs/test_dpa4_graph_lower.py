@@ -28,9 +28,13 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
+)
+from deepmd.execution.runtime.communication import (
+    HostExchange,
 )
 
 from ....cases.data.exchange import (
@@ -76,7 +80,7 @@ def test_dpa4_exchange_border_op_self_communication() -> None:
     x = torch.arange(n * d * c, dtype=torch.float64).reshape(n, d, 1, c)
     x.requires_grad_(True)
     x_in = x.detach().clone()
-    out = block._exchange_features(x, comm)
+    out = block._exchange_features(x, HostExchange(comm))
     assert out.shape == (n, d, 1, c)
     torch.testing.assert_close(out[:nlocal], x_in[:nlocal])  # owned untouched
     for gi, owner in enumerate(owners):
@@ -104,7 +108,13 @@ class TestDpa4GraphLower:
             descriptor.select_ranked_neighbors()
         assert not model_uses_bounded_neighbors(model)
         with pytest.raises(NotImplementedError, match="neighbor_list"):
-            model(self.coord, self.atype, self.box, neighbor_list=DefaultNeighborList())
+            forward_graph(
+                model,
+                self.coord,
+                self.atype,
+                self.box,
+                neighbor_list=DefaultNeighborList(),
+            )
 
     @pytest.mark.parametrize("disabled", [None, False, True])
     def test_checkpoint_keeps_all_neighbors(
@@ -116,8 +126,8 @@ class TestDpa4GraphLower:
         )
 
         model = _make_message_sensitive_model(self.device).eval()
-        reference = model.call_common(
-            self.coord, self.atype, self.box, neighbor_graph_method="dense"
+        reference = forward_graph(
+            model, self.coord, self.atype, self.box, method="dense"
         )
         config = dpa4_model_config()
         config["descriptor"]["sel"] = 1
@@ -136,20 +146,20 @@ class TestDpa4GraphLower:
         )
         degree = torch.bincount(neighbors.edge_index[1, neighbors.edge_mask])
         assert 1 < degree.max() <= model.get_nsel()
-        actual = restored.call_common(self.coord, self.atype, self.box)
-        assert actual["energy_derv_r"].abs().max() > 1e-6
+        actual = forward_graph(restored, self.coord, self.atype, self.box)
+        assert actual["force"].abs().max() > 1e-6
         torch.testing.assert_close(
-            actual["energy_redu"], reference["energy_redu"], rtol=1e-10, atol=1e-12
+            actual["energy"], reference["energy"], rtol=1e-10, atol=1e-12
         )
-        for key in ("energy_derv_r", "energy_derv_c_redu"):
+        for key in ("force", "virial"):
             torch.testing.assert_close(
                 actual[key], reference[key], rtol=1e-8, atol=1e-10
             )
 
         perturbed_coord = self.coord.clone()
         perturbed_coord[0, 0, 0] += 0.1
-        perturbed = restored.call_common(perturbed_coord, self.atype, self.box)
-        assert (perturbed["energy_redu"] - actual["energy_redu"]).abs().max() > 1e-6
+        perturbed = forward_graph(restored, perturbed_coord, self.atype, self.box)
+        assert (perturbed["energy"] - actual["energy"]).abs().max() > 1e-6
 
     def test_graph_lower_do_atomic_virial_filtering(self) -> None:
         """Filtering atomic virials leaves every other graph output unchanged."""

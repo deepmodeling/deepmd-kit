@@ -12,12 +12,15 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.descriptors.dpa4_nn.grid_net import (
+from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
     S2GridNet,
     SO3GridNet,
 )
-from deepmd.execution.descriptors.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     SO2Linear,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 
 from .....cases.models.dpa4 import (
@@ -341,7 +344,7 @@ def test_parity_scalar_on_nonclosed_sphere_grid(op_type: str, mode: str) -> None
 @pytest.mark.parametrize("lmax,n_layers", [(1, 0), (2, 2)])
 def test_cartesian_edge_preserves_inversion(lmax: int, n_layers: int) -> None:
     """The parity edge Cartesian tensor product commutes with spatial inversion."""
-    from deepmd.execution.descriptors.dpa4_nn.so2 import (
+    from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
         EdgeCartesianTensorProduct,
     )
 
@@ -373,7 +376,7 @@ def test_cartesian_edge_preserves_inversion(lmax: int, n_layers: int) -> None:
 
 def test_e3nn_grid_requires_even_polar_resolution() -> None:
     """An e3nn sphere grid rejects an odd polar resolution and accepts an even one."""
-    from deepmd.execution.descriptors.dpa4_nn.grid_net import (
+    from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
         S2GridProjector,
     )
 
@@ -389,7 +392,7 @@ def test_e3nn_grid_requires_even_polar_resolution() -> None:
 
 def test_plain_projector_load_preserves_archived_constants() -> None:
     """Ordinary checkpoints restore their stored geometric projection matrices."""
-    from deepmd.execution.descriptors.dpa4_nn.grid_net import (
+    from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
         S2GridProjector,
     )
 
@@ -461,4 +464,8 @@ def test_o3_spin_free_physical_symmetries(options: dict) -> None:
     model = model.to(device="cpu", dtype=torch.float64).eval()
     perturb_parameters(model, 517)
     coord, atype, _, _ = (torch.from_numpy(value) for value in four_atom_spin_inputs())
-    check_inversion(model(coord, atype), model(-coord, atype), energy_tol=2e-10)
+    check_inversion(
+        forward_graph(model, coord, atype),
+        forward_graph(model, -coord, atype),
+        energy_tol=2e-10,
+    )

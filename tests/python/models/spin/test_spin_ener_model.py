@@ -107,8 +107,8 @@ def test_output_shapes_and_reload() -> None:
     backbone = model.backbone_model
     assert backbone.get_dp_atomic_model() is backbone.atomic_model
     assert model.get_dp_atomic_model() is backbone.atomic_model
-    inputs = _periodic_frame()
-    result = model(*inputs)
+    coord, atype, spin, box = _periodic_frame()
+    result = forward_graph(model, coord, atype, spin=spin, box=box)
     assert result["energy"].shape == (1, 1)
     assert result["atom_energy"].shape == (1, 6, 1)
     assert result["force"].shape == result["force_mag"].shape == (1, 6, 3)
@@ -116,19 +116,24 @@ def test_output_shapes_and_reload() -> None:
     assert result["virial"].shape == (1, 9)
     restored = BaseModel.deserialize(model.serialize()).to(env.DEVICE).eval()
     assert isinstance(restored, SpinModel)
-    torch.testing.assert_close(restored(*inputs), result, rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(
+        forward_graph(restored, coord, atype, spin=spin, box=box),
+        result,
+        rtol=1e-10,
+        atol=1e-10,
+    )
 
 
 def test_mixed_size_padding_mask_is_public() -> None:
     """Padded atoms have false masks and zero energy and forces."""
     coord, atype, spin, box = _padded_frames(scale=8.0)
     spin[:, 0] = 0.0
-    reference = _make_model()(coord, atype, spin, box)
+    reference = forward_graph(_make_model(), coord, atype, spin=spin, box=box)
     spin[atype < 0] = torch.nan
     model = build(normalize_model(SPIN_DATA)).to(env.DEVICE).eval()
     with pytest.raises(ValueError, match="spin"):
-        model(coord, atype, spin.transpose(0, 1), box)
-    result = model(coord, atype, spin, box)
+        forward_graph(model, coord, atype, spin=spin.transpose(0, 1), box=box)
+    result = forward_graph(model, coord, atype, spin=spin, box=box)
     torch.testing.assert_close(result, reference, rtol=1e-10, atol=1e-10)
     torch.testing.assert_close(result["mask"].bool(), atype >= 0)
     for key in ("mask_mag", "atom_energy", "force", "force_mag"):
@@ -156,7 +161,9 @@ def test_signed_spin_image_derivatives() -> None:
     atype = torch.tensor([[0, 1]])
     spin = coord.new_tensor([[[1.0, 0.5, -0.3], [0.0, 0.0, 0.0]]]).requires_grad_()
     cell = 8.0 * torch.eye(3, dtype=dtype)[None]
-    reference = model(coord, atype, spin, cell, do_atomic_virial=True)
+    reference = forward_graph(
+        model, coord, atype, spin=spin, box=cell, do_atomic_virial=True
+    )
     grad = torch.autograd.grad(reference["energy"].sum(), spin)[0]
     assert grad.abs().max().item() > 0.0
     torch.testing.assert_close(reference["force_mag"], -grad)
@@ -221,13 +228,13 @@ def test_executor_virtual_neighbors(slots: int, eager_backend: Mock) -> None:
         model, coord, atype, spin=spin, executor=ModelExecutor(model)
     )
     eager_backend.assert_called_once()
-    expected = model(coord, atype, spin)
+    expected = forward_graph(model, coord, atype, spin=spin)
     if slots == 2:
         # Reverse the distant moment to move the second virtual neighbor
         # outside the cutoff without changing the real atom positions.
         outside = spin.clone()
         outside[:, 1] *= -1
-        control = model(coord, atype, outside)
+        control = forward_graph(model, coord, atype, spin=outside)
         assert not torch.allclose(
             expected["atom_energy"][0, 0], control["atom_energy"][0, 0]
         )
@@ -261,7 +268,9 @@ def test_mapped_site_ties() -> None:
     spin = torch.zeros_like(coord)
     spin[:, 1] = -1.0
     cell = torch.diag(coord.new_tensor([4.0, 12.0, 12.0]))
-    expected = model(coord[None], atype[None], spin[None], cell[None])
+    expected = forward_graph(
+        model, coord[None], atype[None], spin=spin[None], box=cell[None]
+    )
 
     # The last center sees both x=2 and x=4 at distance one. Its own
     # virtual site already occupies the first of the two mixed slots.
@@ -324,13 +333,16 @@ def test_periodic_site_derivatives() -> None:
         [[[-2.0, 0.4, 0.3], [1.0, 0.2, 0.1], [0.15, -0.2, 0.2], [0.6, 0.6, 0.7]]]
     )
     box = coord.new_tensor([[[4.8, 0.1, 0.3], [0.21, 3.12, 0.1], [0.12, 0.3, 3.27]]])
-    result = model(coord, atype, spin, box, do_atomic_virial=True)
+    result = forward_graph(
+        model, coord, atype, spin=spin, box=box, do_atomic_virial=True
+    )
 
     # Differentiate the backbone with respect to the two sites separately.
     # At fixed spin their physical virial omits the virtual-site offset.
     scale = (-0.314 * (atype == 0).to(dtype))[..., None]
     shift = spin * scale
-    sites = model.backbone_model(
+    sites = forward_graph(
+        model.backbone_model,
         torch.cat((coord, coord + shift), dim=1),
         torch.cat((atype, atype + 2), dim=1),
         box,
@@ -368,7 +380,8 @@ def test_periodic_site_derivatives() -> None:
 
     # The force of a coincident site pair cancels on its physical atom.
     # The two individual terms can dwarf all interatomic forces.
-    zero = model(
+    zero = forward_graph(
+        model,
         coord,
         atype,
         spin=torch.zeros_like(spin),
@@ -384,7 +397,9 @@ def test_periodic_site_derivatives() -> None:
 
     # A finite offset on an isolated atom changes its magnetic energy
     # but contributes no physical strain, even away from the origin.
-    isolated = model(coord[:, 1:2], atype[:, 1:2], 0.01 * spin[:, 1:2])
+    isolated = forward_graph(
+        model, coord[:, 1:2], atype[:, 1:2], spin=0.01 * spin[:, 1:2]
+    )
     assert isolated["force_mag"].abs().max() > 0
     assert torch.all(isolated["virial"] == 0)
 
@@ -393,7 +408,9 @@ def test_executor_padded_spin_batch(eager_backend: Mock) -> None:
     """The traced training graph preserves padding and magnetic-force gradients."""
     model = _make_model().train()
     coord, atype, spin, box = _padded_frames(scale=1.0)
-    eager = model(coord.clone().requires_grad_(True), atype, spin, box=box)
+    eager = forward_graph(
+        model, coord.clone().requires_grad_(True), atype, spin=spin, box=box
+    )
     actual = forward_graph(
         model, coord, atype, box=box, spin=spin, executor=ModelExecutor(model)
     )
@@ -432,7 +449,9 @@ def test_graph_export(tmp_path: Path) -> None:
     frames = AtomicFrames(coord, atype, pbc=True, cell=box, conditions={"spin": spin})
     with infer.open_session(path) as session:
         actual = session.prepare(outputs=outputs)(frames)
-    assert_energy_response(actual, model(coord, atype, spin, box=box))
+    assert_energy_response(
+        actual, forward_graph(model, coord, atype, spin=spin, box=box)
+    )
 
 
 @pytest.mark.parametrize("child_protection", [None, 0.05])
@@ -488,12 +507,15 @@ def test_spin_hybrid_routes_explicit_env_protection(
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=dtype, device=env.DEVICE
     )
-    inputs = (
-        coord,
-        torch.zeros_like(coord[..., 0], dtype=torch.long),
-        torch.ones_like(coord),
+    inputs = {
+        "coord": coord,
+        "atype": torch.zeros_like(coord[..., 0], dtype=torch.long),
+        "spin": torch.ones_like(coord),
+    }
+    assert not torch.allclose(
+        forward_graph(model, **inputs)["energy"],
+        forward_graph(unmasked, **inputs)["energy"],
     )
-    assert not torch.allclose(model(*inputs)["energy"], unmasked(*inputs)["energy"])
     for source in (unmasked, model):
         target.load_state_dict(source.state_dict())
         assert (
@@ -501,4 +523,6 @@ def test_spin_hybrid_routes_explicit_env_protection(
             == source.get_fitting_net().exclude_types
         )
         restored = BaseModel.deserialize(target.serialize()).to(env.DEVICE).eval()
-        torch.testing.assert_close(restored(*inputs), source(*inputs))
+        torch.testing.assert_close(
+            forward_graph(restored, **inputs), forward_graph(source, **inputs)
+        )

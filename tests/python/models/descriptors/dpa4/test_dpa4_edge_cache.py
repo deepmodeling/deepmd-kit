@@ -18,7 +18,7 @@ from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
     edge_cache_to_dtype,
     restrict_edge_cache,
 )
-from deepmd.execution.descriptors.dpa4_nn.radial import (
+from deepmd.dpmodel.descriptor.dpa4_nn.radial import (
     RadialBasis,
 )
 
@@ -384,11 +384,11 @@ def test_edge_cartesian_float16_small_eps_stays_finite() -> None:
     """Half-precision blocks retain compute-precision edge_vec and avoid NaN norms."""
     import torch
 
+    from deepmd.dpmodel.descriptor.dpa4 import (
+        DescrptDPA4,
+    )
     from deepmd.dpmodel.neighbor.graph import (
         build_neighbor_graph,
-    )
-    from deepmd.execution.descriptors.dpa4 import (
-        DescrptDPA4,
     )
 
     cache = _edge_cache_from_arrays(

@@ -15,11 +15,14 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptSeA,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     EnergyFittingNet,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -144,7 +147,7 @@ def test_padding_does_not_overflow_half_precision_gradients() -> None:
     head.compute_input_stats([{"atype": types, "aparam": params, "find_aparam": True}])
 
     def gradients(n: int) -> tuple[torch.Tensor, ...]:
-        result = model(coord[:, :n], types[:, :n], aparam=params[:, :n])
+        result = forward_graph(model, coord[:, :n], types[:, :n], aparam=params[:, :n])
         return torch.autograd.grad(result["energy"].sum(), tuple(head.parameters()))
 
     torch.testing.assert_close(gradients(3), gradients(2))

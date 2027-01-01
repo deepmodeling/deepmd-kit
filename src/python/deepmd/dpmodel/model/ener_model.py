@@ -24,7 +24,6 @@ from deepmd.dpmodel.model.edge_transform_output import (
     reduce_atomic_outputs,
 )
 from deepmd.dpmodel.output_def import (
-    FittingOutputDef,
     ModelOutputDef,
 )
 from deepmd.quantities import (
@@ -45,7 +44,6 @@ class EnergyOutput:
     output_kind: ClassVar[str] = "ener"
     full_graph_head: ClassVar[bool] = True
     fitting_type = InvarFitting
-    hess_fitting_def: FittingOutputDef | None = None
 
     output_specs: ClassVar[dict[str, QuantitySpec]] = {
         "energy": ENERGY,
@@ -93,21 +91,6 @@ class EnergyOutput:
             )
             values.outputs["atom_energy"] = restored["energy"][..., 0]
             values.output_validity["atom_energy"] = restored["mask"] != 0
-
-    @property
-    def _hessian_enabled(self) -> bool:
-        return self.hess_fitting_def is not None
-
-    def enable_hessian(self) -> None:
-        """Request the Cartesian Hessian without changing shared fitting state."""
-        if self.hess_fitting_def is None:
-            self.hess_fitting_def = self.atomic_output_def().copy()
-            self.hess_fitting_def["energy"].r_hessian = True
-
-    def atomic_output_def(self) -> FittingOutputDef:
-        if self.hess_fitting_def is not None:
-            return self.hess_fitting_def
-        return super().atomic_output_def()
 
 
 class MagneticEnergyOutput:

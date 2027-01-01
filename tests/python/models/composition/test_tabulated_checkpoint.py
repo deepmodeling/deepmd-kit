@@ -23,6 +23,9 @@ from deepmd.dpmodel.composition import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 from ....cases.paths import (
     SYNTHETIC_THREE_TYPE_TABLE,
@@ -96,11 +99,13 @@ def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
         dtype=torch.float64,
     )
     atype = torch.tensor([[0, 1, 2, 1]])
-    actual = model(coord, atype, do_atomic_virial=True)
+    actual = forward_graph(model, coord, atype, do_atomic_virial=True)
     # Each of the three interacting centers has two neighbors. Compute their
     # switching factors directly from the pair distances in the open frame.
     learned, tabulated = (
-        EnergyModel(atomic_model_=child).eval()(coord, atype)["atom_energy"][0, :, 0]
+        forward_graph(EnergyModel(atomic_model_=child).eval(), coord, atype)[
+            "atom_energy"
+        ][0, :, 0]
         for child in restored.atomic_model.models
     )
     diagonal = np.hypot(1.0, 1.25)
@@ -115,5 +120,8 @@ def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
     )
     assert actual["atom_energy"][0, -1, 0].item() == -2.0
     torch.testing.assert_close(
-        restored(coord, atype, do_atomic_virial=True), actual, rtol=0, atol=0
+        forward_graph(restored, coord, atype, do_atomic_virial=True),
+        actual,
+        rtol=0,
+        atol=0,
     )

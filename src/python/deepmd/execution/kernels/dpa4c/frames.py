@@ -28,6 +28,15 @@ from deepmd.dpmodel.composition import (
 from deepmd.dpmodel.computation import (
     DirectValues,
 )
+from deepmd.dpmodel.descriptor.dpa4c import (
+    DescrptDPA4C,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.profile import (
+    supports_compression_profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+    compressed_operator_arguments,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -37,13 +46,13 @@ from deepmd.dpmodel.neighbor.graph.csr import (
 from deepmd.execution.contract import (
     resolve_readout,
 )
-from deepmd.execution.descriptors.dpa4c import (
-    DescrptDPA4C,
-)
 from deepmd.execution.kernels.dispatch import (
     fused_energy_force_enabled,
     fused_operators_enabled,
     operator_available,
+)
+from deepmd.execution.kernels.dpa4c.availability import (
+    cuda_shape_available,
 )
 from deepmd.execution.kernels.fitting.graph import (
     FittingLayout,
@@ -51,6 +60,7 @@ from deepmd.execution.kernels.fitting.graph import (
     node_tile,
 )
 from deepmd.execution.kernels.long_range import (
+    charge_constraint_arguments,
     interaction_parameters,
 )
 from deepmd.execution.programs.compiler import (
@@ -62,13 +72,6 @@ from deepmd.execution.vacuum import (
 
 from .graph_compress import (
     graph_layout_supported,
-)
-from .profile import (
-    cuda_shape_available,
-    supports_compression_profile,
-)
-from .tables import (
-    compressed_operator_arguments,
 )
 
 if TYPE_CHECKING:
@@ -121,7 +124,7 @@ class FrameEnergy:
             module = self.parts.learned.long_range
             # No dynamic conditions are present. The constraint supplies
             # the same total charge for every frame.
-            total, channel = module.operator_constraint(1, desc.compress_data)
+            total, channel = charge_constraint_arguments(module, 1, desc.compress_data)
             kernel, coefficients, spacing, prefactor = interaction_parameters(module)
             head = self.charge.pack()
             extra += (
@@ -287,11 +290,7 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
                 vectors=False,
                 charge_input=False,
             )
-            if (
-                isinstance(readout, str)
-                or evaluate.target.layout != "padded"
-                or (field.periodic and field.k_grid_mode != "pme")
-            ):
+            if isinstance(readout, str) or evaluate.target.layout != "padded":
                 return bound
             charge = fitting_layout(field.charge_net, gated=False)
             if not isinstance(charge, FittingLayout):

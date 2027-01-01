@@ -15,7 +15,9 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
@@ -25,7 +27,7 @@ from deepmd.files.paths import (
 )
 
 
-class BaseLongRange(NativeOP, PluginVariant, PluginRegistry, registry="long_range"):
+class BaseLongRange(Module, PluginVariant, PluginRegistry, registry="long_range"):
     """Long-range contribution to the atomic energy of a descriptor-fitting model.
 
     A long-range module declares the topologies (:meth:`required_topologies`),
@@ -66,7 +68,7 @@ class BaseLongRange(NativeOP, PluginVariant, PluginRegistry, registry="long_rang
         """Whether the module reads the frame-level charge/spin condition."""
 
     @abstractmethod
-    def call(
+    def forward(
         self,
         descriptor: Array,
         atype: Array,

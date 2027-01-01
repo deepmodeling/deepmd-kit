@@ -6,6 +6,7 @@ from typing import (
 )
 
 import array_api_compat
+import torch
 
 from deepmd.dpmodel.array_api import (
     Array,
@@ -42,6 +43,9 @@ class AngularRows(NamedTuple):
     vacant_owner: Array | None = None
 
 
+# Unnormalized angular dot products can overflow FP16 before the pair sum.
+@torch.autocast("cuda", enabled=False)
+@torch.autocast("cpu", enabled=False)
 def angular_matrix(left: Array, right: Array) -> Array:
     """Form the rectangular slot-pair dot products without expanding the vector axis."""
     xp = array_api_compat.array_namespace(left, right)

@@ -5,13 +5,13 @@ import torch
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptDPA2,
     DescrptDPA4,
     DescrptDPA4C,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     InvarFitting,
 )
 

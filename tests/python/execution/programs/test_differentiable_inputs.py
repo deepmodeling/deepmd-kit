@@ -30,28 +30,32 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
-from deepmd.dpmodel.neighbor.graph import (
-    K_GRID,
-    canonicalize_neighbor_graph,
-)
-from deepmd.execution.contract import (
-    ReadoutMode,
-    resolve_canonical_lower,
-)
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptSeR,
 )
-from deepmd.execution.geometry.batch import (
-    build_batch_graph,
-)
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     EnergyFittingNet,
     InvarFitting,
     LatentChargeFitting,
     PropertyFittingNet,
 )
-from deepmd.execution.interactions import (
+from deepmd.dpmodel.long_range import (
     BaseLongRange,
+    LESKernel,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    K_GRID,
+    canonicalize_neighbor_graph,
+)
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
+)
+from deepmd.execution.contract import (
+    ReadoutMode,
+    resolve_canonical_lower,
+)
+from deepmd.execution.geometry.batch import (
+    build_batch_graph,
 )
 from deepmd.execution.kernels.dispatch import (
     torch_operators_only,
@@ -65,9 +69,6 @@ from deepmd.execution.kernels.train.gpu.nv.model import (
     Outputs,
     Terms,
     supports_invariant_head,
-)
-from deepmd.execution.layers.radial import (
-    LESKernel,
 )
 from deepmd.execution.programs.compiler import (
     CompiledRegion,
@@ -607,7 +608,7 @@ def test_compiled_region_tied_weights_empty_topologies_and_no_grad() -> None:
         def serialize(self) -> dict[str, Any]:
             return {"type": "tied_no_topo_lr"}
 
-        def call(
+        def forward(
             self,
             descriptor: torch.Tensor,
             atype: torch.Tensor,
@@ -682,7 +683,7 @@ def test_compiled_region_tied_weights_empty_topologies_and_no_grad() -> None:
         def serialize(self) -> dict[str, Any]:
             return {"type": "grid_lr"}
 
-        def call(
+        def forward(
             self,
             descriptor: torch.Tensor,
             atype: torch.Tensor,
@@ -875,7 +876,8 @@ def test_forward_graph_empty_batches_folded_charge_spin_and_shapes() -> None:
     )
     assert empty_frames["energy"].shape == (0, 1)
     assert empty_frames["force"].shape == (0, 3, 3)
-    empty_public = uncompressed(
+    empty_public = forward_graph(
+        uncompressed,
         torch.empty(0, 3, 3, dtype=torch.float64),
         torch.empty(0, 3, dtype=torch.int64),
         charge_spin=torch.empty(0, 2, dtype=torch.float64),
@@ -892,12 +894,6 @@ def test_forward_graph_empty_batches_folded_charge_spin_and_shapes() -> None:
         charge_spin=torch.empty(0, 2, dtype=torch.float64),
     )
     assert empty_folded["energy"].shape == (0, 1)
-    empty_folded_public = model(
-        torch.empty(0, 3, 3, dtype=torch.float64),
-        torch.empty(0, 3, dtype=torch.int64),
-        charge_spin=torch.empty(0, 2, dtype=torch.float64),
-    )
-    assert empty_folded_public["energy"].shape == (0, 1)
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.2]]], dtype=torch.float64
     )
@@ -1015,7 +1011,8 @@ def test_eval_mixed_derivatives_bypass_first_order_fused_operators() -> None:
     graph.n_local = graph.n_node.clone()
     ev = graph.edge_vec.detach().clone().requires_grad_(True)
     w_ev = torch.arange(1, 10, dtype=torch.float32).reshape(3, 1, 3)
-    out_c = compressed.forward_common_lower_graph(
+    out_c = evaluate_graph_outputs(
+        compressed,
         GraphInputs(type(graph)(**{**vars(graph), "edge_vec": ev}), batch.atype),
         request=frozenset({"energy", "force"}),
     )
@@ -1024,11 +1021,13 @@ def test_eval_mixed_derivatives_bypass_first_order_fused_operators() -> None:
     ev_p[0, 0] += eps
     ev_m[0, 0] -= eps
     with torch.no_grad():
-        op_c = compressed.forward_common_lower_graph(
+        op_c = evaluate_graph_outputs(
+            compressed,
             GraphInputs(type(graph)(**{**vars(graph), "edge_vec": ev_p}), batch.atype),
             request=frozenset({"energy", "force"}),
         )
-        om_c = compressed.forward_common_lower_graph(
+        om_c = evaluate_graph_outputs(
+            compressed,
             GraphInputs(type(graph)(**{**vars(graph), "edge_vec": ev_m}), batch.atype),
             request=frozenset({"energy", "force"}),
         )
@@ -1042,8 +1041,8 @@ def test_fused_inference_canonical_and_cuda_step_guards(
     """Custom fittings, hooks, zero references and magnetic LR steps stay accurate."""
 
     class DoubleEnergyFitting(EnergyFittingNet):
-        def call(self, *args: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
-            ret = super().call(*args, **kwargs)
+        def forward(self, *args: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
+            ret = super().forward(*args, **kwargs)
             ret["energy"] = ret["energy"] * 2.0 + 1.5
             return ret
 
@@ -1084,7 +1083,7 @@ def test_fused_inference_canonical_and_cuda_step_guards(
     graph = canonicalize_neighbor_graph(batch.graph, batch.atype.shape[0])
     graph.edge_vec = graph.edge_vec.to(torch.float32)
     graph.n_local = graph.n_node.clone()
-    comp_custom = model.forward_common_lower_graph(GraphInputs(graph, batch.atype))
+    comp_custom = evaluate_graph_outputs(model, GraphInputs(graph, batch.atype))
     torch.testing.assert_close(
         comp_custom["energy_redu"], custom_out["energy"], rtol=1e-3, atol=1e-3
     )
@@ -1094,7 +1093,8 @@ def test_fused_inference_canonical_and_cuda_step_guards(
         "deepmd.execution.kernels.dpa4c.canonical.op_available", lambda: True
     )
     monkeypatch.setattr(
-        "deepmd.execution.kernels.dpa4c.profile.cuda_shape_available", lambda _d: True
+        "deepmd.execution.kernels.dpa4c.availability.cuda_shape_available",
+        lambda _d: True,
     )
     route = resolve_canonical_lower(
         model, device=torch.device("cuda:0"), as_compressed=True, live=True
@@ -1104,7 +1104,7 @@ def test_fused_inference_canonical_and_cuda_step_guards(
     # Forward hooks on atomic_model bypass _fused_energy_force_graph cleanly.
     hooked = build(cfg).cpu().eval()
     hooked.enable_compression(0.5)
-    ref_e = hooked.forward_common_lower_graph(GraphInputs(graph, batch.atype))[
+    ref_e = evaluate_graph_outputs(hooked, GraphInputs(graph, batch.atype))[
         "energy_redu"
     ]
     calls: list[str] = []
@@ -1115,7 +1115,7 @@ def test_fused_inference_canonical_and_cuda_step_guards(
         )[1]
     )
     try:
-        got_e = hooked.forward_common_lower_graph(GraphInputs(graph, batch.atype))[
+        got_e = evaluate_graph_outputs(hooked, GraphInputs(graph, batch.atype))[
             "energy_redu"
         ]
     finally:

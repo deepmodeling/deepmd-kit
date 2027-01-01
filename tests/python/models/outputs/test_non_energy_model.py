@@ -23,6 +23,9 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     NeighborSelection,
 )
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
+)
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
@@ -92,7 +95,7 @@ class TestNonEnergyModel:
             2, 5, 3, dtype=torch.float64, device=DEVICE, generator=generator
         )
         atype = torch.tensor([[0, 1, 0, 1, 0], [1, 0, -1, -1, -1]], device=DEVICE)
-        result = model(coord, atype, do_atomic_virial=True)
+        result = forward_graph(model, coord, atype, do_atomic_virial=True)
         # All pairs are within the cutoff. Supply the four neighbors for the
         # property, or the two nearest for tensor and DOS predictions, directly.
         count = 4 if frame == "property" else 2
@@ -140,7 +143,7 @@ class TestNonEnergyModel:
             # For isolated frames, the derivative of dipole j with respect to
             # atom i enters its virial with the lever arm x_j - x_i.
             def dipoles(positions: torch.Tensor) -> torch.Tensor:
-                out = model(positions, atype, request=frozenset({atom}))
+                out = forward_graph(model, positions, atype, request=frozenset({atom}))
                 return out[atom].sum(dim=0)
 
             jac = torch.autograd.functional.jacobian(dipoles, coord)
@@ -158,7 +161,9 @@ class TestNonEnergyModel:
         assert result.keys() == fields
 
         # With one atom per frame the two leading lengths coincide.
-        single = model(coord[:, :1], atype[:, :1], request=frozenset({atom, frame}))
+        single = forward_graph(
+            model, coord[:, :1], atype[:, :1], request=frozenset({atom, frame})
+        )
         assert single.keys() == {atom, frame, "mask"}
         assert single["mask"].shape == (2, 1)
         assert single[atom].shape[:2] == (2, 1)
@@ -188,7 +193,7 @@ class TestNonEnergyModel:
         coord, atype, box = sample_geometry(
             model, nframes=2, nloc=5, dtype=torch.float64, device=DEVICE
         )
-        direct = model(coord, atype, box, do_atomic_virial=True)
+        direct = forward_graph(model, coord, atype, box, do_atomic_virial=True)
         expected = {name: direct[name] for name in keys}
         if frame == "global_dipole":
             expected["dipole_force"] = direct["force"].transpose(1, 2)
@@ -255,20 +260,20 @@ def test_graph_property(compact: bool) -> None:
         fitting_config["type"] = "ener"
         energy = build({**params, "fitting_net": fitting_config}).to(DEVICE).train()
         energy.atomic_model.load_state_dict(model.atomic_model.state_dict())
-        expected = energy(xyz, types)
+        expected = forward_graph(energy, xyz, types)
     else:
         model.eval()
         fitting.set_case_embd(78)
         fitting.bias_atom_e.copy_(random(2, 3))
         opts = {"fparam": random(3, 1), "aparam": random(3, 4, 2)}
         with torch.no_grad():
-            unscaled = model(xyz, types, **opts)["atom_virial"]
+            unscaled = forward_graph(model, xyz, types, **opts)["atom_virial"]
         bias = random(1, 2, 3)
         scale = random(1, 2, 3)
         model.atomic_model.out_bias.copy_(bias)
         model.atomic_model.out_std.copy_(scale)
 
-    result = model(xyz, types, **opts)
+    result = forward_graph(model, xyz, types, **opts)
     atomic = result["atom_virial"]
     reduced = result["virial"]
     assert not atomic[types < 0].count_nonzero()
@@ -283,7 +288,7 @@ def test_graph_property(compact: bool) -> None:
         # Disabling coordinate derivatives must preserve a property named virial.
         graph, atype, _ = build_batch_graph(model, "dense", xyz, types, None, None)
         inputs = GraphInputs.from_graph(graph, atype, n_local=graph.n_node)
-        values = model.forward_common_lower_graph(inputs, compute_virial=False)
+        values = evaluate_graph_outputs(model, inputs, compute_virial=False)
         torch.testing.assert_close(values["virial_redu"], reduced)
     else:
         torch.testing.assert_close(

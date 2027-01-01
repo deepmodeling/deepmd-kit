@@ -4,7 +4,7 @@
 import numpy as np
 import torch
 
-from deepmd.execution.descriptors.dpa4 import (
+from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
 from deepmd.execution.runtime import (
@@ -43,7 +43,8 @@ def message_sensitive_descriptor(
     """Perturb zero-initialized residuals so predictions respond to neighbor edges."""
     device = next(descriptor.parameters()).device
     data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(seed))
-    return DescrptDPA4.deserialize(data).to(device).train(descriptor.training)
+    result = DescrptDPA4.deserialize(data).to(device).train(descriptor.training)
+    return result
 
 
 @torch.no_grad()

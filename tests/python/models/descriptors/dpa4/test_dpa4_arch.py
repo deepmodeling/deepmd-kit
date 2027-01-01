@@ -22,6 +22,16 @@ from deepmd.checkpoint.definition import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.dpmodel.descriptor.dpa4 import (
+    DescrptDPA4,
+)
+from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
+    EnvironmentInitialEmbedding,
+)
+from deepmd.dpmodel.descriptor.type_tables import (
+    ElementPrior,
+    SeZMTypeEmbedding,
+)
 from deepmd.dpmodel.elements import (
     PERIODIC_TABLE,
 )
@@ -31,15 +41,11 @@ from deepmd.dpmodel.elements.prior import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
+from deepmd.execution.kernels.dpa4.selection import (
+    prepare_cuda_freeze,
 )
-from deepmd.execution.descriptors.dpa4_nn.embedding import (
-    EnvironmentInitialEmbedding,
-)
-from deepmd.execution.descriptors.type_tables import (
-    ElementPrior,
-    SeZMTypeEmbedding,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 
 from .....cases.models.dpa4 import (
@@ -274,12 +280,14 @@ def test_pretrained_element_subset(
 
     coord = torch.tensor(descriptor_cluster(41, 5, 8, 6.0)[0].reshape(1, 5, 3))
     types = torch.tensor([[2, 1, 0, 1, 0]])
-    reference = model(coord, torch.tensor(rows)[types], do_atomic_virial=True)
-    actual = restored(coord, types, do_atomic_virial=True)
+    reference = forward_graph(
+        model, coord, torch.tensor(rows)[types], do_atomic_virial=True
+    )
+    actual = forward_graph(restored, coord, types, do_atomic_virial=True)
     for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
         torch.testing.assert_close(actual[key], reference[key], rtol=1e-12, atol=1e-12)
     restored.train()
-    restored(coord, types)["force"].square().sum().backward()
+    forward_graph(restored, coord, types)["force"].square().sum().backward()
     assert target.type_embedding.adam_type_embedding.grad.abs().max() > 0
     if preset == "dpa4.5-nano":
         env = target.env_seed_embedding.env_type_embed
@@ -363,7 +371,7 @@ def test_prepare_cuda_freeze_folds_every_prior(prior_options: dict) -> None:
     data = _randomized_descriptor(prior_options, seed=53)
     descriptor = DescrptDPA4.deserialize(data).to("cpu")
     descriptor.eval()
-    descriptor.prepare_cuda_freeze()
+    prepare_cuda_freeze(descriptor)
     embeddings = _embeddings(descriptor)
     assert all(embedding._folded_table is not None for embedding in embeddings)
     descriptor.float()

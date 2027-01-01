@@ -19,12 +19,12 @@ import array_api_compat
 import numpy as np
 
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
     xp_softmax,
 )
-from deepmd.dpmodel.binding import (
+from deepmd.dpmodel.nn.module import (
+    Module,
     set_parameter,
 )
 from deepmd.dpmodel.precision import (
@@ -50,7 +50,10 @@ from .variables import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
     )
+
+    import torch
 
     from deepmd.dpmodel.array_api import (
         Array,
@@ -62,7 +65,7 @@ def node_scalar(value: Array) -> Array:
     return value[:, 0, 0, :]
 
 
-class DepthAttnRes(NativeOP):
+class DepthAttnRes(Module):
     """
     Depth-wise attention residual aggregation for equivariant tensors.
 
@@ -98,9 +101,6 @@ class DepthAttnRes(NativeOP):
         Random seed reserved for consistency with other modules.
     """
 
-    _key_norm_cls = ScalarRMSNorm
-    _query_proj_cls = ChannelLinear
-
     if TYPE_CHECKING:
         query_proj: ChannelLinear
         adamw_pseudo_query: Array
@@ -116,6 +116,7 @@ class DepthAttnRes(NativeOP):
         trainable: bool,
         seed: int | list[int] | None = None,
     ) -> None:
+        super().__init__()
         self.channels = int(channels)
         self.input_dependent = bool(input_dependent)
         self.eps = float(eps)
@@ -123,7 +124,7 @@ class DepthAttnRes(NativeOP):
         self.precision = precision
         prec = PRECISION_DICT[self.precision.lower()]
 
-        self.key_norm = self._key_norm_cls(
+        self.key_norm = ScalarRMSNorm(
             channels=self.channels,
             n_focus=1,
             eps=self.eps,
@@ -131,7 +132,7 @@ class DepthAttnRes(NativeOP):
             trainable=trainable,
         )
         if self.input_dependent:
-            self.query_proj = self._query_proj_cls(
+            self.query_proj = ChannelLinear(
                 in_channels=self.channels,
                 out_channels=self.channels,
                 precision=self.precision,
@@ -269,3 +270,7 @@ class DepthAttnRes(NativeOP):
         restore_module_variables(self, variables, self._checkpoint_modules())
         if not self.input_dependent:
             restore_weights(self, variables, "adamw_pseudo_query")
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        if not self.input_dependent:
+            yield self.adamw_pseudo_query, "adamw"

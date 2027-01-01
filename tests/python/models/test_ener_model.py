@@ -15,11 +15,14 @@ from deepmd import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptSeA,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     EnergyFittingNet,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -61,7 +64,9 @@ def test_coordinate_and_strain_gradients() -> None:
     cell.requires_grad_()
 
     def evaluate(positions: torch.Tensor, box: torch.Tensor) -> dict[str, torch.Tensor]:
-        return model(positions, types, box.reshape(1, 9), do_atomic_virial=True)
+        return forward_graph(
+            model, positions, types, box.reshape(1, 9), do_atomic_virial=True
+        )
 
     output = evaluate(coord, cell)
     natoms = types.shape[1]
@@ -127,7 +132,9 @@ def test_atomic_virial_origin_and_parameter_gradients() -> None:
     weight = sites * torch.arange(1, 10, device=coord.device)
 
     def virial(positions: torch.Tensor) -> torch.Tensor:
-        return model(positions, types, do_atomic_virial=True)["atom_virial"]
+        return forward_graph(model, positions, types, do_atomic_virial=True)[
+            "atom_virial"
+        ]
 
     first = virial(coord.requires_grad_())
     second = virial(shifted.requires_grad_())
@@ -193,7 +200,8 @@ def test_graph_export(tmp_path: Path) -> None:
     deploy.freeze(model, path, entries=((request, execution.Target(env.DEVICE)),))
     with infer.open_session(path) as session:
         result = session.prepare(outputs=ENERGY_OUTPUTS)(frames)
-    expected = model(
+    expected = forward_graph(
+        model,
         frames.positions,
         frames.atom_types,
         frames.cell,
@@ -206,7 +214,8 @@ def test_graph_export(tmp_path: Path) -> None:
     energy = result["energy"]
     torch.testing.assert_close(energy, atom_energy.sum(dim=1), rtol=1e-10, atol=1e-10)
     for index in range(4):
-        single = model(
+        single = forward_graph(
+            model,
             coord,
             types,
             cell,

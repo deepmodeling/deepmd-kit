@@ -137,6 +137,28 @@ def test_pt_expt_attention_mode(tmp_path: Path, options: dict[str, str]) -> None
     assert source.restore().get_descriptor().se_atten.tebd_input_mode == "concat"
 
 
+def test_pt_expt_dos_bias(tmp_path: Path) -> None:
+    """Only bias_atom_e contributes to the pt_expt DOS prediction."""
+    params = model_params()
+    params["fitting_net"] = {"type": "dos", "numb_dos": 3, "neuron": [8]}
+    state = TaskModels(build(params).cpu()).state_dict()
+    state["_extra_state"].pop("model_version")
+    prefix = "model.Default.atomic_model.fitting_net."
+    bias = state[prefix + "bias_atom_e"]
+    bias[0, 1] = 3.0
+    state[prefix + "bias_dos"] = torch.ones_like(bias)
+    path = tmp_path / "dos.pt"
+    torch.save(state, path)
+    restored = read(path).restore().cpu().get_fitting_net()
+    torch.testing.assert_close(restored.bias_atom_e, bias)
+    assert "bias_dos" not in restored.state_dict()
+
+    del state[prefix + "bias_atom_e"]
+    torch.save(state, path)
+    with pytest.raises(RuntimeError, match="bias_atom_e"):
+        read(path).restore()
+
+
 def test_pt_expt_scalar_les_width(tmp_path: Path) -> None:
     """Decode a v3 scalar LES width into its 1D axis and reject it in v4."""
     config = long_range_model_config("les")

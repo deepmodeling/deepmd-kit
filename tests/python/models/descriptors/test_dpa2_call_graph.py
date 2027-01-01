@@ -18,8 +18,15 @@ from deepmd.dpmodel.composition import (
     EnergyModel,
 )
 from deepmd.dpmodel.descriptor.dpa2 import (
+    DescrptDPA2,
     RepformerArgs,
     RepinitArgs,
+)
+from deepmd.dpmodel.descriptor.repformers import (
+    DescrptBlockRepformers,
+)
+from deepmd.dpmodel.fitting import (
+    InvarFitting,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -33,15 +40,12 @@ from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
     extend_input_and_build_neighbor_list,
 )
-from deepmd.execution.descriptors.dpa2 import (
-    DescrptBlockRepformers,
-    DescrptDPA2,
-)
-from deepmd.execution.heads import (
-    InvarFitting,
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -480,18 +484,18 @@ class TestDPA2ModelEnergyCarryAll:
         model = _make_energy_model(attention=attention)
 
         dense = atomic_energy_reference(model, coord, atype, box)
-        graph = model.call_common(coord, atype, box, neighbor_graph_method="dense")
+        graph = forward_graph(model, coord, atype, box, method="dense")
 
         torch.testing.assert_close(
-            graph["energy_redu"], dense["energy_redu"], rtol=1e-12, atol=1e-12
+            graph["energy"], dense["energy_redu"], rtol=1e-12, atol=1e-12
         )
         torch.testing.assert_close(
-            graph["energy"], dense["energy"], rtol=1e-12, atol=1e-12
+            graph["atom_energy"], dense["energy"], rtol=1e-12, atol=1e-12
         )
         torch.testing.assert_close(graph["mask"], dense["mask"])
         if periodic:
             opened = atomic_energy_reference(model, coord, atype, None)
-            assert graph["energy"][0, 0] != opened["energy"][0, 0]
+            assert graph["atom_energy"][0, 0] != opened["energy"][0, 0]
 
     def test_energy_smooth_at_model_cutoff(self) -> None:
         """Removing an edge at the outer RepInit cutoff leaves the energy continuous."""
@@ -505,8 +509,8 @@ class TestDPA2ModelEnergyCarryAll:
                 dtype=torch.float64,
                 device=env.DEVICE,
             )
-            ret = model.call_common(coord, atype, None, neighbor_graph_method="dense")
-            return ret["energy_redu"].sum().item()
+            ret = forward_graph(model, coord, atype, None, method="dense")
+            return ret["energy"].sum().item()
 
         eps = 1e-8
         jump = abs(energy(rcut + eps) - energy(rcut - eps))
@@ -522,15 +526,15 @@ def test_owned_mask_energy_reduction() -> None:
     atype = torch.tensor([[0, 1, 0, 1, 0]], device=env.DEVICE)
     graph = build_neighbor_graph(coord, atype, None, model.get_rcut())
     types = atype.flatten()
-    full = model.forward_common_lower_graph(GraphInputs(graph, types))
-    explicit = model.forward_common_lower_graph(
-        GraphInputs.from_graph(graph, types, n_local=graph.n_node)
+    full = evaluate_graph_outputs(model, GraphInputs(graph, types))
+    explicit = evaluate_graph_outputs(
+        model, GraphInputs.from_graph(graph, types, n_local=graph.n_node)
     )
     for key in ("energy", "energy_redu"):
         torch.testing.assert_close(explicit[key], full[key], atol=0, rtol=0)
 
-    masked = model.forward_common_lower_graph(
-        GraphInputs.from_graph(graph, types, n_local=atype.new_tensor([3]))
+    masked = evaluate_graph_outputs(
+        model, GraphInputs.from_graph(graph, types, n_local=atype.new_tensor([3]))
     )
     atom_energy = full["energy"].reshape(-1)
     assert atom_energy.numel() == 5

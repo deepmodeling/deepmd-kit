@@ -12,7 +12,7 @@ from dargs import (
 from deepmd.dpmodel import (
     Component,
 )
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     PropertyFittingNet,
 )
 

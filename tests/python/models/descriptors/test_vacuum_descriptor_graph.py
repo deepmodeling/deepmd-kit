@@ -171,7 +171,7 @@ def test_dense_forward_keeps_its_own_reference_semantics() -> None:
 
 def test_full_neighbor_hybrid_preserves_isolated_reference() -> None:
     """A hybrid cannot slice or pad a graph-only child's unbounded selection."""
-    from deepmd.execution.descriptors import (
+    from deepmd.dpmodel.descriptor import (
         DescrptHybrid,
     )
 

@@ -3,22 +3,9 @@
 
 import torch
 
-from .tables import (
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
     OperatorTables,
 )
-
-# Both schemas carry the same sixteen table arguments and seven scalars
-# (lmax followed by the geometry scalars). Only the generic graph inserts
-# a destination-order flag between the two groups.
-TABLE_COUNT = len(OperatorTables._fields)
-SCALAR_COUNT = 7
-SPIN_ARGUMENT_SLOT = OperatorTables._fields.index("spin")
-
-
-def check_split_tensors(split_tensors: list[torch.Tensor] | None = None) -> None:
-    """Validate the optional trailing tensors shared by compressed DPA4C operators."""
-    if split_tensors:
-        raise RuntimeError("DPA4C operators do not support non-empty split_tensors")
 
 
 def descriptor_shapes(

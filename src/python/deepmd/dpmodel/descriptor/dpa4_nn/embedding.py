@@ -18,13 +18,13 @@ from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_add_at,
     xp_asarray_nodetach,
     xp_matmul,
 )
-from deepmd.dpmodel.binding import (
+from deepmd.dpmodel.nn.module import (
+    Module,
     set_buffer,
 )
 from deepmd.dpmodel.nn.network import (
@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     )
 
 
-class GeometricInitialEmbedding(NativeOP):
+class GeometricInitialEmbedding(Module):
     """
     Geometric initial embedding that adds zonal (m=0) rotated features.
 
@@ -101,6 +101,7 @@ class GeometricInitialEmbedding(NativeOP):
         channels: int,
         precision: str = DEFAULT_PRECISION,
     ) -> None:
+        super().__init__()
         self.lmax = int(lmax)
         self.channels = int(channels)
         self.ebed_dim = get_so3_dim_of_lmax(self.lmax)
@@ -313,7 +314,7 @@ def environment_widths(embed_dim: int) -> tuple[int, int, int]:
     return axis_dim, type_dim, min(256, max(2 * embed_dim, input_dim))
 
 
-class _MagneticEmbedding(NativeOP):
+class _MagneticEmbedding(Module):
     """Type-dependent spin masks stay local to each task sharing the weights."""
 
     ntypes: int
@@ -406,8 +407,6 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         Residual prior of the independent edge type embedding, by default None.
     """
 
-    _type_embedding_cls = SeZMTypeEmbedding
-    _element_prior_cls = ElementPrior
     _RADIAL_LAYERS = ("rbf_proj_layer1", "rbf_proj_layer2")
     _FILTER_LAYERS = ("g_layer1", "g_layer2")
     LEARNED_LAYERS = (
@@ -437,6 +436,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         element_prior: ElementPrior | None = None,
     ) -> None:
         # === Validate parameters ===
+        super().__init__()
         if not 1 <= axis_dim <= embed_dim:
             raise ValueError(
                 f"`axis_dim` must be between 1 and `embed_dim` ({embed_dim}), got {axis_dim}"
@@ -487,7 +487,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         # === Independent type embedding: ntypes -> type_dim ===
         # Individual type embedding
         seed_type_embed = child_seed(seed, 1)
-        self.env_type_embed = self._type_embedding_cls(
+        self.env_type_embed = SeZMTypeEmbedding(
             ntypes=self.ntypes,
             embed_dim=self.type_dim,
             precision=self.precision,
@@ -748,13 +748,13 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         if prior_config is not None:
             # The record carries the constructor arguments of the prior; the
             # stored arrays replace its rebuilt standard tables below.
-            config["element_prior"] = cls._element_prior_cls(**prior_config)
+            config["element_prior"] = ElementPrior(**prior_config)
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
 
 
-class ChargeSpinEmbedding(NativeOP):
+class ChargeSpinEmbedding(Module):
     """
     Frame-level charge and spin embedding for scalar type features.
 
@@ -772,8 +772,6 @@ class ChargeSpinEmbedding(NativeOP):
         Whether parameters are trainable.
     """
 
-    _type_embedding_cls = SeZMTypeEmbedding
-
     def __init__(
         self,
         *,
@@ -783,6 +781,7 @@ class ChargeSpinEmbedding(NativeOP):
         seed: int | list[int] | None = None,
         trainable: bool = True,
     ) -> None:
+        super().__init__()
         self.embed_dim = int(embed_dim)
         self.activation_function = str(activation_function)
         self.precision = precision
@@ -791,7 +790,6 @@ class ChargeSpinEmbedding(NativeOP):
             raise ValueError("`embed_dim` must be positive")
 
         self.charge_embedding, self.spin_embedding = frame_embedding_tables(
-            self._type_embedding_cls,
             self.embed_dim,
             precision=self.precision,
             trainable=self.trainable,
@@ -946,6 +944,7 @@ class SpinEmbedding(_MagneticEmbedding):
         seed: int | list[int] | None = None,
         trainable: bool = True,
     ) -> None:
+        super().__init__()
         self.ntypes = int(ntypes)
         self.channels = int(channels)
         self.n_radial = int(n_radial)

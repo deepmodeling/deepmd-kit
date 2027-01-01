@@ -15,6 +15,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.train.prepare.finetune import (
     transfer_finetune_weights,
 )
@@ -60,7 +63,8 @@ def test_unimol_encoder_transfer() -> None:
     types = torch.tensor([[0, 1, 0]], device=coords.device)
     shift = coords.new_tensor([7.0, -3.0, 4.0])
     torch.testing.assert_close(
-        model(coords, types)["band_prop"], model(coords + shift, types)["band_prop"]
+        forward_graph(model, coords, types)["band_prop"],
+        forward_graph(model, coords + shift, types)["band_prop"],
     )
 
     tokens = descriptor.vocabulary.copy()

@@ -7,12 +7,18 @@ from collections.abc import (
 from dataclasses import (
     replace,
 )
+from functools import (
+    partial,
+)
 from typing import (
     Any,
 )
 
 import array_api_compat
 import numpy as np
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.components import (
     check_version_compatibility,
@@ -21,10 +27,6 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_stop_gradient,
     xp_take_rows,
-)
-from deepmd.dpmodel.binding import (
-    buffer_list,
-    module_list,
 )
 from deepmd.dpmodel.computation import (
     FeatureOutputs,
@@ -65,6 +67,9 @@ from deepmd.dpmodel.neighbor.nlist import (
 )
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_SMIN_ALPHA,
+)
+from deepmd.dpmodel.nn.module import (
+    buffer_list,
 )
 from deepmd.dpmodel.options.composition import (
     resolve_linear_weights,
@@ -291,7 +296,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                     + ", ".join(f"{type(m).__name__}={dim_of(m)}" for m in models)
                 )
 
-        self.models = module_list(self, models)
+        self.models = ModuleList(models)
         # One slot per learned leaf, in the same order as learned_atomic_models.
         self._draw_slices = []
         start = 0
@@ -416,12 +421,16 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """Returns whether the atomic model has message passing."""
         return any(model.has_message_passing() for model in self.models)
 
-    def observe_contacts(self, graph: Any, atype: Array) -> None:
+    def observe_contacts(
+        self, graph: Any, atype: Array, *, record: Callable | None = None
+    ) -> None:
         """Record only contacts visible to each child."""
         for index, model in enumerate(self.models):
             child_types = self._child_types(index, atype)
             model.observe_contacts(
-                apply_pair_exclusion(graph, child_types, model.pair_excl), child_types
+                apply_pair_exclusion(graph, child_types, model.pair_excl),
+                child_types,
+                record=record,
             )
 
     def has_message_passing_across_ranks(self) -> bool:
@@ -763,6 +772,13 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         xp = array_api_compat.array_namespace(energies[0])
         return xp.sum(xp.stack(energies) * xp.stack(weights), axis=0)
 
+    def bind_functions(self, choose: Callable) -> Callable:
+        """Keep each term in its original composition position."""
+        children = tuple(model.bind_functions(choose) for model in self.models)
+        return partial(
+            self, evaluate=partial(self.forward_atomic_graph, children=children)
+        )
+
     def forward_atomic_graph(
         self,
         graph: NeighborGraph,
@@ -776,6 +792,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         node_mask: Array | None = None,
         feature_outputs: FeatureOutputs | None = None,
         mat_draws: tuple[Array | None, ...] | None = None,
+        children: tuple[Callable, ...] | None = None,
     ) -> dict[str, Array]:
         """Combine atomic energies on the flat node axis.
 
@@ -831,10 +848,11 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         full = graph.selection is None and graph.coord is None
         constants = self._coefficients if full else None
         energy = None
+        evaluate = self.models if children is None else children
         terms = []
         for index, (child_graph, types) in zip(indices, inputs, strict=True):
             model = self.models[index]
-            ret = model(
+            ret = evaluate[index](
                 child_graph,
                 types,
                 fparam=fparam,

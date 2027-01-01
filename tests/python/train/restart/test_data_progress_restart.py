@@ -43,7 +43,7 @@ from deepmd.data.progress import (
     collect_training_data_progress,
     restore_training_data_progress,
 )
-from deepmd.execution.neighbor.contact_clamp import (
+from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
 from deepmd.execution.runtime.env import (

@@ -36,6 +36,7 @@ from deepmd.execution.runtime.fx import (
     graph_decompositions,
 )
 from deepmd.execution.runtime.precision import (
+    evaluation_amp_enabled,
     training_dtype,
 )
 
@@ -129,14 +130,19 @@ def _trace_mode(*, grad_enabled: bool) -> Iterator[None]:
 
 def trace_precision(
     device: torch.device,
-) -> tuple[torch.dtype | None, torch.dtype | None, str]:
+) -> tuple[torch.dtype | None, torch.dtype | None, str, bool]:
     """Identify the casting and matrix multiplication choices recorded by FX."""
     autocast = (
         torch.get_autocast_dtype(device.type)
         if torch.is_autocast_enabled(device.type)
         else None
     )
-    return training_dtype(), autocast, torch.get_float32_matmul_precision()
+    return (
+        training_dtype(),
+        autocast,
+        torch.get_float32_matmul_precision(),
+        evaluation_amp_enabled(),
+    )
 
 
 def input_signature(

@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from collections.abc import (
+    Callable,
+)
 from typing import (
     Any,
 )
@@ -7,6 +10,12 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+)
+from deepmd.dpmodel.compression.tabulate import (
+    tabulate_points,
+)
+from deepmd.dpmodel.computation import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -154,7 +163,7 @@ class DescrptSeR(RadialEmbeddingSE):
         nlist: Array,
         mapping: Array | None = None,
         fparam: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, None, None, None, Array]:
         """Return invariants, three None entries and switches.
@@ -206,10 +215,12 @@ class DescrptSeR(RadialEmbeddingSE):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
+        *,
+        lookup: Callable = tabulate_points,
     ) -> GraphFeatures:
         """Return SE-R invariants on the flat node axis."""
-        total = se_graph_sum(self, graph, atype, radial_only=True)
+        total = se_graph_sum(self, graph, atype, radial_only=True, lookup=lookup)
         return GraphFeatures.for_fitting(self._normalize(total))
 
     def serialize(self) -> dict:

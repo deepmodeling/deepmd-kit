@@ -10,20 +10,20 @@ from typing import (
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.compressed import (
+    from_graph,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.profile import (
+    descriptor_profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+    build_compression_artifacts,
 )
 from deepmd.execution.kernels.dpa4c.graph_compress import (
     all_shapes_available,
-)
-from deepmd.execution.kernels.dpa4c.profile import (
-    descriptor_profile,
-)
-from deepmd.execution.kernels.dpa4c.reference import (
-    from_graph,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
 )
 
 from ...periodic import (

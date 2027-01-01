@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Small charge models and prediction checks for open and periodic systems."""
 
-import copy
-
 import numpy as np
 import torch
 
 from deepmd.dpmodel import (
     build,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -171,7 +172,11 @@ def _assert_energy_derivatives(
     """Batch the two signs of every Cartesian or strain perturbation."""
     types = _tensor(atype, torch.int64)
     cell = None if box is None else _tensor(box)
-    out = model(_tensor(coord), types, box=cell) if output is None else output
+    out = (
+        forward_graph(model, _tensor(coord), types, box=cell)
+        if output is None
+        else output
+    )
 
     def negative_slope(samples: torch.Tensor, step: float) -> np.ndarray:
         minus, plus = samples.detach().chunk(2)
@@ -181,7 +186,8 @@ def _assert_energy_derivatives(
         delta = np.eye(coord.size).reshape(coord.size, -1, 3) * step
         positions = np.concatenate((coord - delta, coord + delta))
         cells = None if cell is None else cell.repeat(len(positions), 1, 1)
-        return model(
+        return forward_graph(
+            model,
             _tensor(positions),
             types.repeat(len(positions), 1),
             box=cells,
@@ -207,7 +213,8 @@ def _assert_energy_derivatives(
         delta = np.eye(9).reshape(9, 3, 3) * step
         strain = np.concatenate((np.eye(3) - delta, np.eye(3) + delta))
         transform = strain.transpose(0, 2, 1)
-        samples = model(
+        samples = forward_graph(
+            model,
             _tensor(coord @ transform),
             types.repeat(len(strain), 1),
             box=None if box is None else _tensor(box @ transform),
@@ -223,9 +230,9 @@ def _assert_energy_derivatives(
         )
 
     if hessian_atol is not None:
-        hessian_model = copy.deepcopy(model)
-        hessian_model.enable_hessian()
-        hessian = hessian_model(_tensor(coord), types, box=cell)["hessian"]
+        hessian = forward_graph(
+            model, _tensor(coord), types, box=cell, compute_hessian=True
+        )["hessian"]
         hessian = hessian.detach().cpu().numpy().reshape(coord.size, coord.size)
         if hessian_step is not None and hessian_step != step:
             step = hessian_step

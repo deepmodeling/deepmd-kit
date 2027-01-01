@@ -6,13 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.graph import (
-    build_bounded_graph,
-)
-from deepmd.dpmodel.neighbor.nlist import (
-    build_neighbor_list,
-)
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptDPA3,
     DescrptDPA4C,
@@ -20,6 +14,12 @@ from deepmd.execution.descriptors import (
     DescrptSeA,
     DescrptSeR,
     DescrptSeT,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    build_bounded_graph,
+)
+from deepmd.dpmodel.neighbor.nlist import (
+    build_neighbor_list,
 )
 from deepmd.execution.runtime import (
     env,

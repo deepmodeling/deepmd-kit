@@ -15,11 +15,11 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_matmul,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
-)
 from deepmd.dpmodel.fitting.base_fitting import (
     BaseFitting,
+)
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -83,6 +83,7 @@ class PolarFitting(GeneralFitting):
     output_kind: ClassVar[str] = "polar"
     requires_rotation: ClassVar[bool] = True
 
+    finetune_constants = (*GeneralFitting.finetune_constants, "scale")
     _variable_names = (*GeneralFitting._variable_names, "scale", "constant_matrix")
     _type_rows = (*GeneralFitting._type_rows, ("scale", 1.0), ("constant_matrix", 0.0))
     scale: Array
@@ -131,15 +132,6 @@ class PolarFitting(GeneralFitting):
             scale = [float(scale)] * ntypes
         elif not isinstance(scale, list) or len(scale) != ntypes:
             raise ValueError(f"Expected a scalar scale or {ntypes} per-type values.")
-        set_buffer(
-            self,
-            "scale",
-            np.array(scale, dtype=GLOBAL_NP_FLOAT_PRECISION).reshape(ntypes, 1),
-        )
-        self.shift_diag = shift_diag
-        set_buffer(
-            self, "constant_matrix", np.zeros(ntypes, dtype=GLOBAL_NP_FLOAT_PRECISION)
-        )
         super().__init__(
             var_name="polar",
             ntypes=ntypes,
@@ -164,6 +156,15 @@ class PolarFitting(GeneralFitting):
             seed=seed,
             default_fparam=default_fparam,
             network_records=network_records,
+        )
+        set_buffer(
+            self,
+            "scale",
+            np.array(scale, dtype=GLOBAL_NP_FLOAT_PRECISION).reshape(ntypes, 1),
+        )
+        self.shift_diag = shift_diag
+        set_buffer(
+            self, "constant_matrix", np.zeros(ntypes, dtype=GLOBAL_NP_FLOAT_PRECISION)
         )
 
     @property
@@ -231,7 +232,7 @@ class PolarFitting(GeneralFitting):
         return value + shift[..., None] * eye
 
     @cast_precision
-    def call(
+    def forward(
         self,
         descriptor: Array,
         atype: Array,

@@ -52,6 +52,7 @@ class _ProjectionHead(_LayerGroup):
         seed: int | list[int] | None,
         layer_records: dict | None,
     ) -> None:
+        super().__init__()
         self.activation_function = activation_function
         self.precision = precision
         if layer_records is not None:
@@ -101,7 +102,7 @@ class MaskLMHead(_ProjectionHead):
             embed_dim, output_dim, activation_function, precision, seed, _layer_records
         )
 
-    def call(self, features: Array, masked_tokens: Array | None = None) -> Array:
+    def forward(self, features: Array, masked_tokens: Array | None = None) -> Array:
         """Project the selected positions onto the vocabulary.
 
         Parameters
@@ -145,7 +146,7 @@ class DistanceHead(_ProjectionHead):
         self.heads = heads
         super().__init__(heads, 1, activation_function, precision, seed, _layer_records)
 
-    def call(self, pair_rep: Array) -> Array:
+    def forward(self, pair_rep: Array) -> Array:
         """Map nf x nt x nt x heads onto a symmetric nf x nt x nt matrix."""
         xp = array_api_compat.array_namespace(pair_rep)
         x = self._project(pair_rep)

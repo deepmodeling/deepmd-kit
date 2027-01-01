@@ -19,7 +19,7 @@ from typing import (
 import torch
 
 if TYPE_CHECKING:
-    from deepmd.execution.descriptors.unimol import (
+    from deepmd.dpmodel.descriptor.unimol import (
         DescrptUniMol,
     )
 
@@ -181,8 +181,6 @@ def descriptor_from_unimol_checkpoint(
     """
     from deepmd.dpmodel.descriptor.unimol import (
         UNIMOL_ELEMENTS,
-    )
-    from deepmd.execution.descriptors.unimol import (
         DescrptUniMol,
     )
 

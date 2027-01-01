@@ -25,6 +25,12 @@ from deepmd.dpmodel.composition import (
     BaseModel,
     NativeSpinEnergyModel,
 )
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import env as _env
 from deepmd.structures import (
     AtomicFrames,
@@ -99,10 +105,21 @@ def test_graph_magnetic_force_and_hessian() -> None:
     model = build_response_model(config, 99, _env.DEVICE)
     coord, atype, spin, box = _spin_frame()
     spin = spin * (atype == 0)[..., None]
-    plain = model.call_common(coord, atype, box)
-    out = model.call_common(coord, atype, box, spin=spin, neighbor_graph_method="dense")
-    scaled = model.call_common(coord, atype, box, spin=2.0 * spin)
-    assert (out["energy_redu"] - scaled["energy_redu"]).abs().max() > 1e-6
+    plain = forward_graph(model, coord, atype, box)
+    from deepmd.dpmodel.neighbor.graph import (
+        build_neighbor_graph,
+    )
+    from deepmd.execution.programs.graph import (
+        GraphInputs,
+    )
+
+    graph = build_neighbor_graph(coord, atype, box, model.get_rcut())
+    raw = evaluate_graph_outputs(
+        model, GraphInputs(graph, atype.flatten(), spin=spin.reshape(-1, 3))
+    )
+    out = forward_graph(model, coord, atype, box, spin=spin, method="dense")
+    scaled = forward_graph(model, coord, atype, box, spin=2.0 * spin)
+    assert (out["energy"] - scaled["energy"]).abs().max() > 1e-6
 
     # Each pair of frames changes just one component of the same site.
     eps = 1e-4
@@ -110,31 +127,36 @@ def test_graph_magnetic_force_and_hessian() -> None:
     offsets = shifts.reshape(-1, *spin.shape[1:])
     moments = torch.cat((spin + offsets, spin - offsets))
     count = len(moments)
-    energy = model.call_common(
+    energy = forward_graph(
+        model,
         coord.expand(count, -1, -1),
         atype.expand(count, -1),
         box.expand(count, -1),
         spin=moments,
-    )["energy_redu"]
+    )["energy"]
     upper, lower = energy.chunk(2)
     expected = ((lower - upper) / (2 * eps)).reshape_as(spin)
     torch.testing.assert_close(
-        out["energy_derv_r_mag"].reshape_as(spin), expected, rtol=1e-7, atol=1e-6
+        raw["energy_derv_r_mag"].reshape_as(spin), expected, rtol=1e-7, atol=1e-6
     )
 
     # Omitting moments after a magnetic evaluation must clear magnetic outputs.
-    repeated = model.call_common(coord, atype, box)
-    assert "energy_derv_r_mag" not in plain and "energy_derv_r_mag" not in repeated
+    repeated = forward_graph(model, coord, atype, box)
+    assert "force_mag" not in plain and "force_mag" not in repeated
     # Atomic reductions may reorder additions on CUDA.
     rtol, atol = (0.0, 0.0) if coord.device.type == "cpu" else (1e-10, 1e-12)
-    for key in ("energy_redu", "energy_derv_r"):
+    for key in ("energy", "force"):
         torch.testing.assert_close(plain[key], repeated[key], rtol=rtol, atol=atol)
 
-    model.enable_hessian()
     hessians = [
-        model.call_common(coord.clone().requires_grad_(True), atype, box, spin=moment)[
-            "energy_derv_r_derv_r"
-        ]
+        forward_graph(
+            model,
+            coord.clone().requires_grad_(True),
+            atype,
+            box,
+            spin=moment,
+            compute_hessian=True,
+        )["hessian"]
         for moment in (spin, 2.0 * spin)
     ]
     assert (hessians[0] - hessians[1]).abs().max() > 1e-6
@@ -148,7 +170,7 @@ def test_native_spin_predictions_and_reload() -> None:
 
     coord, atype, spin, box = _spin_frame()
     model = build_response_model(seed=11, device=_env.DEVICE)
-    out = model(coord, atype, spin, box=box, do_atomic_virial=True)
+    out = forward_graph(model, coord, atype, spin=spin, box=box, do_atomic_virial=True)
     assert out["force_mag"].shape == out["force"].shape == (1, 6, 3)
     assert out["atom_virial"].shape == (1, 6, 9)
     torch.testing.assert_close(
@@ -160,7 +182,9 @@ def test_native_spin_predictions_and_reload() -> None:
     restored = BaseModel.deserialize(model.serialize()).to(_env.DEVICE).eval()
     assert isinstance(restored, NativeSpinEnergyModel)
     assert can_export_selected_graph(restored)
-    actual = restored(coord, atype, spin, box=box, do_atomic_virial=True)
+    actual = forward_graph(
+        restored, coord, atype, spin=spin, box=box, do_atomic_virial=True
+    )
     for key in ("energy", "force", "force_mag", "atom_virial"):
         torch.testing.assert_close(actual[key], out[key], rtol=1e-12, atol=1e-12)
 
@@ -172,7 +196,7 @@ def test_padding_is_not_magnetic_when_last_type_is() -> None:
     model = build_response_model(config, device=_env.DEVICE)
     coord, atype, spin, box = _spin_frame()
     atype[:, -1] = -1
-    out = model(coord, atype, spin, box=box)
+    out = forward_graph(model, coord, atype, spin=spin, box=box)
     torch.testing.assert_close(out["mask_mag"], (atype == 1).unsqueeze(-1))
     assert torch.all(out["force_mag"][atype != 1] == 0)
     assert out["force_mag"][atype == 1].abs().max() > 1e-6
@@ -182,9 +206,6 @@ def test_traced_magnetic_force_backward(monkeypatch: pytest.MonkeyPatch) -> None
     """Eager evaluation and the training trace preserve both node layouts."""
     from deepmd.execution.programs.executor import (
         ModelExecutor,
-    )
-    from deepmd.execution.programs.graph import (
-        forward_graph,
     )
 
     traces = []
@@ -252,7 +273,7 @@ def test_traced_magnetic_force_backward(monkeypatch: pytest.MonkeyPatch) -> None
         for key in ("atom_energy", "force", "force_mag", "mask", "mask_mag"):
             torch.testing.assert_close(ragged[key], result[key][real_atom])
 
-    eager = model(coord, atype, spin, box=box)
+    eager = forward_graph(model, coord, atype, spin=spin, box=box)
     for key in (
         "atom_energy",
         "energy",
@@ -291,10 +312,14 @@ def test_charge_and_moments() -> None:
     coord = np.repeat(coord, 3, axis=0)
     atype = np.repeat(atype, 3, axis=0)
     spin = np.concatenate([spin, spin, 2 * spin])
-    args = tuple(torch.from_numpy(x) for x in (coord, atype, spin))
+    args = {
+        "coord": torch.from_numpy(coord),
+        "atype": torch.from_numpy(atype),
+        "spin": torch.from_numpy(spin),
+    }
     states = torch.from_numpy(conditions)
-    out = model(*args, charge_spin=states)
-    reloaded = tensor(*args, charge_spin=states)
+    out = forward_graph(model, **args, charge_spin=states)
+    reloaded = forward_graph(tensor, **args, charge_spin=states)
     for key in ("energy", "force", "force_mag"):
         torch.testing.assert_close(reloaded[key], out[key], rtol=1e-12, atol=1e-12)
     assert out["force_mag"][0].abs().max() > 1e-6
@@ -307,9 +332,11 @@ def test_charge_and_moments() -> None:
     # resolves each response independently of the constant energy offset.
     differences = (out["energy"][1:] - out["energy"][0]).abs()
     assert torch.all(differences > 1e-3)
-    single = tuple(arg[:1] for arg in args)
-    implicit = model(*single)
-    explicit = model(*single, charge_spin=states.new_tensor([[0.0, 2.0]]))
+    single = {name: value[:1] for name, value in args.items()}
+    implicit = forward_graph(model, **single)
+    explicit = forward_graph(
+        model, **single, charge_spin=states.new_tensor([[0.0, 2.0]])
+    )
     for key in ("energy", "force", "force_mag"):
         torch.testing.assert_close(implicit[key], explicit[key], rtol=1e-12, atol=1e-12)
 
@@ -329,7 +356,7 @@ def test_charge_and_moments() -> None:
 
     def replay() -> dict[str, torch.Tensor]:
         result = traced(*sample.tensor_args())
-        ref = sample.evaluate(model, {}, internal=True)
+        ref = evaluate_graph_outputs(model, sample)
         torch.testing.assert_close(
             result["energy"], ref["energy_redu"], rtol=1e-12, atol=1e-12
         )
@@ -365,7 +392,7 @@ def test_spin_pair_exclusions(tmp_path: Path) -> None:
     energies = []
     for name, model in (("excluded", excluded), ("all", baseline)):
         assert not model.atomic_model.descriptor.exclude_types
-        reference = model(coord, atype, spin, box=box)["energy"]
+        reference = forward_graph(model, coord, atype, spin=spin, box=box)["energy"]
         path = tmp_path / f"{name}.pt2"
         artifact = deploy.freeze(
             model, path, entries=((request, execution.Target(_env.DEVICE)),)
@@ -402,9 +429,9 @@ def test_native_spin_resolves_zero_total_neighbor_correlations(
     coord, atype, spin_a, spin_b = (
         torch.from_numpy(value) for value in tetrahedral_spin_configurations()
     )
-    first = model(coord, atype, spin_a)
-    second = model(coord, atype, spin_b)
-    zero = model(coord, atype, torch.zeros_like(spin_a))
+    first = forward_graph(model, coord, atype, spin=spin_a)
+    second = forward_graph(model, coord, atype, spin=spin_b)
+    zero = forward_graph(model, coord, atype, spin=torch.zeros_like(spin_a))
     assert (first["energy"] - zero["energy"]).abs().max() > 1e-8
     assert (first["energy"] - second["energy"]).abs().max() > 1e-8
 
@@ -450,14 +477,16 @@ def test_native_spin_physical_symmetries(spin_mode: str, options: dict) -> None:
         torch.from_numpy(value) for value in four_atom_spin_inputs()
     )
     check_strain = spin_mode == "orbit" and not options
-    original = model(coord, atype, spin, do_atomic_virial=check_strain)
-    flipped = model(coord, atype, -spin)
+    original = forward_graph(
+        model, coord, atype, spin=spin, do_atomic_virial=check_strain
+    )
+    flipped = forward_graph(model, coord, atype, spin=-spin)
     for key in ("energy", "force", "virial"):
         torch.testing.assert_close(flipped[key], original[key], atol=0.0, rtol=0.0)
     torch.testing.assert_close(
         flipped["force_mag"], -original["force_mag"], atol=0.0, rtol=0.0
     )
-    zero = model(coord, atype, torch.zeros_like(spin))
+    zero = forward_graph(model, coord, atype, spin=torch.zeros_like(spin))
     torch.testing.assert_close(
         zero["force_mag"], torch.zeros_like(spin), atol=0.0, rtol=0.0
     )
@@ -477,7 +506,9 @@ def test_native_spin_physical_symmetries(spin_mode: str, options: dict) -> None:
     rotation = rotation * torch.linalg.det(rotation)
     for transform in (rotation, -rotation, -torch.eye(3, dtype=torch.float64)):
         axial = torch.linalg.det(transform) * transform
-        transformed = model(coord @ transform.T, atype, spin @ axial.T)
+        transformed = forward_graph(
+            model, coord @ transform.T, atype, spin=spin @ axial.T
+        )
         torch.testing.assert_close(
             transformed["energy"], original["energy"], atol=2e-10, rtol=2e-10
         )
@@ -493,7 +524,7 @@ def test_native_spin_physical_symmetries(spin_mode: str, options: dict) -> None:
             atol=2e-9,
             rtol=2e-9,
         )
-    rotated = model(coord, atype, spin @ rotation.T)
+    rotated = forward_graph(model, coord, atype, spin=spin @ rotation.T)
     if spin_mode == "exchange":
         torch.testing.assert_close(
             rotated["energy"], original["energy"], atol=2e-12, rtol=2e-12
@@ -509,10 +540,11 @@ def test_native_spin_physical_symmetries(spin_mode: str, options: dict) -> None:
     if check_strain:
         # A fixed spin direction breaks the symmetry between shear components.
         def energy(transform: np.ndarray) -> np.ndarray:
-            values = model(
+            values = forward_graph(
+                model,
                 coord @ torch.from_numpy(transform).mT,
                 atype.expand(len(transform), -1),
-                spin.expand(len(transform), -1, -1),
+                spin=spin.expand(len(transform), -1, -1),
                 request=frozenset({"energy"}),
             )
             return values["energy"].detach().numpy()
@@ -544,9 +576,9 @@ def test_o3_energy_force_with_bridging(native: bool) -> None:
     coord, atype, spin, _ = (
         torch.from_numpy(value) for value in four_atom_spin_inputs()
     )
-    args = (atype, spin) if native else (atype,)
-    original = model(coord, *args)
-    inverted = model(-coord, *args)
+    args = {"atype": atype, "spin": spin if native else None}
+    original = forward_graph(model, coord, **args)
+    inverted = forward_graph(model, -coord, **args)
     check_inversion(original, inverted)
     if native:
         # Spin-orbit coupling exchanges torque between positions and spins.
@@ -558,7 +590,7 @@ def test_o3_energy_force_with_bridging(native: bool) -> None:
         torch.testing.assert_close(
             inverted["force_mag"], original["force_mag"], atol=2e-9, rtol=2e-9
         )
-        reversed_spin = model(coord, atype, -spin)
+        reversed_spin = forward_graph(model, coord, atype, spin=-spin)
         torch.testing.assert_close(
             reversed_spin["energy"], original["energy"], atol=0.0, rtol=0.0
         )

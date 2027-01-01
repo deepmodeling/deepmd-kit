@@ -49,6 +49,9 @@ from deepmd.dpmodel.neighbor.short_range import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
+)
 from deepmd.execution.contract import (
     CanonicalStatus,
     resolve_canonical_lower,
@@ -63,8 +66,12 @@ from deepmd.execution.kernels.dpa4c.graph_compress import (
 from deepmd.execution.neighbor.canonical_graph import (
     canonical_graph_from_neighbor_graph,
 )
+from deepmd.execution.programs.canonical import (
+    evaluate_canonical,
+)
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.programs.layout import (
     CanonicalInputs,
@@ -171,7 +178,8 @@ def _evaluate(
     model: torch.nn.Module, coord: np.ndarray, atype: np.ndarray = ATYPE
 ) -> dict[str, torch.Tensor]:
     """Evaluate one open-boundary frame on the backend device."""
-    return model(
+    return forward_graph(
+        model,
         torch.tensor(
             coord[None], dtype=torch.float64, device=env.DEVICE
         ).requires_grad_(True),
@@ -408,7 +416,8 @@ class TestDPA4CZBLBridging:
             fitting = model.atomic_model.fused_decomposition()[0].fitting_net
             assert fitting.vacuum_ref
             energies.append(
-                model(
+                forward_graph(
+                    model,
                     torch.tensor(
                         isolated[None], dtype=torch.float64, device=env.DEVICE
                     ),
@@ -454,14 +463,14 @@ def test_force_matches_finite_difference(blocks: int) -> None:
         np.stack([_cluster(r) for r in distances]), device=env.DEVICE
     )
     atype = torch.as_tensor(ATYPE, device=env.DEVICE)
-    force = model(coord, atype.expand(len(coord), -1))["force"]
+    force = forward_graph(model, coord, atype.expand(len(coord), -1))["force"]
     # Group positive and negative displacements of every atom and axis by frame.
     step = 1.0e-5
     shifts = torch.eye(len(atype) * 3, dtype=coord.dtype, device=env.DEVICE)
     shifts = step * shifts.reshape(-1, len(atype), 3)
     shifted = (coord[:, None] + torch.cat((shifts, -shifts))).reshape(-1, len(atype), 3)
-    energy = model(
-        shifted, atype.expand(len(shifted), -1), request=frozenset({"energy"})
+    energy = forward_graph(
+        model, shifted, atype.expand(len(shifted), -1), request=frozenset({"energy"})
     )["energy"].reshape(len(coord), 2, len(atype), 3)
     expected = (energy[:, 1] - energy[:, 0]) / (2.0 * step)
     assert force.detach().cpu().numpy() == pytest.approx(
@@ -481,12 +490,13 @@ def _evaluate_spin(
     model: torch.nn.Module, coord: np.ndarray
 ) -> dict[str, torch.Tensor]:
     """Evaluate one open-boundary frame of a native-spin model."""
-    return model(
+    return forward_graph(
+        model,
         torch.tensor(
             coord[None], dtype=torch.float64, device=env.DEVICE
         ).requires_grad_(True),
         torch.tensor(ATYPE[None], dtype=torch.int64, device=env.DEVICE),
-        torch.tensor(SPIN[None], dtype=torch.float64, device=env.DEVICE),
+        spin=torch.tensor(SPIN[None], dtype=torch.float64, device=env.DEVICE),
         box=None,
     )
 
@@ -573,12 +583,14 @@ def test_compression_keeps_the_default_charge_state(
     types = torch.tensor([[0, 1]], device=env.DEVICE)
     frames = coord.repeat(2, 1, 1), types.repeat(2, 1)
     state = torch.tensor([0, 1], device=env.DEVICE)
-    expected = model(*frames)
-    torch.testing.assert_close(model(*frames, charge_spin=state), expected)
+    expected = forward_graph(model, *frames)
+    torch.testing.assert_close(
+        forward_graph(model, *frames, charge_spin=state), expected
+    )
     for pairs in ([[0, 1], [0, 2]], [1e-12, 1]):
         conflict = torch.tensor(pairs, dtype=torch.float64, device=env.DEVICE)
         with pytest.raises(ValueError, match="folded"):
-            model(*frames, charge_spin=conflict)
+            forward_graph(model, *frames, charge_spin=conflict)
 
     # A shared pair must cover each batch of a residual fit.
     monkeypatch.setenv("DP_INFER_BATCH_SIZE", "2")
@@ -615,10 +627,10 @@ def test_compression_preserves_isolated_electronic_states(channels: int) -> None
     model.to(env.DEVICE).eval()
     coord = torch.tensor([[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]], device=env.DEVICE)
     types = torch.tensor([[0, 1]], device=env.DEVICE)
-    expected = model(coord, types)["energy"]
+    expected = forward_graph(model, coord, types)["energy"]
     model.enable_compression()
     torch.testing.assert_close(
-        model(coord, types)["energy"], expected, atol=1e-5, rtol=0
+        forward_graph(model, coord, types)["energy"], expected, atol=1e-5, rtol=0
     )
 
 
@@ -667,7 +679,7 @@ class TestCompressedDPA4CZBLBridging:
 
         with monkeypatch.context() as patch:
             patch.setattr(forward, "fused_energy_force_enabled", lambda: False)
-            return self.model.forward_common_lower_graph(inputs, do_atomic_virial=True)
+            return evaluate_graph_outputs(self.model, inputs, do_atomic_virial=True)
 
     @pytest.mark.parametrize(
         "channels",
@@ -704,7 +716,7 @@ class TestCompressedDPA4CZBLBridging:
             "dpa4c_graph_compress_energy_force",
             wraps=graph_compress.dpa4c_graph_compress_energy_force,
         ) as operator:
-            fused = self.model.forward_common_lower_graph(inputs, do_atomic_virial=True)
+            fused = evaluate_graph_outputs(self.model, inputs, do_atomic_virial=True)
             operator.assert_called_once()
         for key in (
             "energy",
@@ -737,8 +749,8 @@ class TestCompressedDPA4CZBLBridging:
         name = "dpa4c_canonical_compress_energy_force"
         operator = getattr(torch.ops.deepmd, name)
         with patch.object(torch.ops.deepmd, name, wraps=operator) as invoke:
-            canonical = self.model.forward_lower_canonical_graph(
-                *inputs.tensor_args(), do_atomic_virial=True
+            canonical = evaluate_canonical(
+                self.model, *inputs.tensor_args(), do_atomic_virial=True
             )
         invoke.assert_called_once()
         fields = [arg.name for arg in operator.default._schema.arguments]
@@ -874,10 +886,10 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
         mixed, batch, coord, fparam=None, aparam=None, charge_spin=None, spin=None
     )
     assert inputs.graph.edge_vec.dtype == torch.float64
-    total = mixed.forward_common_lower_graph(inputs, do_atomic_virial=True)
+    total = evaluate_graph_outputs(mixed, inputs, do_atomic_virial=True)
     with monkeypatch.context() as patch_ctx:
         patch_ctx.setattr(forward, "fused_energy_force_enabled", lambda: False)
-        base = learned.forward_common_lower_graph(inputs, do_atomic_virial=True)
+        base = evaluate_graph_outputs(learned, inputs, do_atomic_virial=True)
     pair_energy = (total["energy_redu"] - base["energy_redu"]).item()
     pair_force = (total["energy_derv_r"] - base["energy_derv_r"]).detach().cpu().numpy()
 
@@ -912,7 +924,7 @@ def test_fp64_inner_potential_preserves_double_precision_edges(
         .to(env.DEVICE)
         .eval()
     )
-    cast_total = cast_mixed.forward_common_lower_graph(inputs, do_atomic_virial=True)
+    cast_total = evaluate_graph_outputs(cast_mixed, inputs, do_atomic_virial=True)
     assert torch.isfinite(cast_total["energy_redu"]).all()
 
     if is_nvidia(env.DEVICE):

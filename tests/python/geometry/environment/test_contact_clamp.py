@@ -5,9 +5,6 @@ from __future__ import (
     annotations,
 )
 
-from typing import (
-    TYPE_CHECKING,
-)
 from unittest.mock import (
     patch,
 )
@@ -23,13 +20,14 @@ from deepmd.dpmodel.neighbor.contact_clamp import (
     PADDING_EDGE,
     ContactClamp,
 )
+from deepmd.execution.kernels.matching.contact import (
+    record_contacts,
+    record_edges,
+)
 
 from ...support.devices import (
     DEVICES,
 )
-
-if TYPE_CHECKING:
-    from deepmd.execution.neighbor.contact_clamp import ContactClamp as TorchClamp
 
 TYPE_MAP = ["O", "H", "Si"]
 
@@ -246,17 +244,8 @@ def test_the_clamp_is_the_identity_at_and_above_every_edge() -> None:
             assert above.all()
 
 
-@pytest.mark.parametrize("backend", ["numpy", "torch"])
-def test_observe_edges_reads_types_and_frames_from_the_graph(backend: str) -> None:
-    if backend == "torch":
-        torch = pytest.importorskip("torch")
-        from deepmd.execution.neighbor.contact_clamp import ContactClamp as TorchClamp
-
-        clamp = TorchClamp(TYPE_MAP, support=2).to("cpu")
-        array = torch.from_numpy
-    else:
-        clamp = ContactClamp(TYPE_MAP, support=2)
-        array = np.asarray
+def test_observe_edges_reads_types_and_frames_from_the_graph() -> None:
+    clamp = ContactClamp(TYPE_MAP, support=2)
     # Sparse frame identifiers remain distinct even when a flat
     # frame-times-pair-count index would overflow int64.
     first, second = -(2**63), 2**62
@@ -266,11 +255,11 @@ def test_observe_edges_reads_types_and_frames_from_the_graph(backend: str) -> No
     edge_index = np.array([[0, 2, 3, 4], [1, 0, 4, 3]])
     atype = np.array([0, 2, 2, 0, 2])
     graph = (
-        array(edge_vec),
-        array(edge_index),
-        array(atype),
-        array(np.ones(4, dtype=bool)),
-        array(np.array([first, first, first, second, second])),
+        edge_vec,
+        edge_index,
+        atype,
+        np.ones(4, dtype=bool),
+        np.array([first, first, first, second, second]),
     )
     with pytest.raises(ValueError, match="nonnegative frame count"):
         clamp.observe_edges(*graph, nframes=-1)
@@ -395,25 +384,17 @@ def _require_cuda_record(name: str) -> None:
 class TestTorchClamp:
     """The contact clamp updates its Torch buffers in place."""
 
-    @pytest.fixture(autouse=True)
-    def _require_torch(self) -> None:
-        pytest.importorskip("torch")
-
     @staticmethod
-    def _clamp(support: int = 3) -> TorchClamp:
-        from deepmd.execution.neighbor.contact_clamp import (
-            ContactClamp as ContactClampPT,
-        )
+    def _clamp(support: int = 3) -> ContactClamp:
+        return ContactClamp(TYPE_MAP, inner=0.75, support=support).to("cpu")
 
-        return ContactClampPT(TYPE_MAP, inner=0.75, support=support).to("cpu")
-
-    def test_matches_the_dpmodel_clamp(self) -> None:
+    def test_training_and_evaluation_match_the_contact_profile(self) -> None:
         import torch
 
         reference = ContactClamp(TYPE_MAP, inner=0.75, support=3)
         _observe(reference, [0.2, 0.3, 0.5], [0] * 3, [1] * 3, [0, 1, 2])
         clamp = self._clamp()
-        clamp.adopt(torch.from_numpy(reference.contacts))
+        clamp.adopt(reference.contacts)
         rng = np.random.default_rng(1)
         distance = rng.uniform(0.0, 3.0, (32, 1))
         center = rng.integers(-1, 3, 32)
@@ -429,7 +410,7 @@ class TestTorchClamp:
             np.testing.assert_array_equal(actual.numpy(), expected)
             np.testing.assert_array_equal(clamp.contacts.numpy(), reference.contacts)
 
-    def test_observe_matches_the_dpmodel_record_and_updates_buffers_in_place(
+    def test_observe_matches_array_minima_and_updates_buffers_in_place(
         self,
     ) -> None:
         import torch
@@ -469,7 +450,7 @@ class TestTorchClamp:
         values = torch.from_numpy(distances).to(device)
         types = torch.zeros_like(values, dtype=torch.long)
         batch = values, types, types, values > 0, torch.arange(2, device=device)
-        clamp.observe(*batch)
+        clamp.observe(*batch, record=record_contacts)
         np.testing.assert_array_equal(clamp.contacts.cpu().numpy(), reference.contacts)
         assert clamp.edges[0, 0] == clamp.start[0, 0]
 
@@ -477,7 +458,7 @@ class TestTorchClamp:
         state["contacts"][0, 0] = torch.from_numpy(distances)
         state["edges"][0, 0] = distances[1]
         clamp.load_state_dict(state)
-        clamp.observe(*batch)
+        clamp.observe(*batch, record=record_contacts)
         merged = clamp.merged(torch.stack([clamp.contacts, clamp.contacts]))
         torch.testing.assert_close(merged[0, 0], values, rtol=0, atol=0)
         assert clamp.edges[0, 0] == distances[1]
@@ -514,9 +495,12 @@ class TestTorchClamp:
                     types,
                     values > 0,
                     frame,
+                    record=record_edges,
                 )
             else:
-                clamp.observe(values, types, types, values > 0, frame)
+                clamp.observe(
+                    values, types, types, values > 0, frame, record=record_contacts
+                )
             expected = [0.4, 0.50000575 if len(values) == 1 else 0.5000055, 0.500006]
             assert clamp.contacts[0, 0].tolist() == expected
             assert clamp.edges[0, 0] == expected[-1]
@@ -547,7 +531,7 @@ class TestTorchClamp:
             with patch.object(
                 ops, "contact_record", wraps=ops.contact_record
             ) as record:
-                clamp.observe(*batch)
+                clamp.observe(*batch, record=record_contacts)
             if size:
                 record.assert_called_once()
             torch.testing.assert_close(clamp.contacts, reference, rtol=0, atol=0)
@@ -601,7 +585,9 @@ class TestTorchClamp:
             )
             record = torch.ops.deepmd.contact_record
             with patch.object(record, "graph", wraps=record.graph) as graph:
-                clamp.observe_edges(v, index, types, mask, frame, nframes=64)
+                clamp.observe_edges(
+                    v, index, types, mask, frame, nframes=64, record=record_edges
+                )
             if n:
                 graph.assert_called_once()
             torch.testing.assert_close(clamp.contacts, expected, atol=0, rtol=0)

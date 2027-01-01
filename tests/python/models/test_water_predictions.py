@@ -22,6 +22,7 @@ from deepmd.dpmodel.options.model import (
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 
 from ...cases.data.graphs import (
@@ -71,7 +72,9 @@ def test_energy_exclusions(case: str, kind: str, pairs: list, atoms: list) -> No
         )
     config.update(pair_exclude_types=pairs, atom_exclude_types=atoms)
     model = build(model_args().normalize_value(config))
-    output = model(*map(to_torch_tensor, water_inputs()), request=_ENERGY)
+    output = forward_graph(
+        model, *map(to_torch_tensor, water_inputs()), request=_ENERGY
+    )
     assert_predictions(case, {key: output[key] for key in _ENERGY})
 
 
@@ -146,7 +149,9 @@ def test_attention_energy(case: str, mode: str, smooth: bool) -> None:
         },
     }
     model = build(model_args().normalize_value(config))
-    result = model(*map(to_torch_tensor, water_inputs()), request=_ENERGY)
+    result = forward_graph(
+        model, *map(to_torch_tensor, water_inputs()), request=_ENERGY
+    )
     assert_predictions(case, {key: result[key] for key in _ENERGY})
 
 
@@ -166,7 +171,9 @@ def test_charge_spin_defaults(conditioned: bool) -> None:
 
     def predict(state: list[float] | None = None) -> dict[str, torch.Tensor]:
         charge_spin = coords.new_tensor([state]) if state is not None else None
-        result = model(coords, atype, box, charge_spin=charge_spin, request=_ENERGY)
+        result = forward_graph(
+            model, coords, atype, box, charge_spin=charge_spin, request=_ENERGY
+        )
         return {key: result[key] for key in _ENERGY}
 
     default = predict()

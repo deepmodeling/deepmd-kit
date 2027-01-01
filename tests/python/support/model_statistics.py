@@ -27,6 +27,9 @@ from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     open_stat_file,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 
 def no_sampling() -> list[dict]:
@@ -55,8 +58,8 @@ def check_cached_statistics(
     )
     args = {key: to_torch_tensor(value) for key, value in inputs.items()}
     request = frozenset(fields)
-    expected = model(**args, request=request)
-    actual = restored(**args, request=request)
+    expected = forward_graph(model, **args, request=request)
+    actual = forward_graph(restored, **args, request=request)
     for key in fields:
         assert torch.isfinite(expected[key]).all()
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-10, atol=1e-10)

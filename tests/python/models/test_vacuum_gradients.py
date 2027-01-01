@@ -11,6 +11,9 @@ import torch
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -33,12 +36,12 @@ def test_graph_vacuum_reference_preserves_parameter_gradients(kind: str) -> None
     )
     atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
     request = frozenset({"atom_energy"})
-    actual = model(coord, atype, request=request)["atom_energy"]
-    pair = raw(coord, atype, request=request)["atom_energy"]
+    actual = forward_graph(model, coord, atype, request=request)["atom_energy"]
+    pair = forward_graph(raw, coord, atype, request=request)["atom_energy"]
     isolated = (coord.reshape(2, 1, 3), atype.reshape(2, 1))
-    empty = raw(*isolated, request=request)["atom_energy"]
+    empty = forward_graph(raw, *isolated, request=request)["atom_energy"]
     raw.get_descriptor().select_ranked_neighbors()
-    reference = raw(*isolated, request=request)["atom_energy"]
+    reference = forward_graph(raw, *isolated, request=request)["atom_energy"]
     assert (reference - empty).abs().max() > 1e-7
     expected = pair - reference.reshape_as(pair)
     torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)

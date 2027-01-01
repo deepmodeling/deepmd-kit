@@ -12,6 +12,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.options.model import (
     model_args,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 from ....cases.data.water import (
     water_inputs,
@@ -31,11 +34,10 @@ def test_periodic_energy_derivatives() -> None:
     )
     model = build(data)
     coords, types, box = water_inputs()
-    model.enable_hessian()
     coord = to_torch_tensor(coords).requires_grad_(True)
     atype = to_torch_tensor(types)
     cell = to_torch_tensor(box).reshape(1, 3, 3)
-    output = model(coord, atype, box=cell)
+    output = forward_graph(model, coord, atype, box=cell, compute_hessian=True)
     torch.testing.assert_close(
         output["energy"], output["atom_energy"].sum(dim=1), rtol=1e-10, atol=1e-10
     )
@@ -45,7 +47,8 @@ def test_periodic_energy_derivatives() -> None:
     strain = torch.eye(3, device=coord.device, dtype=coord.dtype, requires_grad=True)
 
     def energy(position: torch.Tensor) -> torch.Tensor:
-        return model(
+        return forward_graph(
+            model,
             position @ strain,
             atype,
             box=cell @ strain,

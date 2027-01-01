@@ -1,15 +1,26 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
+from collections.abc import (
+    Callable,
+)
 from copy import (
     deepcopy,
 )
+from functools import (
+    partial,
+)
 from typing import (
+    Any,
     ClassVar,
 )
 
 import numpy as np
 import pytest
+import torch
 
+from deepmd.dpmodel import (
+    descriptor,
+)
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
     PairTabAtomicModel,
@@ -21,13 +32,15 @@ from deepmd.dpmodel.composition import (
     LinearEnergyModel,
     SpinModel,
 )
-from deepmd.execution import descriptors as descriptor
-from deepmd.execution.heads import (
+from deepmd.dpmodel.fitting import (
     DipoleFitting,
     DOSFittingNet,
     EnergyFittingNet,
     PolarFitting,
     PropertyFittingNet,
+)
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -60,11 +73,20 @@ from ..support.parameterized import (
 )
 from ..support.torch_module import (
     TorchModuleTest,
+    _numpy_call,
 )
 
 
 class TorchModelTest(ModelTest, TorchModuleTest):
     model_class = DPModel
+
+    @staticmethod
+    def forward_wrapper(module: DPModel) -> Callable[..., Any]:
+        return _numpy_call(partial(forward_graph, module), env.DEVICE)
+
+    @staticmethod
+    def forward_wrapper_cpu_ref(module: DPModel) -> Callable[..., Any]:
+        return _numpy_call(partial(forward_graph, module.cpu()), torch.device("cpu"))
 
     @pytest.mark.cuda_ci
     @unittest.skipIf(env.DEVICE.type == "cpu", "Requires a second device.")

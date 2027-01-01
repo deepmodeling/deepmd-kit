@@ -10,6 +10,15 @@ import torch
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
+from deepmd.dpmodel.descriptor.dpa4 import (
+    DescrptDPA4,
+)
+from deepmd.dpmodel.descriptor.hybrid import (
+    DescrptHybrid,
+)
+from deepmd.dpmodel.fitting.dpa4_ener import (
+    SeZMEnergyFittingNet,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
@@ -19,14 +28,8 @@ from deepmd.dpmodel.neighbor.nlist import (
 from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
-)
-from deepmd.execution.descriptors.hybrid import (
-    DescrptHybrid,
-)
-from deepmd.execution.heads.dpa4_ener import (
-    SeZMEnergyFittingNet,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 
 from .....cases.data.cluster import (
@@ -327,9 +330,7 @@ def test_charge_spin_model_routes_through_graph_lower() -> None:
     box = 8.0 * torch.eye(3, dtype=coord.dtype)[None]
     cs0 = coord.new_tensor([[0.0, 1.0]])
     cs1 = coord.new_tensor([[1.0, 1.0]])
-    reference = model.call_common(
-        coord, atype, box, charge_spin=cs0, neighbor_graph_method="dense"
-    )
+    reference = forward_graph(model, coord, atype, box, charge_spin=cs0, method="dense")
     data["descriptor"]["config"]["sel"] = [1]
     model = type(model).deserialize(data).cpu().eval()
     assert model.get_sel() == [1]
@@ -340,15 +341,15 @@ def test_charge_spin_model_routes_through_graph_lower() -> None:
         "call_graph",
         wraps=descriptor.call_graph,
     ) as spy:
-        out0 = model.call_common(coord, atype, box, charge_spin=cs0)
+        out0 = forward_graph(model, coord, atype, box, charge_spin=cs0)
         spy.assert_called_once()
     torch.testing.assert_close(
-        out0["energy"], reference["energy"], rtol=1e-12, atol=1e-12
+        out0["atom_energy"], reference["atom_energy"], rtol=1e-12, atol=1e-12
     )
-    out1 = model.call_common(coord, atype, box, charge_spin=cs1)
-    assert not torch.allclose(out0["energy_redu"], out1["energy_redu"])
+    out1 = forward_graph(model, coord, atype, box, charge_spin=cs1)
+    assert not torch.allclose(out0["energy"], out1["energy"])
     with pytest.raises(NotImplementedError, match="neighbor_list"):
-        model(coord, atype, box, neighbor_list=DefaultNeighborList())
+        forward_graph(model, coord, atype, box, neighbor_list=DefaultNeighborList())
 
 
 # The regression arrays in cc6ee7a1b were evaluated by the dense DPA4 call

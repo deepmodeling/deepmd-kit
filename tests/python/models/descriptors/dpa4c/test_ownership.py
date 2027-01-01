@@ -10,12 +10,12 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c import (
+    DescrptDPA4C,
+)
 from deepmd.dpmodel.neighbor import graph as neighbor_graph
 from deepmd.dpmodel.neighbor.graph import (
     graph_from_dense_quartet,
-)
-from deepmd.execution.descriptors.dpa4c import (
-    DescrptDPA4C,
 )
 
 from .support import (

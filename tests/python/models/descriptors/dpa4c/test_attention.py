@@ -13,14 +13,14 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.math.cartesian_harmonics import (
-    build_angular_basis,
-)
-from deepmd.execution.descriptors.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.descriptors.dpa4c_nn import (
+from deepmd.dpmodel.descriptor.dpa4c_nn import (
     BlockAttention,
+)
+from deepmd.dpmodel.math.cartesian_harmonics import (
+    build_angular_basis,
 )
 
 from .....cases.models.dpa4c import (

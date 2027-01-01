@@ -25,21 +25,24 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.dpmodel.descriptor import (
+    DescrptDPA1,
+    DescrptSeA,
+)
+from deepmd.dpmodel.fitting import (
+    EnergyFittingNet,
+)
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExclusions,
 )
-from deepmd.execution.descriptors import (
-    DescrptDPA1,
-    DescrptSeA,
-)
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
-from deepmd.execution.heads import (
-    EnergyFittingNet,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -83,7 +86,7 @@ class TestModelCompression:
     def test_eager_tables(self) -> None:
         """The tabulated descriptor preserves derivatives on a periodic cluster."""
         model = _se_a_model()
-        expected = model(self.coord, self.atype, self.cell)
+        expected = forward_graph(model, self.coord, self.atype, self.cell)
         descriptor = model.atomic_model.descriptor
         batch = build_batch_graph(
             model, "dense", self.coord, self.atype, self.cell, None
@@ -91,7 +94,7 @@ class TestModelCompression:
         reference = descriptor.call_graph(batch.graph, batch.atype).invariant
         model.min_nbor_dist = 0.5
         model.enable_compression(5, 0.01, 0.1, -1)
-        compressed = model(self.coord, self.atype, self.cell)
+        compressed = forward_graph(model, self.coord, self.atype, self.cell)
         torch.testing.assert_close(compressed, expected, rtol=0, atol=1e-10)
 
         features = descriptor.call_graph(batch.graph, batch.atype).invariant
@@ -146,7 +149,7 @@ class TestModelCompression:
         coord, types = self.coord.cpu(), self.atype.cpu()
         for box in (None, self.cell.cpu().reshape(-1, 3, 3)):
             frames = AtomicFrames(coord, types, pbc=box is not None, cell=box)
-            reference = model(coord, types, box)
+            reference = forward_graph(model, coord, types, box)
             actual = evaluate(frames)
             for name in request.outputs:
                 torch.testing.assert_close(
@@ -210,11 +213,11 @@ def test_unsorted_skin_neighbors(kind: str, options: dict) -> None:
             rows = atype.new_tensor([[[-1, 2, 1, -1], [-1, 2, 0, -1], [-1, 0, 1, -1]]])
             return coord, atype, rows, atype.new_tensor([[0, 1, 2]])
 
-    reference = model(coord, atype)
+    reference = forward_graph(model, coord, atype)
     model.min_nbor_dist = 0.9
     model.enable_compression()
     assert model.get_descriptor().compress
-    actual = model(coord, atype, neighbor_list=SkinList())
+    actual = forward_graph(model, coord, atype, neighbor_list=SkinList())
     for key in ("energy", "force"):
         torch.testing.assert_close(actual[key], reference[key], rtol=1e-10, atol=1e-10)
 
@@ -265,7 +268,7 @@ def test_compressed_dpa1_excluded_slots(descriptor_exclusion: bool) -> None:
         assert force[0, -1].norm() > 1e-6
     descriptor.enable_compression(0.5)
     for neighbors in (None, DefaultNeighborList()):
-        result = model(coord, atype, neighbor_list=neighbors)
+        result = forward_graph(model, coord, atype, neighbor_list=neighbors)
         torch.testing.assert_close(result["energy"], energy, rtol=1e-10, atol=1e-10)
         torch.testing.assert_close(result["force"], force, rtol=1e-10, atol=1e-10)
 
@@ -307,7 +310,7 @@ def test_compressed_dpa1_features_match_atomic_energy(
         torch.tensor(atype[None], device="cpu"),
         torch.tensor(box[None], device="cpu"),
     )
-    reference = model(*inputs)
+    reference = forward_graph(model, *inputs)
     deployed = freeze_frames(
         model, tmp_path / "attention.pt2", ENERGY[:3], compression="required"
     )
@@ -332,7 +335,7 @@ def test_compressed_dpa1_features_match_atomic_energy(
         projected[..., 0], batch.outputs["atom_energy"], rtol=1e-10, atol=1e-10
     )
     compress(model, mode="required")
-    energy = model(*inputs[:2])["atom_energy"].numpy(force=True)
+    energy = forward_graph(model, *inputs[:2])["atom_energy"].numpy(force=True)
     np.testing.assert_allclose(projected, energy, rtol=1e-10, atol=1e-10)
 
 
@@ -349,16 +352,18 @@ def test_compressed_dpa2_full_neighborhood() -> None:
         device=env.DEVICE,
     )
     atype = torch.tensor([[0, 0, 1, 1]], device=env.DEVICE)
-    reference = model(coord, atype)
+    reference = forward_graph(model, coord, atype)
     with pytest.raises(ValueError, match="min_nbor_dist"):
         model.enable_compression()
     model.min_nbor_dist = 0.5
     model.enable_compression()
     assert model.get_descriptor().uses_full_neighbors()
-    actual = model(coord, atype)
+    actual = forward_graph(model, coord, atype)
     torch.testing.assert_close(actual, reference, rtol=1e-10, atol=1e-10)
     model.get_descriptor().compress_data[0].zero_()
-    assert not torch.allclose(model(coord, atype)["energy"], actual["energy"])
+    assert not torch.allclose(
+        forward_graph(model, coord, atype)["energy"], actual["energy"]
+    )
 
 
 @pytest.mark.cpu_ci
@@ -376,7 +381,7 @@ def test_compressed_spin_snapshot(tmp_path: Path) -> None:
     )
     atype = torch.tensor([[0, 1, 0]], device="cpu")
     spin = coord.new_tensor([[[0.1, 0.2, 2], [0, 0, 0], [2, 0.2, 0]]])
-    reference = model(coord, atype, spin, do_atomic_virial=True)
+    reference = forward_graph(model, coord, atype, spin=spin, do_atomic_virial=True)
     assert reference["force_mag"].abs().max() > 1e-8
     model.min_nbor_dist = 0.5
     deployed = freeze_frames(

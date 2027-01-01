@@ -4,6 +4,7 @@ from collections.abc import (
     Callable,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -16,9 +17,6 @@ from deepmd.components import (
 from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
 )
 from deepmd.dpmodel.charge_state import (
     CHARGE_STATE_WIDTH,
@@ -42,6 +40,10 @@ from deepmd.dpmodel.neighbor.graph.pair_graph import (
 )
 from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
     validate_k_grid_bounds,
+)
+from deepmd.dpmodel.nn.module import (
+    cached_inference_weights,
+    set_buffer,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -72,6 +74,9 @@ from .reciprocal import (
     charge_energy,
     prepare_reciprocal,
 )
+
+if TYPE_CHECKING:
+    import torch
 
 PME_SPACING_FRACTION = 0.75
 """Default mesh spacing as a fraction of the Nyquist spacing at the cutoff."""
@@ -172,8 +177,7 @@ class LatentChargeLongRange(BaseLongRange):
     """
 
     periodic_geometry: Callable[[Array, Array], Any] | None = None
-    charge_fitting_cls = LatentChargeFitting
-    kernel_cls = BaseInteractionKernel
+    calibration_buffers = ("k_grid_bounds",)
 
     def __init__(
         self,
@@ -188,6 +192,7 @@ class LatentChargeLongRange(BaseLongRange):
         pme_spacing: float | None = None,
         pme_order: int | None = None,
     ) -> None:
+        super().__init__()
         if charge_net.vacuum_ref:
             raise ValueError(
                 "the charge network reads the descriptor of the real atoms only "
@@ -335,8 +340,8 @@ class LatentChargeLongRange(BaseLongRange):
             "precision": charge_net_config["precision"],
             **config.get("kernel", {}),
         }
-        kernel_cls = cls.kernel_cls.get_class_by_type(kernel_config.pop("type"))
-        charge_net = cls.charge_fitting_cls(
+        kernel_cls = BaseInteractionKernel.get_class_by_type(kernel_config.pop("type"))
+        charge_net = LatentChargeFitting(
             var_name="latent_charge",
             ntypes=descriptor.get_ntypes(),
             dim_descrpt=descriptor.get_dim_out(),
@@ -371,6 +376,37 @@ class LatentChargeLongRange(BaseLongRange):
         )
         return {key: config[key] for key in keys if key in config}
 
+    @property
+    def finetune_constants(self) -> tuple[str, ...]:
+        """Only an unsized fixed grid can inherit the source's sampled bounds."""
+        return () if self.needs_grid_stats() else ("k_grid_bounds",)
+
+    def copy_case_embd(self, case_embd: "torch.Tensor | None") -> None:
+        """Use the local fitting's resolved case code for a new charge network."""
+        if case_embd is not None:
+            self.charge_net.case_embd.copy_(case_embd)
+
+    def validate_sharing(self, source: "LatentChargeLongRange", level: int) -> None:
+        """Check the charge readout and kernel independently of task grids."""
+        self.charge_net.validate_sharing(source.charge_net, level)
+        self.kernel.validate_sharing(source.kernel, level)
+
+    def share_params(
+        self,
+        base_class: "LatentChargeLongRange",
+        shared_level: int,
+        model_prob: float | None = 1.0,
+        resume: bool = False,
+    ) -> None:
+        """Share the charge readout and kernel while keeping task conditions and grids."""
+        self.charge_net.share_params(
+            base_class.charge_net,
+            shared_level,
+            model_prob=model_prob,
+            resume=resume,
+        )
+        self.kernel.share_params(base_class.kernel, shared_level)
+
     def _k_max(self) -> float:
         """Return the initial cutoff for a decoupled grid or the live kernel cutoff."""
         if self.decouple_k_grid:
@@ -402,6 +438,31 @@ class LatentChargeLongRange(BaseLongRange):
             self._full_fft = True
 
     def topology_params(self) -> dict[str, dict[str, Any]]:
+        """Reuse the host grid parameters while the kernel and bounds are unchanged."""
+        if not self.periodic:
+            return {}
+        if self.periodic_geometry is not None:
+            return {self._reciprocal_topology(): {"builder": self.periodic_geometry}}
+        bounds = self.k_grid_bounds
+        if self.training or (bounds is not None and bounds.is_inference()):
+            return self._grid_parameters()
+        # The grid depends on the interaction kernel and the task's own
+        # settings and bounds. The charge network does not enter its sizing.
+        return cached_inference_weights(
+            self.kernel,
+            self._grid_parameters,
+            device=next(self.kernel.parameters()).device,
+            layout=(
+                self.k_grid_mode,
+                self.pme_spacing,
+                self.kspace_tolerance,
+                self.decouple_k_grid,
+                self.frozen_k_max,
+                None if bounds is None else (id(bounds), bounds._version),
+            ),
+        )
+
+    def _grid_parameters(self) -> dict[str, dict[str, Any]]:
         """The build parameters of the reciprocal-space topology of a periodic batch.
 
         The wave-number cutoff selects the modes of each ragged grid or
@@ -414,8 +475,6 @@ class LatentChargeLongRange(BaseLongRange):
         ValueError
             If the fixed grid has not been sized.
         """
-        if not self.periodic:
-            return {}
         if self.k_grid_mode == "pme":
             return {PME_MESH: {"spacing": self.mesh_spacing()}}
         params = {"k_max": self._k_max()}
@@ -477,7 +536,7 @@ class LatentChargeLongRange(BaseLongRange):
         state = xp.astype(charge_spin, self.charge_state.dtype)
         return [xp.reshape(state, (1, CHARGE_STATE_WIDTH))]
 
-    def call(
+    def forward(
         self,
         descriptor: Array,
         atype: Array,
@@ -499,7 +558,7 @@ class LatentChargeLongRange(BaseLongRange):
         else:
             geometry = topologies[self._reciprocal_topology()].coord
         frame_id = frame_id_from_n_node(n_node, n_total=n)
-        charge = self._initial_charge(
+        charge = self._atomic_charges(
             descriptor,
             atype,
             node_mask,
@@ -515,7 +574,7 @@ class LatentChargeLongRange(BaseLongRange):
         )
         if isinstance(pairs, DomainPairs):
             return self._domain_energy(charge, atype, pairs)
-        energy = None if pairs is None else self._pair_branch(charge, pairs, n)
+        energy = None if pairs is None else self._pair_energy(charge, pairs)
         if self.periodic:
             reciprocal = self.reciprocal_energy(
                 xp.astype(charge, xp.float64, copy=False),
@@ -547,7 +606,7 @@ class LatentChargeLongRange(BaseLongRange):
         )
         return charge_energy(operator, charge)
 
-    def _initial_charge(
+    def _atomic_charges(
         self,
         descriptor: Array,
         atype: Array,
@@ -572,21 +631,20 @@ class LatentChargeLongRange(BaseLongRange):
         # Charge redistribution and pair sums use the interaction precision.
         charge = xp.astype(charge, dtype, copy=False)
         charge = xp.where(node_mask[:, None], charge, xp.zeros_like(charge))
-        if self.charge_constraint is not None:
-            target = self._total_charge(nf, charge, fparam, charge_spin)
-            charge = constrain_charge(
-                charge,
-                node_mask,
-                frame_id,
-                target,
-                self.charge_constraint["channel"],
-                frame_sum=frame_sum,
-            )
-        return charge
+        constraint = self.charge_target(
+            nf, charge, fparam=fparam, charge_spin=charge_spin
+        )
+        if constraint is None:
+            return charge
+        target, channel = constraint
+        return constrain_charge(
+            charge, node_mask, frame_id, target, channel, frame_sum=frame_sum
+        )
 
-    def _pair_branch(self, charge: Array, pairs: PairGraph, n: int) -> Array:
+    def _pair_energy(self, charge: Array, pairs: PairGraph) -> Array:
         """Direct pair sum over the non-periodic frames, per atom."""
         xp = array_api_compat.array_namespace(charge)
+        n = charge.shape[0]
         src, dst = pairs.index[0, ...], pairs.index[1, ...]
         pair_charge = xp.sum(
             xp.take(charge, src, axis=0) * xp.take(charge, dst, axis=0), axis=-1
@@ -637,37 +695,42 @@ class LatentChargeLongRange(BaseLongRange):
         half = (0.5 * COULOMB_CONSTANT) * total
         return xp.concat((half, xp.zeros_like(charge[owned:, :1])), axis=0)
 
-    def _total_charge(
+    def charge_target(
         self,
-        nf: int,
+        n_frames: int,
         like: Array,
-        fparam: Array | None,
-        charge_spin: Array | None,
-    ) -> Array:
-        """The total charge of every frame, which the constrained channel sums to.
+        *,
+        fparam: Array | None = None,
+        charge_spin: Array | None = None,
+    ) -> tuple[Array, int] | None:
+        """Resolve the required charge and channel from the frame conditions.
 
         Parameters
         ----------
-        nf
+        n_frames
             The number of frames.
         like
             An array giving the namespace, dtype and device of the result.
         fparam, charge_spin
-            As in :meth:`call`.
+            As in :meth:`forward`.
 
         Returns
         -------
-        Array
-            The total charges with shape ``(nf,)``, in units of :math:`e`.
+        tuple[Array, int] or None
+            Total charges in units of e with shape (n_frames,) and the channel
+            to constrain, or None when every channel is unconstrained.
         """
+        if self.charge_constraint is None:
+            return None
         xp = array_api_compat.array_namespace(like)
         device = array_api_compat.device(like)
         source = self.charge_constraint["source"]
+        channel = self.charge_constraint["channel"]
         if source == "charge_spin" and self.charge_state is not None:
             state = xp.asarray(self.charge_state, device=device)
-            target = xp.broadcast_to(state[:, 0], (nf,))
+            target = xp.broadcast_to(state[:, 0], (n_frames,))
         elif source == "neutral":
-            return xp.zeros((nf,), dtype=like.dtype, device=device)
+            return xp.zeros((n_frames,), dtype=like.dtype, device=device), channel
         else:
             values = charge_spin if source == "charge_spin" else fparam
             if values is None:
@@ -678,7 +741,7 @@ class LatentChargeLongRange(BaseLongRange):
                 0 if source == "charge_spin" else self.charge_constraint["fparam_index"]
             )
             target = values[:, column]
-        return xp.astype(target, like.dtype, copy=False)
+        return xp.astype(target, like.dtype, copy=False), channel
 
     def compute_input_stats(
         self,
@@ -790,8 +853,8 @@ class LatentChargeLongRange(BaseLongRange):
         # A periodic record without a mode uses explicit wave numbers.
         options.setdefault("k_grid_mode", "ragged")
         obj = cls(
-            charge_net=cls.charge_fitting_cls.deserialize(data["charge_net"]),
-            kernel=cls.kernel_cls.deserialize(data["kernel"]),
+            charge_net=LatentChargeFitting.deserialize(data["charge_net"]),
+            kernel=BaseInteractionKernel.deserialize(data["kernel"]),
             charge_constraint=data["charge_constraint"],
             **options,
         )

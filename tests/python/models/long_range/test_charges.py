@@ -21,6 +21,9 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -53,7 +56,7 @@ def test_energy_matches_direct_pair_sum(kernel: str, descriptor: str) -> None:
     _set_constant_charges(model.atomic_model, charges)
     coord = np.array([[[0.0, 0.0, 0.0], [1.3, 0.0, 0.0], [0.0, 2.1, 0.4]]])
     atype = np.array([[0, 1, 1]])
-    out = model(_tensor(coord), _tensor(atype, torch.int64))
+    out = forward_graph(model, _tensor(coord), _tensor(atype, torch.int64))
     charge = charges[atype[0]]
     expected = np.zeros(len(charge))
     for i, j in zip(*np.triu_indices(len(charge), k=1), strict=True):
@@ -105,10 +108,14 @@ def test_charges_follow_the_fitting_conditions(condition: str) -> None:
         else:
             for each in (model, short_range, neutral):
                 each.set_case_embd(value)
-        energy = short_range(coord, atype, **kwargs)["energy"]
+        energy = forward_graph(short_range, coord, atype, **kwargs)["energy"]
         # Without charges the long-range model is the short-range one.
-        torch.testing.assert_close(neutral(coord, atype, **kwargs)["energy"], energy)
-        long_range_energy.append(model(coord, atype, **kwargs)["energy"] - energy)
+        torch.testing.assert_close(
+            forward_graph(neutral, coord, atype, **kwargs)["energy"], energy
+        )
+        long_range_energy.append(
+            forward_graph(model, coord, atype, **kwargs)["energy"] - energy
+        )
     difference = (long_range_energy[1] - long_range_energy[0]).abs()
     assert torch.all(difference > 1e-6), difference
 
@@ -118,13 +125,13 @@ def test_long_range_exclusions_are_checked_before_replacement() -> None:
     model = _periodic_model("les")
     atomic = model.atomic_model
     coord, atype = _batch()
-    reference = model(coord, atype)
+    reference = forward_graph(model, coord, atype)
     with pytest.raises(NotImplementedError, match="atom_exclude_types"):
         atomic.reinit_atom_exclude([0])
     with pytest.raises(NotImplementedError, match="pair_exclude_types"):
         atomic.reinit_pair_exclude([(0, 1)])
     for target in (model, type(model).deserialize(model.serialize()).to(env.DEVICE)):
-        actual = target(coord, atype)
+        actual = forward_graph(target, coord, atype)
         for key in ("energy", "force", "mask"):
             torch.testing.assert_close(actual[key], reference[key])
 
@@ -133,7 +140,7 @@ def test_atomic_reductions_and_padding() -> None:
     """Padded, ragged and individual frames agree on every real atom."""
     model = _model("sog")
     coord, atype = _batch()
-    out = model(coord, atype, do_atomic_virial=True)
+    out = forward_graph(model, coord, atype, do_atomic_virial=True)
     torch.testing.assert_close(out["atom_energy"].sum(1), out["energy"])
     torch.testing.assert_close(out["atom_virial"].sum(1), out["virial"])
     atomic = ("force", "atom_energy", "atom_virial")
@@ -142,12 +149,13 @@ def test_atomic_reductions_and_padding() -> None:
         assert not out[key][~keep].count_nonzero()
     moved = coord.clone()
     moved[~keep] += 50.0
-    moved_out = model(moved, atype)
+    moved_out = forward_graph(model, moved, atype)
     torch.testing.assert_close(moved_out["energy"], out["energy"], rtol=0, atol=0)
 
     counts = (6, 3, 5)
     for frame, nloc in enumerate(counts):
-        alone = model(
+        alone = forward_graph(
+            model,
             coord[frame : frame + 1, :nloc],
             atype[frame : frame + 1, :nloc],
             do_atomic_virial=True,
@@ -158,10 +166,11 @@ def test_atomic_reductions_and_padding() -> None:
                 expected = expected[:nloc]
             torch.testing.assert_close(alone[key][0], expected, atol=1e-12, rtol=0)
 
-    ragged = model.forward_ragged(
+    ragged = forward_graph(
+        model,
         coord[keep],
         atype[keep],
-        torch.tensor(counts, device=env.DEVICE),
+        n_node=torch.tensor(counts, device=env.DEVICE),
         do_atomic_virial=True,
     )
     for key in OUTPUT_NAMES:
@@ -174,15 +183,15 @@ def test_empty_and_single_atom_frames() -> None:
     model = _model("les")
     coord = _tensor(np.random.default_rng(5).uniform(0.0, 3.0, (3, 2, 3)))
     atype = _tensor(np.array([[0, -1], [1, 0], [-1, -1]]), torch.int64)
-    out = model(coord, atype)
+    out = forward_graph(model, coord, atype)
     assert torch.isfinite(out["energy"]).all()
     assert torch.isfinite(out["force"]).all()
-    single = model(coord[:1, :1], atype[:1, :1])
+    single = forward_graph(model, coord[:1, :1], atype[:1, :1])
     torch.testing.assert_close(single["energy"][0], out["energy"][0])
 
     charged = _model("les", constraint=None)
     _set_constant_charges(charged.atomic_model, CHARGES["les"])
-    isolated = charged(coord, atype)
+    isolated = forward_graph(charged, coord, atype)
     assert not isolated["energy"][[0, 2]].count_nonzero()
     assert not isolated["force"][[0, 2]].count_nonzero()
     assert isolated["energy"][1].abs().item() > 1e-6
@@ -193,15 +202,15 @@ def test_permutation_and_rigid_motion_invariance() -> None:
     model = _model("sog")
     coord, atype = _batch()
     coord, atype = coord[:1], atype[:1]
-    out = model(coord, atype)
+    out = forward_graph(model, coord, atype)
     perm = torch.tensor([3, 0, 5, 1, 4, 2], device=env.DEVICE)
-    permuted = model(coord[:, perm], atype[:, perm])
+    permuted = forward_graph(model, coord[:, perm], atype[:, perm])
     torch.testing.assert_close(permuted["energy"], out["energy"])
     torch.testing.assert_close(permuted["force"], out["force"][:, perm])
     rotation, _ = torch.linalg.qr(
         _tensor(np.random.default_rng(13).normal(size=(3, 3)))
     )
-    moved = model(coord @ rotation.T + 3.7, atype)
+    moved = forward_graph(model, coord @ rotation.T + 3.7, atype)
     torch.testing.assert_close(moved["energy"], out["energy"])
     torch.testing.assert_close(moved["force"], out["force"] @ rotation.T)
 
@@ -224,9 +233,9 @@ def test_constraint_default_matches_explicit_target(source: str) -> None:
     _set_constant_charges(model.atomic_model, np.zeros((2, 1)))
     coord, atype = _batch()
     coord, atype = coord[:2], atype[:2]
-    implicit_out = model(coord, atype)
-    explicit_out = model(coord, atype, **{source: explicit})
-    other_out = model(coord, atype, **{source: other})
+    implicit_out = forward_graph(model, coord, atype)
+    explicit_out = forward_graph(model, coord, atype, **{source: explicit})
+    other_out = forward_graph(model, coord, atype, **{source: other})
     assert implicit_out["energy"].abs().min() > 1e-6
     for key in ("energy", "force"):
         torch.testing.assert_close(implicit_out[key], explicit_out[key])
@@ -238,7 +247,7 @@ def _assert_excluded_pair(model: torch.nn.Module, charge: float) -> None:
     """Only the two type-0 atoms interact after the cross-type exclusion."""
     coord = _tensor(np.array([[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [8.0, 0.0, 0.0]]]))
     atype = _tensor(np.array([[0, 0, 1]]), torch.int64)
-    out = model(coord, atype)
+    out = forward_graph(model, coord, atype)
     expected = (
         COULOMB_CONSTANT * charge**2 * math.erf(4.0 * KERNELS["les"]["alpha"]) / 4.0
     )
@@ -351,16 +360,17 @@ def test_vacuum_reference_with_long_range() -> None:
     rng = np.random.default_rng(11)
     coord = _tensor(rng.uniform(0.0, 2.5, (2, 4, 3)))
     atype = _tensor(np.array([[0, 1, 1, 0], [1, 0, -1, -1]]), torch.int64)
-    out = model(coord, atype)
+    out = forward_graph(model, coord, atype)
     for frame in range(2):
-        alone = model(coord[frame : frame + 1], atype[frame : frame + 1])
+        alone = forward_graph(model, coord[frame : frame + 1], atype[frame : frame + 1])
         torch.testing.assert_close(alone["energy"][0], out["energy"][frame])
     # The output statistics set the bias; an atom without neighbors and in
     # its reference state then has exactly the bias of its type.
     bias = model.atomic_model.out_bias.clone()
     bias[0, :, 0] = torch.tensor([-3.0, 0.5])
     model.atomic_model.set_out_bias(bias)
-    isolated = model(
+    isolated = forward_graph(
+        model,
         coord[:1, :1],
         atype[:1, :1],
         charge_spin=_tensor(np.array([[0.0, 3.0]])),
@@ -404,9 +414,10 @@ def test_linear_composition_combines_complete_energies() -> None:
     coord, atype = _batch()
     cells = _tensor(np.stack([np.eye(3) * a for a in (6.5, 7.0, 7.5)]))
     for box in (None, cells):
-        out = composition(coord, atype, box=box, do_atomic_virial=True)
+        out = forward_graph(composition, coord, atype, box=box, do_atomic_virial=True)
         children = [
-            model(coord, atype, box=box, do_atomic_virial=True) for model in standalone
+            forward_graph(model, coord, atype, box=box, do_atomic_virial=True)
+            for model in standalone
         ]
         for name in OUTPUT_NAMES:
             expected = sum(
@@ -425,12 +436,12 @@ def test_constraint_removes_the_common_charge_bias() -> None:
     """
     model = _model("sog")
     coord, atype = _batch()
-    reference = model(coord, atype)
+    reference = forward_graph(model, coord, atype)
     bias = model.atomic_model.long_range.charge_net.nets[0].layers[-1].b
     for channel in range(bias.shape[-1]):
         with torch.no_grad():
             bias[..., channel] += 0.3
-        out = model(coord, atype)
+        out = forward_graph(model, coord, atype)
         with torch.no_grad():
             bias[..., channel] -= 0.3
         if channel == 0:
@@ -456,7 +467,7 @@ def test_serialization_round_trip() -> None:
         for parameter in model.atomic_model.long_range.parameters():
             parameter.add_(0.01 * _tensor(rng.normal(size=tuple(parameter.shape))))
     coord, atype = _batch()
-    expected = model(coord, atype)
+    expected = forward_graph(model, coord, atype)
     record = model.serialize()
     assert record["@version"] == 3
     assert "long_range" in record and model.atomic_model.has_long_range()
@@ -465,7 +476,7 @@ def test_serialization_round_trip() -> None:
     rebuilt.load_state_dict(model.state_dict())
     for candidate in (restored, rebuilt):
         torch.testing.assert_close(
-            candidate(coord, atype), expected, rtol=1e-12, atol=1e-12
+            forward_graph(candidate, coord, atype), expected, rtol=1e-12, atol=1e-12
         )
 
 
@@ -490,7 +501,7 @@ def test_incompatible_cell_and_missing_topologies() -> None:
     coord, atype = _batch()
     box = 10.0 * torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 9)
     with pytest.raises(NotImplementedError, match="non-periodic"):
-        model(coord[:1], atype[:1], box=box)
+        forward_graph(model, coord[:1], atype[:1], box=box)
     batch = build_batch_graph(model, "dense", coord, atype, None, None)
     with pytest.raises(ValueError, match=ALL_PAIRS):
         model.atomic_model.forward_common_atomic_graph(batch.graph, batch.atype)

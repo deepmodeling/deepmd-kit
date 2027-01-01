@@ -59,11 +59,6 @@ from deepmd.dpmodel.array_api import (
     xp_sigmoid,
     xp_softmax,
 )
-from deepmd.dpmodel.binding import (
-    parameter_list,
-    set_buffer,
-    set_parameter,
-)
 from deepmd.dpmodel.charge_state import (
     validate_charge_state,
 )
@@ -82,6 +77,11 @@ from deepmd.dpmodel.nn.experts import (
     element_slots,
     n_element_increments,
     normalize_moe,
+)
+from deepmd.dpmodel.nn.module import (
+    parameter_list,
+    set_buffer,
+    set_parameter,
 )
 from deepmd.dpmodel.nn.parameters import (
     parameter,

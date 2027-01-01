@@ -20,6 +20,9 @@ from deepmd.dpmodel import (
 from deepmd.execution.geometry.candidates import (
     build_candidates,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -77,7 +80,7 @@ def test_o3_freeze_roundtrip(
     coord, atype, spin, _ = four_atom_spin_inputs()
     xyz, types = torch.from_numpy(coord), torch.from_numpy(atype)
     conditions = {"spin": torch.from_numpy(spin)} if native else {}
-    reference = model(xyz, types, do_atomic_virial=True, **conditions)
+    reference = forward_graph(model, xyz, types, do_atomic_virial=True, **conditions)
     original = frozen(AtomicFrames(xyz, types, conditions=conditions))
     inverted = frozen(AtomicFrames(-xyz, types, conditions=conditions))
     check_inversion(dict(original), dict(inverted))
@@ -130,7 +133,7 @@ def test_block_cutoff_freeze_roundtrip(tmp_path: Path) -> None:
     atype = torch.tensor([[0, 1, 0, 1]])
     for scale in (1.0, 1.3, 4.0):
         positions = coord * scale
-        reference = model(positions, atype)
+        reference = forward_graph(model, positions, atype)
         result = evaluate(AtomicFrames(positions, atype))
         for key in request.outputs:
             torch.testing.assert_close(
@@ -166,7 +169,7 @@ def test_dpa4_checkpoint_neighborhood(tmp_path: Path, bridging: str) -> None:
         execution.Request(("energy", "force")),
         execution.Target(torch.device("cpu")),
     )(AtomicFrames(positions, types))
-    expected = model(positions, types)
+    expected = forward_graph(model, positions, types)
     for name in ("energy", "force"):
         torch.testing.assert_close(
             actual[name],
@@ -205,8 +208,14 @@ def test_native_spin_frames(tmp_path: Path) -> None:
 
     counts = [build_candidates(frames([i]), info.cutoff)[1].numel() for i in (0, 1)]
     assert counts[0] != counts[1]
-    reference = model(
-        coord, types, spin, box=cell, charge_spin=states, do_atomic_virial=True
+    reference = forward_graph(
+        model,
+        coord,
+        types,
+        spin=spin,
+        box=cell,
+        charge_spin=states,
+        do_atomic_virial=True,
     )
     assert reference["force_mag"].abs().max() > 1e-6
     mixed = frozen(frames([0, 1]))

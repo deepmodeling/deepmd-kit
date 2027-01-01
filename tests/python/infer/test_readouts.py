@@ -20,6 +20,9 @@ from deepmd.config.presets import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -49,7 +52,8 @@ def test_tensor_checkpoint_outputs(kind: str, tmp_path: Path) -> None:
     coords = np.random.default_rng(GLOBAL_SEED).uniform(0, 2, (2, 4, 3))
     types = np.array([[0, 0, 1, 0], [1, -1, 0, 0]], dtype=np.int64)
     frames = AtomicFrames(coords, types)
-    reference = model(
+    reference = forward_graph(
+        model,
         torch.as_tensor(coords, device=DEVICE),
         torch.as_tensor(types, device=DEVICE),
         do_atomic_virial=True,
@@ -163,8 +167,10 @@ def test_property_checkpoint_graph(preset: str, tmp_path: Path) -> None:
     )
     conditions = torch.as_tensor(states, device=DEVICE)
     with torch.no_grad():
-        reference = model(*inputs, charge_spin=conditions)
-        neutral = model(*inputs, charge_spin=conditions[:1].expand_as(conditions))
+        reference = forward_graph(model, *inputs, charge_spin=conditions)
+        neutral = forward_graph(
+            model, *inputs, charge_spin=conditions[:1].expand_as(conditions)
+        )
     assert not torch.allclose(reference["gap"][1], neutral["gap"][1])
     checkpoint.write(path, model)
     frames = AtomicFrames(coords, types, conditions={"charge_spin": states})

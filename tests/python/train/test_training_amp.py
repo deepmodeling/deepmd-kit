@@ -11,9 +11,6 @@ from contextlib import (
 from copy import (
     deepcopy,
 )
-from types import (
-    SimpleNamespace,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,14 +19,28 @@ from typing import (
 import pytest
 import torch
 
+from deepmd import (
+    execution,
+    infer,
+)
 from deepmd.data.progress import (
     preserve_training_data_progress,
+)
+from deepmd.dpmodel import (
+    build,
 )
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.execution.runtime.policy import (
+    ValidationPolicy,
+    validation_policy,
+)
 from deepmd.execution.runtime.precision import (
-    resolve_amp_mode,
+    hvp_scope,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 from deepmd.train.loop import (
     Trainer,
@@ -44,6 +55,9 @@ from deepmd.train.workflow import (
     resolve_training,
 )
 
+from ...cases.models.dpa4c import (
+    water_model,
+)
 from ...cases.paths import (
     WATER_TRAIN,
 )
@@ -91,31 +105,60 @@ def test_precision_scope(monkeypatch: pytest.MonkeyPatch) -> None:
     """Training precision follows the schedule and leaves evaluation independent."""
     device = torch.device("cuda")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 0))
-    model = SimpleNamespace(training=True, use_amp_infer=False)
-    with TrainingAmpPolicy(None, device).applied():
-        assert resolve_amp_mode(model) is None
+    monkeypatch.setenv("DP_AMP_INFER", "1")
+    model = build(water_model()).cpu().eval()
+    descriptor = model.get_descriptor()
+    frames = AtomicFrames(
+        torch.tensor([[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], dtype=torch.float64),
+        torch.tensor([[0, 1]]),
+        pbc=False,
+    )
+    request = execution.Request(outputs=("atom_energy",))
+    with validation_policy(ValidationPolicy(False, "highest", False)):
+        validation = execution.bind(
+            model, request, execution.Target(torch.device("cpu"))
+        )
+    observed = []
+
+    def record(module: torch.nn.Module, args: tuple) -> None:
+        observed.append(module.autocast_dtype(module.training))
+
+    with (
+        infer.open_session(model, device="cpu") as session,
+        descriptor.register_forward_pre_hook(record),
+    ):
+        monkeypatch.setenv("DP_AMP_INFER", "invalid")
+        predict = session.prepare(outputs=request.outputs)
+        validation(frames)
+        predict(frames)
+        validation(frames)
+        with hvp_scope("exact"):
+            predict(frames)
+        assert observed == [None, torch.bfloat16, None, None]
+
+    assert descriptor.autocast_dtype(True) is None
     with TrainingAmpPolicy("bf16", device).applied():
-        assert resolve_amp_mode(model) is torch.bfloat16
+        assert descriptor.autocast_dtype(True) is torch.bfloat16
     policy = TrainingAmpPolicy("fp16:0.5", device)
     policy.bind_steps(2)
     with policy.applied():
-        assert resolve_amp_mode(model) is torch.float16
-        model.training = False
-        assert resolve_amp_mode(model) is None
-        model.use_amp_infer = True
-        assert resolve_amp_mode(model) is torch.bfloat16
-        model.training = True
+        assert descriptor.autocast_dtype(True) is torch.float16
+        with TrainingAmpPolicy(None, device).applied():
+            assert descriptor.autocast_dtype(True) is None
+        assert descriptor.autocast_dtype(True) is torch.float16
+        with hvp_scope("exact"):
+            assert descriptor.autocast_dtype(True) is None
     policy.set_step(1)
     with policy.applied():
-        assert resolve_amp_mode(model) is None
-    assert resolve_amp_mode(model) is None
+        assert descriptor.autocast_dtype(True) is None
+    assert descriptor.autocast_dtype(True) is None
     with pytest.warns(UserWarning, match="requires CUDA") as warnings:
         cpu = TrainingAmpPolicy("bf16", torch.device("cpu"))
         cpu.bind_steps(2)
         for step in range(2):
             cpu.set_step(step)
             with cpu.applied():
-                assert resolve_amp_mode(model) is None
+                assert descriptor.autocast_dtype(True) is None
     assert len(warnings) == 1
 
 

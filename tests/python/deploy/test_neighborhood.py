@@ -19,6 +19,9 @@ from deepmd import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -73,7 +76,7 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     ].numpy(force=True)
     assert abs(expected_energy[0, 0] - expected_energy[1, 0]) > 1e-6
     # Dropping vacant slots changes the energy well beyond the parity tolerance.
-    full_energy = reference(positions, types)["energy"].numpy(force=True)
+    full_energy = forward_graph(reference, positions, types)["energy"].numpy(force=True)
     assert np.max(np.abs(expected_energy - full_energy)) > 1e-6
 
     step = 5e-5
@@ -139,8 +142,8 @@ def test_property_neighborhood(tmp_path: Path, family: str, width: int) -> None:
     checkpoint.write(source, model)
     coord, atype, *_ = four_atom_spin_inputs()
     positions, types = torch.from_numpy(coord), torch.from_numpy(atype)
-    expected = model(positions, types)
-    isolated = model(positions * 20, types)
+    expected = forward_graph(model, positions, types)
+    isolated = forward_graph(model, positions * 20, types)
     names = ("gap", "atom_gap")
     for name in names:
         assert not torch.allclose(expected[name], isolated[name])

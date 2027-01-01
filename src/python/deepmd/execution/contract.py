@@ -21,9 +21,6 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.descriptor.hybrid import (
-    DescrptHybrid,
-)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -46,52 +43,21 @@ if TYPE_CHECKING:
     )
 
 
-def has_portable_components(atomic: "DPAtomicModel") -> bool:
-    """Check that each learned component binds a portable definition.
-
-    An extension can inherit a component's methods and change its equation.
-    A hybrid requires an explicit binding for the parent and every child.
-    """
-    from deepmd.dpmodel.atomic_model import (
-        BUILTIN_ATOMIC_MODELS,
-    )
-
-    fittings = atomic.base_fitting_cls._implementations.values()
-    descriptors = atomic.base_descriptor_cls._implementations.values()
-
-    def portable(descriptor: Any) -> bool:
-        return type(descriptor) in descriptors and (
-            not isinstance(descriptor, DescrptHybrid)
-            or all(portable(child) for child in descriptor.descrpt_list)
-        )
-
-    return (
-        type(atomic) in BUILTIN_ATOMIC_MODELS
-        and type(atomic.fitting_net) in fittings
-        and portable(atomic.descriptor)
-    )
-
-
 def has_portable_long_range(long_range: Any) -> bool:
-    """Check that a long-range module and its subcomponents are built-in."""
-    from deepmd.execution.interactions import (
-        BaseLongRange,
+    """Check the equations of the complete interaction before specializing it."""
+    from deepmd.dpmodel.fitting import (
+        LatentChargeFitting,
     )
-    from deepmd.execution.layers.radial import (
-        BaseInteractionKernel,
+    from deepmd.dpmodel.long_range import (
+        LatentChargeLongRange,
+        LESKernel,
+        SOGKernel,
     )
 
-    if type(long_range) not in BaseLongRange._implementations.values():
-        return False
-    charge_net = getattr(long_range, "charge_net", None)
-    if charge_net is not None and type(charge_net) is not getattr(
-        type(long_range), "charge_fitting_cls", None
-    ):
-        return False
-    kernel = getattr(long_range, "kernel", None)
     return (
-        kernel is None
-        or type(kernel) in BaseInteractionKernel._implementations.values()
+        type(long_range) is LatentChargeLongRange
+        and type(long_range.charge_net) is LatentChargeFitting
+        and type(long_range.kernel) in (LESKernel, SOGKernel)
     )
 
 
@@ -232,15 +198,57 @@ def resolve_readout(
     charge_input: bool,
 ) -> tuple[ReadoutMode, tuple[torch.nn.Module, ...]] | str:
     """Match the input features and coupling options of a selected engine."""
+    from deepmd.execution.kernels.fitting.graph import (
+        fitting_rejection,
+    )
+    from deepmd.execution.kernels.long_range import (
+        MAX_CHANNELS,
+        MAX_GAUSSIANS,
+        MAX_ORDER,
+        kernel_eligible,
+        op_available,
+    )
+    from deepmd.execution.programs.compiler import (
+        has_module_hooks,
+    )
+
     error = parts.feature_error(
         vectors=vectors, charge_input=as_compressed or charge_input
     )
     if error is not None:
         return error
-    select = getattr(parts.learned.long_range, "canonical_readout", None)
-    if select is None:
-        return "the long-range module has no compact canonical operator"
-    return select(fused=fused, composed=composed)
+    module = parts.learned.long_range
+    if not has_portable_long_range(module) or has_module_hooks(*module.modules()):
+        return "the latent-charge module uses custom components or module hooks"
+    if module.periodic and module.k_grid_mode != "pme":
+        return "Explicit reciprocal sums require the ordinary graph."
+    if not (
+        kernel_eligible(module.kernel)
+        and module.charge_net.dim_out <= MAX_CHANNELS
+        and module.pme_order <= MAX_ORDER
+        and module.charge_net.numb_fparam == 0
+        and module.charge_net.numb_aparam == 0
+    ):
+        return (
+            "the latent-charge operator requires LES or SOG with up to "
+            f"{MAX_GAUSSIANS} Gaussians, at most {MAX_CHANNELS} charge "
+            f"channels, B-spline order at most {MAX_ORDER}, and a charge "
+            "network without frame or atomic parameters"
+        )
+    if fused:
+        reason = fitting_rejection(module.charge_net, gated=False)
+        if reason is None:
+            return ReadoutMode.FUSED, (module.charge_net,)
+        if not composed:
+            return (
+                "the fused long-range operator cannot use this charge "
+                f"network: {reason}"
+            )
+    elif not composed:
+        return "the loaded library lacks the required fused long-range operator"
+    if not op_available():
+        return "the loaded library lacks the latent-charge operator"
+    return ReadoutMode.COMPOSED, ()
 
 
 def resolve_canonical_lower(
@@ -252,10 +260,8 @@ def resolve_canonical_lower(
 ) -> CanonicalRoute:
     """Resolve whether and how a model runs on the compact canonical lower.
 
-    Queries the descriptor's optional ``canonical_engine`` first so specialized
-    fused engines decide selection, fallback, and explicit rejection in one
-    place. When no engine claims or rejects the model, falls back to the
-    generic ``"graph"`` canonical path for eligible CUDA graph models.
+    Check each matching compact descriptor kernel before considering
+    the generic graph evaluator for eligible CUDA models.
 
     Parameters
     ----------
@@ -279,8 +285,12 @@ def resolve_canonical_lower(
     target = backend_device(device)
     # A compact descriptor can serve several heads. The enclosing model
     # owns the output transformations even when a native engine needs no FX.
-    interface = "_evaluate_canonical_graph" if live else "trace_canonical_graph"
-    can_evaluate = callable(getattr(type(model), interface, None))
+    from deepmd.dpmodel.composition import (
+        BUILTIN_MODELS,
+        EnergyModel,
+    )
+
+    can_evaluate = type(model) in BUILTIN_MODELS and isinstance(model, EnergyModel)
     reason = None
     if not can_evaluate and not live:
         reason = f"{type(model).__name__} has no compact canonical export interface"
@@ -299,11 +309,15 @@ def resolve_canonical_lower(
             for term in atomic.modules()
             if as_compressed or getattr(term, "compress", False)
         )
+    from deepmd.dpmodel.descriptor.dpa4c import (
+        DescrptDPA4C,
+    )
+
     for descriptor in descriptors:
-        select = getattr(descriptor, "canonical_engine", None)
-        if not callable(select):
+        if type(descriptor) is not DescrptDPA4C:
             continue
-        engine = select()
+        from deepmd.execution.kernels.dpa4c import canonical as engine
+
         with kernel_target(target):
             check = engine.check_canonical(
                 model,

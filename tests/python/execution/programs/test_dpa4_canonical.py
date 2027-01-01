@@ -22,12 +22,21 @@ from deepmd import (
 from deepmd.execution.geometry.candidates import (
     build_candidates,
 )
+from deepmd.execution.kernels.dpa4 import (
+    selection,
+)
 from deepmd.execution.neighbor.canonical_graph import (
     CanonicalGraph,
     canonical_graph_from_neighbor_graph,
 )
+from deepmd.execution.programs.canonical import (
+    evaluate_canonical,
+    evaluate_canonical_graph,
+    trace_canonical_graph,
+)
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.programs.layout import (
     CanonicalInputs,
@@ -98,7 +107,8 @@ def _evaluate(
             "halo_swaps": plan.swaps,
         }
     )
-    return model.forward_lower_canonical_graph(
+    return evaluate_canonical(
+        model,
         atype,
         graph.n_node,
         graph.n_local,
@@ -135,18 +145,12 @@ def test_compact_lower_matches_graph_lower(variant: str) -> None:
     if variant == "spin":
         generator = torch.Generator(device="cpu").manual_seed(13)
         moment = torch.randn(40, 3, generator=generator).to(env.DEVICE)
-    reference = model.forward_common_lower_graph(
-        GraphInputs(
-            neighbor,
-            atype,
-            spin=moment,
-            charge_spin=torch.tensor(
-                [[1.0, 2.0]], dtype=torch.float64, device=env.DEVICE
-            ),
-        ),
-        do_atomic_virial=True,
-    )
-    reference = model._translate_eager_call(reference, atype, do_atomic_virial=True)
+    reference = GraphInputs(
+        neighbor,
+        atype,
+        spin=moment,
+        charge_spin=torch.tensor([[1.0, 2.0]], dtype=torch.float64, device=env.DEVICE),
+    ).evaluate(model, {}, do_atomic_virial=True)
     result = _evaluate(
         model, canonical_graph_from_neighbor_graph(neighbor), atype, moment
     )
@@ -227,7 +231,15 @@ def test_canonical_csr_reuses_endpoint_orders(monkeypatch: pytest.MonkeyPatch) -
     with patch.object(topology, "edge_csr", wraps=topology.edge_csr) as sort:
         expected = _evaluate(model, graph, atype, None)
         assert sort.called
-        model.get_descriptor().prepare_export_weights(env.DEVICE, canonical=True)
+        from functools import (
+            partial,
+        )
+
+        monkeypatch.setattr(
+            selection,
+            "select_functions",
+            partial(selection.select_functions, canonical=True),
+        )
         sort.reset_mock()
         actual = _evaluate(model, graph, atype, None)
         sort.assert_not_called()
@@ -269,7 +281,8 @@ def test_sphere_freeze_nopbc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         eager.setenv("DP_CUDA_INFER", "0")
         eager.setenv("DP_TRITON_INFER", "0")
         model = _model("plain", config)
-        reference = model(
+        reference = forward_graph(
+            model,
             torch.as_tensor(coords[None], device=env.DEVICE),
             torch.as_tensor(types[None], device=env.DEVICE),
             do_atomic_virial=True,
@@ -299,7 +312,7 @@ def test_checkpointed_block_history(monkeypatch: pytest.MonkeyPatch) -> None:
         patch,
     )
 
-    from deepmd.execution.descriptors.dpa4_nn import (
+    from deepmd.dpmodel.descriptor.dpa4_nn import (
         block,
     )
 
@@ -349,10 +362,11 @@ def test_compact_canonical_freeze(
         eager.setenv("DP_CUDA_INFER", "0")
         eager.setenv("DP_TRITON_INFER", "0")
         model = _model("spin")
-        expected = model(
+        expected = forward_graph(
+            model,
             points[None],
             atype[None],
-            moment[None],
+            spin=moment[None],
             box=cell[None],
             charge_spin=charge_spin,
             do_atomic_virial=True,
@@ -584,10 +598,11 @@ def test_composite_dpa4_native_spin_canonical_trace(
 
     inputs, named = _cpu_canonical_inputs(model.get_rcut())
     with kernel_target(nvidia_target, trace_levels={}):
-        expected = model._evaluate_canonical_graph(
-            route, inputs, do_atomic_virial=False
+        expected = evaluate_canonical_graph(
+            model, route, inputs, do_atomic_virial=False
         )
-        traced = model.trace_canonical_graph(
+        traced = trace_canonical_graph(
+            model,
             named,
             route=route,
             do_atomic_virial=False,
@@ -644,10 +659,11 @@ def test_canonical_trace_preserves_fp64_condition_precision(
     assert route.status is CanonicalStatus.SELECTED
     inputs, named = _cpu_canonical_inputs(model.get_rcut())
     with kernel_target(nvidia_target, trace_levels={}):
-        expected = model._evaluate_canonical_graph(
-            route, inputs, do_atomic_virial=False
+        expected = evaluate_canonical_graph(
+            model, route, inputs, do_atomic_virial=False
         )
-        traced = model.trace_canonical_graph(
+        traced = trace_canonical_graph(
+            model,
             named,
             route=route,
             do_atomic_virial=False,

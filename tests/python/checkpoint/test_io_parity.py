@@ -16,6 +16,9 @@ from deepmd import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -79,7 +82,8 @@ def test_reopened_predictions(tmp_path: Path, case: str) -> None:
             cell=box,
             conditions=conditions,
         )
-        direct = model(
+        direct = forward_graph(
+            model,
             torch.from_numpy(positions),
             torch.from_numpy(types),
             box=None if box is None else torch.from_numpy(box[None]),

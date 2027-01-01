@@ -18,6 +18,9 @@ from __future__ import (
 
 import functools
 import math
+from contextlib import (
+    nullcontext,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,23 +29,29 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+import torch
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.components import (
     check_version_compatibility,
+)
+from deepmd.device import (
+    parameter_device,
 )
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
     xp_asarray_nodetach,
 )
-from deepmd.dpmodel.binding import (
-    module_list,
-    set_buffer,
-    set_parameter,
-)
 from deepmd.dpmodel.charge_state import (
     CHARGE_STATE_WIDTH,
     canonicalize_charge_spin,
     validate_charge_state,
+)
+from deepmd.dpmodel.descriptor.dpa4_nn.functions import (
+    ARRAY_FUNCTIONS,
+    DPA4Functions,
 )
 from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
@@ -68,6 +77,12 @@ from deepmd.dpmodel.neighbor.short_range import (
 from deepmd.dpmodel.nn.expert_route import (
     ExpertComponent,
     UnitRoute,
+    expert_parameter_roles,
+)
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
+    set_parameter,
+    share_parameters,
 )
 from deepmd.dpmodel.nn.network import (
     resolve_swiglu_hidden_width,
@@ -157,10 +172,14 @@ from .features import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
     )
 
     from deepmd.dpmodel.array_api import (
         Array,
+    )
+    from deepmd.dpmodel.computation import (
+        RowExchange,
     )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
@@ -637,17 +656,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     enters neighborhood normalization when ``density_floor`` is configured.
     """
 
+    manages_amp: ClassVar[bool] = True
     accepts_native_spin = True
-    _type_tables = type_tables
-    _embedding = embedding
-    _norm = norm
-    _radial = radial
-    _attn_res_cls = DepthAttnRes
-    _block_cls = SeZMInteractionBlock
-    _ffn_cls = EquivariantFFN
-    _wigner_cls = WignerDCalculator
-    _contact_clamp_cls = ContactClamp
-    _pair_exclusions_cls = PairExclusions
     LATEST_VERSION: float = 1.5
 
     def __init__(
@@ -724,6 +734,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         parity: bool = False,
         moe: dict[str, Any] | None = None,
     ) -> None:
+        super().__init__()
         if so2_layers is not None:
             mixing_layers = so2_layers
         self.version = float(self.LATEST_VERSION)
@@ -892,7 +903,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self.contact_clamp = (
             None
             if contact_clamp is None
-            else self._contact_clamp_cls(
+            else ContactClamp(
                 self.type_map, inner=contact_clamp, support=contact_support
             )
         )
@@ -1027,12 +1038,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             )
 
         # === Excluded type pairs ===
-        self.emask = self._pair_exclusions_cls(
+        self.emask = PairExclusions(
             self.ntypes, () if exclude_types is None else exclude_types
         )
 
         # === Type embedding ===
-        self.type_embedding = self._type_tables.SeZMTypeEmbedding(
+        self.type_embedding = type_tables.SeZMTypeEmbedding(
             ntypes=self.ntypes,
             embed_dim=self.channels,
             precision=self.compute_precision,  # force fp32+
@@ -1042,7 +1053,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         )
         if self.add_chg_spin_ebd:
             self.charge_spin_embedding: embedding.ChargeSpinEmbedding | None = (
-                self._embedding.ChargeSpinEmbedding(
+                embedding.ChargeSpinEmbedding(
                     embed_dim=self.channels,
                     activation_function=self.activation_function,
                     precision=self.compute_precision,
@@ -1054,7 +1065,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             self.charge_spin_embedding = None
 
         if self.use_spin is not None:
-            self.spin_embedding = self._embedding.SpinEmbedding(
+            self.spin_embedding = embedding.SpinEmbedding(
                 ntypes=self.ntypes,
                 channels=self.channels,
                 n_radial=self.n_radial,
@@ -1074,7 +1085,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 self.env_seed_embed_dim
             )
             self.env_seed_embedding: embedding.EnvironmentInitialEmbedding | None = (
-                self._embedding.EnvironmentInitialEmbedding(
+                embedding.EnvironmentInitialEmbedding(
                     ntypes=self.ntypes,
                     n_radial=self.n_radial,
                     channels=self.channels,
@@ -1096,14 +1107,14 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             # cutoff-smoothness issue, so ``edge_norm=False`` also drops these
             # norms (identity pass-through) to keep the FiLM scale/shift smooth.
             if self.film_norm:
-                self.film_scale_norm = self._norm.ScalarRMSNorm(
+                self.film_scale_norm = norm.ScalarRMSNorm(
                     channels=self.channels,
                     n_focus=1,
                     eps=self.eps,
                     precision=self.compute_precision,
                     trainable=self.trainable,
                 )
-                self.film_shift_norm = self._norm.ScalarRMSNorm(
+                self.film_shift_norm = norm.ScalarRMSNorm(
                     channels=self.channels,
                     n_focus=1,
                     eps=self.eps,
@@ -1131,7 +1142,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             self.film_scale_strength_log = None
             self.film_shift_strength_log = None
 
-        self.radial_basis = self._radial.RadialBasis(
+        self.radial_basis = radial.RadialBasis(
             rcut=self.rcut,
             basis_type=self.basis_type,
             n_radial=self.n_radial,
@@ -1144,7 +1155,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         # embeddings use the first cutoff, and each block retains its own degrees.
         radial_out_dim = (self.node_init_lmax + 1) * self.channels
         radial_mlp_layers = [self.n_radial, *self.radial_mlp, radial_out_dim]
-        self.radial_embedding = self._radial.RadialMLP(
+        self.radial_embedding = radial.RadialMLP(
             radial_mlp_layers,
             activation_function=self.activation_function,
             precision=self.compute_precision,  # force fp32+
@@ -1154,12 +1165,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         )
 
         # === C^3 cutoff envelope for edge weight ===
-        self.edge_envelope = self._radial.C3CutoffEnvelope(
+        self.edge_envelope = radial.C3CutoffEnvelope(
             rcut=self.rcut, exponent=edge_env_exp
         )
 
         # === Edge-aligned Wigner-D calculator ===
-        self.wigner_calc = self._wigner_cls(
+        self.wigner_calc = WignerDCalculator(
             lmax=self.mp_init_lmax,
             eps=self.eps,
             precision=self.compute_precision,  # force fp32+
@@ -1167,16 +1178,18 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
 
         self.use_gie = self.use_env_seed and self.node_init_lmax > 0
         if self.use_gie:
-            self.gie = self._embedding.GeometricInitialEmbedding(
+            self.gie = embedding.GeometricInitialEmbedding(
                 lmax=self.node_init_lmax,
                 channels=self.channels,
                 precision=self.compute_precision,  # force fp32+
             )
             if self.extra_node_l > 0:
-                self.gie_zonal_wigner_calc: WignerDCalculator | None = self._wigner_cls(
-                    lmax=self.node_init_lmax,
-                    eps=self.eps,
-                    precision=self.compute_precision,
+                self.gie_zonal_wigner_calc: WignerDCalculator | None = (
+                    WignerDCalculator(
+                        lmax=self.node_init_lmax,
+                        eps=self.eps,
+                        precision=self.compute_precision,
+                    )
                 )
             else:
                 self.gie_zonal_wigner_calc = None
@@ -1195,7 +1208,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         ):
             k_b = min(self.kmax, l_b)
             blocks.append(
-                self._block_cls(
+                SeZMInteractionBlock(
                     parity=self.parity,
                     lmax=l_b,
                     node_lmax=node_l_b,
@@ -1253,7 +1266,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                     trainable=self.trainable,
                 )
             )
-        self.blocks = module_list(self, blocks)
+        self.blocks = ModuleList(blocks)
         self._need_full_wigner = any(
             block.so2_conv.needs_local_frame for block in self.blocks
         )
@@ -1290,10 +1303,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         # Intermediate tensors preserve natural parity. The final quadratic
         # Haar scalar pairs equal degrees and is intrinsically inversion-even,
         # so its fused evaluation needs no full-tensor parity projection.
-        self.readout_pre_layers = module_list(
-            self,
+        self.readout_pre_layers = ModuleList(
             [
-                self._ffn_cls(
+                EquivariantFFN(
                     **readout_ffn_kwargs,
                     parity=self.parity,
                     seed=child_seed(seed_out, layer_index),
@@ -1301,9 +1313,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 for layer_index in range(self.readout_layers - 1)
             ],
         )
-        self.output_ffn = self._ffn_cls(**readout_ffn_kwargs, seed=seed_out)
+        self.output_ffn = EquivariantFFN(**readout_ffn_kwargs, seed=seed_out)
         self.readout_norm = (
-            self._norm.EquivariantRMSNorm(
+            norm.EquivariantRMSNorm(
                 lmax=readout_ffn_kwargs["lmax"],
                 channels=self.channels,
                 eps=1e-5,
@@ -1331,16 +1343,25 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             np.ones(0, dtype=PRECISION_DICT[self.precision]),
         )
 
+        self.register_buffer(
+            "version_tensor",
+            torch.tensor(self.version, dtype=torch.float64, device=parameter_device()),
+        )
+        self._widest_block_index = (
+            self.l_schedule.index(self.lmax) if self.l_schedule else 0
+        )
+
     def call(
         self,
         coord_ext: Array,
         atype_ext: Array,
         nlist: Array,
         mapping: Array | None = None,
-        comm_dict: dict[str, Array] | None = None,
+        comm_dict: RowExchange | None = None,
         fparam: Array | None = None,
         charge_spin: Array | None = None,
         spin: Array | None = None,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> tuple[
         Array,
         Array | None,
@@ -1410,7 +1431,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             mapping,
         )
         features = self.call_graph(
-            graph, atype_flat, charge_spin=charge_spin, spin=spin
+            graph, atype_flat, charge_spin=charge_spin, spin=spin, functions=functions
         )
         nf, nloc, _ = nlist.shape
         descriptor = xp.reshape(features.invariant, (nf, nloc, self.get_dim_out()))
@@ -1429,11 +1450,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        comm_dict: dict[str, Array] | None = None,
+        comm_dict: RowExchange | None = None,
         spin: Array | None = None,
         charge_spin: Array | None = None,
         condition: ExpertCondition | None = None,
         return_l1: bool = False,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> GraphFeatures:
         """Graph-native descriptor forward on the flat node axis.
 
@@ -1447,8 +1469,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         type_embedding
             DPA4 computes type embeddings from ``atype`` and ignores this argument.
         comm_dict
-            Border-exchange tensors for parallel inference. Exchanging ghost
-            features across ranks requires the PyTorch execution backend.
+            Exchange of halo rows after the endpoint projection, with an
+            adjoint returning each image contribution to its owner.
         spin
             Optional per-node moments with shape (N, 3). On-site magnitudes
             shift scalar type embeddings, pair invariants modulate the radial
@@ -1471,12 +1493,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             Invariant features with shape (N, dim_out) in global precision.
             Requested Cartesian vectors have shape (N, 3, channels) and retain
             the precision of the final node state.
-
-        Raises
-        ------
-        NotImplementedError
-            When ``comm_dict`` is provided and a block needs the cross-rank
-            exchange in the NumPy reference implementation.
         """
         n_nodes = atype.shape[0]
         if self.charge_spin_embedding is not None:
@@ -1493,6 +1509,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             spin=spin,
             comm_dict=comm_dict,
             condition=condition,
+            functions=functions,
         )
         xp = array_api_compat.array_namespace(x_scalar)
         x_scalar = xp.reshape(x_scalar, (n_nodes, self.get_dim_out()))
@@ -1514,8 +1531,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         *,
         charge_spin: Array | None = None,
         spin: Array | None = None,
-        comm_dict: dict[str, Array] | None = None,
+        comm_dict: RowExchange | None = None,
         condition: ExpertCondition | None = None,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> tuple[Array, Array]:
         """Evaluate the invariant readout and packed multipoles on the graph.
 
@@ -1552,7 +1570,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             )
 
         # === Step 3. Geometry at the largest cutoff ===
-        random_gamma = self.random_gamma and self._in_training_mode()
+        random_gamma = self.random_gamma and self.training
         compute_dtype = get_xp_precision(xp, self.compute_precision)
         # The contact clamp reads the types at both ends of every edge.
         read_distance = (
@@ -1578,7 +1596,10 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             radial_basis=self.radial_basis,
             random_gamma=random_gamma,
             need_quaternion=self.use_gie or self._need_full_wigner,
-            gamma=self._rotation_angles(edge_vec) if random_gamma else None,
+            gamma=functions.roll_angles(edge_vec)
+            if random_gamma and functions.roll_angles is not None
+            else None,
+            functions=functions,
         )
 
         # === Step 4. Initial features at the first cutoff ===
@@ -1639,10 +1660,13 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         # === Step 7. Geometric initialization of the nonscalar channels ===
         if self.use_gie:
             assert radial_feat is not None
-            zonal_coupling = self._build_gie_zonal_coupling(edge_cache)
+            zonal_coupling = self._build_gie_zonal_coupling(
+                edge_cache, functions=functions
+            )
             x = (
                 x
-                + self.gie(
+                + functions.apply(
+                    self.gie,
                     n_nodes=n_nodes,
                     edge_cache=edge_cache,
                     radial_feat=radial_feat[:, 1:, :],
@@ -1663,20 +1687,43 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                     + block_cache.edge_type_feat[:, None, :]
                 )
                 by_cutoff[radius] = block_cache, features
-            x = self._forward_blocks(
-                x, by_cutoff, comm_dict=comm_dict, unit_routes=routes
+            block_dtype = (
+                functions.autocast_dtype(self.training)
+                if functions.autocast_dtype is not None
+                else None
             )
+            with (
+                torch.autocast("cuda", dtype=block_dtype)
+                if block_dtype is not None and x.is_cuda
+                else nullcontext()
+            ):
+                x = self._forward_blocks(
+                    x,
+                    by_cutoff,
+                    comm_dict=comm_dict,
+                    unit_routes=routes,
+                    functions=functions,
+                )
 
         # === Step 9. Scalar readout in graph node order ===
         readout_routes = None if routes is None else routes[-self.readout_layers :]
-        x_scalar = self._apply_readout(x, n_nodes, readout_routes)
+        x_scalar = self._apply_readout(x, n_nodes, readout_routes, functions=functions)
         output_dtype = self.graph_output_dtype(xp, graph.edge_vec.dtype)
         return xp.astype(x_scalar, output_dtype), x
 
     def _edge_geometry(
-        self, graph: NeighborGraph, *, edge_vec: Array, **kwargs: Any
+        self,
+        graph: NeighborGraph,
+        *,
+        edge_vec: Array,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
+        **kwargs: Any,
     ) -> EdgeCache:
         """Construct edge geometry with dense rotations for local-frame messages."""
+        if functions.geometry is not None:
+            return functions.geometry(
+                self, graph, edge_vec=edge_vec, functions=functions, **kwargs
+            )
         return _edge_cache_from_arrays(
             edge_vec=edge_vec,
             wigner_calc=self.wigner_calc if self._need_full_wigner else None,
@@ -1751,8 +1798,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self,
         x: Array,
         block_inputs: dict[float, tuple[EdgeCache, Array]],
-        comm_dict: dict[str, Array] | None = None,
+        comm_dict: RowExchange | None = None,
         unit_routes: list[UnitRoute] | None = None,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> Array:
         """Run the blocks with shared radial features and optional depth attention.
 
@@ -1786,11 +1834,17 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                     unit_history=[value[:, :dim, :, :] for value in history],
                     comm_dict=comm,
                     ffn_routes=routes,
+                    functions=functions,
                 )
                 history.extend(additions)
             else:
                 output, _ = block(
-                    current, cache, radial, comm_dict=comm, ffn_routes=routes
+                    current,
+                    cache,
+                    radial,
+                    comm_dict=comm,
+                    ffn_routes=routes,
+                    functions=functions,
                 )
                 pass_dim = self.node_pass_dims[i]
                 x = (
@@ -1812,6 +1866,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         x: Array,
         n_rows: int,
         routes: list[UnitRoute] | None = None,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> Array:
         """Fold the node tensor into the scalar (``l=0``) descriptor.
 
@@ -1847,29 +1902,23 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 get_xp_precision(xp, self.compute_precision),
             )
         if self.readout_norm is not None:
-            x_ro = self.readout_norm(x_ro)
+            x_ro = functions.apply(self.readout_norm, x_ro)
         if routes is None:
             routes = [None] * (len(self.readout_pre_layers) + 1)
         for layer, route in zip(self.readout_pre_layers, routes[:-1], strict=True):
-            x_ro = x_ro + layer(x_ro, route)
+            x_ro = x_ro + layer(x_ro, route, functions=functions)
         if self.so3_readout == "none":
-            return (x_ro + self.output_ffn(x_ro, routes[-1]))[:, 0:1, :, :]
-        return x_ro[:, 0:1, :, :] + self.output_ffn.call_scalar(x_ro, routes[-1])
-
-    def _shared_wigner_runs(
-        self,
-        edge_cache: EdgeCache,
-        lmax: int,
-    ) -> Array | None:
-        """Return shared coefficients with shape (E, (lmax + 1)**2 - 1).
-
-        None requests evaluation from the cached edge quaternion.
-        """
-        return None
+            return (x_ro + self.output_ffn(x_ro, routes[-1], functions=functions))[
+                :, 0:1, :, :
+            ]
+        return x_ro[:, 0:1, :, :] + self.output_ffn.call_scalar(
+            x_ro, routes[-1], functions=functions
+        )
 
     def _build_gie_zonal_coupling(
         self,
         edge_cache: EdgeCache,
+        functions: DPA4Functions = ARRAY_FUNCTIONS,
     ) -> Array | None:
         """Supply the initial embedding with zonal coefficients for every degree.
 
@@ -1879,10 +1928,11 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """
         if edge_cache.Dt_full is None:
             calc = self.gie_zonal_wigner_calc or self.wigner_calc
-            shared = self._shared_wigner_runs(edge_cache, calc.lmax)
-            if shared is not None:
-                return shared
-            return calc.forward_zonal(edge_cache.edge_quat, lmin=1)
+            if functions.wigner_runs is not None:
+                shared = functions.wigner_runs(self, edge_cache, calc.lmax)
+                if shared is not None:
+                    return shared
+            return calc.forward_zonal(edge_cache.edge_quat, lmin=1, functions=functions)
         if self.gie_zonal_wigner_calc is None:
             return None
         xp = array_api_compat.array_namespace(edge_cache.Dt_full)
@@ -1890,6 +1940,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         extra_coupling = self.gie_zonal_wigner_calc.forward_zonal(
             edge_cache.edge_quat,
             lmin=self.lmax + 1,
+            functions=functions,
         )
         return xp.concat([mp_coupling, extra_coupling], axis=1)
 
@@ -1940,7 +1991,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """Build the final aggregation for the selected depth history."""
         if mode == "none":
             return None
-        return self._attn_res_cls(
+        return DepthAttnRes(
             channels=self.channels,
             input_dependent=mode == "dependent",
             eps=self.eps,
@@ -2075,7 +2126,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     def _block_comm(
         self,
         block_idx: int,
-        comm_dict: dict[str, Array] | None,
+        comm_dict: RowExchange | None,
     ) -> dict[str, Array] | None:
         """Skip the first exchange when type features determine the ghost rows."""
         if block_idx == 0 and not self.use_env_seed:
@@ -2111,7 +2162,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """
         if not self.use_element_prior:
             return None
-        return self._type_tables.ElementPrior(
+        return type_tables.ElementPrior(
             type_map=list(self.type_map),
             ntypes=self.ntypes,
             embed_dim=embed_dim,
@@ -2235,18 +2286,6 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """
         return self.compute_precision == "float32"
 
-    def _rotation_angles(self, edge_vec: Array) -> Array | None:
-        """Return fixed local rolls or delegate sampling to the edge cache."""
-        return None
-
-    def _in_training_mode(self) -> bool:
-        """Enable random local-Z rolls only during training.
-
-        The NumPy reference is deterministic. The PyTorch module supplies
-        its training flag.
-        """
-        return False
-
     def supports_native_spin(self) -> bool:
         """Return whether magnetic moments condition the node and edge features."""
         return self.spin_embedding is not None
@@ -2298,16 +2337,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     # The reference stores learned layers directly. A trainable descriptor
     # binds their parameters while retaining its own execution state.
     @staticmethod
-    def _bind_shared_member(owner: Any, name: str, source: Any) -> None:
-        """Share learned maps while preserving the task's element priors."""
-        if isinstance(source, type_tables.SeZMTypeEmbedding):
-            target = getattr(owner, name)
-            target.adam_type_embedding = source.adam_type_embedding
-            if target.element_prior is not None:
-                target.element_prior.adamw_element_prior = (
-                    source.element_prior.adamw_element_prior
-                )
-            target._folded_table = None
+    def _bind_shared_member(
+        owner: torch.nn.Module, name: str, source: torch.nn.Module | torch.Tensor
+    ) -> None:
+        """Bind parameters without transferring the source module's mode or kernels."""
+        if isinstance(source, torch.nn.Module):
+            share_parameters(getattr(owner, name), source)
         else:
             setattr(owner, name, source)
 
@@ -2337,6 +2372,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 "an owner with the same spin mode."
             )
 
+    @torch.no_grad()
     def share_params(
         self,
         base_class: Any,
@@ -2439,7 +2475,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
     ) -> None:
         """Check the element selection before any model component changes."""
         if type_map != self.type_map:
-            self._type_tables.TypeSelection(self.type_map, type_map)
+            type_tables.TypeSelection(self.type_map, type_map)
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
@@ -2455,7 +2491,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """
         if self.type_map == type_map:
             return
-        selection = self._type_tables.TypeSelection(self.type_map, type_map)
+        selection = type_tables.TypeSelection(self.type_map, type_map)
         self.remap_element_slots(type_map)
         type_tables.remap_descriptor_types(self, selection)
         if self.env_seed_embedding is not None:
@@ -2483,6 +2519,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """Return the mean and stddev buffers of the portable record."""
         return self.mean, self.stddev
 
+    @torch.no_grad()
     def compute_input_stats(
         self,
         merged: Callable[[], list[dict]] | list[dict],
@@ -2773,5 +2810,60 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         drop_retired_descriptor_options(config)
         obj = cls(**config)
         obj.version = obj._migrate_version(version)
+        obj.version_tensor.fill_(obj.version)
         obj._load_variables(variables)
         return obj
+
+    def equation_signature(self) -> dict[str, Any]:
+        """Identify the physical operations captured with shared weights.
+
+        Version 1.1 changes the normalization floor and radial envelope.
+        Two branches can also feed different magnetic species through the
+        same embedding weights.
+        """
+        return {
+            **self.structure_signature(),
+            "version": self.version,
+            "rcut": self.block_rcut,
+            "spin_mode": self.spin_mode,
+            "use_spin": self.use_spin,
+        }
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        """Identify projections of sparse inputs and task-specific parameters."""
+        sparse = [self.radial_embedding.net[0]]
+        if self.env_seed_embedding is not None:
+            sparse.append(self.env_seed_embedding.rbf_proj_layer1)
+            if self.use_spin is not None:
+                sparse.append(self.env_seed_embedding.spin_output_proj)
+        if self.charge_spin_embedding is not None:
+            sparse.append(self.charge_spin_embedding.mix_layer)
+        if self.spin_embedding is not None:
+            sparse.extend(
+                [self.spin_embedding.mag_layer2, self.spin_embedding.pair_layer]
+            )
+        for layer in sparse:
+            for parameter in layer.parameters():
+                yield parameter, "sparse"
+        yield from expert_parameter_roles(self)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        # A legacy checkpoint's routing flag cannot override the full neighborhood.
+        state_dict.pop(prefix + "graph_lower_disabled", None)
+
+        # Interpret an absent version_tensor as version 1.1 before migration.
+        version_key = prefix + "version_tensor"
+        if version_key not in state_dict:
+            state_dict[version_key] = self.version_tensor.new_tensor(1.1)
+        state_dict[version_key] = self.version_tensor.new_tensor(
+            self._migrate_version(float(state_dict[version_key].item()))
+        )
+
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        self.version = float(self.version_tensor.item())

@@ -8,7 +8,9 @@ from typing import (
     Any,
 )
 
-from deepmd.execution import heads as fitting
+from deepmd.dpmodel import (
+    fitting,
+)
 
 from ...cases.seed import (
     GLOBAL_SEED,

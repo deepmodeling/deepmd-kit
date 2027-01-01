@@ -124,3 +124,52 @@ def test_periodic_cutoff_rounds_at_the_source_image(dtype: torch.dtype) -> None:
         grads = torch.autograd.grad(vectors.sum(), (positions, cell))
         reference = torch.autograd.grad(expected.sum(), (positions, cell))
         torch.testing.assert_close(grads, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_bound_neighbor_precision(dtype: torch.dtype) -> None:
+    """A distance tie in float32 resolves to the opposite atom in float64."""
+    model = (
+        build(
+            {
+                "type_map": ["H"],
+                "descriptor": {
+                    "type": "se_e2_a",
+                    "sel": [1],
+                    "rcut": 1.8,
+                    "rcut_smth": 1.5,
+                    "neuron": [4, 8],
+                    "axis_neuron": 4,
+                    "precision": "float64",
+                    "seed": 1,
+                },
+                "fitting_net": {
+                    "type": "ener",
+                    "neuron": [8],
+                    "precision": "float64",
+                    "seed": 1,
+                },
+            }
+        )
+        .to(DEVICE)
+        .eval()
+    )
+    target = execution.Target(DEVICE, geometry_dtype=dtype)
+    request = execution.Request(("energy", "force"))
+    positions = torch.tensor(
+        [[[0, 0, 0], [1, 2**-12, 0], [-1, 0, 0]]], dtype=torch.float32, device=DEVICE
+    )
+    types = torch.zeros((1, 3), dtype=torch.int64, device=DEVICE)
+    reference = None
+    for method in (None, "dense", "auto"):
+        evaluate = execution.bind(model, request, target, graph_method=method)
+        for source in (positions, positions.double()):
+            frames = AtomicFrames(source, types)
+            result = evaluate(frames)
+            force = result["force"]
+            assert force.dtype == dtype
+            assert result["energy"].dtype == torch.float64
+            assert (force[0, 0, 0] > 0) == (dtype == torch.float32)
+            if reference is None:
+                reference = force
+            torch.testing.assert_close(force, reference)

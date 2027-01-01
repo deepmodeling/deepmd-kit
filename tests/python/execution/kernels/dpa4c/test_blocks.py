@@ -12,14 +12,17 @@ from typing import (
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.reference import (
+from deepmd.dpmodel.descriptor.dpa4c_nn.compressed import (
     from_graph,
 )
-from deepmd.execution.kernels.dpa4c.tables import (
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
     build_compression_artifacts,
+)
+from deepmd.execution.kernels.dpa4c.selection import (
+    bind_descriptor,
 )
 
 from .....cases.models.dpa4c import (
@@ -57,7 +60,7 @@ def test_empty_multiblock_reference_preserves_feature_width(node_count: int) -> 
     """Zero-edge graphs retain the declared node and feature axes through backward."""
     descriptor = _build_descriptor(8, n_blocks=2, device="cpu")
     graph, atype = _empty_graph("cpu", node_count)
-    expected = descriptor.call_graph(graph, atype).invariant
+    expected = bind_descriptor(descriptor)(descriptor, graph, atype).invariant
     artifacts = build_compression_artifacts(descriptor)
     arguments = _arguments(descriptor, graph, atype, artifacts)
     inputs = from_graph(graph.edge_vec, *arguments, blocks_record=artifacts["blocks"])
@@ -172,7 +175,8 @@ def test_further_blocks_match_the_uncompressed_model(
     fitting = _energy_fitting(descriptor)
 
     def uncompressed(edge_vec: torch.Tensor) -> torch.Tensor:
-        node_descriptor = descriptor.call_graph(
+        node_descriptor = bind_descriptor(descriptor)(
+            descriptor,
             dataclasses.replace(neighbor_graph, edge_vec=edge_vec),
             atype,
             type_embedding=descriptor.type_embedding.call(),

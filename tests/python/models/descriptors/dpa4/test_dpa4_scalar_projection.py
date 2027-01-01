@@ -9,13 +9,13 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4 import (
+from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
-from deepmd.execution.descriptors.dpa4_nn.activation import (
+from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
     GatedActivation,
 )
-from deepmd.execution.descriptors.dpa4_nn.so3 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
     SO3Linear,
 )
 

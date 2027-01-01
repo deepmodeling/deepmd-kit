@@ -30,6 +30,7 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.atomic_model.geometry import (
     AtomicNeighborhood,
     GraphSearch,
+    build_ranked_graph,
 )
 from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
@@ -70,7 +71,7 @@ if TYPE_CHECKING:
         BaseAtomicModel,
     )
     from deepmd.dpmodel.computation import (
-        RowExchange,
+        FrameExchange,
     )
     from deepmd.execution.binding import (
         Evaluator,
@@ -269,14 +270,14 @@ def _bind_candidates(evaluate: Evaluator, candidates: GraphSearch) -> Evaluator:
     )
 
 
-def bind_search(evaluate: Evaluator) -> Evaluator:
+def bind_search(evaluate: Evaluator, *, method: str | None = None) -> Evaluator:
     """Bind differentiable searches for full neighborhoods of physical atoms.
 
     Ranked neighborhoods use the model's adaptive image search. Complete
     molecules and displaced sites own their respective site construction.
     """
     local = evaluate.computation.neighborhood
-    if not isinstance(local, AtomicNeighborhood) or local.bounded:
+    if method is None and (not isinstance(local, AtomicNeighborhood) or local.bounded):
         return evaluate
 
     from deepmd.execution.neighbor.cell_graph_builder import (
@@ -296,17 +297,21 @@ def bind_search(evaluate: Evaluator) -> Evaluator:
     search = VesinNeighborSearch(sorted=device.type != "cuda")
     methods: dict[bool, str] = {}
 
-    def full_graph(
+    requested = method or "auto"
+
+    def search_graph(
         atomic: BaseAtomicModel,
         positions: torch.Tensor,
         types: torch.Tensor,
         cell: torch.Tensor | None,
         bounded: bool,
     ) -> NeighborGraph:
+        if bounded:
+            return build_ranked_graph(atomic, positions, types, cell, method=requested)
         nf = types.shape[0]
         single = nf == 1
         if types.numel() and single not in methods:
-            methods[single] = resolve_graph_builder("auto", device, nf=nf)
+            methods[single] = resolve_graph_builder(requested, device, nf=nf)
         method = methods[single] if types.numel() else "dense"
         cutoff = atomic.get_rcut()
         if method == "dense":
@@ -338,7 +343,7 @@ def bind_search(evaluate: Evaluator) -> Evaluator:
         edges = _images(centers, cell, dst, src, shifts)
         return _full_graph(atomic, types, cell, edges)
 
-    return _bind_candidates(evaluate, full_graph)
+    return _bind_candidates(evaluate, search_graph)
 
 
 def with_candidates(
@@ -348,7 +353,7 @@ def with_candidates(
     image_shifts: torch.Tensor,
     stable_ids: torch.Tensor | None = None,
     *,
-    exchange: RowExchange | None = None,
+    exchange: FrameExchange | None = None,
     first_atom_type: torch.Tensor | None = None,
 ) -> Evaluator:
     """Bind directed candidate images to one calculation.

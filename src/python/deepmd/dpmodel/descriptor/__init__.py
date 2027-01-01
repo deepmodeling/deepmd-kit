@@ -39,7 +39,10 @@ from .unimol import (
     DescrptUniMol,
 )
 
+BUILTIN_DESCRIPTORS = frozenset(BaseDescriptor.get_plugins().values())
+
 __all__ = [
+    "BUILTIN_DESCRIPTORS",
     "BaseDescriptor",
     "DescrptDPA1",
     "DescrptDPA2",

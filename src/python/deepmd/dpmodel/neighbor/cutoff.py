@@ -13,14 +13,17 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.array_api import (
-    Array,
-    NativeOP,
+from deepmd.dpmodel.nn.module import (
+    Module,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Sequence,
+    )
+
+    from deepmd.dpmodel.array_api import (
+        Array,
     )
 
 
@@ -98,7 +101,7 @@ def c3_envelope(
     return u**4 * series
 
 
-class C3CutoffEnvelope(NativeOP):
+class C3CutoffEnvelope(Module):
     """
     C^3-continuous polynomial cutoff envelope function.
 
@@ -142,6 +145,7 @@ class C3CutoffEnvelope(NativeOP):
         rcut: float,
         exponent: int = 5,
     ) -> None:
+        super().__init__()
         if rcut <= 0.0:
             raise ValueError("`rcut` must be positive")
         if exponent <= 0:

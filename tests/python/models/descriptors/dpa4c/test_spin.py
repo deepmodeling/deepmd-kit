@@ -7,13 +7,13 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor import graph as neighbor_graph
-from deepmd.execution.descriptors.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.descriptors.dpa4c_nn import (
+from deepmd.dpmodel.descriptor.dpa4c_nn import (
     SpinChannels,
 )
+from deepmd.dpmodel.neighbor import graph as neighbor_graph
 
 from .....cases.models.dpa4 import (
     tetrahedral_spin_configurations,

@@ -24,25 +24,27 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.neighbor.graph import (
-    NeighborGraph,
-    attach_edge_csr,
-)
-from deepmd.execution.descriptors.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.execution.kernels.dpa4c.graph_compress import (
-    op_available,
-)
-from deepmd.execution.kernels.dpa4c.profile import (
-    cuda_shape_available,
+from deepmd.dpmodel.descriptor.dpa4c_nn.profile import (
     descriptor_profile,
 )
-from deepmd.execution.kernels.dpa4c.tables import (
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
     OperatorTables,
     build_compression_artifacts,
     compressed_operator_arguments,
     contact_edges_input,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    attach_edge_csr,
+)
+from deepmd.execution.kernels.dpa4c.availability import (
+    cuda_shape_available,
+)
+from deepmd.execution.kernels.dpa4c.graph_compress import (
+    op_available,
 )
 from deepmd.execution.neighbor.graph_builder import (
     build_neighbor_graph_for_method,
@@ -256,7 +258,7 @@ def _energy_fitting(
     seed: int = 29,
 ) -> Any:
     """Build the fp32 SiLU network for fused energy and route tests."""
-    from deepmd.execution.heads.ener_fitting import (
+    from deepmd.dpmodel.fitting.ener_fitting import (
         EnergyFittingNet,
     )
 

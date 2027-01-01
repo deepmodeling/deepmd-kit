@@ -65,6 +65,7 @@ from deepmd.execution.runtime.batch_size import (
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
+    evaluation_amp,
     prediction_precision,
 )
 from deepmd.execution.runtime.target import (
@@ -297,6 +298,7 @@ class Session:
     _resources: ExitStack = field(repr=False)
     _neighbors: Verlet | None = field(repr=False)
     _matmul: MatmulPrecisionPolicy = field(repr=False)
+    _amp: bool = field(default=False, repr=False)
     _bindings: BoundedCache[tuple[execution.Request, execution.Target], Prepared] = (
         field(default_factory=BoundedCache, repr=False)
     )
@@ -507,7 +509,8 @@ class Session:
 
                 evaluate = deploy.load(self._source, request=request, target=target)
             else:
-                evaluate = execution.bind(self._source, request, target)
+                with evaluation_amp(self._amp):
+                    evaluate = execution.bind(self._source, request, target)
             self._bindings[key] = Prepared(self, evaluate, reuse)
             self._prepared.add(self._bindings[key])
         return self._bindings[key]
@@ -800,9 +803,6 @@ def _open_model(
 
     if neighbor_skin and not hasattr(model, "get_rcut"):
         raise ValueError("Neighbor reuse requires a model with a local cutoff")
-    for component in model.modules():
-        if getattr(component, "use_amp_infer", settings.amp) != settings.amp:
-            raise ValueError("The model BF16 mode differs from DP_AMP_INFER")
     return Session(
         selection=selection,
         type_map=tuple(model.get_type_map()),
@@ -821,4 +821,5 @@ def _open_model(
         _matmul=MatmulPrecisionPolicy(
             False, device=target, eval_precision=settings.matmul_precision
         ),
+        _amp=settings.amp,
     )

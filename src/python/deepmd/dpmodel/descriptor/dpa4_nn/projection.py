@@ -24,12 +24,8 @@ from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     xp_asarray_nodetach,
     xp_einsum,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
 )
 from deepmd.dpmodel.math.lebedev import (
     LEBEDEV_PRECISION_TO_NPOINTS,
@@ -38,6 +34,10 @@ from deepmd.dpmodel.math.lebedev import (
 )
 from deepmd.dpmodel.math.spherical_harmonics import (
     real_spherical_harmonics,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_buffer,
 )
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
@@ -60,7 +60,7 @@ from .wignerd import (
 )
 
 
-class BaseGridProjector(NativeOP):
+class BaseGridProjector(Module):
     """
     Base class for fixed coefficient-to-grid projection matrices.
 
@@ -82,6 +82,7 @@ class BaseGridProjector(NativeOP):
         n_frames: int,
         coefficient_layout: str,
     ) -> None:
+        super().__init__()
         self.lmax = int(lmax)
         self.mmax = resolve_mmax(self.lmax, mmax)
         self.coefficient_layout = str(coefficient_layout).lower()

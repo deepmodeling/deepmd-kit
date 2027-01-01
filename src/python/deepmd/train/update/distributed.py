@@ -8,7 +8,7 @@ from collections.abc import (
 import torch
 import torch.distributed as dist
 
-from deepmd.execution.neighbor.contact_clamp import (
+from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
 

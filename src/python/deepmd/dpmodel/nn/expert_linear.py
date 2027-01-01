@@ -48,11 +48,11 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_matmul,
 )
-from deepmd.dpmodel.binding import (
-    set_parameter,
-)
 from deepmd.dpmodel.nn.experts import (
     expert_counts,
+)
+from deepmd.dpmodel.nn.module import (
+    set_parameter,
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,

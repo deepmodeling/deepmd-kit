@@ -16,6 +16,8 @@ from typing import (
     Protocol,
 )
 
+import array_api_compat
+
 from deepmd.dpmodel.array_api import (
     xp_uniform,
 )
@@ -89,6 +91,14 @@ class Neighborhood(Protocol):
 class RowExchange(Protocol):
     """Refresh halo features with an adjoint that accumulates on their owners."""
 
+    def exchange(self, rows: Array, /) -> Array:
+        """Exchange a contiguous matrix of owned and halo features."""
+        ...
+
+
+class FrameExchange(RowExchange, Protocol):
+    """Share the long-range interactions of one partitioned frame."""
+
     owned: int
 
     def frame_sum(self, share: Array) -> Array:
@@ -101,10 +111,6 @@ class RowExchange(Protocol):
         """Sum each owned target's interactions with all sources in the frame."""
         ...
 
-    def exchange(self, rows: Array, /) -> Array:
-        """Exchange a contiguous matrix of owned and halo features."""
-        ...
-
 
 @dataclass(frozen=True, slots=True)
 class SiteExchange:
@@ -114,14 +120,25 @@ class SiteExchange:
     isolated reference rows. The transport retains physical atom order.
     """
 
-    physical: RowExchange | dict[str, Array]
+    physical: RowExchange
     pairs: Array
 
+    def exchange(self, rows: Array, /) -> Array:
+        """Exchange both sites together, leaving isolated reference rows local."""
+        xp = array_api_compat.array_namespace(rows)
+        # Keep an explicit atom axis even when a domain has no rows.
+        paired = rows[self.pairs]
+        shape = (self.pairs.shape[0], 2 * rows.shape[1])
+        received = self.physical.exchange(xp.reshape(paired, shape))
+        result = xp.astype(rows, rows.dtype, copy=True)
+        result[self.pairs] = xp.reshape(received, paired.shape)
+        return result
 
-def has_local_mapping(exchange: SiteExchange | RowExchange | dict) -> bool:
+
+def has_local_mapping(exchange: RowExchange) -> bool:
     """Whether every image has an owner in the same batch."""
     physical = exchange.physical if isinstance(exchange, SiteExchange) else exchange
-    return isinstance(physical, dict) and "owner_index" in physical
+    return getattr(physical, "owner_index", None) is not None
 
 
 class GraphComputation(Protocol):
@@ -134,7 +151,7 @@ class GraphComputation(Protocol):
         nodes: Array,
         index: Array,
         *,
-        exchange: RowExchange | None = None,
+        exchange: FrameExchange | None = None,
         bind_topologies: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         mat_draws: tuple[Array | None, ...] | None = None,
     ) -> DirectValues: ...

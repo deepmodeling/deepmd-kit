@@ -4,21 +4,21 @@
 import numpy as np
 import pytest
 
+from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
+    GatedActivation,
+)
 from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     build_m_major_l_index,
     expand_degree_axis,
     map_degree_idx,
 )
-from deepmd.execution.descriptors.dpa4_nn.activation import (
-    GatedActivation,
-)
-from deepmd.execution.descriptors.dpa4_nn.norm import (
+from deepmd.dpmodel.descriptor.dpa4_nn.norm import (
     ReducedEquivariantRMSNorm,
 )
-from deepmd.execution.descriptors.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     DynamicRadialDegreeMixer,
 )
-from deepmd.execution.descriptors.dpa4_nn.so3 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.so3 import (
     SO3Linear,
 )
 

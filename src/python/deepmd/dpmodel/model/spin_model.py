@@ -22,15 +22,14 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.atomic_model.geometry import (
     CandidateSearch,
 )
-from deepmd.dpmodel.binding import (
-    set_buffer,
-    set_module,
-)
 from deepmd.dpmodel.computation import (
     FeatureOutputs,
     Neighborhood,
     RowExchange,
     SiteExchange,
+)
+from deepmd.dpmodel.conditions import (
+    matches_atom_layout,
 )
 from deepmd.dpmodel.elements.output_bias import (
     project_preset_out_bias,
@@ -64,6 +63,9 @@ from deepmd.dpmodel.neighbor.spin import (
     site_indices,
     site_selection,
 )
+from deepmd.dpmodel.nn.module import (
+    set_buffer,
+)
 from deepmd.dpmodel.precision import (
     get_xp_precision,
 )
@@ -89,6 +91,15 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.features import (
         TypeEmbedding,
     )
+
+
+def _sample_moments(spin: Array | None, atype: Array) -> Array:
+    """Restore each physical spin vector before constructing its virtual site."""
+    if spin is None or not matches_atom_layout(spin.shape, atype.shape, 3):
+        shape = None if spin is None else spin.shape
+        raise ValueError(f"Expected spin with shape {(*atype.shape, 3)}, got {shape}.")
+    xp = array_api_compat.array_namespace(spin)
+    return xp.reshape(spin, (*atype.shape, 3))
 
 
 def _spin_bias_sample(sample: dict[str, Any]) -> dict[str, Any]:
@@ -144,7 +155,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
                 "the virtual-atom spin scheme is not supported for a model with "
                 "a long-range module"
             )
-        set_module(self, "backbone_model", backbone_model)
+        self.add_module("backbone_model", backbone_model)
         # Virtual sites consume the backbone's finite neighbor slots.
         # Its statistics and vacuum reference use the same convention.
         learned = backbone_model.get_dp_atomic_model()
@@ -301,6 +312,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         feature_outputs: FeatureOutputs | None,
         exchange: RowExchange | None,
         mat_draws: tuple[Array | None, ...] | None,
+        sites_fn: Callable | None = None,
     ) -> tuple[dict[str, Array], Array]:
         """Only the physical member of each pair contributes a site energy."""
         index = self._site_index(graph, nodes, spin, topologies)
@@ -314,6 +326,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
             charge_spin,
             exchange,
             mat_draws=mat_draws,
+            sites_fn=sites_fn,
         )
         return physical, graph.n_node // 2
 
@@ -352,16 +365,19 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         fparam: Array | None,
         aparam: Array | None,
         charge_spin: Array | None,
-        comm_dict: dict | RowExchange | None,
+        comm_dict: RowExchange | None,
         *,
         mat_draws: tuple[Array | None, ...] | None = None,
+        sites_fn: Callable | None = None,
     ) -> dict[str, Array]:
         """Return real-site energies with both sites in their neighborhoods."""
         if comm_dict is not None:
             xp = array_api_compat.array_namespace(atype)
             pairs = xp.stack((index.real, index.virtual), axis=1)
             comm_dict = SiteExchange(comm_dict, pairs)
-        values = self.atomic_model(
+        if sites_fn is None:
+            sites_fn = self.atomic_model
+        values = sites_fn(
             sites,
             atype,
             fparam=fparam,
@@ -410,8 +426,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         """Supply site offsets to the descriptor while retaining physical labels."""
         row = _spin_bias_sample(self._fitting_stat_sample(sample))
         atype = row["atype"]
-        xp = array_api_compat.array_namespace(atype)
-        spin = xp.reshape(row["spin"], (*atype.shape, 3))
+        spin = _sample_moments(row.get("spin"), atype)
         row["ntypes_real"] = self.ntypes_real
         row["site_offsets"] = self.virtual_displacement(
             spin, atype, self.virtual_scale_mask
@@ -492,11 +507,26 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         return count if self.mixed_types() else count // 2
 
     def _predict_for_bias(
-        self, coord: Array, atype: Array, **inputs: Array | None
+        self, coord: Array, atype: Array, box: Array | None, **inputs: Array | None
     ) -> dict[str, Array]:
-        """Evaluate the same site pairs as inference without taking derivatives."""
-        result = self(coord, atype, request=frozenset({"atom_energy"}), **inputs)
-        return {"energy": result["atom_energy"], "mask": result["mask"]}
+        """Predict physical site energies for the residual bias equation."""
+        xp = array_api_compat.array_namespace(coord)
+        inputs["spin"] = _sample_moments(inputs.get("spin"), atype)
+        frames = AtomicFrames(
+            xp.reshape(coord, (*atype.shape, 3)),
+            atype,
+            pbc=box is not None,
+            cell=None if box is None else xp.reshape(box, (-1, 3, 3)),
+            conditions=inputs,
+        )
+        graph, nodes, index = self._select_neighborhood()(frames)
+        values = self(
+            frames, graph, nodes, index, outputs=("atom_energy",), features=()
+        )
+        return {
+            "energy": values.outputs["atom_energy"][..., None],
+            "mask": values.output_validity["atom_energy"],
+        }
 
     def change_out_bias(
         self,

@@ -29,7 +29,6 @@ from deepmd.dpmodel.nn.network import (
 )
 from deepmd.execution.contract import (
     ModelParts,
-    has_portable_components,
     has_portable_long_range,
 )
 from deepmd.execution.programs.compiler import (
@@ -125,7 +124,7 @@ def needs_joint_trace(model: torch.nn.Module) -> bool:
             return True
         if not isinstance(term, DPAtomicModel):
             continue
-        if not has_portable_components(term):
+        if not term.has_builtin_components():
             return True
         if term.long_range is not None and not has_portable_long_range(term.long_range):
             return True
@@ -150,11 +149,7 @@ def _descriptor_key(descriptor: torch.nn.Module) -> tuple:
             descriptor.block_rcut,
             tuple(_descriptor_key(child) for child in descriptor.descrpt_list),
         )
-    return (
-        _component_key(descriptor),
-        layer_operations(descriptor),
-        getattr(descriptor, "use_amp_infer", False),
-    )
+    return _component_key(descriptor), layer_operations(descriptor)
 
 
 def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
@@ -412,6 +407,7 @@ def model_program(
                 probes,
                 request=call.request,
                 fields=call.fields,
+                sites=call.sites,
                 mat_draws=values[arguments.mat_draws]
                 if arguments.mat_draws is not None
                 else None,

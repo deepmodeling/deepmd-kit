@@ -11,6 +11,9 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -48,14 +51,14 @@ def test_composed_energy_readout(tmp_path: Path) -> None:
     model = build(config).cpu().eval()
     coord, types = _batch(seed=12)
     coord, types = coord.cpu(), types.cpu()
-    original = model(coord, types)
+    original = forward_graph(model, coord, types)
     atomic = model.atomic_model
     learned = atomic.models[0]
     with torch.no_grad():
         atomic.out_bias.fill_(1.5)
         learned.out_bias.fill_(-0.25)
         learned.fitting_net.bias_atom_e.fill_(0.2)
-    reference = model(coord, types, do_atomic_virial=True)
+    reference = forward_graph(model, coord, types, do_atomic_virial=True)
     assert (reference["energy"] - original["energy"]).abs().min() > 1
     frozen = freeze_frames(model, tmp_path / "energy.pt2", compression="required")
     actual = frozen(AtomicFrames(coord, types))
@@ -68,14 +71,14 @@ def test_dpa4_mesh_and_cluster(tmp_path: Path) -> None:
     model = _periodic_model("les", "ragged", descriptor="dpa4").cpu()
     perturb_parameters(model, 103)
     xyz, types, cell = (torch.from_numpy(value) for value in _periodic_case())
-    direct = model(xyz, types, box=cell)
+    direct = forward_graph(model, xyz, types, box=cell)
     assert direct["force"].abs().max() > 1e-6
     frozen = freeze_frames(model, tmp_path / "periodic.pt2", periodic="pme")
     assert model.atomic_model.long_range.k_grid_mode == "ragged"
-    expected = model(xyz, types, do_atomic_virial=True)
+    expected = forward_graph(model, xyz, types, do_atomic_virial=True)
     assert_frame_outputs(frozen(AtomicFrames(xyz, types)), expected)
     model.atomic_model.long_range.use_mesh_evaluation()
-    mesh = model(xyz, types, box=cell, do_atomic_virial=True)
+    mesh = forward_graph(model, xyz, types, box=cell, do_atomic_virial=True)
     actual = frozen(AtomicFrames(xyz, types, cell=cell, pbc=True))
     assert_frame_outputs(actual, mesh)
     torch.testing.assert_close(

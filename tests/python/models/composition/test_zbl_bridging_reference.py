@@ -29,6 +29,9 @@ from deepmd.dpmodel.composition import (
     EnergyModel,
     LinearEnergyModel,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -82,7 +85,10 @@ def test_bridged_energies_and_checkpoint(tmp_path: Path) -> None:
     pair_sum = ZBLReference(TYPE_MAP, TRUNCATION).total(coord[0], atype[0])
     assert pair_sum > 1e-3
     coords, types, cells = map(to_torch_tensor, (coord, atype, box))
-    contribution = model(coords, types)["energy"] - baseline(coords, types)["energy"]
+    contribution = (
+        forward_graph(model, coords, types)["energy"]
+        - forward_graph(baseline, coords, types)["energy"]
+    )
     torch.testing.assert_close(
         contribution,
         torch.full_like(contribution, pair_sum),
@@ -91,21 +97,24 @@ def test_bridged_energies_and_checkpoint(tmp_path: Path) -> None:
     )
     x, elements, cell, expected = periodic_zbl_dimer()
     dimer = tuple(map(to_torch_tensor, (x, elements, cell)))
-    contribution = model(*dimer)["energy"] - baseline(*dimer)["energy"]
+    contribution = (
+        forward_graph(model, *dimer)["energy"]
+        - forward_graph(baseline, *dimer)["energy"]
+    )
     torch.testing.assert_close(
         contribution,
         torch.full_like(contribution, expected),
         rtol=1e-10,
         atol=1e-10,
     )
-    periodic = model(coords, types, box=cells)
+    periodic = forward_graph(model, coords, types, box=cells)
     nlh = build({**ZBL_CONFIG, "bridging_method": "nlh"})
-    nlh_energy = nlh(coords, types, box=cells)["energy"]
+    nlh_energy = forward_graph(nlh, coords, types, box=cells)["energy"]
     assert abs((periodic["energy"] - nlh_energy).item()) > 1e-6
     for mode, source in (("ZBL", model), ("NLH", nlh)):
-        energy = source.call_common(
-            coords, types, box=cells, neighbor_graph_method="dense"
-        )["energy_redu"]
+        energy = forward_graph(source, coords, types, box=cells, method="dense")[
+            "energy"
+        ]
         data = source.serialize()
         assert data["type"] == "linear"
         assert data["models"][1]["mode"] == mode
@@ -120,7 +129,7 @@ def test_bridged_energies_and_checkpoint(tmp_path: Path) -> None:
             rtol=1e-12,
             atol=0,
         )
-        public = restored(coords, types, box=cells)
+        public = forward_graph(restored, coords, types, box=cells)
         torch.testing.assert_close(public["energy"], energy, rtol=1e-12, atol=0)
         torch.testing.assert_close(
             public["atom_energy"].sum(dim=1), energy, rtol=1e-12, atol=0
@@ -130,7 +139,10 @@ def test_bridged_energies_and_checkpoint(tmp_path: Path) -> None:
         model.change_type_map(["O", "Ni", "Cs"])
     assert model.get_type_map() == TYPE_MAP
     torch.testing.assert_close(
-        model(coords, types, box=cells)["energy"], periodic["energy"], rtol=0, atol=0
+        forward_graph(model, coords, types, box=cells)["energy"],
+        periodic["energy"],
+        rtol=0,
+        atol=0,
     )
     path = tmp_path / "bridged.pt"
     checkpoint.write(path, model)
@@ -152,7 +164,7 @@ def test_bridged_preset_belongs_to_output_statistics() -> None:
     assert am.preset_out_bias == {"energy": [[2.0], [1.0]]}
     coord, atype, box = _close_pair_inputs()
     inputs = tuple(map(to_torch_tensor, (coord, atype, box)))
-    before = model(*inputs)["energy"]
+    before = forward_graph(model, *inputs)["energy"]
     sampled = [
         {
             "coord": coord,
@@ -167,7 +179,7 @@ def test_bridged_preset_belongs_to_output_statistics() -> None:
     torch.testing.assert_close(
         am.out_bias.reshape(-1), am.out_bias.new_tensor([2.0, 1.0])
     )
-    after = model(*inputs)["energy"]
+    after = forward_graph(model, *inputs)["energy"]
     torch.testing.assert_close(
         after - before, torch.full_like(after, 9.0), atol=1e-10, rtol=0
     )
@@ -194,7 +206,8 @@ def test_conditioning_and_exclusions() -> None:
     assert model.atomic_model.atom_exclude_types == [1]
     # An excluded O-O dimer has no atomic contribution, even at short range.
     coord = np.array([[[0.0, 0.0, 0.0], [0.8, 0.0, 0.0]]])
-    result = model(
+    result = forward_graph(
+        model,
         to_torch_tensor(coord),
         to_torch_tensor(np.array([[1, 1]])),
         charge_spin=to_torch_tensor(np.array([[1.0, 2.0]])),

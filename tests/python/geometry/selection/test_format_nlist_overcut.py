@@ -15,6 +15,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 from ....cases.data.graphs import (
     FixedNeighbors,
@@ -40,7 +43,7 @@ def test_overcut_matches_canonical() -> None:
         return FixedNeighbors(positions, types, rows, owners)
 
     inputs = tuple(map(torch.from_numpy, (coord, atype, cell)))
-    reference = model(*inputs, neighbor_list=candidates(rcut))
+    reference = forward_graph(model, *inputs, neighbor_list=candidates(rcut))
     extended = candidates(rcut + 2.0)
     center, slot = np.nonzero(extended.slots[0] >= 0)
     image = extended.slots[0, center, slot]
@@ -50,7 +53,7 @@ def test_overcut_matches_canonical() -> None:
         provider = FixedNeighbors(
             extended.positions, extended.types, rows, extended.owners, selected=False
         )
-        actual = model(*inputs, neighbor_list=provider)
+        actual = forward_graph(model, *inputs, neighbor_list=provider)
         for key in ("energy", "atom_energy"):
             torch.testing.assert_close(
                 actual[key], reference[key], rtol=1e-10, atol=1e-10

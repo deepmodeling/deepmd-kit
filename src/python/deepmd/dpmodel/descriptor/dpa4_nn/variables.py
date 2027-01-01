@@ -18,7 +18,7 @@ from deepmd.components import (
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
-from deepmd.dpmodel.binding import (
+from deepmd.dpmodel.nn.module import (
     parameter_list,
     set_buffer,
     set_parameter,
@@ -36,8 +36,8 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from deepmd.dpmodel.array_api import (
-        NativeOP,
+    from deepmd.dpmodel.nn.module import (
+        Module,
     )
 
 
@@ -96,7 +96,7 @@ def restore_weights(
 
 
 def _checkpoint_children(
-    owner: NativeOP, names: Iterable[str], lists: Iterable[str]
+    owner: Module, names: Iterable[str], lists: Iterable[str]
 ) -> Iterator[tuple[str, Any]]:
     """Yield the active children in flat checkpoint order."""
     for name in names:
@@ -110,7 +110,7 @@ def _checkpoint_children(
 
 
 def collect_module_variables(
-    owner: NativeOP, names: Iterable[str], lists: Iterable[str] = ()
+    owner: Module, names: Iterable[str], lists: Iterable[str] = ()
 ) -> dict[str, np.ndarray]:
     """Flatten children in checkpoint order, omitting standalone configuration."""
     variables = {}
@@ -122,7 +122,7 @@ def collect_module_variables(
 
 
 def restore_module_variables(
-    owner: NativeOP,
+    owner: Module,
     variables: dict[str, np.ndarray],
     names: Iterable[str],
     lists: Iterable[str] = (),

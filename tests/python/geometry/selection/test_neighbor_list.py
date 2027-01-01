@@ -57,6 +57,9 @@ from deepmd.execution.neighbor.vesin.search import (
     VesinNeighborSearch,
     is_vesin_torch_available,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -423,7 +426,8 @@ def predictions(request: pytest.FixtureRequest) -> tuple:
     cell = torch.as_tensor(box, device=env.DEVICE) if periodic else None
 
     def evaluate(**kwargs: NeighborList) -> dict[str, torch.Tensor]:
-        return model(
+        return forward_graph(
+            model,
             positions.clone().requires_grad_(),
             types,
             box=cell,

@@ -15,6 +15,7 @@ from __future__ import (
 
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import torch
@@ -1521,6 +1522,7 @@ def _rotate_mix_message(
     kc: Tensor,
     cb: Tensor,
     rank: int,
+    provider: Any = None,
 ) -> Tensor:
     """Rotate and degree-mix each edge's source and optional destination row."""
     destination = destination_operand(conv, edge_cache)
@@ -1535,7 +1537,7 @@ def _rotate_mix_message(
         x.contiguous(),
         edge_cache.src,
         *cached_edge_csr(edge_cache, "src", x.shape[0]),
-        value_wigner_operand(conv, edge_cache),
+        value_wigner_operand(edge_cache, provider),
         kc.contiguous(),
         cb.contiguous(),
         conv.lmax,

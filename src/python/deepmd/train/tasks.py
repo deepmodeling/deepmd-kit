@@ -84,6 +84,9 @@ if TYPE_CHECKING:
     from deepmd.execution.programs.executor import (
         ModelExecutor,
     )
+    from deepmd.execution.runtime.policy import (
+        ValidationPolicy,
+    )
     from deepmd.train.input import (
         TrainingTaskConfig,
     )
@@ -132,6 +135,14 @@ class TrainingBindings:
             )
 
 
+def _validation_defaults() -> ValidationPolicy:
+    from deepmd.execution.runtime.policy import (
+        ValidationPolicy,
+    )
+
+    return ValidationPolicy.from_config({}, enable_compile=False)
+
+
 @dataclass(eq=False)
 class TrainingTask:
     """One model and objective with its sampling and execution resources.
@@ -150,7 +161,7 @@ class TrainingTask:
     probability: float = 1.0
     training_evaluator: Evaluator | None = None
     validation_evaluator: Evaluator | None = None
-    compile_validation: bool = False
+    validation_policy: ValidationPolicy = field(default_factory=_validation_defaults)
     sample: StatSampler = field(init=False, repr=False)
     conditions: tuple[DataRequirementItem, ...] = field(init=False, default=())
     calibration_preset: dict = field(init=False, default_factory=dict)

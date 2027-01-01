@@ -20,6 +20,9 @@ from torch._inductor.inductor_prims import (
     fma,
 )
 
+from deepmd.dpmodel.long_range import (
+    LatentChargeLongRange,
+)
 from deepmd.dpmodel.neighbor.graph import (
     K_BLOCK,
     K_GRID,
@@ -35,9 +38,6 @@ from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
 from deepmd.dpmodel.neighbor.region import (
     cell_volume,
     normalize_coord,
-)
-from deepmd.execution.interactions import (
-    LatentChargeLongRange,
 )
 from deepmd.execution.programs.pme import (
     MeshEnergy,

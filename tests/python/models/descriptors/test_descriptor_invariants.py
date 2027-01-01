@@ -15,9 +15,7 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution import (
-    descriptors,
-)
+from deepmd.dpmodel import descriptor as descriptors
 
 from ....cases.seed import (
     GLOBAL_SEED,

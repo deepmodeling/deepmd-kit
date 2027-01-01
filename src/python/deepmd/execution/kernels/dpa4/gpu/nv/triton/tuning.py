@@ -1597,33 +1597,40 @@ def collect_model_sweep_specs(
     rotation has no mixer rank, while a missing stack or flash reduction
     has zero layers or heads. Rank zero denotes degree-wise scaling.
     """
-    from deepmd.execution.descriptors.dpa4 import (
+    from deepmd.dpmodel.descriptor.dpa4 import (
         DescrptDPA4,
     )
-    from deepmd.execution.descriptors.dpa4_nn.so2 import (
+    from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
         SO2Convolution,
+    )
+    from deepmd.execution.kernels.dpa4.convolution import (
+        uses_cuda_convolution,
+    )
+    from deepmd.execution.kernels.dpa4.selection import (
+        build_full_wigner,
     )
     from deepmd.execution.kernels.dpa4.so2 import (
         value_path_supported,
     )
+    from deepmd.execution.runtime.precision import (
+        evaluation_amp_enabled,
+    )
 
     packed = set()
-    amp = set()
+    amp = active_only and evaluation_amp_enabled()
     if active_only:
         for module in model.modules():
             if not isinstance(module, DescrptDPA4):
                 continue
-            if not module._build_full_wigner():
+            if not build_full_wigner(module):
                 packed.update(block.so2_conv for block in module.blocks)
-            if module.use_amp_infer:
-                amp.update(block.so2_conv for block in module.blocks)
 
     specs: list[SweepShape] = []
     for conv in model.modules():
         if not isinstance(conv, SO2Convolution):
             continue
         if active_only:
-            if conv._cuda_conv_fn is not None or not conv.use_triton_infer:
+            if uses_cuda_convolution(conv) or not conv.use_triton_infer:
                 continue
             stack = conv._triton_value_path is not None
             rotation = stack or conv._triton_rotate_mix is not None
@@ -1649,7 +1656,7 @@ def collect_model_sweep_specs(
             bool(conv.focus_compete),
             conv in packed,
             conv.two_source_message,
-            conv in amp,
+            amp,
         )
         if spec not in specs:
             specs.append(spec)

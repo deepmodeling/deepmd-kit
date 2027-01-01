@@ -328,7 +328,7 @@ def test_neighbor_graph_view_spreads_guards_over_the_nodes(
     torch.testing.assert_close(
         view.edge_index[:, physical:], (slot[physical:] % 4).expand(2, -1)
     )
-    from deepmd.execution.descriptors.dpa4_nn.edge_cache import (
+    from deepmd.execution.kernels.dpa4.topology import (
         canonical_slot_csr,
     )
 

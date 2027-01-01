@@ -14,6 +14,12 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
+)
+from deepmd.execution.kernels.dpa4.selection import (
+    select_functions,
+)
 from deepmd.execution.neighbor.csr import (
     validate_graph_csr_for_export,
 )
@@ -111,9 +117,7 @@ def test_graph_export_public_keys(do_atomic_virial: bool) -> None:
     assert "extended_force" not in out and "extended_virial" not in out
     assert ("atom_virial" in out) == do_atomic_virial
 
-    eager = physical.evaluate(
-        model, {}, internal=True, do_atomic_virial=do_atomic_virial
-    )
+    eager = evaluate_graph_outputs(model, physical, do_atomic_virial=do_atomic_virial)
     torch.testing.assert_close(
         out["energy"], eager["energy_redu"], rtol=1e-10, atol=1e-10
     )
@@ -140,14 +144,20 @@ def test_prepare_bound_value_path_weights(
     monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
     """Only a bound Triton value path without a CUDA convolution packs weights."""
-    descriptor = build(dpa4_model_config()).get_descriptor()
+    descriptor = build(dpa4_model_config()).eval().get_descriptor()
+    from dataclasses import (
+        replace,
+    )
+
     layer = descriptor.blocks[0].so2_conv
     provider = mock.Mock(spec=["prepare_inference_weights"])
-    monkeypatch.setattr(
-        layer, "_triton_value_path", None if path == "unbound" else provider
+    selected = select_functions(descriptor, device=torch.device("cpu"))
+    operation = replace(
+        selected.layers[layer],
+        triton_value_path=None if path == "unbound" else provider,
+        cuda_conv_fn=object() if path == "cuda" else None,
     )
-    monkeypatch.setattr(layer, "_cuda_conv_fn", object() if path == "cuda" else None)
-    descriptor.prepare_export_weights(torch.device("cpu"), canonical=False)
+    operation.prepare_triton_weights(layer)
     if path == "triton":
         provider.prepare_inference_weights.assert_called_once_with()
     else:
@@ -257,7 +267,7 @@ def test_case_embedding_selects_available_fitting(
     sample = graph_example(
         model, nframes=2, nloc=7, dtype=torch.float32, device=env.DEVICE
     )
-    reference = sample.evaluate(model, {}, internal=True, do_atomic_virial=True)
+    reference = evaluate_graph_outputs(model, sample, do_atomic_virial=True)
     model.get_fitting_net().fold_case_embedding()
     traced = trace_graph(model, sample, do_atomic_virial=True)
     targets = {str(node.target) for node in traced.graph.nodes}

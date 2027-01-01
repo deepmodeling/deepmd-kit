@@ -4,19 +4,17 @@
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4_nn.ffn import (
+    EquivariantFFN,
+)
 from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
     GridNetLayout,
     GridNetMode,
     GridNetOp,
-)
-from deepmd.execution.descriptors.dpa4_nn.ffn import (
-    EquivariantFFN,
-)
-from deepmd.execution.descriptors.dpa4_nn.grid_net import (
     S2GridNet,
     SO3GridNet,
 )
-from deepmd.execution.descriptors.dpa4_nn.wignerd import (
+from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
     WignerDCalculator,
 )
 

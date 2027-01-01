@@ -9,15 +9,15 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4_nn.grid_net import (
+from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
     SO3GridNet,
-    prepare_sphere_grid,
-)
-from deepmd.execution.kernels.dispatch import (
-    set_dpa4_export_device,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
     grid_pair,
+)
+from deepmd.execution.kernels.dpa4.selection import (
+    prepare_sphere_grid,
+    select_functions,
 )
 from deepmd.execution.runtime import (
     env,
@@ -114,12 +114,12 @@ def test_halved_grid_fused_matches_full(
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     grid = _grid(degree, channels=64, seed=23)
     reference = deepcopy(grid).to(env.DEVICE).eval()
-    reference._grid_pair_fn = None
     prepare_sphere_grid(grid)
     grid = grid.to(env.DEVICE).eval()
+    functions = select_functions(grid, device=grid._to_grid_mat.device)
     assert grid._grid_size == points
     assert grid._project_inversion
-    assert grid._grid_pair_fn is not None
+    assert functions.layers[grid].inference is not None
     rng = torch.Generator(device=env.DEVICE).manual_seed(29)
     x = torch.randn(
         5, (degree + 1) ** 2, 1, grid.query_channels, device=env.DEVICE, generator=rng
@@ -127,7 +127,7 @@ def test_halved_grid_fused_matches_full(
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CPU]
     ) as trace:
-        result = grid(x)
+        result = grid(x, functions=functions)
     names = {event.key for event in trace.key_averages()}
     assert "deepmd::dpa4_grid_pair" in names
     torch.testing.assert_close(result, reference(x), rtol=2e-5, atol=2e-6)
@@ -155,6 +155,7 @@ def test_grid_dispatch_on_cpu_trace(monkeypatch: pytest.MonkeyPatch) -> None:
         seed=11,
     )
     grid = grid.cpu().eval()
+    functions = select_functions(grid, device=grid._to_grid_mat.device)
     x = torch.randn(
         3,
         9,
@@ -164,15 +165,19 @@ def test_grid_dispatch_on_cpu_trace(monkeypatch: pytest.MonkeyPatch) -> None:
         generator=torch.Generator(device="cpu").manual_seed(11),
     )
     dense = deepcopy(grid)
-    dense._grid_pair_fn = None
     reference = dense(x)
-    torch.testing.assert_close(grid(x), reference)
+    torch.testing.assert_close(grid(x, functions=functions), reference)
     exported = torch.export.export(grid, (x,), strict=False)
     torch.testing.assert_close(exported.module()(x), reference)
     trace = make_fx(grid, tracing_mode="symbolic", _allow_non_fake_inputs=True)
     torch.testing.assert_close(trace(x)(x), reference)
 
-    set_dpa4_export_device(grid, torch.device("cuda"))
+    functions = select_functions(grid, device=torch.device("cuda"), deployment=True)
+    trace = make_fx(
+        lambda value: grid(value, functions=functions),
+        tracing_mode="symbolic",
+        _allow_non_fake_inputs=True,
+    )
     traced = trace(x)
     assert any(
         n.target == torch.ops.deepmd.dpa4_grid_pair.default for n in traced.graph.nodes

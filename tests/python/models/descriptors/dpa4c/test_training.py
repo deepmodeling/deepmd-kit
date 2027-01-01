@@ -9,13 +9,15 @@ from typing import (
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4c import (
+from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
 from deepmd.execution.runtime import (
     env,
 )
 from deepmd.execution.runtime.precision import (
+    _autocast_dtype,
+    evaluation_amp,
     precision_scope,
 )
 from deepmd.train.update.hybrid_muon import (
@@ -249,21 +251,18 @@ def test_amp_spans_the_edge_stage_and_stops_at_its_boundary(
     magnetic: bool,
     amp_infer: bool,
     training: bool,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Training and evaluation choose autocast independently.
 
     The radial trunk and its mode head use autocast only without spin.
     The resulting edge features always leave the stage in single precision.
     """
-    with monkeypatch.context() as context:
-        context.setenv("DP_AMP_INFER", "1" if amp_infer else "0")
-        descriptor = active_descriptor(
-            channels=32,
-            radial_modes=4,
-            precision="float32",
-            use_spin=[True, False] if magnetic else None,
-        )
+    descriptor = active_descriptor(
+        channels=32,
+        radial_modes=4,
+        precision="float32",
+        use_spin=[True, False] if magnetic else None,
+    )
     descriptor.train(training)
     graph, atype_local = build_graph(descriptor, *tensor_cluster())
     graph = dataclasses.replace(
@@ -283,12 +282,16 @@ def test_amp_spans_the_edge_stage_and_stops_at_its_boundary(
 
     handles = [layer.register_forward_hook(record) for layer in layers]
     try:
-        with precision_scope(torch.bfloat16 if train_amp else None):
+        with (
+            precision_scope(torch.bfloat16 if train_amp else None),
+            evaluation_amp(amp_infer),
+        ):
             features = descriptor.build_edge_features(
                 graph,
                 atype_local,
                 descriptor.pair_film.pair_latent(descriptor.type_embedding()),
                 conditioned_spin=spin,
+                dtype=_autocast_dtype(descriptor.training),
             )
     finally:
         for handle in handles:

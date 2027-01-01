@@ -17,6 +17,7 @@ from deepmd.dpmodel.composition import (
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 
 from ....cases.models.dpa4 import (
@@ -35,14 +36,14 @@ def test_spin_predictions_bias_and_reload() -> None:
     atype = torch.tensor([[0, 0, 1, 0, 1, 1]])
     spin = torch.from_numpy(rng.normal(size=coord.shape))
     box = 8.0 * torch.eye(3, dtype=coord.dtype)[None]
-    out = model(coord, atype, spin, box=box)
+    out = forward_graph(model, coord, atype, spin=spin, box=box)
     assert out["energy"].shape == (1, 1)
     assert out["atom_energy"].shape == (1, 6, 1)
     torch.testing.assert_close(out["mask_mag"][..., 0], atype == 0)
     assert {"mask_mag", "force_mag", "energy", "force"} <= set(
         model.translated_output_def()
     )
-    doubled = model(coord, atype, 2.0 * spin, box=box)
+    doubled = forward_graph(model, coord, atype, spin=2.0 * spin, box=box)
     assert not torch.allclose(out["energy"], doubled["energy"])
     graph, types, _ = build_batch_graph(
         model.atomic_model, coord, atype, box, bounded_neighbors=False
@@ -53,7 +54,7 @@ def test_spin_predictions_bias_and_reload() -> None:
             flat[name].reshape_as(out[name]), out[name], rtol=1e-12, atol=1e-12
         )
     with pytest.raises(ValueError, match="spin"):
-        model(coord, atype, spin[:, :1], box=box)
+        forward_graph(model, coord, atype, spin=spin[:, :1], box=box)
 
     data = model.serialize()
     shifts = coord.new_tensor([0.7, -1.2])
@@ -75,7 +76,7 @@ def test_spin_predictions_bias_and_reload() -> None:
     assert data["type"] == "native_spin"
     restored = BaseModel.deserialize(data).cpu().eval()
     assert isinstance(restored, NativeSpinEnergyModel)
-    actual = restored(coord, atype, spin, box=box)
+    actual = forward_graph(restored, coord, atype, spin=spin, box=box)
     torch.testing.assert_close(out["energy"], actual["energy"], rtol=1e-12, atol=1e-12)
 
 

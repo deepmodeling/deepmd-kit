@@ -5,14 +5,14 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa1 import (
+    DescrptDPA1,
+)
 from deepmd.dpmodel.neighbor.graph import (
     from_dense_quartet,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
-)
-from deepmd.execution.descriptors.dpa1 import (
-    DescrptDPA1,
 )
 from deepmd.execution.runtime import (
     env,

@@ -10,17 +10,18 @@ from deepmd.device import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptSeA,
+)
+from deepmd.dpmodel.fitting import (
+    EnergyFittingNet,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
-from deepmd.execution.heads import (
-    EnergyFittingNet,
-)
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 
 from ...cases.data.graphs import (
@@ -86,10 +87,14 @@ def test_model_precision_and_roundtrip(external: bool, precision: str) -> None:
         / 8
     )
     params = {"fparam": frame, "aparam": site}
-    double = model(coord, types, box, neighbor_list=provider, **params)
-    single = model(coord.float(), types, box, neighbor_list=provider, **params)
+    double = forward_graph(model, coord, types, box, neighbor_list=provider, **params)
+    single = forward_graph(
+        model, coord.float(), types, box, neighbor_list=provider, **params
+    )
     restored = EnergyModel.deserialize(model.serialize()).eval()
-    recovered = restored(coord, types, box, neighbor_list=provider, **params)
+    recovered = forward_graph(
+        restored, coord, types, box, neighbor_list=provider, **params
+    )
     torch.testing.assert_close(recovered, double, rtol=1e-7, atol=0)
     assert (
         set(double)
@@ -104,7 +109,9 @@ def test_model_precision_and_roundtrip(external: bool, precision: str) -> None:
     if external:
         return
     with pytest.raises(ValueError, match="fparam"):
-        model(coord, types, box, fparam=torch.vstack((frame, -frame)), aparam=site)
+        forward_graph(
+            model, coord, types, box, fparam=torch.vstack((frame, -frame)), aparam=site
+        )
 
     batch = build_batch_graph(model, None, coord, types, box, None)
     assert batch.graph.edge_vec.dtype == getattr(torch, precision)
@@ -112,7 +119,7 @@ def test_model_precision_and_roundtrip(external: bool, precision: str) -> None:
         batch.graph, batch.atype, fparam=frame, aparam=site.flatten(0, 1)
     )
     prepared = graph.evaluate(model, {}, input_precision=coord.dtype)
-    flat = model(coord, types, box, fparam=frame, aparam=site.flatten(1))
+    flat = forward_graph(model, coord, types, box, fparam=frame, aparam=site.flatten(1))
     for key in ("atom_energy", "energy"):
         expected = double[key]
         torch.testing.assert_close(

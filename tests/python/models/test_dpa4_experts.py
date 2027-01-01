@@ -56,6 +56,9 @@ from deepmd.dpmodel.nn.expert_route import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.programs.tracing import (
     model_structure_key,
 )
@@ -239,14 +242,16 @@ def test_expert_parameters_energy_and_forces() -> None:
     assert all(parameter.requires_grad for parameter in parameters.values())
     assert not any(is_expert_parameter(name) for name, _ in model.named_buffers())
     trained_like(model)
-    out = model(*batch)
+    out = forward_graph(model, *batch)
     assert_predictions("experts", {"energy": out["energy"]})
     step = 1e-5
     coord, atype, box = batch
     shifted = [coord.clone(), coord.clone()]
     shifted[0][0, 4] += step
     shifted[1][0, 4] -= step
-    upper, lower = (model(c, atype, box)["energy"][0, 0].item() for c in shifted)
+    upper, lower = (
+        forward_graph(model, c, atype, box)["energy"][0, 0].item() for c in shifted
+    )
     derivative = (lower - upper) / (2 * step)
     assert abs(derivative) > 1e-6
     np.testing.assert_allclose(
@@ -258,7 +263,7 @@ def test_expert_parameters_energy_and_forces() -> None:
     # A state dict restores the model.
     restored = build(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
     restored.load_state_dict(model.state_dict())
-    assert_same_output(restored(*batch), out)
+    assert_same_output(forward_graph(restored, *batch), out)
 
 
 @pytest.mark.parametrize(
@@ -282,7 +287,7 @@ def test_absent_elements_train_no_row(
     # Neither H nor C occurs, and one atom of every frame is padding.
     atype = torch.full_like(types, 2)
     atype[:, -1] = -1
-    out = model(coord, atype, box)
+    out = forward_graph(model, coord, atype, box)
     (out["energy"].sum() + out["force"].square().sum()).backward()
     oxygen_rows = [
         config.get("element", ["H", "C", "O"]).index("O")
@@ -312,11 +317,11 @@ def test_merge_aware_training_acts_in_training_only(
     batch = _inputs()
     moe = {"n_experts": 2, "mat_prob": 0.5}
     model = trained_like(build(model_params(moe, moe)).to(DEVICE)).eval()
-    full = model(*batch)["energy"].detach()
+    full = forward_graph(model, *batch)["energy"].detach()
 
     dropped = copy.deepcopy(model)
     merge_experts(dropped, ExpertScenario())
-    plain = dropped(*batch)["energy"].detach()
+    plain = forward_graph(dropped, *batch)["energy"].detach()
     assert torch.all((plain - full).abs() > 1e-8)
 
     draws = iter(((0.25, 0.75), (0.75, 0.25)))
@@ -331,11 +336,13 @@ def test_merge_aware_training_acts_in_training_only(
         torch.stack([plain[0], full[1]]),
         torch.stack([full[0], plain[1]]),
     ):
-        actual = model(*batch)["energy"]
+        actual = forward_graph(model, *batch)["energy"]
         torch.testing.assert_close(actual, expected, rtol=0, atol=1e-8)
     assert next(draws, None) is None
     model.eval()
-    torch.testing.assert_close(model(*batch)["energy"], full, rtol=0, atol=1e-12)
+    torch.testing.assert_close(
+        forward_graph(model, *batch)["energy"], full, rtol=0, atol=1e-12
+    )
 
 
 def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -350,7 +357,7 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
     # Without a preset, the bias follows the statistics of the model.
     params.pop("preset_out_bias")
     model = trained_like(build(params).to(DEVICE)).eval()
-    energy = model(*batch)["energy"].detach().cpu().numpy()
+    energy = forward_graph(model, *batch)["energy"].detach().cpu().numpy()
     energy += np.array([[0.5], [-1.25]])
     sample = [
         {
@@ -371,7 +378,7 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
     assert [module.training for module in model.modules()] == modes
     model.change_out_bias(lambda: sample, bias_adjust_mode="change-by-statistic")
     assert [module.training for module in model.modules()] == modes
-    calibrated = model.eval()(*batch)["energy"].detach().cpu().numpy()
+    calibrated = forward_graph(model.eval(), *batch)["energy"].detach().cpu().numpy()
     np.testing.assert_allclose(calibrated, energy, atol=1e-8, rtol=0)
 
 
@@ -383,7 +390,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     checkpoint = tmp_path / "moe.pt"
     save_checkpoint(checkpoint, model, params)
     state_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
-    expected = model(*batch, charge_spin=state_cs)
+    expected = forward_graph(model, *batch, charge_spin=state_cs)
 
     # Keeping the weights of every element reproduces the model.
     args = ["moe-merge", str(checkpoint), "--charge-spin", "1", "2"]
@@ -395,7 +402,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     assert merged_params["descriptor"]["default_chg_spin"] == [1.0, 2.0]
     assert merged.fixed_charge_spin == (1.0, 2.0)
     for kwargs in ({}, {"charge_spin": state_cs}):
-        assert_same_output(merged(*batch, **kwargs), expected)
+        assert_same_output(forward_graph(merged, *batch, **kwargs), expected)
 
     # The selected charge state must not replace the preset's reference state.
     np.testing.assert_array_equal(
@@ -405,7 +412,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     np.testing.assert_array_equal(
         restored.atomic_model.vacuum_charge_spin.cpu().numpy(), [[0.0, 1.0]] * 3
     )
-    assert_same_output(restored(*batch), expected)
+    assert_same_output(forward_graph(restored, *batch), expected)
 
     # Selected elements keep their weights on systems containing only those species.
     main([*args, "--elements", "H", "O", "-o", str(tmp_path / "ho.pt")])
@@ -414,7 +421,8 @@ def test_merge_entry_point(tmp_path: Path) -> None:
     atype = torch.tensor([[0, 2, 2, 0, 0, 0], [2, 2, 0, 0, 2, 2]], device=DEVICE)
     coord, _, box = batch
     assert_same_output(
-        merged(coord, atype, box), model(coord, atype, box, charge_spin=state_cs)
+        forward_graph(merged, coord, atype, box),
+        forward_graph(model, coord, atype, box, charge_spin=state_cs),
     )
     _check_merged_freeze(tmp_path / "ho.pt", merged)
 
@@ -439,7 +447,7 @@ def _check_merged_freeze(merged_file: Path, merged: BaseModel) -> None:
     """Deployment retains a vacuum reference with or without element experts."""
     batch = _inputs()
     assert merged.atomic_model.fitting_net.needs_vacuum_descriptor()
-    expected = merged(*batch)
+    expected = forward_graph(merged, *batch)
     frozen_file = merged_file.with_suffix(".pt2")
     names = ("energy", "force", "virial")
     deploy.freeze(
@@ -548,8 +556,8 @@ def test_merge_selects_the_task_of_the_head(tmp_path: Path, hybrid: bool) -> Non
         )
         merged, merged_params = load_checkpoint(merged_file)
         assert merged_params["task"] == head
-        expected = models[head](*batch)
-        actual = merged(*batch)
+        expected = forward_graph(models[head], *batch)
+        actual = forward_graph(merged, *batch)
         assert_same_output(actual, expected, atol=1e-10 if hybrid else 1e-5)
         energies[head] = actual["energy"][0].item()
     assert abs(energies["gas"] - energies["bulk"]) > 1e-4
@@ -701,9 +709,11 @@ def test_growing_experts_preserves_energy_and_force(
     original = trained_like(build(copy.deepcopy(params)).to(DEVICE)).eval()
     with torch.no_grad():
         original.atomic_model.fitting_net.nets[()].output_layer.w.add_(0.25)
-    expected = original(*batch)
+    expected = forward_graph(original, *batch)
     target = build(copy.deepcopy(target_params)).to(DEVICE).eval()
-    assert not torch.allclose(target(*batch)["energy"], expected["energy"])
+    assert not torch.allclose(
+        forward_graph(target, *batch)["energy"], expected["energy"]
+    )
     with pytest.raises(RuntimeError, match="Missing key"):
         copy.deepcopy(target).load_state_dict(original.state_dict())
     path = tmp_path / "source.pt"
@@ -716,7 +726,7 @@ def test_growing_experts_preserves_energy_and_force(
     for name in missing:
         if ".expert_router." not in name:
             assert not torch.count_nonzero(state[name]), name
-    assert_same_output(target(*batch), expected)
+    assert_same_output(forward_graph(target, *batch), expected)
 
     if source is None:
         save_checkpoint(path, target, target_params)
@@ -741,7 +751,9 @@ def test_existing_experts_require_complete_weights(tmp_path: Path) -> None:
     record = TrainingSource.load(init_model=str(path))
     target = build(copy.deepcopy(params)).to(DEVICE).eval()
     record.restore_weights(TaskModels(target))
-    assert_same_output(target(*_inputs()), original(*_inputs()))
+    assert_same_output(
+        forward_graph(target, *_inputs()), forward_graph(original, *_inputs())
+    )
     for suffix in (
         "descriptor.descrpt_list.0.expert_router.adamw_head",
         "fitting_net.task_weight.1",
@@ -854,7 +866,7 @@ def test_hybrid_expert_slots() -> None:
     fixed_cs = torch.tensor([[1.0, 2.0]] * 2, device=DEVICE)
     record = jitter_zero_arrays(two_model.serialize(), np.random.default_rng(11))
     original = BaseModel.deserialize(record).to(DEVICE).eval()
-    expected = original(*batch, charge_spin=fixed_cs)
+    expected = forward_graph(original, *batch, charge_spin=fixed_cs)
     merged_two = copy.deepcopy(original)
     merge_experts(
         merged_two, ExpertScenario(charge_spin=[1.0, 2.0], elements=ALL_ELEMENTS)
@@ -864,8 +876,10 @@ def test_hybrid_expert_slots() -> None:
         merged_two.atomic_model.preset_out_bias["@charge_spin"],
         original.atomic_model.preset_out_bias["@charge_spin"],
     )
-    assert_same_output(merged_two(*batch), expected)
-    assert_same_output(merged_two(*batch, charge_spin=fixed_cs), expected)
+    assert_same_output(forward_graph(merged_two, *batch), expected)
+    assert_same_output(
+        forward_graph(merged_two, *batch, charge_spin=fixed_cs), expected
+    )
 
     swapped_leaf = copy.deepcopy(second_leaf)
     swapped_leaf["moe"] = {"n_experts": 0, "element": ["H", "O"]}

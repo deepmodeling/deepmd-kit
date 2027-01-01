@@ -5,11 +5,11 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4 import (
+    DescrptDPA4,
+)
 from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
     EdgeCache,
-)
-from deepmd.execution.descriptors.dpa4 import (
-    DescrptDPA4,
 )
 
 from .....cases.data.cluster import (

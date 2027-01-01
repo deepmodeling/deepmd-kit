@@ -95,10 +95,6 @@ class UniMolPretrainFitting(BaseFitting):
     # Token logits and geometry predictions have no per-element offset.
     calibrate_output = None
 
-    _lm_head_cls = MaskLMHead
-    _coord_head_cls = NonLinearHead
-    _distance_head_cls = DistanceHead
-
     def __init__(
         self,
         ntypes: int,
@@ -117,6 +113,7 @@ class UniMolPretrainFitting(BaseFitting):
         mixed_types: bool = True,
         layer_records: dict | None = None,
     ) -> None:
+        super().__init__()
         del mixed_types
         self.type_map = list(type_map) if type_map is not None else None
         self.ntypes = ntypes
@@ -130,19 +127,15 @@ class UniMolPretrainFitting(BaseFitting):
             logits = layer_records["lm_head"]
             coord = layer_records["pair2coord_proj"]
             dist = layer_records["dist_head_net"]
-            self.lm_head = (
-                None if logits is None else self._lm_head_cls.deserialize(logits)
-            )
+            self.lm_head = None if logits is None else MaskLMHead.deserialize(logits)
             self.pair2coord_proj = (
-                None if coord is None else self._coord_head_cls.deserialize(coord)
+                None if coord is None else NonLinearHead.deserialize(coord)
             )
-            self.dist_head = (
-                None if dist is None else self._distance_head_cls.deserialize(dist)
-            )
+            self.dist_head = None if dist is None else DistanceHead.deserialize(dist)
             return
 
         self.lm_head = (
-            self._lm_head_cls(
+            MaskLMHead(
                 dim_descrpt,
                 n_token,
                 activation_function,
@@ -153,7 +146,7 @@ class UniMolPretrainFitting(BaseFitting):
             else None
         )
         self.pair2coord_proj = (
-            self._coord_head_cls(
+            NonLinearHead(
                 attention_heads,
                 1,
                 activation_function,
@@ -165,7 +158,7 @@ class UniMolPretrainFitting(BaseFitting):
             else None
         )
         self.dist_head = (
-            self._distance_head_cls(
+            DistanceHead(
                 attention_heads, activation_function, precision, child_seed(seed, 2)
             )
             if dist_head
@@ -201,7 +194,7 @@ class UniMolPretrainFitting(BaseFitting):
             variables.append(OutputVariableDef(name, [1], atomic=False))
         return FittingOutputDef(variables)
 
-    def call(
+    def forward(
         self, backbone: dict[str, Array], *, outputs: tuple[str, ...] | None = None
     ) -> dict[str, Array]:
         """Run the heads on the token-resolution backbone output.

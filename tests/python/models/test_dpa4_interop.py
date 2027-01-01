@@ -16,6 +16,9 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.composition import (
     BaseModel,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -180,8 +183,8 @@ class TestDPA4Interop:
             assert descriptor.radial_basis.envelope is None
         coord, atype, cell = periodic_geometry([0, 0, 0, 1, 1], env.DEVICE)
         coord.requires_grad_(True)
-        expected = model(coord, atype, cell.reshape(1, 9))
-        actual = restored(coord, atype, cell.reshape(1, 9))
+        expected = forward_graph(model, coord, atype, cell.reshape(1, 9))
+        actual = forward_graph(restored, coord, atype, cell.reshape(1, 9))
         assert expected["force"].abs().max().item() > 1e-10
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(

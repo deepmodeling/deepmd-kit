@@ -82,7 +82,6 @@ from deepmd.execution.runtime.device import (
 )
 from deepmd.execution.runtime.target import (
     backend_device,
-    use_amp_infer,
 )
 
 __all__ = [
@@ -565,9 +564,6 @@ def _is_supported(conv: Any) -> bool:
     return (
         conv.mmax == 1
         and conv.n_atten_head == 1
-        # Mixed precision changes the interaction-block operands even
-        # when parameters and geometric inputs are stored in float32.
-        and not use_amp_infer()
         # The fused softmax shares the attention layout with the value stream.
         and conv.attn_n_focus == conv.n_focus
         and conv.attn_focus_dim == conv.so2_focus_dim
@@ -599,7 +595,7 @@ def _device_ridge_scale() -> float:
         return float(torch.ops.deepmd.dpa4_fp32_ridge()) / _RIDGE_REF
 
 
-def _profitable(conv: Any) -> bool:
+def _profitable(conv: Any, *, triton_value: bool = False) -> bool:
     """Whether the fused convolution is expected to beat the path it replaces.
 
     One mixing layer costs ``M0^2 + M1^2 + Cf * GATE`` multiply-adds per edge
@@ -618,7 +614,7 @@ def _profitable(conv: Any) -> bool:
     ridge_scale = _device_ridge_scale()
     budget = _MAX_PROFITABLE_LAYER_FMA * ridge_scale
     if (
-        getattr(conv, "_triton_value_path", None) is not None
+        triton_value
         and conv.parity
         and len(conv.so2_linears) == 2
         and ridge_scale < 0.2
@@ -631,7 +627,7 @@ def _profitable(conv: Any) -> bool:
     return per_layer * conv.n_focus <= budget
 
 
-def make_cuda_so2_conv(conv: Any) -> SO2ConvCuda | None:
+def make_cuda_so2_conv(conv: Any, *, triton_value: bool = False) -> SO2ConvCuda | None:
     """
     Build the fused CUDA value-path entry for a convolution block.
 
@@ -655,7 +651,7 @@ def make_cuda_so2_conv(conv: Any) -> SO2ConvCuda | None:
         op_available()
         and wigner_runs.op_available()
         and _is_supported(conv)
-        and _profitable(conv)
+        and _profitable(conv, triton_value=triton_value)
     ):
         return None
     mixer = conv.radial_degree_mixer

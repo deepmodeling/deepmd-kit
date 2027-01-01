@@ -35,7 +35,7 @@ class BufferList(torch.nn.Module):
     """Hold tensors as persistent buffers behind the interface of a list.
 
     An index table moves with its module and enters the ``state_dict``, but no
-    optimizer updates it, which makes it a buffer rather than a parameter. The
+    optimizer updates it, which makes it a buffer. The
     entries are registered under their positions, the keys a
     ``torch.nn.ParameterList`` uses.
 
@@ -58,6 +58,40 @@ class BufferList(torch.nn.Module):
 
     def __iter__(self) -> Iterator[torch.Tensor]:
         return iter(self._buffers.values())
+
+
+def set_buffer(
+    owner: torch.nn.Module, name: str, value: Any, *, persistent: bool = True
+) -> None:
+    """Place a buffer with its owner, preserving the device of an existing slot."""
+    if name in vars(owner):
+        delattr(owner, name)
+    owner.register_buffer(name, state_tensor(owner, value, name), persistent=persistent)
+
+
+def set_parameter(
+    owner: torch.nn.Module, name: str, value: Any, *, trainable: bool = True
+) -> None:
+    """Register a weight or share an existing parameter by identity."""
+    if name in vars(owner):
+        delattr(owner, name)
+    owner.register_parameter(
+        name, parameter(owner, value, trainable=trainable, name=name)
+    )
+
+
+def buffer_list(owner: torch.nn.Module, items: Iterable) -> BufferList:
+    """Register an ordered sequence of tensors on the owner's device."""
+    return BufferList(state_tensor(owner, item) for item in items)
+
+
+def parameter_list(
+    owner: torch.nn.Module, items: Iterable, *, trainable: bool = True
+) -> torch.nn.ParameterList:
+    """Register ordered weights with the same training policy."""
+    return torch.nn.ParameterList(
+        [parameter(owner, item, trainable=trainable) for item in items]
+    )
 
 
 type TensorVersions = list[tuple[WeakIdRef, int, int]]
@@ -147,38 +181,12 @@ class SharedState(torch.nn.Module):
 class Module(torch.nn.Module):
     """Own parameters, persistent buffers and derived inference values.
 
-    PyTorch initializes the module containers before passing the original
-    arguments to the physical layer. Constructors bind individual fields at
-    their definition so parameter identity and optimizer order are explicit.
+    Constructors register individual fields in optimizer order.
+    Derived weights are local to each module and never enter a checkpoint.
     """
 
     call_super_init = True
     forward = NativeOP.__call__
-    _module_list = torch.nn.ModuleList
-
-    def _bind_buffer(self, name: str, value: Any, persistent: bool) -> None:
-        if name in self.__dict__:
-            delattr(self, name)
-        self.register_buffer(
-            name, state_tensor(self, value, name), persistent=persistent
-        )
-
-    def _bind_parameter(self, name: str, value: Any, trainable: bool) -> None:
-        if name in self.__dict__:
-            delattr(self, name)
-        self.register_parameter(
-            name, parameter(self, value, trainable=trainable, name=name)
-        )
-
-    def _buffer_list(self, items: Iterable) -> BufferList:
-        return BufferList(state_tensor(self, item) for item in items)
-
-    def _parameter_list(
-        self, items: Iterable, trainable: bool
-    ) -> torch.nn.ParameterList:
-        return torch.nn.ParameterList(
-            [parameter(self, item, trainable=trainable) for item in items]
-        )
 
     def __getstate__(self) -> dict[str, Any]:
         """A copy derives its own weights from its own tensors."""

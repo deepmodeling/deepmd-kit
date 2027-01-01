@@ -58,6 +58,9 @@ from deepmd.execution.runtime.batch_size import (
 from deepmd.execution.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
 )
+from deepmd.execution.runtime.policy import (
+    validation_policy,
+)
 from deepmd.metrics.errors import (
     compute_error_stat,
 )
@@ -341,7 +344,6 @@ class _ValidationModel:
     ) -> None:
         self.task = task
         self.model = task.model
-        self.compile_validation = task.compile_validation
         self._evaluators = {}
         if model_ema is not None:
             self.model = model_ema.model_for_validation(task.model)
@@ -410,13 +412,14 @@ class _ValidationModel:
         if "atom_ener_coeff" in conditions:
             fields = fields.difference(("energy",)).union(("atom_energy",))
         if fields not in self._evaluators:
-            self._evaluators[fields] = execution.bind(
-                self.model,
-                execution.Request(tuple(sorted(fields))),
-                execution.Target(env.DEVICE),
-                graph_method=getattr(self.model, "neighbor_graph_method", "dense"),
-                compile=self.compile_validation,
-            )
+            with validation_policy(self.task.validation_policy):
+                self._evaluators[fields] = execution.bind(
+                    self.model,
+                    execution.Request(tuple(sorted(fields))),
+                    execution.Target(env.DEVICE),
+                    graph_method=getattr(self.model, "neighbor_graph_method", "dense"),
+                    compile=self.task.validation_policy.compiled_infer,
+                )
         evaluate = self._evaluators[fields]
 
         def predict_batch(

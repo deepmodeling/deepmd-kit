@@ -35,6 +35,9 @@ from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
     open_stat_file,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 
 from ...cases.data.graphs import (
     FixedNeighbors,
@@ -99,8 +102,8 @@ def test_site_and_frame_predictions(case: str) -> None:
     head = _HEADS[case]
     config = standard_model_config({"numb_fparam": 0, **head.fitting})
     model = build(model_args().normalize_value(config))
-    output = model(
-        *map(to_torch_tensor, water_inputs()), request=frozenset(head.fields)
+    output = forward_graph(
+        model, *map(to_torch_tensor, water_inputs()), request=frozenset(head.fields)
     )
     assert_predictions(
         case,
@@ -162,7 +165,7 @@ def test_task_embedding(case: str) -> None:
     outputs = []
     for index in (0, 1):
         model.set_case_embd(index)
-        result = model(*inputs, request=frozenset(head.fields))
+        result = forward_graph(model, *inputs, request=frozenset(head.fields))
         assert_predictions(
             f"{case}-case{index}", {key: result[key] for key in head.fields}
         )

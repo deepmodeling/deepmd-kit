@@ -16,6 +16,9 @@ from deepmd.dpmodel.atomic_model import (
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.dpmodel.long_range import (
+    BaseLongRange,
+)
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     segment_sum,
@@ -23,8 +26,8 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
 )
-from deepmd.execution.interactions import (
-    BaseLongRange,
+from deepmd.execution.programs.graph import (
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -69,7 +72,7 @@ class _ContractLongRange(BaseLongRange):
     def uses_charge_spin(self) -> bool:
         return False
 
-    def call(
+    def forward(
         self,
         descriptor: torch.Tensor,
         atype: torch.Tensor,
@@ -305,7 +308,7 @@ def test_l1_long_range_vacuum_derivatives_and_short_range_isolation(
         return features
 
     sr_desc.call_graph = spy_call_graph
-    sr_out = short_range(coord, atype)
+    sr_out = forward_graph(short_range, coord, atype)
     sr_desc.call_graph = orig_call_graph
     assert seen_l1 and all(not requested and l1 is None for requested, l1 in seen_l1)
 
@@ -320,12 +323,12 @@ def test_l1_long_range_vacuum_derivatives_and_short_range_isolation(
     atomic.set_out_bias(sr_bias.clone())
     model = EnergyModel(atomic_model_=atomic).to(env.DEVICE).eval()
 
-    out = model(coord, atype, do_atomic_virial=True)
+    out = forward_graph(model, coord, atype, do_atomic_virial=True)
     assert (out["energy"] - sr_out["energy"]).abs().item() > 1e-4
 
     # Vacuum reference: isolated atom keeps its reference bias and folds exactly.
-    isolated = model(
-        coord[:, :1], atype[:, :1], charge_spin=_tensor(np.array([[0.0, 1.0]]))
+    isolated = forward_graph(
+        model, coord[:, :1], atype[:, :1], charge_spin=_tensor(np.array([[0.0, 1.0]]))
     )
     torch.testing.assert_close(
         isolated["energy"].reshape(()),
@@ -336,7 +339,7 @@ def test_l1_long_range_vacuum_derivatives_and_short_range_isolation(
     folded = copy.deepcopy(model)
     folded.fold_vacuum_reference()
     torch.testing.assert_close(
-        folded(coord, atype)["energy"], out["energy"], atol=1e-12, rtol=0
+        forward_graph(folded, coord, atype)["energy"], out["energy"], atol=1e-12, rtol=0
     )
 
     _assert_energy_derivatives(

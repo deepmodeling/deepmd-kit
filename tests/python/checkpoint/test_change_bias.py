@@ -29,6 +29,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.tasks import (
     TaskModels,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -433,8 +436,8 @@ def test_physical_spin_bias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     types = torch.tensor([[0, 1, 1]], device=bias.device)
     spins = torch.zeros_like(coords)
     spins[0, 0, 2] = 1
-    before = model(coords, types, spin=spins)
-    after = edited(coords, types, spin=spins)
+    before = forward_graph(model, coords, types, spin=spins)
+    after = forward_graph(edited, coords, types, spin=spins)
     torch.testing.assert_close(after["energy"], before["energy"] - 3)
     for key in ("force", "virial", "force_mag"):
         torch.testing.assert_close(after[key], before[key])
@@ -478,7 +481,8 @@ def test_bias_adjustment_with_frame_parameters() -> None:
 
     # Opposite residuals require opposite changes of 2 eV per O and -1 eV per H.
     sample["fparam"] = np.array([[2.0], [8.0]])
-    prediction = model(
+    prediction = forward_graph(
+        model,
         torch.as_tensor(coord, device=DEVICE),
         torch.as_tensor(atype, device=DEVICE),
         fparam=torch.as_tensor(sample["fparam"], device=DEVICE),

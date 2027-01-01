@@ -18,14 +18,9 @@ from threading import (
 )
 from typing import (
     TYPE_CHECKING,
-    Protocol,
 )
 
 import torch
-
-from deepmd.dpmodel.computation import (
-    SiteExchange,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -87,14 +82,6 @@ def _register_exchange(
             torch.library.register_fake(op)(fake)
             torch.library.register_autograd(op, derivative, setup_context=setup_context)
         _registered_exchanges.add(name)
-
-
-class RowExchange(Protocol):
-    """Refresh halo features with an adjoint that accumulates on their owners."""
-
-    def exchange(self, rows: torch.Tensor, /) -> torch.Tensor:
-        """Exchange a contiguous matrix of owned and halo features."""
-        ...
 
 
 @dataclass(frozen=True)
@@ -218,69 +205,48 @@ def ensure_border_exchange_registered() -> None:
     )
 
 
-def _exchange_rows(
-    rows: torch.Tensor, comm_dict: dict[str, torch.Tensor] | RowExchange
-) -> torch.Tensor:
-    """Exchange one row per physical atom, with owned atoms first per frame."""
-    if not isinstance(comm_dict, dict):
-        return comm_dict.exchange(rows.contiguous())
-    if "has_spin" in comm_dict:
-        raise NotImplementedError("Graph exchange does not accept dense spin metadata.")
-    owners = comm_dict.get("owner_index")
-    if owners is not None:
-        mapped = rows.index_select(0, owners)
-        if rows.shape[0] == owners.shape[0]:
-            return mapped
-        # Isolated reference nodes follow the physical rows and remain local.
-        return torch.cat((mapped, rows[owners.shape[0] :]), dim=0)
+@dataclass(frozen=True, slots=True)
+class HostExchange:
+    """Refresh physical rows using a local owner map or host MPI send lists.
 
-    ensure_comm_registered()
-    return torch.ops.deepmd_export.border_op(
-        comm_dict["send_list"],
-        comm_dict["send_proc"],
-        comm_dict["recv_proc"],
-        comm_dict["send_num"],
-        comm_dict["recv_num"],
-        rows,
-        comm_dict["communicator"],
-        comm_dict["nlocal"],
-        comm_dict["nghost"],
-    )
-
-
-def exchange_graph_rows(
-    rows: torch.Tensor, comm_dict: dict[str, torch.Tensor] | RowExchange | SiteExchange
-) -> torch.Tensor:
-    """Refresh halo features in graph node order.
-
-    Parameters
-    ----------
-    rows
-        Node features with shape (N, W), including halo sites and any
-        isolated reference nodes.
-    comm_dict
-        A row exchange or a dictionary of communication tensors.
-        Local images use an ``owner_index`` mapping every physical row to
-        its owner on the flat batch axis. MPI uses the send and receive
-        lists of one frame. A site exchange maps both nodes of each
-        physical atom to a single transport row.
-
-    Returns
-    -------
-    torch.Tensor
-        Features in the original site order with halo rows from their owners.
+    A local ``owner_index`` maps all images to their rows on the flat batch
+    axis. MPI send and receive lists describe one frame. The host retains
+    the storage for all tensors and referenced lists through the pullback.
     """
-    if not isinstance(comm_dict, SiteExchange):
-        return _exchange_rows(rows, comm_dict)
-    site_index = comm_dict.pairs
 
-    # The exchange packs each atom's two sites into one feature row.
-    # Keeping the atom axis intact in both directions prevents Inductor
-    # from specializing its length when repartitioning (2*M, W) as (M, 2*W).
-    # Isolated vacuum references outside site_index remain local.
-    paired = rows[site_index]
-    received = _exchange_rows(paired.flatten(1), comm_dict.physical)
-    return rows.index_put((site_index,), received.reshape_as(paired))
+    tensors: dict[str, torch.Tensor]
+
+    def __post_init__(self) -> None:
+        if "has_spin" in self.tensors:
+            raise NotImplementedError(
+                "Graph exchange does not accept dense spin metadata."
+            )
+
+    @property
+    def owner_index(self) -> torch.Tensor | None:
+        return self.tensors.get("owner_index")
+
+    def exchange(self, rows: torch.Tensor, /) -> torch.Tensor:
+        """Exchange one row per physical atom, preserving private references."""
+        owners = self.owner_index
+        if owners is not None:
+            mapped = rows.index_select(0, owners)
+            if rows.shape[0] == owners.shape[0]:
+                return mapped
+            return torch.cat((mapped, rows[owners.shape[0] :]), dim=0)
+
+        ensure_comm_registered()
+        return torch.ops.deepmd_export.border_op(
+            self.tensors["send_list"],
+            self.tensors["send_proc"],
+            self.tensors["recv_proc"],
+            self.tensors["send_num"],
+            self.tensors["recv_num"],
+            rows,
+            self.tensors["communicator"],
+            self.tensors["nlocal"],
+            self.tensors["nghost"],
+        )
 
 
 def _border_op_fake(

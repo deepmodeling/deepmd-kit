@@ -10,6 +10,12 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.attention import (
+    GatedAttentionLayer,
+)
+from deepmd.dpmodel.descriptor.dpa1 import (
+    DescrptDPA1,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
     from_dense_quartet,
@@ -19,10 +25,6 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
-)
-from deepmd.execution.descriptors.dpa1 import (
-    DescrptDPA1,
-    GatedAttentionLayer,
 )
 from deepmd.execution.runtime import (
     env,
@@ -229,7 +231,7 @@ class TestGraphAttentionParity:
 
     def test_se_atten_v2_graph_equals_dense(self) -> None:
         """The stripped descriptor preserves smooth attention on a ranked graph."""
-        from deepmd.execution.descriptors import (
+        from deepmd.dpmodel.descriptor import (
             DescrptSeAttenV2,
         )
 

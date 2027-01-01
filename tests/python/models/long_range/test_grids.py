@@ -6,6 +6,7 @@ import warnings
 
 import numpy as np
 import pytest
+import torch
 
 from deepmd.dpmodel.long_range import (
     COULOMB_CONSTANT,
@@ -416,6 +417,7 @@ def test_periodic_grid_defaults_and_legacy_record() -> None:
     ("mode", "bounds", "alpha"),
     [("ragged", None, 1.5), ("fixed", [5, 5, 5], 0.05)],
 )
+@torch.no_grad()
 def test_decoupled_k_grid_ignores_kernel_drift(
     mode: str, bounds: list[int] | None, alpha: float
 ) -> None:
@@ -432,7 +434,7 @@ def test_decoupled_k_grid_ignores_kernel_drift(
         LESKernel(alpha=0.3).kspace_cutoff(1e-8)
     )
     initial = _module_topologies(decoupled, coord, n_node, box, atype)[K_GRID]
-    decoupled.kernel.log_alpha = np.log(alpha)
+    decoupled.kernel.log_alpha.fill_(np.log(alpha))
     drifted = _module_topologies(decoupled, coord, n_node, box, atype)[K_GRID]
     np.testing.assert_array_equal(drifted.vec, initial.vec)
     np.testing.assert_array_equal(drifted.mask, initial.mask)
@@ -440,7 +442,7 @@ def test_decoupled_k_grid_ignores_kernel_drift(
         coupled = _long_range(periodic=True, k_grid_mode=mode)
         reference = _module_topologies(coupled, coord, n_node, box, atype)[K_GRID]
         np.testing.assert_array_equal(initial.vec, reference.vec)
-        coupled.kernel.log_alpha = np.log(alpha)
+        coupled.kernel.log_alpha.fill_(np.log(alpha))
         moved = _module_topologies(coupled, coord, n_node, box, atype)[K_GRID]
         assert np.sum(moved.mask) > np.sum(initial.mask)
 

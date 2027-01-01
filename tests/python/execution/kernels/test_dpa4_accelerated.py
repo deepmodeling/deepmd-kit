@@ -13,24 +13,27 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.execution.descriptors.dpa4 import (
+from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
-from deepmd.execution.descriptors.dpa4_nn.embedding import (
+from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
     GeometricInitialEmbedding,
 )
-from deepmd.execution.descriptors.dpa4_nn.grid_net import (
+from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
     S2GridNet,
     SO3GridNet,
 )
-from deepmd.execution.descriptors.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     SO2Convolution,
 )
-from deepmd.execution.descriptors.dpa4_nn.wignerd import (
+from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
     WignerDCalculator,
 )
 from deepmd.execution.kernels import (
     dispatch,
+)
+from deepmd.execution.kernels.dpa4.convolution import (
+    KernelTarget,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
     edge_radial,
@@ -40,6 +43,10 @@ from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
     wigner_dense,
     wigner_runs,
     zonal_scatter,
+)
+from deepmd.execution.kernels.dpa4.selection import (
+    _accelerated_monomials,
+    select_functions,
 )
 from deepmd.execution.kernels.dpa4.topology import (
     edge_csr,
@@ -66,6 +73,7 @@ from ....cases.models.native_spin import (
 )
 from ...support.dpa4_kernels import (
     kernel_descriptor,
+    selected,
     trace_so2,
 )
 from ...support.dpa4_parity import (
@@ -121,19 +129,19 @@ def test_fp32_only_cuda_bindings(
 
     assert len(initial_embeddings) == 1
     assert grid_nets
-    assert (descriptor._cuda_radial_fn is not None) is expected_bound
-    assert all(module._cuda_scatter is expected_bound for module in initial_embeddings)
+    functions = selected(descriptor)
+    geometry = functions.geometry.__self__
+    assert (geometry.radial is not None) is expected_bound
     assert all(
-        (module._grid_pair_fn is not None) is expected_bound for module in grid_nets
+        (module in functions.layers) is expected_bound for module in initial_embeddings
     )
-    cpu_zonal = torch.empty(1)
-    assert all(not module._can_fuse_scatter(cpu_zonal) for module in initial_embeddings)
+    assert all((module in functions.layers) is expected_bound for module in grid_nets)
+    traced = select_functions(descriptor, device=torch.device("cuda"), deployment=True)
     for module in initial_embeddings:
-        module._force_fused_scatter = True
-    assert all(
-        module._can_fuse_scatter(cpu_zonal) is expected_bound
-        for module in initial_embeddings
-    )
+        assert (module in traced.layers) is expected_bound
+        if expected_bound:
+            assert functions.layers[module].keywords["target"].export_device is None
+            assert traced.layers[module].keywords["target"].export_device.type == "cuda"
 
 
 @pytest.mark.usefixtures("calibrated_so2_device")
@@ -167,11 +175,9 @@ def test_degree_one_dispatch_by_device_ridge(
         lmax=1,
         n_focus=1,
         so2_linears=[None] * depth,
-        _triton_value_path=object(),
     )
     monkeypatch.setattr(so2_conv, "_device_ridge_scale", lambda: ridge_scale)
-    assert so2_conv._profitable(conv) is expected
-    conv._triton_value_path = None
+    assert so2_conv._profitable(conv, triton_value=True) is expected
     assert so2_conv._profitable(conv)
 
 
@@ -214,7 +220,9 @@ class TestDPA4AcceleratedParity(DPA4Frame):
     def _step(self, descriptor: DescrptDPA4) -> tuple[torch.Tensor, torch.Tensor]:
         """Evaluate one descriptor output and its coordinate gradient."""
         coord, *neighbors = self.inputs(torch.float32)
-        output = descriptor(coord.requires_grad_(), *neighbors)[0]
+        output = descriptor(
+            coord.requires_grad_(), *neighbors, functions=selected(descriptor)
+        )[0]
         gradient = torch.autograd.grad(output.sum(), coord)[0]
         return output.detach(), gradient.detach()
 
@@ -242,7 +250,8 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         # rounding before a BF16 projection cannot change the comparison.
         if amp:
             monkeypatch.setenv("DP_CUDA_INFER", "1")
-        expected = self._step(DescrptDPA4.deserialize(data).to(self.device).eval())
+        descriptor = DescrptDPA4.deserialize(data).to(self.device).eval()
+        expected = self._step(descriptor)
         monkeypatch.setenv("DP_CUDA_INFER", "2")
         accelerated = DescrptDPA4.deserialize(data).to(self.device).eval()
         calls = trace_so2(monkeypatch, accelerated)
@@ -303,7 +312,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
 
         monkeypatch.setenv("DP_CUDA_INFER", "1")
         restored = DescrptDPA4.deserialize(data).to(self.device).eval()
-        assert restored._cuda_radial_fn is not None
+        assert selected(restored).geometry.__self__.radial is not None
         calls: list[tuple[int, ...]] = []
         original = edge_radial.EdgeRadialCuda.__call__
 
@@ -348,9 +357,13 @@ class TestDPA4AcceleratedParity(DPA4Frame):
 
         monkeypatch.setenv("DP_CUDA_INFER", "2")
         fused = DescrptDPA4.deserialize(data).to(self.device).eval()
-        assert all(block.so2_conv._cuda_conv_fn is not None for block in fused.blocks)
+        layers = selected(fused).layers
         assert all(
-            block.so2_conv._inference_runs is block.so2_conv._cuda_conv_fn.runs
+            layers[block.so2_conv].cuda_conv_fn is not None for block in fused.blocks
+        )
+        assert all(
+            layers[block.so2_conv].inference_runs
+            is layers[block.so2_conv].cuda_conv_fn.runs
             for block in fused.blocks
         )
         calls = trace_so2(monkeypatch, fused)
@@ -416,11 +429,12 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             for module in accelerated.modules()
             if isinstance(module, SO2Convolution)
         )
-        assert conv._cuda_conv_fn is not None
-        assert conv._flash_atten_fn is not None
-        assert conv._cuda_value_train is None
-        assert accelerated._wigner_free_conv
-        assert not accelerated._build_full_wigner()
+        functions = selected(accelerated)
+        conv = functions.layers[conv]
+        assert conv.cuda_conv_fn is not None
+        assert conv.flash_atten_fn is not None
+        assert conv.cuda_value_train is None
+        assert functions.geometry.__self__.provider(accelerated) is not None
 
         calls = trace_so2(monkeypatch, accelerated)
         actual = self._step(accelerated)
@@ -466,12 +480,14 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             n_blocks=1,
         )
         data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(71))
-        expected = self._step(DescrptDPA4.deserialize(data).to(self.device).eval())
+        descriptor = DescrptDPA4.deserialize(data).to(self.device).eval()
+        expected = self._step(descriptor)
 
         stack = Mock(wraps=so2_stack_fp16x3.mixing_stack_fp16x3)
         monkeypatch.setattr(so2_stack_fp16x3, "mixing_stack_fp16x3", stack)
         monkeypatch.setenv("DP_TRITON_INFER", "3")
-        actual = self._step(DescrptDPA4.deserialize(data).eval().to(self.device))
+        descriptor = DescrptDPA4.deserialize(data).eval().to(self.device)
+        actual = self._step(descriptor)
         assert stack.called is (not amp)
         torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
 
@@ -518,18 +534,20 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             for module in accelerated.modules()
             if isinstance(module, WignerDCalculator)
         )
+        functions = selected(accelerated)
+        so2 = functions.layers[so2]
         if backend == "triton":
-            assert so2._flash_atten_fn is not None
-            assert so2._triton_value_path is not None
-            assert wigner._use_triton_monomials
+            assert so2.flash_atten_fn is not None
+            assert so2.triton_value_path is not None
+            assert functions.layers[wigner].keywords["target"].infer
         elif backend == "cuda":
-            assert so2._cuda_conv_fn is not None
-            assert accelerated._cuda_radial_fn is not None
-            assert accelerated._cuda_wigner_fn is not None
+            assert so2.cuda_conv_fn is not None
+            assert functions.geometry.__self__.radial is not None
+            assert functions.geometry.__self__.wigner is not None
         else:
-            assert so2._flash_atten_fn is not None
-            assert so2._cutile_value_path is not None
-            assert wigner._use_cutile_monomials
+            assert so2.flash_atten_fn is not None
+            assert so2.cutile_value_path is not None
+            assert functions.layers[wigner].keywords["cutile"]
 
         calls = trace_so2(monkeypatch, accelerated)
         actual = self._step(accelerated)
@@ -630,7 +648,8 @@ def test_compensated_stack_checks_reloaded_weights(
     monkeypatch.setattr(so2_value_path, "TRITON_AVAILABLE", True)
     monkeypatch.setattr(so2_value_path, "stack_fp16x3_configs", lambda *a, **kw: ())
     conv = kernel_descriptor(2, [8], 4.0).blocks[0].so2_conv
-    path = conv._triton_value_path
+    operation = selected(conv).layers[conv]
+    path = operation.triton_value_path
     initial = copy.deepcopy(conv.state_dict())
     linear = conv.so2_linears[-1]
     x = linear.weight_m0
@@ -642,7 +661,7 @@ def test_compensated_stack_checks_reloaded_weights(
             packed, compensated = path._pack_weights(x)
             assert compensated is eligible
             assert path._pack_weights(x)[0] is packed
-        conv.prepare_triton_weights()
+        operation.prepare_triton_weights(conv)
         assert not path._pack_weights(x)[1]
         conv.load_state_dict(initial)
         assert path._pack_weights(x)[1]
@@ -687,11 +706,13 @@ def test_native_spin_cuda_matches_reference_and_symmetry(
     )
     data = jitter_zero_arrays(native.serialize(), np.random.default_rng(319))
     reference = DescrptDPA4.deserialize(data).cuda().eval()
+    dense_functions = selected(reference)
     monkeypatch.setenv("DP_CUDA_INFER", "2")
     fused = DescrptDPA4.deserialize(data).cuda().eval()
     conv = fused.blocks[0].so2_conv
-    assert conv._cuda_conv_fn is not None
-    assert fused._cuda_radial_fn is not None
+    functions = selected(fused)
+    assert functions.layers[conv].cuda_conv_fn is not None
+    assert functions.geometry.__self__.radial is not None
     coord_array, atype_array, spin_array, nlist_array = four_atom_spin_inputs()
     coord = torch.as_tensor(coord_array, dtype=torch.float32, device="cuda")
     atype = torch.as_tensor(atype_array, device="cuda")
@@ -703,7 +724,13 @@ def test_native_spin_cuda_matches_reference_and_symmetry(
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         positions = positions.detach().requires_grad_(True)
         moments = moments.detach().requires_grad_(True)
-        output = model(positions, atype, nlist, spin=moments)[0]
+        output = model(
+            positions,
+            atype,
+            nlist,
+            spin=moments,
+            functions=dense_functions if model is reference else selected(model),
+        )[0]
         dr, ds = torch.autograd.grad(output.sum(), (positions, moments))
         return output.detach(), dr.detach(), ds.detach()
 
@@ -945,7 +972,7 @@ def test_triton_boundary_fallbacks_and_fp16_eval_autocast(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Eval float16 autocast disables bfloat16-pinned kernels and ops guard shapes/devices."""
-    from deepmd.execution.descriptors.dpa4_nn.so2 import (
+    from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
         SO2Linear,
     )
     from deepmd.execution.kernels.dpa4.gpu.nv.triton.grid_pair import (
@@ -997,17 +1024,18 @@ def test_triton_boundary_fallbacks_and_fp16_eval_autocast(
     if not (is_nvidia(env.DEVICE) and torch.cuda.is_available()):
         return
 
-    from deepmd.execution.descriptors.dpa4_nn.wignerd import (
+    from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
         WignerDCalculator,
     )
 
     # cuTile monomials stay eager-only once an export target is bound.
     wigner = WignerDCalculator(lmax=2, precision="float32").to("cuda").eval()
-    wigner._use_cutile_monomials = True
-    wigner._use_triton_monomials = False
-    wigner.set_export_device(torch.device("cpu"))
+    target = KernelTarget(0, 0, torch.device("cpu"))
     quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device="cuda", dtype=torch.float32)
-    assert wigner._accelerated_monomials(quat, "exp_l2", 4) is None
+    assert (
+        _accelerated_monomials(wigner, quat, "exp_l2", 4, target=target, cutile=True)
+        is None
+    )
 
     # Mismatched right-operand dtype or CPU parity_order must bypass Triton.
     with pytest.raises(RuntimeError):
@@ -1052,7 +1080,7 @@ def test_triton_boundary_fallbacks_and_fp16_eval_autocast(
         )
         x = torch.randn(1, 8, 4 * 64, device="cuda", dtype=torch.float32)
         with torch.autocast("cuda", dtype=torch.float16):
-            y = lin._block_diagonal_matmul(x)
+            y = lin._block_diagonal_matmul(x, functions=selected(lin))
         assert y.dtype is torch.float16
 
     # Unaligned block_diag_gemm falls back to exact reference instead of uninitialized memory.

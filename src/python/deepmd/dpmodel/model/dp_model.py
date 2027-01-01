@@ -4,8 +4,9 @@
 from collections.abc import (
     Callable,
 )
-from functools import (
-    partial,
+from dataclasses import (
+    dataclass,
+    replace,
 )
 from typing import (
     TYPE_CHECKING,
@@ -37,6 +38,7 @@ from deepmd.dpmodel.computation import (
     Computation,
     DirectValues,
     FeatureOutputs,
+    FrameExchange,
     Neighborhood,
     Response,
     RowExchange,
@@ -70,14 +72,10 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.graph.selection import (
     needs_ranked_view,
 )
-from deepmd.dpmodel.neighbor.neighbor_list import (
-    NeighborList,
-)
 from deepmd.dpmodel.output_def import (
     TENSOR_OUTPUT_KINDS,
     OutputVariableDef,
     get_reduce_name,
-    translate_output,
 )
 from deepmd.dpmodel.sharing import (
     get_atomic_model_attr,
@@ -120,6 +118,39 @@ def _element_tables(atomic: BaseAtomicModel) -> dict[str, TypeEmbedding]:
     elif isinstance(atomic, DPAtomicModel):
         return atomic.descriptor.type_embeddings(names, "descriptor")
     return tables
+
+
+@dataclass(frozen=True, slots=True)
+class AtomicEvaluation:
+    """Selected readouts and the site calculation that supplies their inputs."""
+
+    model: "DPModelBase"
+    outputs: tuple[str, ...]
+    features: tuple[str, ...]
+    sites: Callable
+    neighborhood: Neighborhood
+
+    def bind_functions(self, choose: Callable) -> "AtomicEvaluation":
+        return replace(self, sites=self.model.atomic_model.bind_functions(choose))
+
+    def __call__(
+        self,
+        frames: AtomicFrames,
+        graph: NeighborGraph,
+        nodes: Array,
+        index: Array,
+        **kwargs: Any,
+    ) -> DirectValues:
+        return self.model(
+            frames,
+            graph,
+            nodes,
+            index,
+            outputs=self.outputs,
+            features=self.features,
+            sites_fn=self.sites,
+            **kwargs,
+        )
 
 
 class DPModelBase:
@@ -301,8 +332,9 @@ class DPModelBase:
         periodic = not atomic.requires_complete_frames() and (
             not topologies or has_periodic_topology(topologies)
         )
+        neighborhood = self._select_neighborhood()
         return Computation(
-            partial(self._direct_values, outputs=direct_outputs, features=features),
+            AtomicEvaluation(self, direct_outputs, features, atomic, neighborhood),
             FrameRequirements(conditions),
             deterministic=not training
             or not any(
@@ -317,7 +349,7 @@ class DPModelBase:
             bounded_neighbors=model_uses_bounded_neighbors(self),
             min_frame_size=atomic.min_frame_size(),
             fixed_charge_spin=self.fixed_charge_spin,
-            neighborhood=self._select_neighborhood(),
+            neighborhood=neighborhood,
             virial_geometry=self._virial_geometry,
             magnetic_mask=self.magnetic_mask if self.has_spin() else None,
             site_offsets=self.site_offsets,
@@ -361,9 +393,12 @@ class DPModelBase:
         feature_outputs: FeatureOutputs | None,
         exchange: RowExchange | None,
         mat_draws: tuple[Array | None, ...] | None,
+        sites_fn: Callable | None = None,
     ) -> tuple[dict[str, Array], Array]:
         """Return physical atomic outputs and the corresponding frame counts."""
-        return self.atomic_model(
+        if sites_fn is None:
+            sites_fn = self.atomic_model
+        return sites_fn(
             graph,
             nodes,
             fparam=fparam,
@@ -376,7 +411,7 @@ class DPModelBase:
             mat_draws=mat_draws,
         ), graph.n_node
 
-    def _direct_values(
+    def forward(
         self,
         frames: AtomicFrames,
         graph: NeighborGraph,
@@ -385,9 +420,10 @@ class DPModelBase:
         *,
         outputs: tuple[str, ...],
         features: tuple[str, ...],
-        exchange: RowExchange | None = None,
+        exchange: FrameExchange | None = None,
         bind_topologies: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         mat_draws: tuple[Array | None, ...] | None = None,
+        sites_fn: Callable | None = None,
     ) -> DirectValues:
         """Read features and calibrated site predictions on a single neighborhood."""
         atomic = self.atomic_model
@@ -438,6 +474,7 @@ class DPModelBase:
             feature_outputs=selected,
             exchange=exchange,
             mat_draws=mat_draws,
+            sites_fn=sites_fn,
         )
         values = DirectValues()
         if outputs:
@@ -526,55 +563,6 @@ class DPModelBase:
     def translated_output_def(self) -> dict[str, OutputVariableDef]:
         """Return definitions keyed by the public names of this model."""
         return self.model_output_def().translated(model_output_kind(self))
-
-    def _translate_eager_call(
-        self,
-        model_ret: dict[str, Array | None],
-        atype: Array,
-        do_atomic_virial: bool = False,
-        *,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, Array]:
-        """Expose local predictions, including any model-specific atom masks."""
-        return translate_output(
-            self.model_output_def(),
-            model_ret,
-            model_output_kind(self),
-            do_atomic_virial=do_atomic_virial,
-            request=request,
-        )
-
-    def call(
-        self,
-        coord: Array,
-        atype: Array,
-        box: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: Array | None = None,
-        neighbor_list: NeighborList | None = None,
-        *,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, Array]:
-        """Evaluate local atoms using the model's neighborhood contract.
-
-        A custom neighbor builder requires a bounded local term.
-        """
-        result = self.call_common(
-            coord,
-            atype,
-            box,
-            fparam=fparam,
-            aparam=aparam,
-            do_atomic_virial=do_atomic_virial,
-            charge_spin=charge_spin,
-            neighbor_list=neighbor_list,
-            request=request,
-        )
-        return self._translate_eager_call(
-            result, atype, do_atomic_virial=do_atomic_virial, request=request
-        )
 
     @classmethod
     def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:

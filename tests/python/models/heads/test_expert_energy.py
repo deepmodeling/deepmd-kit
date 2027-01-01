@@ -4,12 +4,12 @@
 import pytest
 import torch
 
+from deepmd.dpmodel.fitting import (
+    EnergyFittingNet,
+)
 from deepmd.dpmodel.nn.expert_route import (
     ALL_ELEMENTS,
     ExpertScenario,
-)
-from deepmd.execution.heads import (
-    EnergyFittingNet,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,

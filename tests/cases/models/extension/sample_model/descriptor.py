@@ -5,7 +5,7 @@ from deepmd.dpmodel import (
     Component,
     lookup,
 )
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptSeA,
 )
 

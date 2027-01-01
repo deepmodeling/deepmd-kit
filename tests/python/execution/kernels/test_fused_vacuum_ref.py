@@ -18,20 +18,25 @@ import torch
 from deepmd.dpmodel.composition import (
     EnergyModel,
 )
+from deepmd.dpmodel.descriptor.dpa4c import (
+    DescrptDPA4C,
+)
+from deepmd.dpmodel.fitting.ener_fitting import (
+    EnergyFittingNet,
+)
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
-from deepmd.execution.descriptors.dpa4c import (
-    DescrptDPA4C,
-)
-from deepmd.execution.heads.ener_fitting import (
-    EnergyFittingNet,
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
 )
 from deepmd.execution.kernels.dpa4c import (
     graph_compress,
+    selection,
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    forward_graph,
 )
 from deepmd.execution.runtime import (
     env,
@@ -89,9 +94,7 @@ def fused_and_autograd(
         "dpa4c_graph_compress_energy_force",
         wraps=graph_compress.dpa4c_graph_compress_energy_force,
     ) as operator:
-        fused = model.forward_common_lower_graph(
-            GraphInputs(graph, atype_t.reshape(-1))
-        )
+        fused = evaluate_graph_outputs(model, GraphInputs(graph, atype_t.reshape(-1)))
         operator.assert_called_once()
     autograd = model.atomic_model.forward_common_atomic_graph(
         graph, atype_t.reshape(-1)
@@ -136,22 +139,24 @@ def test_fused_route_yields_to_autograd_with_fparam(
     types = torch.tensor([[0, 1]], device=env.DEVICE)
     condition = coords.new_tensor([[0.0], [2.0]])
     with patch.object(
-        descriptor,
+        selection,
         "resolve_fused_energy_force",
-        wraps=descriptor.resolve_fused_energy_force,
+        wraps=selection.resolve_fused_energy_force,
     ) as fused:
-        result = model(coords.repeat(2, 1, 1), types.repeat(2, 1), fparam=condition)
+        result = forward_graph(
+            model, coords.repeat(2, 1, 1), types.repeat(2, 1), fparam=condition
+        )
         fused.assert_not_called()
     assert not torch.equal(result["energy"][0], result["energy"][1])
     for i, row in enumerate(condition):
-        single = model(coords, types, fparam=row[None])
+        single = forward_graph(model, coords, types, fparam=row[None])
         for field in ("energy", "force"):
             torch.testing.assert_close(result[field][i], single[field][0])
     # Both atoms are isolated, so each condition must subtract its own
     # vacuum contribution and leave just the element bias.
     isolated = coords.repeat(2, 1, 1)
     isolated[:, 1, 0] = 2 * RCUT
-    result = model(isolated, types.repeat(2, 1), fparam=condition)
+    result = forward_graph(model, isolated, types.repeat(2, 1), fparam=condition)
     expected = result["atom_energy"].new_tensor(BIAS).expand(2, -1, -1)
     torch.testing.assert_close(result["atom_energy"], expected, rtol=1e-6, atol=1e-6)
     assert not result["force"].any()

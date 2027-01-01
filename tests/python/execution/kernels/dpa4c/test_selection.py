@@ -10,8 +10,17 @@ from typing import (
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c_nn.profile import (
+    supports_compression_profile,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+    build_compression_artifacts,
+)
 from deepmd.execution.kernels.dpa4c import (
     graph_compress,
+)
+from deepmd.execution.kernels.dpa4c.availability import (
+    cuda_shape_available,
 )
 from deepmd.execution.kernels.dpa4c.graph_compress import (
     all_shapes_available,
@@ -19,12 +28,9 @@ from deepmd.execution.kernels.dpa4c.graph_compress import (
     graph_operator_eligible,
     op_available,
 )
-from deepmd.execution.kernels.dpa4c.profile import (
-    cuda_shape_available,
-    supports_compression_profile,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
+from deepmd.execution.kernels.dpa4c.selection import (
+    bind_descriptor,
+    resolve_fused_energy_force,
 )
 
 from .support import (
@@ -57,7 +63,9 @@ def test_spin_descriptor_keeps_the_reference_path() -> None:
     spin = _moments(len(atype), atype.device, seed=13).requires_grad_()
 
     def evaluate() -> tuple[torch.Tensor, torch.Tensor]:
-        values = with_spin.call_graph(graph, atype, spin=spin).invariant
+        values = bind_descriptor(with_spin)(
+            with_spin, graph, atype, spin=spin
+        ).invariant
         (response,) = torch.autograd.grad(values.sum(), spin)
         return values, response
 
@@ -247,10 +255,10 @@ def test_generic_compression_restores_input_dtype(
     graph64 = dataclasses.replace(graph, edge_vec=graph.edge_vec.to(torch.float64))
     descriptor.enable_compression(min_nbor_dist=0.5)
     monkeypatch.setenv("DP_CUDA_INFER", "0")
-    reference = descriptor.call_graph(graph64, atype).invariant
+    reference = bind_descriptor(descriptor)(descriptor, graph64, atype).invariant
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     with _compressed_call():
-        actual = descriptor.call_graph(graph64, atype).invariant
+        actual = bind_descriptor(descriptor)(descriptor, graph64, atype).invariant
     assert actual.dtype == graph64.edge_vec.dtype
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
@@ -294,7 +302,7 @@ def test_fused_energy_force_refuses_ineligible_fitting() -> None:
     graph, _ = _build_graph(descriptor, canonical=False)
     descriptor._set_compression(build_compression_artifacts(descriptor))
     fitting = _energy_fitting(descriptor, 64, resnet_dt=True)
-    assert descriptor.resolve_fused_energy_force(fitting, graph) is None
+    assert resolve_fused_energy_force(descriptor, fitting, graph) is None
 
 
 @pytest.mark.cuda_ci

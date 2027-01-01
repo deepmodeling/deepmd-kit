@@ -6,8 +6,6 @@ import torch
 from deepmd.dpmodel.fitting.dpa4_ener import (
     CaseFiLMConditioner,
     GLUFittingNet,
-)
-from deepmd.execution.heads.dpa4_ener import (
     SeZMEnergyFittingNet,
 )
 from deepmd.execution.runtime import (

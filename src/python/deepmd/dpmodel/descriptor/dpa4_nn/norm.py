@@ -11,6 +11,7 @@ from __future__ import (
 )
 
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -18,11 +19,11 @@ import array_api_compat
 import numpy as np
 
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
 )
-from deepmd.dpmodel.binding import (
+from deepmd.dpmodel.nn.module import (
+    Module,
     set_buffer,
     set_parameter,
 )
@@ -42,6 +43,13 @@ from .variables import (
     read_layer_record,
     restore_weights,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
+    import torch
 
 
 def _channel_rms(x: Any, scale: Any, precision: str, eps: float) -> Any:
@@ -77,7 +85,14 @@ def _balance_weights(
     return weights
 
 
-class RMSNorm(NativeOP):
+class _RMSNorm(Module):
+    """Affine scales are optimized without weight decay at every degree."""
+
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        yield self.adam_scale, "adam"
+
+
+class RMSNorm(_RMSNorm):
     """
     Generic RMSNorm on tensors with shape `(..., C)`.
 
@@ -107,6 +122,7 @@ class RMSNorm(NativeOP):
         precision: str = DEFAULT_PRECISION,
         trainable: bool = True,
     ) -> None:
+        super().__init__()
         self.channels = int(channels)
         self.precision = precision
         self.eps = float(eps)
@@ -158,7 +174,7 @@ class RMSNorm(NativeOP):
         restore_weights(self, variables, "adam_scale")
 
 
-class EquivariantRMSNorm(NativeOP):
+class EquivariantRMSNorm(_RMSNorm):
     """
     Degree-balanced equivariant RMS normalization on packed `(l, m)` layout.
 
@@ -199,6 +215,7 @@ class EquivariantRMSNorm(NativeOP):
         precision: str = DEFAULT_PRECISION,
         trainable: bool = True,
     ) -> None:
+        super().__init__()
         self.lmax = int(lmax)
         self.channels = int(channels)
         self.n_focus = int(n_focus)
@@ -316,8 +333,12 @@ class EquivariantRMSNorm(NativeOP):
             self, variables, "adam_scale", "bias", buffers=("balance_weight",)
         )
 
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        yield from super().parameter_roles()
+        yield self.bias, "adam"
 
-class ReducedEquivariantRMSNorm(NativeOP):
+
+class ReducedEquivariantRMSNorm(_RMSNorm):
     """
     Degree-balanced equivariant RMS normalization on reduced m-major layout.
 
@@ -365,6 +386,7 @@ class ReducedEquivariantRMSNorm(NativeOP):
         precision: str = DEFAULT_PRECISION,
         trainable: bool = True,
     ) -> None:
+        super().__init__()
         self.lmax = int(lmax)
         self.mmax = int(mmax)
         self.channels = int(channels)
@@ -493,8 +515,12 @@ class ReducedEquivariantRMSNorm(NativeOP):
             self, variables, "adam_scale", "bias0", buffers=("balance_weight",)
         )
 
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        yield from super().parameter_roles()
+        yield self.bias0, "adam"
 
-class ScalarRMSNorm(NativeOP):
+
+class ScalarRMSNorm(_RMSNorm):
     """
     Lightweight per-focus RMSNorm for scalar branches.
 
@@ -525,6 +551,7 @@ class ScalarRMSNorm(NativeOP):
         precision: str = DEFAULT_PRECISION,
         trainable: bool = True,
     ) -> None:
+        super().__init__()
         self.channels = int(channels)
         self.n_focus = int(n_focus)
         self.precision = precision

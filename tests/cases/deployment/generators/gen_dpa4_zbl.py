@@ -43,6 +43,9 @@ def gas_phase_energy(record: dict) -> float:
         EnergyModel,
         NativeSpinEnergyModel,
     )
+    from deepmd.execution.programs.graph import (
+        forward_graph,
+    )
 
     model = source_model(record).cpu()
     learned = model.atomic_model.models[0]
@@ -52,13 +55,18 @@ def gas_phase_energy(record: dict) -> float:
     )
     if model.has_spin():
         learned_only = NativeSpinEnergyModel(atomic_model_=learned, spin=model.spin)
-        inputs = (*inputs, torch.from_numpy(nio.SPINS))
+        spin = torch.from_numpy(nio.SPINS)
     else:
         learned_only = EnergyModel(atomic_model_=learned)
+        spin = None
     learned_only.cpu().eval()
     request = frozenset({"energy"})
-    e_bridged = model(*inputs, request=request)["energy"].item()
-    e_learned = learned_only(*inputs, request=request)["energy"].item()
+    e_bridged = forward_graph(model, *inputs, spin=spin, request=request)[
+        "energy"
+    ].item()
+    e_learned = forward_graph(learned_only, *inputs, spin=spin, request=request)[
+        "energy"
+    ].item()
     delta = e_bridged - e_learned
     reference = ZBLReference(record["model_def_script"]["type_map"], truncation=1.1)
     zbl_energy = reference.total(nio.ZBL_COORDS[0], nio.ATYPES)

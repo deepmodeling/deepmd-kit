@@ -6,13 +6,15 @@ from typing import (
 
 import numpy as np
 
+from deepmd.dpmodel import (
+    descriptor,
+)
 from deepmd.dpmodel.model.spin_graph import (
     build_spin_graph,
 )
 from deepmd.dpmodel.spin import (
     Spin,
 )
-from deepmd.execution import descriptors as descriptor
 from deepmd.execution.programs.graph import (
     GraphInputs,
 )

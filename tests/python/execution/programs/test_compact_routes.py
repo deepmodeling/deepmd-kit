@@ -13,16 +13,24 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
+)
 from deepmd.execution.contract import (
     CanonicalStatus,
     ReadoutMode,
     resolve_canonical_lower,
 )
 from deepmd.execution.kernels import long_range as long_range_kernels
+from deepmd.execution.kernels.dpa4c import (
+    availability,
+)
 from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
 from deepmd.execution.kernels.dpa4c import (
     graph_compress,
-    profile,
+)
+from deepmd.execution.programs.canonical import (
+    trace_canonical_graph,
 )
 from deepmd.execution.programs.layout import (
     CanonicalInputs,
@@ -131,7 +139,7 @@ def test_reject_unsupported_multiblock_compression(
 ) -> None:
     """Preflight and export must reject the same unsupported multi-block configuration."""
     # Generic operators support only one block. Simulate CUDA availability on CPU.
-    monkeypatch.setattr(profile, "cuda_shape_available", lambda _: True)
+    monkeypatch.setattr(availability, "cuda_shape_available", lambda _: True)
     monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
     config = _compressed_config(32)
     config["descriptor"]["n_blocks"] = 2
@@ -187,7 +195,7 @@ def test_compression_preflight_checks_canonical_operator_availability(
     )
 
     target = nvidia_target
-    monkeypatch.setattr(profile, "cuda_shape_available", lambda _: True)
+    monkeypatch.setattr(availability, "cuda_shape_available", lambda _: True)
     with kernel_target(target):
         monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
         assert resolve_canonical_lower(model, as_compressed=True).evaluator == "dpa4c"
@@ -206,12 +214,12 @@ def test_compression_preflight_checks_canonical_operator_availability(
 def test_auto_lower_kind_selects_compact_canonical(
     channels: int, monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
 ) -> None:
-    monkeypatch.setattr(profile, "cuda_shape_available", lambda _: True)
+    monkeypatch.setattr(availability, "cuda_shape_available", lambda _: True)
     monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
     model = build(_compressed_config(channels)).to("cpu").eval()
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     assert resolve_canonical_lower(model, device=nvidia_target).evaluator == "dpa4c"
-    monkeypatch.setattr(profile, "cuda_shape_available", lambda _: False)
+    monkeypatch.setattr(availability, "cuda_shape_available", lambda _: False)
     assert resolve_canonical_lower(model, device=nvidia_target).evaluator != "dpa4c"
 
 
@@ -219,7 +227,7 @@ def test_folded_charge_state_selects_compact_lower(
     monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
 ) -> None:
     """Only a compressed descriptor folds the condition into its tables."""
-    monkeypatch.setattr(profile, "cuda_shape_available", lambda _: True)
+    monkeypatch.setattr(availability, "cuda_shape_available", lambda _: True)
     monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
     config = _compressed_config()
     config["descriptor"]["add_chg_spin_ebd"] = True
@@ -282,6 +290,24 @@ def test_compressed_export_accounts_for_charge_folding(
         )
 
 
+def test_compact_readout_requires_mesh(
+    nvidia_target: torch.device, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mesh operator cannot replace an explicit sum chosen by the model."""
+    monkeypatch.setattr(dpa4c_canonical, "operator_available", lambda name: True)
+    config = _fused_config("les", periodic=True)
+    config["long_range"]["k_grid_mode"] = "ragged"
+    model = build(config).cpu().eval()
+    model.atomic_model.enable_compression(0.5)
+    for live in (True, False):
+        route = resolve_canonical_lower(model, device=nvidia_target, live=live)
+        assert route.evaluator is None
+        assert "Explicit reciprocal sums" in route.reason
+    model.atomic_model.long_range.use_mesh_evaluation()
+    route = resolve_canonical_lower(model, device=nvidia_target)
+    assert route.readout is ReadoutMode.FUSED
+
+
 def test_canonical_operator_requirements(
     nvidia_target: torch.device, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -342,7 +368,8 @@ def test_source_csr_placeholders(
     inputs = CanonicalInputs.from_graph(compact, atype=sample.atype)
     route = resolve_canonical_lower(model, device=env.DEVICE)
     assert route.evaluator == "dpa4c"
-    program = model.trace_canonical_graph(
+    program = trace_canonical_graph(
+        model,
         dict(inputs.named_tensors()),
         route=route.prepare_weights(snapshot=True),
         do_atomic_virial=True,
@@ -382,7 +409,8 @@ def test_multiblock_trace_reads_border_plan(monkeypatch: pytest.MonkeyPatch) -> 
         halo_swaps=plan.swaps,
     )
     route = resolve_canonical_lower(model, device=env.DEVICE)
-    traced = model.trace_canonical_graph(
+    traced = trace_canonical_graph(
+        model,
         dict(inputs.named_tensors()),
         route=route.prepare_weights(snapshot=True),
         do_atomic_virial=True,
@@ -415,14 +443,15 @@ def test_compact_case_embedding_with_vacuum_reference(
     model.get_fitting_net().set_case_embd(1)
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     sample, compact = compact_sample(model)
-    reference = model.forward_common_lower_graph(sample)
+    reference = evaluate_graph_outputs(model, sample)
     selected = copy.deepcopy(model)
     selected.get_fitting_net().fold_case_embedding()
     selected.fold_vacuum_reference()
     route = resolve_canonical_lower(selected, device=env.DEVICE)
     assert route.evaluator == "dpa4c"
     inputs = CanonicalInputs.from_graph(compact, atype=sample.atype)
-    program = selected.trace_canonical_graph(
+    program = trace_canonical_graph(
+        selected,
         dict(inputs.named_tensors()),
         route=route.prepare_weights(snapshot=True),
         do_atomic_virial=False,

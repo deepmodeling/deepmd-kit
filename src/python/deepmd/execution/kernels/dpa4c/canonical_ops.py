@@ -15,6 +15,16 @@ import torch
 from deepmd.dpmodel.atomic_model.geometry import (
     mask_graph_spin,
 )
+from deepmd.dpmodel.descriptor.dpa4c_nn.compressed import (
+    ReferenceInputs,
+    pullback_operand,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+    SCALAR_COUNT,
+    SPIN_ARGUMENT_SLOT,
+    TABLE_COUNT,
+    check_split_tensors,
+)
 from deepmd.execution.kernels.dispatch import (
     bind_operator,
 )
@@ -22,16 +32,8 @@ from deepmd.execution.neighbor.canonical_graph import (
     canonical_cpu_topology,
 )
 
-from .reference import (
-    ReferenceInputs,
-    pullback_operand,
-)
 from .shapes import (
-    SCALAR_COUNT,
-    SPIN_ARGUMENT_SLOT,
-    TABLE_COUNT,
     backward_shapes,
-    check_split_tensors,
     descriptor_shapes,
 )
 

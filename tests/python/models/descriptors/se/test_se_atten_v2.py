@@ -2,7 +2,7 @@
 
 import pytest
 
-from deepmd.execution.descriptors import (
+from deepmd.dpmodel.descriptor import (
     DescrptSeAttenV2,
 )
 from deepmd.execution.runtime import (

@@ -8,10 +8,10 @@ from types import (
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     SO2Convolution,
 )
-from deepmd.execution.descriptors.dpa4_nn.wignerd import (
+from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
     WignerDCalculator,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
@@ -207,14 +207,13 @@ class TestWignerPacked:
             rad_leaf = radial.clone().requires_grad_(True)
             if packed:
                 provider = wigner_runs.WignerRuns(lmax)
-                conv._inference_runs = provider
                 cache.D_full = None
                 wigner = provider.edge_runs(cache).requires_grad_(True)
             else:
-                conv._inference_runs = None
+                provider = None
                 cache.D_full = self._dense_blocks(lmax, quat).requires_grad_(True)
                 wigner = cache.D_full
-            out, _ = fused(x_leaf, cache, rad_leaf)
+            out, _ = fused(x_leaf, cache, rad_leaf, provider)
             return out, (x_leaf, rad_leaf, wigner)
 
         out_dense, leaves_dense = evaluate(False)

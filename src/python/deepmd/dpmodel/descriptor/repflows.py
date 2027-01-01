@@ -11,6 +11,9 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.dpmodel.array_api import (
     Array,
@@ -20,11 +23,8 @@ from deepmd.dpmodel.array_api import (
     xp_take_first_n,
     xp_take_rows,
 )
-from deepmd.dpmodel.binding import (
-    module_list,
-    parameter_list,
-)
 from deepmd.dpmodel.computation import (
+    RowExchange,
     has_local_mapping,
 )
 from deepmd.dpmodel.math.safe_gradient import (
@@ -56,6 +56,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 )
 from deepmd.dpmodel.nn.activation import (
     get_activation_fn,
+)
+from deepmd.dpmodel.nn.module import (
+    parameter_list,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -314,7 +317,6 @@ class RepFlowLayer(MessagePassingLayer):
         "angle_self_linear",
     )
     _residuals = ("n_residual", "e_residual", "a_residual")
-    _gather_features = staticmethod(xp_take_rows)
 
     def __init__(
         self,
@@ -520,6 +522,7 @@ class RepFlowLayer(MessagePassingLayer):
         eij2a_index: Array,
         eik2a_index: Array,
         linear: NativeLayer,
+        gather: Callable = xp_take_rows,
     ) -> Array:
         xp = array_api_compat.array_namespace(node_ebd)
         bias, angle, center, ik, ij = self._angle_projections(
@@ -527,15 +530,11 @@ class RepFlowLayer(MessagePassingLayer):
         )
         result = bias
         if center is not None:
-            result = result + self._gather_features(
+            result = result + gather(
                 xp.reshape(center, (-1, center.shape[-1])), n2a_index
             )
         if ik is not None and ij is not None:
-            result = (
-                result
-                + self._gather_features(ik, eik2a_index)
-                + self._gather_features(ij, eij2a_index)
-            )
+            result = result + gather(ik, eik2a_index) + gather(ij, eij2a_index)
         return result + angle
 
     def _edge_weights(self, linear: NativeLayer) -> tuple[Array, Array, Array, Array]:
@@ -566,17 +565,14 @@ class RepFlowLayer(MessagePassingLayer):
         n2e_index: Array,
         n_ext2e_index: Array,
         linear: NativeLayer,
+        gather: Callable = xp_take_rows,
     ) -> Array:
         xp = array_api_compat.array_namespace(node_ebd)
         bias, local, extended, edge = self._edge_weights(linear)
         center = xp.matmul(node_ebd, local)
-        center = self._gather_features(
-            xp.reshape(center, (-1, center.shape[-1])), n2e_index
-        )
+        center = gather(xp.reshape(center, (-1, center.shape[-1])), n2e_index)
         neighbor = xp.matmul(node_ebd_ext, extended)
-        neighbor = self._gather_features(
-            xp.reshape(neighbor, (-1, neighbor.shape[-1])), n_ext2e_index
-        )
+        neighbor = gather(xp.reshape(neighbor, (-1, neighbor.shape[-1])), n_ext2e_index)
         return bias + center + xp.matmul(flat_edge_ebd, edge) + neighbor
 
     def call(
@@ -649,6 +645,7 @@ class RepFlowLayer(MessagePassingLayer):
         angle_index: tuple[Array, Array, Array] | None,
         nlist: Array | None = None,
         nlist_mask: Array | None = None,
+        gather: Callable = xp_take_rows,
     ) -> tuple[Array, Array, Array | None]:
         """Apply one RepFlow layer with either indexed or rectangular messages.
 
@@ -663,7 +660,7 @@ class RepFlowLayer(MessagePassingLayer):
             assert nlist is not None
             neighbors = _make_nei_g1(node_ebd_ext, nlist)
         else:
-            neighbors = self._gather_features(
+            neighbors = gather(
                 xp.reshape(node_ebd_ext, (-1, self.n_dim)), edge_index[1]
             )
 
@@ -681,7 +678,7 @@ class RepFlowLayer(MessagePassingLayer):
             nlist_mask,
         )
         if not self.sequential_update:
-            node_updated = self._update_nodes(edge_ebd, *node_inputs)
+            node_updated = self._update_nodes(edge_ebd, *node_inputs, gather=gather)
 
         edge_self = self._edge_message(
             node_ebd,
@@ -691,6 +688,7 @@ class RepFlowLayer(MessagePassingLayer):
             edge_index,
             nlist,
             self.edge_self_linear,
+            gather=gather,
         )
         if self.update_angle:
             assert angle_ebd is not None and a_sw is not None and angular is not None
@@ -704,7 +702,7 @@ class RepFlowLayer(MessagePassingLayer):
             )
             if self.sequential_update:
                 angle_ebd = self._update_angles(
-                    angle_ebd, node_input, edge_input, angle_index
+                    angle_ebd, node_input, edge_input, angle_index, gather=gather
                 )
             assert self.edge_angle_linear1 is not None
             edge_angle = self._reduce_angles(
@@ -714,6 +712,7 @@ class RepFlowLayer(MessagePassingLayer):
                     edge_input,
                     angle_index,
                     self.edge_angle_linear1,
+                    gather=gather,
                 ),
                 edges_for_angle,
                 a_sw,
@@ -730,7 +729,7 @@ class RepFlowLayer(MessagePassingLayer):
                 )
                 if self.output_angles:
                     angle_ebd = self._update_angles(
-                        angle_ebd, node_input, edge_input, angle_index
+                        angle_ebd, node_input, edge_input, angle_index, gather=gather
                     )
         else:
             edge_updated = combine_updates(
@@ -738,7 +737,7 @@ class RepFlowLayer(MessagePassingLayer):
             )
 
         if self.sequential_update:
-            node_updated = self._update_nodes(edge_updated, *node_inputs)
+            node_updated = self._update_nodes(edge_updated, *node_inputs, gather=gather)
         return node_updated, edge_updated, angle_ebd
 
     def _update_nodes(
@@ -752,6 +751,7 @@ class RepFlowLayer(MessagePassingLayer):
         edge_index: tuple[Array, Array] | None,
         nlist: Array | None,
         nlist_mask: Array | None,
+        gather: Callable = xp_take_rows,
     ) -> Array:
         """Combine node self, symmetrization and per-head edge messages."""
         xp = array_api_compat.array_namespace(node_ebd)
@@ -767,6 +767,7 @@ class RepFlowLayer(MessagePassingLayer):
             edge_index,
             nlist,
             self.node_edge_linear,
+            gather=gather,
         )
         message = message * sw[..., None]
         nb, nloc = node_ebd.shape[:2]
@@ -817,13 +818,14 @@ class RepFlowLayer(MessagePassingLayer):
         edge_index: tuple[Array, Array] | None,
         nlist: Array | None,
         linear: NativeLayer,
+        gather: Callable = xp_take_rows,
     ) -> Array:
         """Project the center, neighbor and edge channels in checkpoint order."""
         if self.optim_update:
             if edge_index is not None:
                 return self.act(
                     self.optim_edge_update_dynamic(
-                        nodes, extended, edges, *edge_index, linear
+                        nodes, extended, edges, *edge_index, linear, gather=gather
                     )
                 )
             assert nlist is not None
@@ -834,9 +836,7 @@ class RepFlowLayer(MessagePassingLayer):
         if edge_index is None:
             centers = xp.broadcast_to(nodes[:, :, None, :], neighbors.shape)
         else:
-            centers = self._gather_features(
-                xp.reshape(nodes, (-1, self.n_dim)), edge_index[0]
-            )
+            centers = gather(xp.reshape(nodes, (-1, self.n_dim)), edge_index[0])
         return self.act(linear(xp.concat([centers, neighbors, edges], axis=-1)))
 
     def _prepare_angle_embeddings(
@@ -867,10 +867,11 @@ class RepFlowLayer(MessagePassingLayer):
         nodes: Array,
         edges: Array,
         angle_index: tuple[Array, Array, Array] | None,
+        gather: Callable = xp_take_rows,
     ) -> Array:
         assert self.angle_self_linear is not None
         message = self._angle_message(
-            angles, nodes, edges, angle_index, self.angle_self_linear
+            angles, nodes, edges, angle_index, self.angle_self_linear, gather=gather
         )
         return combine_updates([angles, message], self.update_style, self.a_residual)
 
@@ -881,13 +882,14 @@ class RepFlowLayer(MessagePassingLayer):
         edges: Array,
         angle_index: tuple[Array, Array, Array] | None,
         linear: NativeLayer,
+        gather: Callable = xp_take_rows,
     ) -> Array:
         """Project (angle, center, ik, ij) for the message reduced onto ij."""
         if self.optim_update:
             if angle_index is not None:
                 return self.act(
                     self.optim_angle_update_dynamic(
-                        angles, nodes, edges, *angle_index, linear
+                        angles, nodes, edges, *angle_index, linear, gather=gather
                     )
                 )
             return self.act(self.optim_angle_update(angles, nodes, edges, linear))
@@ -915,10 +917,10 @@ class RepFlowLayer(MessagePassingLayer):
                 flat_nodes = xp.reshape(
                     nodes, (nodes.shape[0] * nodes.shape[1], nodes.shape[-1])
                 )
-                parts.append(self._gather_features(flat_nodes, owner))
+                parts.append(gather(flat_nodes, owner))
             if self.e_a_compress_dim:
-                parts.append(self._gather_features(edges, ik))
-                parts.append(self._gather_features(edges, ij))
+                parts.append(gather(edges, ik))
+                parts.append(gather(edges, ij))
         assert linear is not None
         features = parts[0] if len(parts) == 1 else xp.concat(parts, axis=-1)
         return self.act(linear(features))
@@ -965,9 +967,6 @@ class DescrptBlockRepflows(DescriptorBlock):
     See :class:`.dpa3.RepFlowArgs` for switching, normalization, residual
     weights and the order of the parallel and sequential updates.
     """
-
-    _layer_cls = RepFlowLayer
-    _pair_exclusions_cls = PairExclusions
 
     def __init__(
         self,
@@ -1052,7 +1051,7 @@ class DescrptBlockRepflows(DescriptorBlock):
         self.update_residual_init = update_residual_init
         self.act = get_activation_fn(self.activation_function)
 
-        self.emask = self._pair_exclusions_cls(self.ntypes, exclude_types)
+        self.emask = PairExclusions(self.ntypes, exclude_types)
         self.env_protection = env_protection
         self.precision = precision
 
@@ -1094,10 +1093,9 @@ class DescrptBlockRepflows(DescriptorBlock):
             seed=child_seed(seed, 1),
             trainable=trainable,
         )
-        self.layers = module_list(
-            self,
+        self.layers = ModuleList(
             [
-                self._layer_cls(
+                RepFlowLayer(
                     self,
                     output_angles=ii + 1 < nlayers,
                     seed=child_seed(child_seed(seed, 1), ii),
@@ -1180,13 +1178,6 @@ class DescrptBlockRepflows(DescriptorBlock):
         """Fit the variable normalization terms from cached or sampled moments."""
         compute_env_stats(self, merged, path)
 
-    @staticmethod
-    def _exchange_ghosts_graph(rows: Array, comm_dict: dict) -> Array:
-        """Refresh halo features in graph order before a message-passing layer."""
-        raise NotImplementedError(
-            "Graph communication requires a backend with halo exchange."
-        )
-
     @property
     def uses_angles(self) -> bool:
         """Only layers with angle updates consume the angular prefix."""
@@ -1197,7 +1188,8 @@ class DescrptBlockRepflows(DescriptorBlock):
         graph: NeighborGraph,
         atype: Array,
         node_ebd: Array,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
+        gather: Callable = xp_take_rows,
     ) -> tuple[Array, Array]:
         """Update node embeddings using the bounded, distance-ordered graph.
 
@@ -1278,7 +1270,7 @@ class DescrptBlockRepflows(DescriptorBlock):
         node_ebd = self.act(node_ebd)
         for layer in self.layers:
             if comm_dict is not None:
-                node_ebd = self._exchange_ghosts_graph(node_ebd, comm_dict)
+                node_ebd = comm_dict.exchange(node_ebd.contiguous())
             nodes = node_ebd[None, ...]
             updated, edge_ebd, angle_ebd = layer._update(
                 nodes,
@@ -1291,6 +1283,7 @@ class DescrptBlockRepflows(DescriptorBlock):
                 angular,
                 edge_index=edge_index,
                 angle_index=angle_index,
+                gather=gather,
             )
             node_ebd = updated[0, ...]
 
@@ -1334,7 +1327,7 @@ class DescrptBlockRepflows(DescriptorBlock):
         atype_embd_ext: Array | None = None,
         mapping: Array | None = None,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
     ) -> tuple[Array, Array, Array, Array, Array]:
         del comm_dict, type_embedding
         xp = array_api_compat.array_namespace(nlist, coord_ext, atype_ext)

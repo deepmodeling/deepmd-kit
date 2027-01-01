@@ -22,6 +22,9 @@ from deepmd.dpmodel import (
 from deepmd.execution.kernels.tabulation import (
     tabulate_points,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from tests.cases.data.columns import (
     write_system,
 )
@@ -150,7 +153,7 @@ def test_folded_charge_and_multiblock_response() -> None:
     )
     types = torch.tensor([[0, 1], [1, 0]])
     state = torch.tensor([[1, 2], [1, 2]])
-    expected = model(pos, types, charge_spin=state)
+    expected = forward_graph(model, pos, types, charge_spin=state)
     assert compress(model, mode="auto") is None
     assert compress(model, mode="auto", dynamic_charge_spin=True) is None
     with pytest.raises(ValueError, match="integer"):
@@ -158,13 +161,13 @@ def test_folded_charge_and_multiblock_response() -> None:
     info = compress(model, mode="required", charge_spin=[1, 2])
     assert info["charge_spin"] == [1, 2]
     assert info["charge_spin_source"] == "explicit"
-    actual = model(pos, types)
+    actual = forward_graph(model, pos, types)
     for name in ("energy", "force", "virial"):
         torch.testing.assert_close(actual[name], expected[name], rtol=2e-5, atol=2e-6)
     with pytest.raises(ValueError, match="folded"):
-        model(pos, types, charge_spin=torch.tensor([[1, 2], [0, 1]]))
+        forward_graph(model, pos, types, charge_spin=torch.tensor([[1, 2], [0, 1]]))
     model.get_descriptor().compress_data.zero_()
-    changed = model(pos, types)
+    changed = forward_graph(model, pos, types)
     assert not torch.allclose(actual["energy"], changed["energy"])
     assert not torch.allclose(actual["force"], changed["force"])
 
@@ -183,8 +186,10 @@ def test_fixed_state_with_untabulated_consumer(monkeypatch: pytest.MonkeyPatch) 
     types = torch.tensor([[0, 1], [1, 0]])
     fixed = torch.tensor([[1, 2], [1, 2]])
     mixed = torch.tensor([[1, 2], [2, 3]])
-    expected = model(pos, types, charge_spin=fixed)["energy"]
-    assert not torch.allclose(model(pos, types, charge_spin=mixed)["energy"], expected)
+    expected = forward_graph(model, pos, types, charge_spin=fixed)["energy"]
+    assert not torch.allclose(
+        forward_graph(model, pos, types, charge_spin=mixed)["energy"], expected
+    )
 
     def veto() -> None:
         raise NotImplementedError("The combination requires unmodified embeddings")
@@ -199,10 +204,10 @@ def test_fixed_state_with_untabulated_consumer(monkeypatch: pytest.MonkeyPatch) 
     info = compress(model, mode="required", charge_spin=[1, 2])
     assert model.fixed_charge_spin == tuple(info["charge_spin"]) == (1, 2)
     for state in (None, fixed):
-        actual = model(pos, types, charge_spin=state)
+        actual = forward_graph(model, pos, types, charge_spin=state)
         torch.testing.assert_close(actual["energy"], expected)
     with pytest.raises(ValueError, match="folded"):
-        model(pos, types, charge_spin=mixed)
+        forward_graph(model, pos, types, charge_spin=mixed)
     with pytest.raises(ValueError, match="fixed charge_spin"):
         compress(model, mode="off", dynamic_charge_spin=True)
     with pytest.raises(ValueError, match="fixed charge_spin"):
@@ -224,7 +229,7 @@ def test_spline_coefficient_controls_energy_and_force() -> None:
         cell = torch.eye(3, dtype=pos.dtype).repeat(2, 1, 1) * 12
         pos[..., 0] *= 1 + strain
         cell[..., 0] *= 1 + strain
-        return model(pos, types, box=cell)
+        return forward_graph(model, pos, types, box=cell)
 
     def probe() -> tuple[torch.Tensor, torch.Tensor]:
         x = torch.tensor([0.703, 0.733], dtype=torch.float64, requires_grad=True)

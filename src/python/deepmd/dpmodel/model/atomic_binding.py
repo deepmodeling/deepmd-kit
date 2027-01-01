@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Atomic model state and input precision."""
+"""Atomic model state, statistics and output definitions."""
 
 from collections.abc import (
     Callable,
@@ -12,8 +12,9 @@ from typing import (
     Self,
 )
 
-import array_api_compat
-
+from deepmd.device import (
+    parameter_device,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -23,23 +24,16 @@ from deepmd.dpmodel.atomic_model.base_atomic_model import (
 from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
-from deepmd.dpmodel.binding import (
-    set_module,
-)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     ModelOutputDef,
     OutputVariableCategory,
-)
-from deepmd.dpmodel.precision import (
-    GLOBAL_ENER_FLOAT_PRECISION,
-    GLOBAL_NP_FLOAT_PRECISION,
-    RESERVED_PRECISION_DICT,
-    coordinate_dtype,
-    get_xp_precision,
 )
 from deepmd.files.paths import (
     DPPath,
@@ -47,15 +41,13 @@ from deepmd.files.paths import (
 
 
 class AtomicModelBinding:
-    """Manage atomic model state, statistics, precision and output definitions.
+    """Manage atomic model state, statistics and output definitions.
 
     The composition declares its atomic model class for construction and
     deserialization. A caller can also supply a live instance.
     """
 
     atomic_model_cls: type[BaseAtomicModel]
-    global_np_float_precision = GLOBAL_NP_FLOAT_PRECISION
-    global_ener_float_precision = GLOBAL_ENER_FLOAT_PRECISION
 
     def __init__(
         self,
@@ -66,7 +58,28 @@ class AtomicModelBinding:
         self.min_nbor_dist = None
         if atomic_model_ is None:
             atomic_model_ = self.atomic_model_cls(*args, **kwargs)
-        set_module(self, "atomic_model", atomic_model_)
+        self.add_module("atomic_model", atomic_model_)
+
+    @property
+    def min_nbor_dist(self) -> float | None:
+        """Minimum neighbor distance, stored as a buffer (survives serialization).
+
+        A value of ``-1.0`` represents an unset distance in a checkpoint.
+        """
+        value = self._min_nbor_dist.item()
+        return None if value == -1.0 else value
+
+    @min_nbor_dist.setter
+    def min_nbor_dist(self, value: float | None) -> None:
+        import torch
+
+        distance = -1.0 if value is None else float(value)
+        existing = self._buffers.get("_min_nbor_dist")
+        device = existing.device if existing is not None else parameter_device()
+        self.register_buffer(
+            "_min_nbor_dist",
+            torch.tensor(distance, dtype=torch.float64, device=device),
+        )
 
     def model_output_def(self) -> ModelOutputDef:
         """Derive frame quantities and responses from the atomic outputs."""
@@ -152,87 +165,23 @@ class AtomicModelBinding:
                 self.atomic_model._predict_for_bias,
                 bounded_neighbors=model_uses_bounded_neighbors(self),
             )
-        self.atomic_model.change_out_bias(
-            merged,
-            bias_adjust_mode=bias_adjust_mode,
-            preset_out_bias=preset_out_bias,
-            atomic_forward=atomic_forward,
-        )
-
-    def _input_type_cast(
-        self,
-        coord: Array,
-        box: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        charge_spin: Array | None = None,
-        spin: Array | None = None,
-    ) -> tuple[
-        Array,
-        Array | None,
-        Array | None,
-        Array | None,
-        Array | None,
-        Array | None,
-        Any,
-    ]:
-        """Align continuous inputs before converting them to model precision."""
-        xp = array_api_compat.array_namespace(coord)
-        input_dtype = coordinate_dtype(xp, coord.dtype)
-        global_dtype = get_xp_precision(
-            xp, RESERVED_PRECISION_DICT[self.global_np_float_precision]
-        )
-
-        def cast(value: Array | None) -> Array | None:
-            if value is None:
-                return None
-            aligned = xp.astype(value, input_dtype, copy=False)
-            return xp.astype(aligned, global_dtype, copy=False)
-
-        return (
-            xp.astype(coord, global_dtype, copy=False),
-            cast(box),
-            cast(fparam),
-            cast(aparam),
-            cast(charge_spin),
-            cast(spin),
-            input_dtype,
-        )
-
-    def _output_type_cast(
-        self,
-        model_ret: dict[str, Array | None],
-        input_prec: Any,
-    ) -> dict[str, Array | None]:
-        """Cast reduced outputs to energy precision.
-
-        Other continuous outputs follow the input precision. Masks and
-        integer fields retain their own dtypes.
-        """
-        first = next((value for value in model_ret.values() if value is not None), None)
-        if first is None:
-            return model_ret
-        xp = array_api_compat.array_namespace(first)
-        global_dtype = get_xp_precision(
-            xp, RESERVED_PRECISION_DICT[self.global_np_float_precision]
-        )
-        ener_dtype = get_xp_precision(
-            xp, RESERVED_PRECISION_DICT[self.global_ener_float_precision]
-        )
-        # On-demand derivatives can be absent from the static definition.
-        # Only reductions use the energy accumulation precision.
-        output_def = self.model_output_def()
-        for name, value in model_ret.items():
-            if value is None:
-                continue
-            field = output_def.get(name)
-            if field is not None and field.is_reduced():
-                model_ret[name] = xp.astype(value, ener_dtype, copy=False)
-            elif input_prec != global_dtype and xp.isdtype(
-                value.dtype, "real floating"
-            ):
-                model_ret[name] = xp.astype(value, input_prec, copy=False)
-        return model_ret
+        # Merge-aware training changes the energy of a sampled subset.
+        # Residual fitting needs the inference energy on every frame.
+        modes = [(module, module.training) for module in self.modules()]
+        self.eval()
+        try:
+            self.atomic_model.change_out_bias(
+                merged,
+                bias_adjust_mode=bias_adjust_mode,
+                preset_out_bias=preset_out_bias,
+                atomic_forward=atomic_forward,
+            )
+        finally:
+            # Recursive train() would overwrite a child's independent mode.
+            for module, training in modes:
+                module.training = training
+                if training and isinstance(module, Module):
+                    module._clear_inference_weights()
 
     def do_grad_r(
         self,

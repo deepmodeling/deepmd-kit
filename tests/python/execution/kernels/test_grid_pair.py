@@ -8,12 +8,15 @@ from copy import (
 import pytest
 import torch
 
-from deepmd.execution.descriptors.dpa4_nn.grid_net import (
+from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
     SO3GridNet,
-    prepare_sphere_grid,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
     grid_pair,
+)
+from deepmd.execution.kernels.dpa4.selection import (
+    prepare_sphere_grid,
+    select_functions,
 )
 from deepmd.execution.kernels.dpa4.sphere_grid import (
     verified_grid_tables,
@@ -140,8 +143,8 @@ def test_grid_dispatch_uses_operand_layout(
         seed=31,
     )
     grid = grid.cuda().eval()
+    functions = select_functions(grid, device=grid._to_grid_mat.device)
     dense = deepcopy(grid)
-    dense._grid_pair_fn = None
     rng = torch.Generator(device="cuda").manual_seed(17)
     x = torch.randn(7, 9, focus, grid.query_channels, device="cuda", generator=rng)
     x.requires_grad_()
@@ -151,7 +154,7 @@ def test_grid_dispatch_uses_operand_layout(
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CPU]
     ) as trace:
-        result = grid(x)
+        result = grid(x, functions=functions)
         (grad,) = torch.autograd.grad(result, x, cotangent)
     names = {event.key for event in trace.key_averages()}
     assert ("deepmd::dpa4_grid_pair" in names) == fused
@@ -195,6 +198,7 @@ def test_cuda_scalar_readout_preserves_underintegrated_quadrature_layouts(
     reference = SO3GridNet(**options).cuda().eval()
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     grid = SO3GridNet(**options).cuda().eval()
+    functions = select_functions(grid, device=grid._to_grid_mat.device)
     grid.load_state_dict(reference.state_dict())
     rng = torch.Generator(device="cuda").manual_seed(19)
     x = torch.randn(
@@ -205,7 +209,9 @@ def test_cuda_scalar_readout_preserves_underintegrated_quadrature_layouts(
     quadrature = reference(x)[:, :1]
     haar = reference.call_scalar(x)
     assert (quadrature - haar).abs().max() > 1e-5
-    torch.testing.assert_close(grid.call_scalar(x), quadrature if full else haar)
+    torch.testing.assert_close(
+        grid.call_scalar(x, functions=functions), quadrature if full else haar
+    )
 
 
 @pytest.mark.cuda_ci
@@ -236,7 +242,8 @@ def test_grid_pair_eval_checks_actual_operand_dtype(
         .cuda()
         .eval()
     )
-    assert model._grid_pair_fn is not None
+    functions = select_functions(model, device=model._to_grid_mat.device)
+    assert functions.layers[model].inference is not None
     original = grid_pair.grid_pair
     calls = []
 
@@ -262,7 +269,7 @@ def test_grid_pair_eval_checks_actual_operand_dtype(
     def evaluate() -> tuple[torch.Tensor, torch.Tensor]:
         value = query.detach().clone().requires_grad_(True)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
-            output = model(value)
+            output = model(value, functions=functions)
             loss = (output * cotangent).sum()
         gradient = torch.autograd.grad(loss, value)[0]
         return output.detach(), gradient.detach()
@@ -270,7 +277,7 @@ def test_grid_pair_eval_checks_actual_operand_dtype(
     actual = evaluate()
     assert bool(calls) is not autocast
     assert all(dtype == torch.float32 for dtype in calls)
-    model._grid_pair_fn = None
+    functions = type(functions)()
     expected = evaluate()
     for value, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(

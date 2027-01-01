@@ -14,6 +14,15 @@ from torch.utils.weak import (
 )
 
 from deepmd.dpmodel.compression.tabulate import tabulate_points as _tabulate_points
+from deepmd.dpmodel.descriptor import (
+    DescrptDPA1,
+    DescrptDPA2,
+    DescrptSeA,
+    DescrptSeAttenV2,
+    DescrptSeR,
+    DescrptSeT,
+    DescrptSeTTebd,
+)
 from deepmd.execution.runtime.precision import (
     hvp_method,
 )
@@ -91,3 +100,16 @@ def tabulate_points(
         points.contiguous(),
         angular,
     ).to(dtype=x.dtype)
+
+
+TABULATED_DESCRIPTORS = frozenset(
+    (
+        DescrptDPA1,
+        DescrptSeAttenV2,
+        DescrptDPA2,
+        DescrptSeA,
+        DescrptSeR,
+        DescrptSeT,
+        DescrptSeTTebd,
+    )
+)

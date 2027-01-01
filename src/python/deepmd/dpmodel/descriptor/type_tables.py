@@ -13,19 +13,15 @@ from typing import (
 
 import array_api_compat
 import numpy as np
+import torch
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
-    NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
     xp_matmul,
-)
-from deepmd.dpmodel.binding import (
-    set_buffer,
-    set_parameter,
 )
 from deepmd.dpmodel.charge_state import (
     CHARGE_OFFSET,
@@ -44,6 +40,11 @@ from deepmd.dpmodel.elements.type_map import (
     remap_type_rows,
     source_rows_for_target_types,
 )
+from deepmd.dpmodel.nn.module import (
+    Module,
+    set_buffer,
+    set_parameter,
+)
 from deepmd.dpmodel.nn.parameters import (
     variables_with_prefix,
 )
@@ -60,6 +61,11 @@ from deepmd.dpmodel.precision import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+        Iterator,
+    )
+
     from deepmd.dpmodel.array_api import (
         Array,
     )
@@ -100,7 +106,10 @@ class TypeSelection:
 
     def rows(self, value: Array, *, padding: bool = True) -> Array:
         """Gather a table with or without a final padding row."""
-        return remap_type_rows(value, self.padded if padding else self.indices)
+        selected = remap_type_rows(value, self.padded if padding else self.indices)
+        if isinstance(value, torch.nn.Parameter):
+            return torch.nn.Parameter(selected, requires_grad=value.requires_grad)
+        return selected
 
 
 def remap_descriptor_types(
@@ -119,7 +128,7 @@ def remap_descriptor_types(
         descriptor.use_spin = [descriptor.use_spin[i] for i in selection.indices]
 
 
-class ElementPrior(NativeOP):
+class ElementPrior(Module):
     r"""Residual prior of the standardized periodic-table descriptors of a type.
 
     Each embedding adds a shared projection of eight standardized
@@ -169,6 +178,7 @@ class ElementPrior(NativeOP):
         trainable: bool = True,
         padding: bool = True,
     ) -> None:
+        super().__init__()
         self.ntypes = int(ntypes)
         self.embed_dim = int(embed_dim)
         self.type_map = list(type_map)
@@ -284,8 +294,11 @@ class ElementPrior(NativeOP):
         obj.load_variables(data.pop("@variables"))
         return obj
 
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        yield self.adamw_element_prior, "adamw"
 
-class SeZMTypeEmbedding(NativeOP):
+
+class SeZMTypeEmbedding(Module):
     """
     Learned SeZM type table with an optional residual element prior.
 
@@ -308,8 +321,6 @@ class SeZMTypeEmbedding(NativeOP):
         or None for a plain learned table.
     """
 
-    _element_prior_cls = ElementPrior
-
     def __init__(
         self,
         *,
@@ -321,6 +332,7 @@ class SeZMTypeEmbedding(NativeOP):
         padding: bool = True,
         element_prior: ElementPrior | None = None,
     ) -> None:
+        super().__init__()
         self.ntypes = int(ntypes)
         self.embed_dim = int(embed_dim)
         self.precision = precision
@@ -389,9 +401,7 @@ class SeZMTypeEmbedding(NativeOP):
             ``atype`` is provided. Otherwise, the complete table with shape
             ``(ntypes + int(padding), embed_dim)``.
         """
-        use_folded = self._folded_table is not None and not getattr(
-            self, "training", False
-        )
+        use_folded = self._folded_table is not None and not self.training
         if atype is None:
             return self._folded_table if use_folded else self._composed_table()
 
@@ -415,6 +425,7 @@ class SeZMTypeEmbedding(NativeOP):
             out = out + xp.take(prior, index, axis=0)
         return xp.reshape(out, (*atype.shape, self.embed_dim))
 
+    @torch.no_grad()
     def fold_element_prior(self) -> None:
         """Compose the element prior into the type table for export.
 
@@ -429,7 +440,7 @@ class SeZMTypeEmbedding(NativeOP):
             In training mode, where a frozen table would diverge from the
             projection the optimizer keeps updating.
         """
-        if getattr(self, "training", False):
+        if self.training:
             raise RuntimeError("the element prior folds only in evaluation mode")
         if self.element_prior is None:
             return
@@ -492,14 +503,31 @@ class SeZMTypeEmbedding(NativeOP):
         check_version_compatibility(version, 1, 1)
         config = dict(data.pop("config"))
         if config.get("element_prior") is not None:
-            config["element_prior"] = cls._element_prior_cls(**config["element_prior"])
+            config["element_prior"] = ElementPrior(**config["element_prior"])
         obj = cls(**config)
         obj._load_variables(data.pop("@variables"))
         return obj
 
+    def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
+        yield self.adam_type_embedding, "adam"
+
+    def _apply(
+        self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
+    ) -> SeZMTypeEmbedding:
+        """Recompose a prepared table in the destination precision."""
+        folded = self._folded_table is not None
+        super()._apply(fn, recurse=recurse)
+        if folded and recurse:
+            self.fold_element_prior()
+        return self
+
+    def _clear_inference_weights(self) -> None:
+        """Discard the table composed from the embedding and prior weights."""
+        super()._clear_inference_weights()
+        self._folded_table = None
+
 
 def frame_embedding_tables(
-    embedding_cls: type[SeZMTypeEmbedding],
     channels: int,
     *,
     precision: str,
@@ -509,7 +537,7 @@ def frame_embedding_tables(
     """Construct the unpadded charge and multiplicity tables in checkpoint order."""
 
     def table(rows: int, index: int) -> SeZMTypeEmbedding:
-        return embedding_cls(
+        return SeZMTypeEmbedding(
             ntypes=rows,
             embed_dim=channels,
             precision=precision,

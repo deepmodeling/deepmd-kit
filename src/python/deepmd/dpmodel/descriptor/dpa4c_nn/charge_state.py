@@ -36,8 +36,8 @@ from typing import (
 from deepmd.components import (
     check_version_compatibility,
 )
-from deepmd.dpmodel.array_api import (
-    NativeOP,
+from deepmd.dpmodel.nn.module import (
+    Module,
 )
 from deepmd.dpmodel.nn.network import (
     resolve_swiglu_hidden_width,
@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     )
 
 
-class ChargeStateEmbedding(NativeOP):
+class ChargeStateEmbedding(Module):
     r"""Embed the frame charge and spin multiplicity into two condition vectors.
 
     The two integers are embedded independently and mixed by one bias-free
@@ -113,8 +113,6 @@ class ChargeStateEmbedding(NativeOP):
         If ``channels`` or ``pair_hidden_width`` is not positive.
     """
 
-    _type_embedding_cls = SeZMTypeEmbedding
-
     def __init__(
         self,
         channels: int,
@@ -125,6 +123,7 @@ class ChargeStateEmbedding(NativeOP):
         trainable: bool = True,
         seed: int | list[int] | None = None,
     ) -> None:
+        super().__init__()
         if channels <= 0:
             raise ValueError(f"`channels` must be positive, got {channels}")
         if pair_hidden_width <= 0:
@@ -138,7 +137,6 @@ class ChargeStateEmbedding(NativeOP):
         self.trainable = bool(trainable)
 
         self.charge_embedding, self.spin_embedding = frame_embedding_tables(
-            self._type_embedding_cls,
             self.channels,
             precision=self.precision,
             trainable=self.trainable,
@@ -229,8 +227,8 @@ class ChargeStateEmbedding(NativeOP):
         spin_embedding = data.pop("spin_embedding")
         network = data.pop("network")
         obj = cls(**data)
-        obj.charge_embedding = cls._type_embedding_cls.deserialize(charge_embedding)
-        obj.spin_embedding = cls._type_embedding_cls.deserialize(spin_embedding)
+        obj.charge_embedding = SeZMTypeEmbedding.deserialize(charge_embedding)
+        obj.spin_embedding = SeZMTypeEmbedding.deserialize(spin_embedding)
         obj.network = deserialize_projection(
             obj.network, network, "ChargeStateEmbedding"
         )

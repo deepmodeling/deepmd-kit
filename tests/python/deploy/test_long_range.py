@@ -19,6 +19,9 @@ from deepmd.checkpoint import (
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.programs.graph import (
+    forward_graph,
+)
 from deepmd.structures import (
     AtomicFrames,
 )
@@ -66,7 +69,7 @@ def test_charge_constraint_and_exclusions(tmp_path: pathlib.Path) -> None:
             "fparam": xyz.new_tensor([[1.0], [-0.5], [2.0]]),
             "aparam": torch.rand(*types.shape, 1, dtype=xyz.dtype, generator=generator),
         }
-        expected = model(xyz, types, do_atomic_virial=True, **conditions)
+        expected = forward_graph(model, xyz, types, do_atomic_virial=True, **conditions)
         result = frozen(AtomicFrames(xyz, types, conditions=conditions))
         assert_frame_outputs(result, expected)
         torch.testing.assert_close(result.valid("force"), types >= 0)
@@ -121,17 +124,19 @@ def test_deployed_grid(
     coord, atype, box = (torch.from_numpy(value) for value in _periodic_frames())
     for size in (1, 2):
         xyz, types, cells = coord[:size], atype[:size], box[:size]
-        reference = expected(xyz, types, box=cells, do_atomic_virial=True)
+        reference = forward_graph(
+            expected, xyz, types, box=cells, do_atomic_virial=True
+        )
         result = frozen(AtomicFrames(xyz, types, pbc=True, cell=cells))
         assert_frame_outputs(result, reference)
         if periodic == "pme":
-            direct = source(xyz, types, box=cells)
+            direct = forward_graph(source, xyz, types, box=cells)
             for name in ENERGY[:3]:
                 gap = (result[name] - direct[name].reshape_as(result[name])).abs()
                 assert gap.max() > 1e-2, name
     cluster, types = _batch()
     frames = AtomicFrames(cluster.cpu(), types.cpu())
-    reference = model(cluster.cpu(), types.cpu(), do_atomic_virial=True)
+    reference = forward_graph(model, cluster.cpu(), types.cpu(), do_atomic_virial=True)
     assert_frame_outputs(frozen(frames), reference)
 
     training = TrainingSource.from_path(str(checkpoint), mode="finetune")
@@ -169,11 +174,13 @@ def test_mixed_tables_restore_frame_charge(tmp_path: pathlib.Path) -> None:
     restored.cpu().eval()
     coord = torch.tensor([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=torch.float64)
     types = torch.tensor([[0, 1, 1]])
-    neutral = reference(coord, types)["energy"]
+    neutral = forward_graph(reference, coord, types)["energy"]
     state = coord.new_tensor([[1, 2]])
-    expected = reference(coord, types, charge_spin=state)
+    expected = forward_graph(reference, coord, types, charge_spin=state)
     assert (expected["energy"] - neutral).abs().max() > 1e-2
-    torch.testing.assert_close(restored(coord, types, charge_spin=state), expected)
+    torch.testing.assert_close(
+        forward_graph(restored, coord, types, charge_spin=state), expected
+    )
     cpu = torch.device("cpu")
     request = execution.Request(("energy", "force", "virial"))
     artifact = deploy.freeze(
@@ -262,7 +269,9 @@ def test_compressed_frozen_model_matches_uncompressed(
 
     tolerance = 5e-4 if blocks == 1 and not periodic else 2e-5
     for coord, cell in samples:
-        expected = reference(coord, types, box=cell, do_atomic_virial=True)
+        expected = forward_graph(
+            reference, coord, types, box=cell, do_atomic_virial=True
+        )
         result = frozen(AtomicFrames(coord, types, pbc=cell is not None, cell=cell))
         for name, value in result.items():
             target = expected[name].reshape_as(value)
@@ -291,4 +300,4 @@ def test_compressing_the_descriptor_alone_is_rejected() -> None:
     model.atomic_model.descriptor.enable_compression(0.5)
     coord, atype = _batch()
     with pytest.raises(ValueError, match="folds the charge/spin condition"):
-        model(coord[:1].cpu(), atype[:1].cpu())
+        forward_graph(model, coord[:1].cpu(), atype[:1].cpu())

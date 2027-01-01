@@ -15,6 +15,12 @@ from deepmd.dpmodel.descriptor.message_passing import (
     symmetrization_op,
 )
 from deepmd.dpmodel.descriptor.repformers import (
+    Atten2EquiVarApply,
+    Atten2Map,
+    Atten2MultiHeadApply,
+    DescrptBlockRepformers,
+    LocalAtten,
+    RepformerLayer,
     _cal_hg_graph,
     symmetrization_op_graph,
 )
@@ -23,14 +29,6 @@ from deepmd.dpmodel.descriptor.smooth_attention import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     center_edge_pairs,
-)
-from deepmd.execution.descriptors.dpa2 import (
-    Atten2EquiVarApply,
-    Atten2Map,
-    Atten2MultiHeadApply,
-    DescrptBlockRepformers,
-    LocalAtten,
-    RepformerLayer,
 )
 from deepmd.execution.runtime import (
     env,

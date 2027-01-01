@@ -20,6 +20,12 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.long_range import (
+    COULOMB_CONSTANT,
+    LatentChargeLongRange,
+    LESKernel,
+    SOGKernel,
+)
 from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
     frame_id_from_n_node,
@@ -30,20 +36,18 @@ from deepmd.execution.kernels.dispatch import (
     bind_operator,
     operator_available,
 )
-from deepmd.execution.layers.radial import (
-    LESKernel,
-    SOGKernel,
-)
 
 __all__ = [
     "MAX_CHANNELS",
     "MAX_GAUSSIANS",
     "MAX_ORDER",
     "InteractionArguments",
+    "charge_constraint_arguments",
     "interaction_arguments",
     "interaction_parameters",
     "kernel_eligible",
     "kernel_operator_arguments",
+    "latent_charge_response",
     "latent_charge_sum",
     "latent_charge_sum_prepared",
     "op_available",
@@ -85,8 +89,24 @@ class InteractionArguments(NamedTuple):
     prefactor: float
 
 
+def charge_constraint_arguments(
+    module: LatentChargeLongRange,
+    frames: int,
+    like: torch.Tensor,
+    charge_spin: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, int]:
+    """Pack frame totals in e and the constrained channel for the operator."""
+    if like.dtype != torch.float64:
+        like = like.new_empty(0, dtype=torch.float64)
+    constraint = module.charge_target(frames, like, charge_spin=charge_spin)
+    if constraint is None:
+        return like.new_zeros(frames), -1
+    total, channel = constraint
+    return total.contiguous(), channel
+
+
 def interaction_arguments(
-    module: Any,
+    module: LatentChargeLongRange,
     coord: torch.Tensor,
     box: torch.Tensor | None,
     charge_spin: torch.Tensor | None,
@@ -98,7 +118,7 @@ def interaction_arguments(
     a folded constraint reads its own total charge when this input is absent.
     """
     coord = coord.to(torch.float64).contiguous()
-    total, channel = module.operator_constraint(frames, coord, charge_spin)
+    total, channel = charge_constraint_arguments(module, frames, coord, charge_spin)
     kernel, coefficient, spacing, prefactor = interaction_parameters(module)
     return InteractionArguments(
         coord,
@@ -113,20 +133,12 @@ def interaction_arguments(
     )
 
 
-def interaction_parameters(module: Any) -> tuple[int, torch.Tensor, float, float]:
+def interaction_parameters(
+    module: LatentChargeLongRange,
+) -> tuple[int, torch.Tensor, float, float]:
     """Bind the radial coefficients and mesh spacing independently of the frames."""
-    from deepmd.dpmodel.long_range.kernel import (
-        COULOMB_CONSTANT,
-    )
-
     kernel, coefficient = kernel_operator_arguments(module.kernel)
-    spacing = 1.0
-    if module.periodic:
-        spacing = (
-            module.topology_params()[PME_MESH]["spacing"]
-            if module.k_grid_mode == "pme"
-            else module.mesh_spacing()
-        )
+    spacing = module.topology_params()[PME_MESH]["spacing"] if module.periodic else 1.0
     return kernel, coefficient, spacing, COULOMB_CONSTANT
 
 
@@ -236,17 +248,16 @@ def _direct_reference(
     return potential, force, atom_virial
 
 
-def _interaction_kernel(coefficient: torch.Tensor, kernel: int) -> Any:
+def _interaction_kernel(
+    coefficient: torch.Tensor, kernel: int
+) -> LESKernel | SOGKernel:
     """The dpmodel interaction kernel of the coefficients of the operator."""
-    from deepmd.dpmodel.long_range.kernel import LESKernel as LESKernelDP
-    from deepmd.dpmodel.long_range.kernel import SOGKernel as SOGKernelDP
-
     values = coefficient.detach().to("cpu", torch.float64).numpy()
     if kernel == _LES:
-        return LESKernelDP(alpha=float(values[0]), precision="float64")
+        return LESKernel(alpha=float(values[0]), precision="float64")
     amplitude, rate = values.reshape(2, -1)
     width = (0.5 / (math.log(2.0) * rate)) ** 0.5
-    return SOGKernelDP(
+    return SOGKernel(
         amplitude=amplitude.tolist(), width=width.tolist(), precision="float64"
     )
 
@@ -539,4 +550,93 @@ def latent_charge_sum_prepared(
         arguments.prefactor,
         arguments.order,
         arguments.spacing,
+    )
+
+
+def latent_charge_response(
+    module: LatentChargeLongRange,
+    descriptor: torch.Tensor,
+    atype: torch.Tensor,
+    node_mask: torch.Tensor,
+    n_node: torch.Tensor,
+    coord: torch.Tensor,
+    communicator: torch.Tensor | None = None,
+    box: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate the module for inference from the positions of the nodes.
+
+    The CUDA kernel sums nonperiodic pairs without storing the pair list.
+    The CPU reference enumerates pairs explicitly. Periodic frames use a
+    mesh sized by the cell. The operator applies the charge constraint and
+    returns the force at fixed charges and the gradient with respect to the
+    predicted charges. The charge network propagates that gradient back to
+    the descriptor so the caller can add the charge response to the force.
+
+    Parameters
+    ----------
+    module
+        Interaction with its charge network and radial kernel.
+    descriptor
+        Invariant node features with shape ``(N, dim_descrpt)``.
+    atype
+        Node types with shape ``(N,)``.
+    node_mask
+        Nodes carrying charges with shape ``(N,)``.
+    n_node
+        Per-frame node counts with shape ``(nf,)``; the frames occupy
+        contiguous spans of the node axis.
+    coord
+        Node positions with shape ``(N, 3)`` in Å.
+    communicator
+        The MPI communicator of a frame decomposed into domains, one per
+        rank, whose charged nodes are those of every rank, in the form of
+        :func:`~deepmd.execution.kernels.long_range.latent_charge_sum`;
+        ``None`` for a single domain. The CPU reference accepts only
+        ``None`` or a zero handle.
+    box
+        The cells of the frames with shape ``(nf, 9)``, float64 on the
+        CPU, a zero row marking a non-periodic frame, or ``None`` when no
+        frame is periodic. Pass periodic and nonperiodic frames in
+        separate calls. A nonperiodic module ignores the cells.
+
+    Returns
+    -------
+    atom_energy
+        Per-node energy with shape ``(N, 1)`` in eV, float64.
+    descriptor_gradient
+        Derivative of the energy with respect to the descriptor through
+        the charges, with the shape and precision of ``descriptor``.
+    force
+        Force at fixed charges with shape ``(N, 3)`` in eV/Å, float32.
+    atom_virial
+        Per-node virial at fixed charges with shape ``(N, 9)`` in eV,
+        float32. Nonperiodic pairs split their virial equally between
+        endpoints. Periodic frames use Fᵢ ⊗ rᵢ and share the remaining
+        cell virial equally among charged nodes.
+    virial
+        Per-frame virial at fixed charges with shape ``(nf, 9)`` in eV,
+        float32; across domains, the share of the nodes of this rank.
+    """
+    leaf = descriptor.detach().requires_grad_(True)
+    with torch.enable_grad():
+        charge = module.charge_net.call_graph(leaf, atype)["latent_charge"]
+    # The composed readout folds any charge state into the module.
+    field = interaction_arguments(module, coord, box, None, n_node.shape[0])
+    result = latent_charge_sum_prepared(
+        field,
+        charge.detach().to(torch.float32).contiguous(),
+        node_mask.contiguous(),
+        n_node,
+        communicator,
+    )
+    atom_energy, charge_gradient, force, atom_virial, virial = result
+    (descriptor_gradient,) = torch.autograd.grad(
+        charge, leaf, charge_gradient.to(charge.dtype)
+    )
+    return (
+        atom_energy,
+        descriptor_gradient,
+        force,
+        atom_virial,
+        virial,
     )

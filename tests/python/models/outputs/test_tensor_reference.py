@@ -29,6 +29,7 @@ def test_tensor_prediction(task: str) -> None:
     )
     from deepmd.execution.programs.graph import (
         GraphInputs,
+        forward_graph,
     )
     from deepmd.execution.runtime.env import (
         DEVICE,
@@ -51,7 +52,9 @@ def test_tensor_prediction(task: str) -> None:
     shifts = torch.tensor(case["shifts"], dtype=coord.dtype, device=DEVICE)
     nlist = torch.tensor(case["nlist"], device=DEVICE)
 
-    local = model(coord[None], atype[None], box[None], do_atomic_virial=True)
+    local = forward_graph(
+        model, coord[None], atype[None], box[None], do_atomic_virial=True
+    )
     # Keep an independent node for each periodic image. Only local centers
     # contribute to the global tensor and all nodes receive derivatives.
     positions = coord[mapping] + shifts @ box

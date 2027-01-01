@@ -19,8 +19,14 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
+from deepmd.execution.bindings.forward import (
+    evaluate_graph_outputs,
+)
 from deepmd.execution.kernels.dpa4c import (
     graph_compress,
+)
+from deepmd.execution.programs.canonical import (
+    evaluate_canonical,
 )
 from deepmd.execution.programs.graph import (
     forward_graph,
@@ -80,20 +86,23 @@ def test_ragged_padded_and_single_frames_agree() -> None:
 
     coord, atype, box, counts = _padded_batch()
     real = atype >= 0
-    with patch.object(
-        model, "forward_common_lower_graph", wraps=model.forward_common_lower_graph
+    with patch(
+        "deepmd.execution.programs.graph.evaluate_graph_outputs",
+        wraps=evaluate_graph_outputs,
     ) as lower:
-        padded = model(coord, atype, box=box.flatten(1))
+        padded = forward_graph(model, coord, atype, box=box.flatten(1))
     lower.assert_called_once()
-    assert lower.call_args.args[0].atype.shape == (int(counts.sum()),)
+    assert lower.call_args.args[1].atype.shape == (int(counts.sum()),)
     assert padded["force"].shape == coord.shape
-    ragged = model.forward_ragged(coord[real], atype[real], counts, box)
+    ragged = forward_graph(model, coord[real], atype[real], n_node=counts, box=box)
     torch.testing.assert_close(ragged["energy"], padded["energy"])
     torch.testing.assert_close(ragged["force"], padded["force"][real])
     assert (~real).any()
     assert not padded["force"][~real].any()
     for i, mask in enumerate(real):
-        alone = model(coord[i, mask][None], atype[i, mask][None], box=box[i : i + 1])
+        alone = forward_graph(
+            model, coord[i, mask][None], atype[i, mask][None], box=box[i : i + 1]
+        )
         torch.testing.assert_close(
             padded["energy"][i], alone["energy"][0], atol=1e-12, rtol=1e-12
         )
@@ -113,13 +122,13 @@ def test_ragged_full_graph_validates_real_atoms_and_empty_frames() -> None:
     placeholder = torch.tensor([0, -1, 1], dtype=torch.int64, device=env.DEVICE)
     counts = torch.tensor([2, 1], dtype=torch.int64, device=env.DEVICE)
     with pytest.raises(ValueError, match="real atoms only"):
-        model.forward_ragged(coord, placeholder, counts)
+        forward_graph(model, coord, placeholder, n_node=counts)
 
     real = torch.tensor([0, 1, 1], dtype=torch.int64, device=env.DEVICE)
     with_empty = torch.tensor([2, 0, 1], dtype=torch.int64, device=env.DEVICE)
-    actual = model.forward_ragged(coord, real, with_empty)
-    first = model(coord[None, :2], real[None, :2])
-    last = model(coord[None, 2:3], real[None, 2:3])
+    actual = forward_graph(model, coord, real, n_node=with_empty)
+    first = forward_graph(model, coord[None, :2], real[None, :2])
+    last = forward_graph(model, coord[None, 2:3], real[None, 2:3])
     expected_energy = torch.cat(
         (first["energy"], torch.zeros_like(first["energy"]), last["energy"])
     )
@@ -153,7 +162,7 @@ def test_compiled_lower_accepts_a_compacted_node_axis(vacuum_ref: bool) -> None:
     # The first three atoms exist in every frame. This trace sees nine
     # real nodes; the padded and ragged calls below each contain fourteen.
     uniform = forward_graph(model, coord[:, :3], atype[:, :3], box, executor=compiled)
-    reference = model(coord[:, :3], atype[:, :3], box)
+    reference = forward_graph(model, coord[:, :3], atype[:, :3], box)
     for name in ("energy", "force", "virial"):
         torch.testing.assert_close(uniform[name], reference[name])
 
@@ -161,7 +170,7 @@ def test_compiled_lower_accepts_a_compacted_node_axis(vacuum_ref: bool) -> None:
     program = Mock(wraps=compiled._graphs[key])
     compiled._graphs[key] = program
     got = forward_graph(model, coord, atype, box, executor=compiled)
-    expected = model(coord, atype, box)
+    expected = forward_graph(model, coord, atype, box)
     real = atype >= 0
     assert got["force"].shape == coord.shape
     assert not got["force"][~real].any()
@@ -291,7 +300,7 @@ def test_multiblock_compiled_lower_keeps_node_and_edge_axes_dynamic(
             device=env.DEVICE,
         )
 
-        expected = model(coord, atype, box=box, spin=spin)
+        expected = forward_graph(model, coord, atype, box=box, spin=spin)
         got = forward_graph(model, coord, atype, box=box, spin=spin, executor=compiled)
         for key in ("energy", "force", "force_mag", "virial"):
             torch.testing.assert_close(got[key], expected[key])
@@ -346,7 +355,7 @@ def test_shared_weights_preserve_task_local_compiled_outputs() -> None:
 
     def evaluate(key: str) -> torch.Tensor:
         model = tasks[key]
-        expected = model.forward_ragged(coord, atype, n_node)
+        expected = forward_graph(model, coord, atype, n_node=n_node)
         actual = forward_graph(
             model, coord, atype, n_node=n_node, executor=executors[key]
         )
@@ -431,16 +440,14 @@ def test_full_graph_preserves_precision_and_magnetic_gradients() -> None:
     )
     atype = torch.tensor([[0, 1]], device=env.DEVICE)
     spin = torch.ones_like(coord)
-    expected = model(coord, atype, spin=spin)
-    prediction = forward_graph(model, coord, atype, spin=spin)
+    expected = forward_graph(model, coord, atype, spin=spin)
     with torch.inference_mode():
-        direct = model(coord.clone(), atype.clone(), spin=spin.clone())
+        direct = forward_graph(model, coord.clone(), atype.clone(), spin=spin.clone())
     assert expected["force"].any()
     assert expected["force_mag"].any()
     for key in ("energy", "atom_energy", "force", "force_mag", "virial"):
         assert not direct[key].requires_grad
         torch.testing.assert_close(direct[key], expected[key])
-        torch.testing.assert_close(prediction[key], expected[key])
 
 
 def test_graph_force_loss_trains_descriptor() -> None:
@@ -449,7 +456,7 @@ def test_graph_force_loss_trains_descriptor() -> None:
     inputs = graph_example(
         model, nframes=2, nloc=7, dtype=torch.float64, device=env.DEVICE
     )
-    result = inputs.evaluate(model, {}, internal=True, do_atomic_virial=True)
+    result = evaluate_graph_outputs(model, inputs, do_atomic_virial=True)
     for key in ("energy", "energy_redu", "energy_derv_r", "energy_derv_c_redu"):
         assert torch.isfinite(result[key]).all(), key
     force = result["energy_derv_r"]
@@ -507,7 +514,8 @@ def test_canonical_atom_virial_sums_to_frame(
     inputs, graph = compact_sample(model)
     reference = inputs.evaluate(model, {}, do_atomic_virial=True)
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    result = model.forward_lower_canonical_graph(
+    result = evaluate_canonical(
+        model,
         inputs.atype,
         graph.n_node,
         graph.n_local,
@@ -584,11 +592,11 @@ def test_compressed_level_two_matches_autograd(
     # composition so both routes use the same compressed descriptor.
     with monkeypatch.context() as patch:
         patch.setattr(make_model, "fused_energy_force_enabled", lambda: False)
-        reference = inputs.evaluate(model, {}, internal=True, do_atomic_virial=True)
+        reference = evaluate_graph_outputs(model, inputs, do_atomic_virial=True)
     # An autograd fallback cannot differentiate the energy in inference mode.
     with torch.inference_mode():
         for batch in (inputs, sliced):
-            actual = batch.evaluate(model, {}, internal=True, do_atomic_virial=True)
+            actual = evaluate_graph_outputs(model, batch, do_atomic_virial=True)
             for key in (
                 "energy",
                 "energy_redu",
@@ -632,17 +640,18 @@ def test_compressed_spin_lowers_match_autograd(
         wraps=graph_compress.dpa4c_graph_compress_energy_force,
     ) as operator:
         monkeypatch.setenv("DP_CUDA_INFER", "1")
-        reference = model.forward_common_lower_graph(inputs)
+        reference = evaluate_graph_outputs(model, inputs)
         operator.assert_not_called()
         if gate:
             assert reference["energy_derv_r_mag"].any()
         monkeypatch.setenv("DP_CUDA_INFER", "2")
-        fused = model.forward_common_lower_graph(inputs)
+        fused = evaluate_graph_outputs(model, inputs)
         operator.assert_called_once()
     for key in ("energy", "energy_redu", "energy_derv_r", "energy_derv_r_mag"):
         torch.testing.assert_close(fused[key], reference[key], atol=8e-6, rtol=1e-4)
 
-    canonical = model.forward_lower_canonical_graph(
+    canonical = evaluate_canonical(
+        model,
         inputs.atype,
         graph.n_node,
         graph.n_local,

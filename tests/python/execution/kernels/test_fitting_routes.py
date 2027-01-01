@@ -19,17 +19,17 @@ from unittest.mock import (
 import pytest
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4c import (
+    DescrptDPA4C,
+)
+from deepmd.dpmodel.descriptor.dpa4c_nn.tables import (
+    build_compression_artifacts,
+)
 from deepmd.execution.contract import (
     resolve_canonical_lower,
 )
-from deepmd.execution.descriptors.dpa4c import (
-    DescrptDPA4C,
-)
 from deepmd.execution.kernels.dpa4c.readout import (
     dpa4c_canonical_compress_energy_force,
-)
-from deepmd.execution.kernels.dpa4c.tables import (
-    build_compression_artifacts,
 )
 from deepmd.execution.kernels.fitting.gpu.nv import (
     fitting_routes,
@@ -43,6 +43,10 @@ from deepmd.execution.kernels.fitting.graph import (
     SWIGLU,
     FittingArguments,
     fitting_operator_arguments,
+)
+from deepmd.execution.programs.canonical import (
+    evaluate_canonical,
+    trace_canonical_graph,
 )
 
 from .dpa4c.support import release_graph_template  # noqa: F401
@@ -430,7 +434,7 @@ def _compiled_route_kernels(directory: str) -> None:
         graph.source_order,
     )
     model.to(device)
-    reference = model.forward_lower_canonical_graph(*inputs, do_atomic_virial=True)
+    reference = evaluate_canonical(model, *inputs, do_atomic_virial=True)
     assert reference["atom_virial"].any()
     torch.testing.assert_close(
         reference["atom_virial"].double().sum(0),
@@ -448,7 +452,8 @@ def _compiled_route_kernels(directory: str) -> None:
     ):
         fitting_routes._ROUTE_TABLES[(workload, key)] = tuple(table)
         archive = os.path.join(directory, f"{name}.pt2")
-        traced = model.trace_canonical_graph(
+        traced = trace_canonical_graph(
+            model,
             named,
             route=route.prepare_weights(snapshot=True),
             do_atomic_virial=True,

@@ -8,21 +8,22 @@ from functools import (
 
 import array_api_compat
 import numpy as np
+from torch.nn import (
+    ModuleList,
+)
 
 from deepmd.components import (
     check_version_compatibility,
 )
 from deepmd.dpmodel.array_api import (
     Array,
-    NativeOP,
     statically_compatible_shape,
     to_numpy_array,
     xp_take_first_n,
     xp_take_rows,
 )
-from deepmd.dpmodel.binding import (
-    module_list,
-    parameter_list,
+from deepmd.dpmodel.computation import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
@@ -53,6 +54,10 @@ from deepmd.dpmodel.neighbor.graph.selection import (
 )
 from deepmd.dpmodel.nn.activation import (
     get_activation_fn,
+)
+from deepmd.dpmodel.nn.module import (
+    Module,
+    parameter_list,
 )
 from deepmd.dpmodel.nn.network import (
     LayerNorm,
@@ -191,7 +196,7 @@ def _validate_attention(hidden_dim: int, head_num: int) -> None:
         )
 
 
-class Atten2Map(NativeOP):
+class Atten2Map(Module):
     r"""Masked and smoothed angular attention map.
 
     Define the raw logits and the (not necessarily unit-vector) angular factor
@@ -391,7 +396,7 @@ class Atten2Map(NativeOP):
         return obj
 
 
-class Atten2MultiHeadApply(NativeOP):
+class Atten2MultiHeadApply(Module):
     r"""Multi-head attention application.
 
     ``Atten2Map`` has already applied masking, smoothing, and softmax.  This
@@ -512,7 +517,7 @@ class Atten2MultiHeadApply(NativeOP):
         return obj
 
 
-class Atten2EquiVarApply(NativeOP):
+class Atten2EquiVarApply(Module):
     r"""Equivariant attention application preserving rotation laws.
 
     ``input_dim`` records the invariant pair width. The head map combines
@@ -617,7 +622,7 @@ class Atten2EquiVarApply(NativeOP):
         return obj
 
 
-class LocalAtten(NativeOP):
+class LocalAtten(Module):
     r"""Local attention with masked, smoothed softmax weights.
 
     For each head, the query is formed from the destination feature and keys
@@ -866,10 +871,6 @@ class RepformerLayer(MessagePassingLayer):
         "loc_attn",
     )
     _residuals = ("g1_residual", "g2_residual", "h2_residual")
-    _attn2g_map_cls = Atten2Map
-    _attn2_mh_apply_cls = Atten2MultiHeadApply
-    _attn2_ev_apply_cls = Atten2EquiVarApply
-    _loc_attn_cls = LocalAtten
 
     def __init__(
         self,
@@ -986,7 +987,7 @@ class RepformerLayer(MessagePassingLayer):
             if self.update_style == "res_residual":
                 g2_residual.append(residual(g2_dim, seed=child_seed(seed, 6)))
         if self.update_g2_has_attn or self.update_h2:
-            self.attn2g_map = self._attn2g_map_cls(
+            self.attn2g_map = Atten2Map(
                 g2_dim,
                 block.attn2_hidden,
                 block.attn2_nhead,
@@ -997,7 +998,7 @@ class RepformerLayer(MessagePassingLayer):
                 trainable=trainable,
             )
             if self.update_g2_has_attn:
-                self.attn2_mh_apply = self._attn2_mh_apply_cls(
+                self.attn2_mh_apply = Atten2MultiHeadApply(
                     g2_dim,
                     block.attn2_nhead,
                     precision=precision,
@@ -1015,7 +1016,7 @@ class RepformerLayer(MessagePassingLayer):
                     g2_residual.append(residual(g2_dim, seed=child_seed(seed, 10)))
 
             if self.update_h2:
-                self.attn2_ev_apply = self._attn2_ev_apply_cls(
+                self.attn2_ev_apply = Atten2EquiVarApply(
                     g2_dim,
                     block.attn2_nhead,
                     precision=precision,
@@ -1025,7 +1026,7 @@ class RepformerLayer(MessagePassingLayer):
                 if self.update_style == "res_residual":
                     h2_residual.append(residual(1, seed=child_seed(seed, 12)))
         if self.update_g1_has_attn:
-            self.loc_attn = self._loc_attn_cls(
+            self.loc_attn = LocalAtten(
                 g1_dim,
                 block.attn1_hidden,
                 block.attn1_nhead,
@@ -1382,9 +1383,6 @@ class DescrptBlockRepformers(DescriptorBlock):
     See :class:`.dpa2.RepformerArgs` for switching and residual weights.
     """
 
-    _layer_cls = RepformerLayer
-    _pair_exclusions_cls = PairExclusions
-
     def __init__(
         self,
         rcut: float,
@@ -1460,7 +1458,7 @@ class DescrptBlockRepformers(DescriptorBlock):
         self.direct_dist = direct_dist
         self.act = get_activation_fn(self.activation_function)
         self.smooth = smooth
-        self.emask = self._pair_exclusions_cls(self.ntypes, exclude_types)
+        self.emask = PairExclusions(self.ntypes, exclude_types)
         self.env_protection = env_protection
         self.precision = precision
         self.trainable_ln = trainable_ln
@@ -1481,10 +1479,9 @@ class DescrptBlockRepformers(DescriptorBlock):
             seed=child_seed(seed, 0),
             trainable=trainable,
         )
-        self.layers = module_list(
-            self,
+        self.layers = ModuleList(
             [
-                self._layer_cls(
+                RepformerLayer(
                     self,
                     update_pairs=ii + 1 < nlayers,
                     seed=child_seed(child_seed(seed, 1), ii),
@@ -1560,13 +1557,6 @@ class DescrptBlockRepformers(DescriptorBlock):
         """Only layers updating edge channels can require attention pairs."""
         return any(layer.update_g2_has_attn or layer.update_h2 for layer in self.layers)
 
-    @staticmethod
-    def _exchange_ghosts_graph(rows: Array, comm_dict: dict) -> Array:
-        """Refresh halo rows of a single frame before a message-passing layer."""
-        raise NotImplementedError(
-            "Graph communication requires a backend with halo exchange."
-        )
-
     def _distance_features(self, vec: Array, mask: Array) -> tuple[Array, Array, Array]:
         """Scale raw geometry and switch active edges without inverse distances."""
         xp = array_api_compat.array_namespace(vec)
@@ -1581,7 +1571,7 @@ class DescrptBlockRepformers(DescriptorBlock):
         graph: NeighborGraph,
         atype: Array,
         g1_input: Array,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
         *,
         slots: TypeSlots | None = None,
     ) -> tuple[Array, Array, Array, Array, Array]:
@@ -1703,7 +1693,7 @@ class DescrptBlockRepformers(DescriptorBlock):
                 edge_attention = node_attention.for_pairs(dst, pairs[0], pairs[1])
         for layer in self.layers:
             if comm_dict is not None and layer._needs_neighbors:
-                g1 = self._exchange_ghosts_graph(g1, comm_dict)
+                g1 = comm_dict.exchange(g1.contiguous())
             g1, g2, h2 = layer.call_graph(
                 g1,
                 g2,
@@ -1740,7 +1730,7 @@ class DescrptBlockRepformers(DescriptorBlock):
         atype_embd_ext: Array | None = None,
         mapping: Array | None = None,
         type_embedding: Array | None = None,
-        comm_dict: dict | None = None,
+        comm_dict: RowExchange | None = None,
     ) -> tuple[Array, Array, Array, Array, Array]:
         del comm_dict, type_embedding
         xp = array_api_compat.array_namespace(nlist, coord_ext, atype_ext)
