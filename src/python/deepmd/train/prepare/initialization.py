@@ -92,6 +92,9 @@ from deepmd.train.session.input import (
     TrainingTaskConfig,
     bind_tasks,
 )
+from deepmd.train.session.parallel import (
+    rank_operation,
+)
 from deepmd.train.session.tasks import (
     TrainingTask,
     bind_task_data,
@@ -327,10 +330,11 @@ def initialize_statistics(
     broadcast: Callable[[Any], Any],
 ) -> bool:
     """Calibrate tasks after resolving the output layout and return whether buffers changed."""
-    specs = stat_file_specs_by_task(
-        {key: config.stat_file_spec for key, config in configs.items()},
-        list(configs),
-    )
+    with rank_operation("prepare statistics files"):
+        specs = stat_file_specs_by_task(
+            {key: config.stat_file_spec for key, config in configs.items()},
+            list(configs),
+        )
 
     def calibrate(task: TrainingTask) -> None:
         # Calibrate at model precision before the training AMP schedule starts.
@@ -352,9 +356,12 @@ def initialize_statistics(
             observed[key] = task.model.atomic_model.observed_type
 
     def measure_observed(task: TrainingTask) -> None:
-        observed[task.key] = collect_observed_types(
-            task.sample(), task.model.get_type_map()
-        )
+        # Explicit coverage belongs to the task definition. It cannot alter
+        # the sequence of chief operations taken by other ranks.
+        if _saved_observed_type(configs[task.key].model_params) is None:
+            observed[task.key] = collect_observed_types(
+                task.sample(), task.model.get_type_map()
+            )
 
     changed = False
     broadcast_observed = False
@@ -366,11 +373,7 @@ def initialize_statistics(
                 partial(calibrate, task),
                 operation=f"statistics initialization for task {key!r}",
             )
-        elif (
-            rules is not None
-            and not rules[key].resuming
-            and _saved_observed_type(configs[key].model_params) is None
-        ):
+        elif rules is not None and not rules[key].resuming:
             # Fine-tuning without new elements still recalibrates output biases
             # on the target data, so record target coverage rather than stale
             # source metadata.
@@ -379,9 +382,10 @@ def initialize_statistics(
                 partial(measure_observed, task),
                 operation=f"observed element statistics for task {key!r}",
             )
-    wrapper.record_observed_types(
-        broadcast(observed) if broadcast_observed else observed
-    )
+    if broadcast_observed:
+        observed = broadcast(observed)
+    with rank_operation("record observed elements"):
+        wrapper.record_observed_types(observed)
     return changed
 
 
@@ -410,39 +414,34 @@ def _share_statistics(
     run_on_chief: Callable[..., None],
 ) -> tuple[dict[str, Any], bool]:
     """Merge sampled moments and report whether this rank bound every group."""
-    options = {}
-    bound = False
-    if shared_links:
+    if not shared_links:
+        return {}, False
+    with rank_operation("identify shared statistics"):
         options = {
             "model_key_prob_map": {
                 key: task.probability for key, task in wrapper.tasks.items()
             },
         }
-        if changed:
-            if rules is None:
-                run_on_chief(
-                    partial(_merge_and_calibrate, wrapper, shared_links, options),
-                    operation="shared statistics merge",
-                )
-                bound = is_chief
-            else:
-                # Merge only environment moments for groups adding species so
-                # each task transfers its own checkpoint weights independently.
-                links = {
-                    name: group
-                    for name, group in shared_links.items()
-                    if group.links[0].field == "descriptor"
-                    and any(rules[ref.task].has_new_type for ref in group.links)
-                }
-                if links:
-                    run_on_chief(
-                        partial(
-                            wrapper.merge_descriptor_statistics,
-                            links,
-                            options["model_key_prob_map"],
-                        ),
-                        operation="shared statistics merge",
-                    )
+    if not changed:
+        return options, False
+
+    def merge() -> None:
+        if rules is None:
+            _merge_and_calibrate(wrapper, shared_links, options)
+            return
+        # Each task transfers its own checkpoint weights. Only groups adding
+        # species require pooled environment moments before transfer.
+        links = {
+            name: group
+            for name, group in shared_links.items()
+            if group.links[0].field == "descriptor"
+            and any(rules[ref.task].has_new_type for ref in group.links)
+        }
+        if links:
+            wrapper.merge_descriptor_statistics(links, options["model_key_prob_map"])
+
+    run_on_chief(merge, operation="shared statistics merge")
+    bound = rules is None and is_chief
     return options, bound
 
 
@@ -470,18 +469,19 @@ def bind_parameters(
     transfers = {}
     owners: dict[str, str] | None = None
     if rules is not None:
-        assert source is not None
-        # Inherited rows replace the corresponding statistics. New species
-        # retain their statistics from the target training data.
-        transfers = {
-            key: transfer_finetune_weights(
-                source, task.model, configs[key].model_params, rules[key]
-            )
-            for key, task in wrapper.tasks.items()
-        }
-        binding = _finetune_binding(wrapper.model, rules, shared_links, transfers)
-        owners = binding.owners
-        spin_calibration = binding.spin
+        with rank_operation("transfer fine-tuning weights"):
+            assert source is not None
+            # Inherited rows replace the corresponding statistics. New species
+            # retain their statistics from the target training data.
+            transfers = {
+                key: transfer_finetune_weights(
+                    source, task.model, configs[key].model_params, rules[key]
+                )
+                for key, task in wrapper.tasks.items()
+            }
+            binding = _finetune_binding(wrapper.model, rules, shared_links, transfers)
+            owners = binding.owners
+            spin_calibration = binding.spin
         run_on_chief(
             partial(
                 _initialize_finetune_readouts,
@@ -494,16 +494,17 @@ def bind_parameters(
             operation="fine-tuning readout statistics",
         )
 
-    if shared_links and not bound:
-        wrapper.share_params(shared_links, resume=True, owners=owners, **options)
-        if rules is not None:
-            resolve_shared_transfers(wrapper.model, rules, transfers)
-    del transfers
-    # Sharing can replace the descriptor. Check the modules that actually
-    # participate in the task's derivative graph.
-    for task in wrapper.tasks.values():
-        if isinstance(task.loss, EnergyLoss) and task.loss.has_h:
-            _validate_hessian_model(task.model, task.loss)
+    with rank_operation("share parameters and validate derivatives"):
+        if shared_links and not bound:
+            wrapper.share_params(shared_links, resume=True, owners=owners, **options)
+            if rules is not None:
+                resolve_shared_transfers(wrapper.model, rules, transfers)
+        del transfers
+        # Sharing can replace the descriptor. Check the modules that actually
+        # participate in the task's derivative graph.
+        for task in wrapper.tasks.values():
+            if isinstance(task.loss, EnergyLoss) and task.loss.has_h:
+                _validate_hessian_model(task.model, task.loss)
 
     if rules is not None:
         run_on_chief(
@@ -511,22 +512,23 @@ def bind_parameters(
             operation="fine-tuning statistics",
         )
 
-    if wrapper.multi_task:
-        # A shared weight and its task increment receive slices of the same
-        # backward buffer, but the optimizer updates their gradients separately.
-        increments = {
-            parameter
-            for task in wrapper.tasks.values()
-            for parameter in branch_local_parameters(task.model)
-            if parameter.requires_grad
-        }
-        for parameter in increments:
-            parameter.register_hook(torch.clone)
-    else:
-        # The single-model MoE increment repeats the shared weight's gradient.
-        for parameter in branch_local_parameters(wrapper.model[DEFAULT_TASK_KEY]):
-            parameter.requires_grad_(False)
-    _freeze_descriptors(wrapper, source)
+    with rank_operation("freeze training parameters"):
+        if wrapper.multi_task:
+            # A shared weight and its task increment receive slices of the same
+            # backward buffer, but the optimizer updates their gradients separately.
+            increments = {
+                parameter
+                for task in wrapper.tasks.values()
+                for parameter in branch_local_parameters(task.model)
+                if parameter.requires_grad
+            }
+            for parameter in increments:
+                parameter.register_hook(torch.clone)
+        else:
+            # The single-model MoE increment repeats the shared weight's gradient.
+            for parameter in branch_local_parameters(wrapper.model[DEFAULT_TASK_KEY]):
+                parameter.requires_grad_(False)
+        _freeze_descriptors(wrapper, source)
 
 
 def _calibrate_finetune(

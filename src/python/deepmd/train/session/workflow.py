@@ -348,11 +348,12 @@ def run(
     )
 
     with _training_process_group(process_group):
-        from deepmd.train.session.loop import (
-            Trainer,
-        )
-
         with _check_launch() as launch:
+            from deepmd.train.session.loop import (
+                Trainer,
+            )
+
+            log_training_summary()
             if isinstance(config, ResolvedTraining):
                 options = (
                     init_model,
@@ -405,7 +406,6 @@ def run(
                     systems=progress_digest(resolved.systems),
                     skip_neighbor_stat=skip_neighbor_stat,
                 )
-        log_training_summary()
         trainer = Trainer(
             resolved.config,
             bindings,

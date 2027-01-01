@@ -31,7 +31,6 @@ from deepmd.train.sampling.plan.tasks import (
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
         Mapping,
         Sequence,
     )
@@ -55,13 +54,11 @@ class StepSchedule:
 def _epoch_lengths(
     tasks: Mapping[str, TrainingTask],
     world_size: int,
-    broadcast: Callable[[list[int]], Sequence[int]] | None,
 ) -> list[int]:
-    """Resolve rank-local workloads and use the chief's integer lengths.
+    """Measure local workloads before the session agrees on a schedule.
 
     Each reader accounts for its own distributed padding. Replicated readers
-    divide their global workload across ranks. Rounding near integer boundaries
-    can vary across hosts, so every rank must adopt the same schedule.
+    divide their global workload across ranks.
     """
     lengths = []
     for task in tasks.values():
@@ -71,8 +68,6 @@ def _epoch_lengths(
                 data.get_epoch_batch_counts(world_size), data.epoch_shares
             )
         )
-    if broadcast is not None:
-        lengths = list(broadcast(lengths))
     for key, length in zip(tasks, lengths, strict=True):
         if length <= 0:
             raise ValueError(
@@ -88,7 +83,6 @@ def resolve_step_schedule(
     multi_task: bool,
     tasks: Mapping[str, TrainingTask],
     world_size: int = 1,
-    broadcast: Callable[[list[int]], Sequence[int]] | None = None,
     rank: int = 0,
     saved: Mapping[str, Any] | None = None,
 ) -> StepSchedule:
@@ -117,7 +111,7 @@ def resolve_step_schedule(
     if needs_lengths and lengths is None:
         if saved is not None:
             raise ValueError("Missing checkpoint epoch lengths for the training tasks.")
-        lengths = tuple(_epoch_lengths(tasks, world_size, broadcast))
+        lengths = tuple(_epoch_lengths(tasks, world_size))
     if field != "numb_steps":
         epochs = training_params[field]
         assert lengths is not None

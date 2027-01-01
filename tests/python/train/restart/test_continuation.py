@@ -556,6 +556,13 @@ def test_relocated_restart_can_reset_only_data_progress(
     changed["training"]["seed"] = 12
     with pytest.raises(ValueError, match=r"training.seed changed"):
         _resume(changed, checkpoint)
+    # A seed change invalidates sampled validation even on the same files.
+    changed["training"]["reset_data_progress"] = True
+    with closing(_resume(changed, checkpoint)) as resumed:
+        for task in resumed.tasks.values():
+            assert task.validation_data is not None
+            resumed.next_batch(is_train=False, task_key=task.key)
+    caplog.clear()
 
     state = torch.load(checkpoint, weights_only=True)
     checkpoint_optimizer = state["optimizer"]["state"]
@@ -596,7 +603,7 @@ def test_relocated_restart_can_reset_only_data_progress(
     assert "batches may repeat" in caplog.text
     assert "Rank-local cursors cannot be remapped" not in caplog.text
     assert reset.start_step == reference.start_step == 3
-    assert reset._collect_data_progress()["configured_seed"] == 12
+    assert reset._collect_data_progress()["ranks"][0]["configured_seed"] == 12
     assert reset.learning_rate == expected_lr
     assert torch.equal(
         torch.get_rng_state(), fresh_progress["ranks"][0]["model_rng"]["cpu"]
@@ -673,6 +680,7 @@ def test_ddp_warmup_preserves_training_progress(
     with (
         patch.object(trainer, "next_batch", wraps=trainer.next_batch) as next_batch,
         patch.object(dist, "is_initialized", return_value=True),
+        patch.object(dist, "all_reduce"),
         patch.object(dist, "get_world_size", return_value=2),
         patch.object(dist.distributed_c10d, "_get_default_store") as store,
     ):
@@ -752,12 +760,11 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
         if DEVICE.type == "cuda":
             assert torch.equal(saved_rng["cuda"], torch.cuda.get_rng_state(DEVICE))
         assert progress == {
-            "version": 1,
+            "version": 2,
             "task_sampling": "synchronized",
             "world_size": 1,
-            "configured_seed": config["training"]["seed"],
             "task_rng": trainer._task_rng.bit_generator.state,
-            "ranks": [before],
+            "ranks": [{**before, "configured_seed": config["training"]["seed"]}],
         }
         (ema_path,) = tmp_path.glob("best_ema.ckpt.*-2.t-1.pt")
         ema = torch.load(ema_path, weights_only=True)

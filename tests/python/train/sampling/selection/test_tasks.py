@@ -92,24 +92,34 @@ def test_single_task_does_not_consume_task_rng() -> None:
 def test_task_rng_checkpoint_roundtrip(
     sampling: str, seed: int | None, world_size: int
 ) -> None:
-    generators = [make_task_rng(sampling, seed, rank) for rank in range(world_size)]
+    seeds = [
+        seed + rank if sampling == "independent" and seed is not None else seed
+        for rank in range(world_size)
+    ]
+    generators = [
+        make_task_rng(sampling, local_seed, rank)
+        for rank, local_seed in enumerate(seeds)
+    ]
     for rng in generators:
         rng.random(13)
-    ranks = [task_rng_rank_state(sampling, rng) for rng in generators]
-    progress = task_rng_checkpoint(sampling, seed, generators[0], ranks)
+    ranks = [
+        task_rng_rank_state(sampling, seeds[rank], rng)
+        for rank, rng in enumerate(generators)
+    ]
+    progress = task_rng_checkpoint(sampling, generators[0], ranks)
+    assert [record["configured_seed"] for record in progress["ranks"]] == seeds
     if sampling == "synchronized":
         # Synchronized checkpoints store one shared task RNG.
         shared = {
-            "version": 1,
+            "version": 2,
             "task_sampling": "synchronized",
             "world_size": world_size,
-            "configured_seed": seed,
             "task_rng": generators[0].bit_generator.state,
             "ranks": ranks,
         }
         assert progress == shared
     else:
-        assert progress["version"] == 1
+        assert progress["version"] == 2
         assert progress["task_sampling"] == "independent"
         assert "task_rng" not in progress
     assert validate_task_rng_checkpoint(progress, sampling=sampling, reset=False) == (
@@ -117,7 +127,9 @@ def test_task_rng_checkpoint_roundtrip(
         ranks,
     )
     for rank in range(world_size):
-        restored = restore_task_rng(progress, seed=seed, rank=rank)
+        restored = restore_task_rng(
+            progress, seed=seeds[rank], rank=rank, restart_streams=False
+        )
         reference = generators[rank] if sampling == "independent" else generators[0]
         # Do not advance a synchronized reference before the next rank compares.
         expected = np.random.default_rng()
@@ -128,7 +140,7 @@ def test_task_rng_checkpoint_roundtrip(
 @pytest.mark.parametrize(
     "changed,reason",
     [
-        ({"version": 2}, "version or sampling mode"),
+        ({"version": 3}, "version or sampling mode"),
         ({"version": True}, "version or sampling mode"),
         ({"task_sampling": "unknown"}, "version or sampling mode"),
         ({"world_size": 3}, "every rank"),
@@ -203,7 +215,7 @@ def test_independent_restart_requires_every_rank_rng(invalid: dict) -> None:
     }
     for rank in range(2):
         with pytest.raises(ValueError, match="RNG state"):
-            restore_task_rng(progress, seed=19, rank=rank)
+            restore_task_rng(progress, seed=19, rank=rank, restart_streams=False)
 
 
 @pytest.mark.usefixtures("preserve_data_rng")

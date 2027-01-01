@@ -57,14 +57,19 @@ def test_numpy_groups_follow_the_training_seed() -> None:
     system = str(EXAMPLES / "datasets" / "qm9" / "bands" / "train" / "0")
     config = [{"systems": system, "batch_size": size} for size in (1, 2)]
 
-    def draws(seed: int | None, ambient: int) -> list[int]:
+    def draws(
+        seed: int | None, ambient: int, lmdb_seed: int | None = None
+    ) -> list[int]:
         sampling_rng.seed(ambient)
-        with closing(DataSelection(config).open(None, seed=seed)) as data:
+        with closing(
+            DataSelection(config).open(None, seed=seed, lmdb_seed=lmdb_seed)
+        ) as data:
             return [data.get_batch()["coord"].shape[0] for _ in range(24)]
 
     first = draws(17, 123)
     assert set(first) == {1, 2}
     assert first == draws(17, 456)
+    assert first == draws(17, 456, lmdb_seed=18)
     assert first != draws(18, 123)
     assert draws(None, 123) == draws(None, 123)
     assert draws(None, 123) != draws(None, 456)

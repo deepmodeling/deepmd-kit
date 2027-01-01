@@ -2,12 +2,14 @@
 """Training collectives and model distribution."""
 
 import os
+import sys
 from collections.abc import (
     Callable,
     Iterator,
     Mapping,
 )
 from contextlib import (
+    ExitStack,
     contextmanager,
 )
 from typing import (
@@ -32,7 +34,7 @@ def rank_operation(operation: str) -> Iterator[None]:
         env,
     )
 
-    if not dist.is_initialized():
+    if not dist.is_available() or not dist.is_initialized():
         yield
         return
     world_size = dist.get_world_size()
@@ -41,6 +43,8 @@ def rank_operation(operation: str) -> Iterator[None]:
         yield
         completed = True
     finally:
+        if not completed and (error := sys.exception()) is not None:
+            error.add_note(f"Rank {dist.get_rank()} failed to {operation}.")
         failed = torch.tensor(
             world_size if completed else dist.get_rank(),
             device=env.DEVICE,
@@ -51,8 +55,8 @@ def rank_operation(operation: str) -> Iterator[None]:
             raise ValueError(f"Rank {rank} failed to {operation}.")
 
 
-def check_replicas(module: torch.nn.Module, settings: Mapping[str, Any]) -> None:
-    """Verify that every rank uses the same tensors and update rules."""
+def replica_layout(module: torch.nn.Module) -> dict[str, Any]:
+    """Describe ordered parameter and buffer aliases before any broadcast."""
 
     def layout(items: Iterator[tuple[str, torch.Tensor]]) -> list[tuple]:
         aliases: dict[torch.Tensor, int] = {}
@@ -68,12 +72,10 @@ def check_replicas(module: torch.nn.Module, settings: Mapping[str, Any]) -> None
             for name, value in items
         ]
 
-    local = {
-        **settings,
+    return {
         "parameters": layout(module.named_parameters(remove_duplicate=False)),
         "buffers": layout(module.named_buffers(remove_duplicate=False)),
     }
-    check_settings(local)
 
 
 def check_settings(local: Mapping[str, Any]) -> None:
@@ -82,8 +84,17 @@ def check_settings(local: Mapping[str, Any]) -> None:
     dist.all_gather_object(replicas, local)
     for rank, other in enumerate(replicas):
         if other != local:
-            keys = [key for key in local if local[key] != other[key]]
-            raise ValueError(f"Training replica differs from rank {rank} in {keys}")
+            keys = sorted(
+                key
+                for key in local.keys() | other.keys()
+                if key not in local or key not in other or local[key] != other[key]
+            )
+            detail = ""
+            if "lmdb_plans" in keys:
+                detail = f": {local['lmdb_plans']} vs {other['lmdb_plans']}"
+            raise ValueError(
+                f"Training replica differs from rank {rank} in {keys}{detail}"
+            )
 
 
 def run_on_chief(
@@ -103,7 +114,7 @@ def run_on_chief(
         if is_chief:
             action()
         completed = True
-    except (ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         error.add_note(f"Rank 0 failed during {operation}.")
         raise
     finally:
@@ -161,58 +172,48 @@ def _training_process_group(
         env,
     )
 
-    if process_group is not None and process_group is not dist.group.WORLD:
-        raise ValueError("Training requires the initialized default process group.")
-    if env.DEVICE.type == "cuda" and torch.version.cuda is None:
-        raise RuntimeError("Distributed CUDA training requires an NVIDIA CUDA build.")
     # NCCL object collectives use the current device from launch through teardown.
-    with cuda_device(env.DEVICE):
-        if "LOCAL_RANK" not in os.environ or (
-            dist.is_available() and dist.is_initialized()
-        ):
-            yield
-            return
-        if not dist.is_available() or not dist.is_gloo_available():
-            raise RuntimeError(
-                "Distributed training requires PyTorch with Gloo support."
-            )
-        backend = "gloo"
-        if env.DEVICE.type == "cuda":
-            if not dist.is_nccl_available():
+    with cuda_device(env.DEVICE), ExitStack() as resources:
+        initialized = dist.is_available() and dist.is_initialized()
+        if "LOCAL_RANK" in os.environ and not initialized:
+            if not dist.is_available() or not dist.is_gloo_available():
                 raise RuntimeError(
-                    f"Distributed training on {env.DEVICE} requires a PyTorch "
-                    "build with the NCCL backend."
+                    "Distributed training requires PyTorch with Gloo support."
                 )
-            backend = "cuda:nccl,cpu:gloo"
-        dist.init_process_group(backend=backend)
-        try:
-            yield
-        finally:
-            dist.destroy_process_group()
+            backend = "gloo"
+            if env.DEVICE.type == "cuda":
+                if not dist.is_nccl_available():
+                    raise RuntimeError(
+                        f"Distributed training on {env.DEVICE} requires a PyTorch "
+                        "build with the NCCL backend."
+                    )
+                backend = "cuda:nccl,cpu:gloo"
+            dist.init_process_group(backend=backend)
+            resources.callback(dist.destroy_process_group)
+
+        with rank_operation("select the training process group"):
+            if process_group is not None and process_group is not dist.group.WORLD:
+                raise ValueError(
+                    "Training requires the initialized default process group."
+                )
+            if env.DEVICE.type == "cuda" and torch.version.cuda is None:
+                raise RuntimeError(
+                    "Distributed CUDA training requires an NVIDIA CUDA build."
+                )
+        yield
 
 
 @contextmanager
 def _check_launch() -> Iterator[dict[str, Any] | None]:
     """Agree on startup before any rank can enter a conditional collective."""
-    if not dist.is_initialized() or dist.get_world_size() == 1:
+    if (
+        not dist.is_available()
+        or not dist.is_initialized()
+        or dist.get_world_size() == 1
+    ):
         yield None
         return
     settings = {}
-    complete = False
-    try:
+    with rank_operation("resolve its training input"):
         yield settings
-        complete = True
-    finally:
-        ranks = [None] * dist.get_world_size()
-        dist.all_gather_object(ranks, settings if complete else None)
-        if complete:
-            for rank, other in enumerate(ranks):
-                if other is None:
-                    raise ValueError(
-                        f"Rank {rank} failed to resolve its training input."
-                    )
-                if settings != other:
-                    keys = [key for key in settings if settings[key] != other[key]]
-                    raise ValueError(
-                        f"Training launch differs from rank {rank} in {keys}."
-                    )
+    check_settings(settings)

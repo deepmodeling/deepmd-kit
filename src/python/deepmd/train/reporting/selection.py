@@ -39,6 +39,9 @@ from deepmd.train.progress.storage import (
 from deepmd.train.reporting.metrics import (
     metric_values,
 )
+from deepmd.train.session.parallel import (
+    rank_operation,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -207,10 +210,11 @@ class FullValidator[Batch]:
                 restored.records = self.store.restore(
                     history, self.max_best_ckpt, source
                 )
-        self.topk_records = restored.records
-        # A ranking supersedes the recorded one only on its first publication.
-        if self._resume_ranking:
-            self.state_store.update(self._ranking_state(self.topk_records))
+        with rank_operation("install the restored validation ranking"):
+            self.topk_records = restored.records
+            # A ranking supersedes the recorded one only on its first publication.
+            if self._resume_ranking:
+                self.state_store.update(self._ranking_state(self.topk_records))
 
     def should_run(self, display_step: int) -> bool:
         """Check whether the current step should trigger full validation."""

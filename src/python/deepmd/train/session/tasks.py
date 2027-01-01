@@ -262,6 +262,7 @@ def load_readers(
     configs: Iterable[TrainingTaskConfig],
     *,
     seed: int | None,
+    lmdb_seed: int | None,
     rank: int,
     world_size: int,
     distributed: bool,
@@ -276,19 +277,26 @@ def load_readers(
     readers = {}
     for config in configs:
         type_map = list(config.model_params["type_map"])
-        training = config.training_data.open(
-            type_map,
-            seed=seed,
-            rank=rank,
-            world_size=world_size,
-        )
-        register_reader(training)
-        validation = None
-        if config.validation_data is not None:
-            validation = config.validation_data.open(
-                type_map, seed=seed, training=False
+        split = config.training_data
+        try:
+            training = split.open(
+                type_map,
+                seed=seed,
+                lmdb_seed=lmdb_seed,
+                rank=rank,
+                world_size=world_size,
             )
-            register_reader(validation)
+            register_reader(training)
+            validation = None
+            if config.validation_data is not None:
+                split = config.validation_data
+                validation = split.open(type_map, seed=seed, training=False)
+                register_reader(validation)
+        except (OSError, ValueError, RuntimeError) as error:
+            error.add_note(
+                f"Rank {rank}, task {config.key!r}, opening {split.config!r}."
+            )
+            raise
         readers[config.key] = training, validation
 
     for key, (training, validation) in readers.items():

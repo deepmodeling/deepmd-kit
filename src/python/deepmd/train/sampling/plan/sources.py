@@ -274,6 +274,25 @@ def bind_batches(
     return data.pair_filter_enabled
 
 
+def lmdb_plan_settings(data: Any) -> tuple[dict[str, Any], ...]:
+    """Identify each shared LMDB pass independently of local consumption.
+
+    After binding labels and layout, compare the same grouping, packing and
+    shuffle settings used for restart. Each rank can be at a different pass
+    or offset because task selection and distance filtering are local.
+    """
+    from deepmd.train.sampling.lmdb.stream import (
+        LmdbDataSystem,
+    )
+
+    plans = []
+    for source in iter_data_sources(data):
+        if isinstance(source, LmdbDataSystem):
+            state = source.state_dict()
+            plans.append({**state["config"], "seed": state["seed"]})
+    return tuple(plans)
+
+
 if TYPE_CHECKING:
     TestSystem = DeepmdData | LmdbTestDataNlocView
 
@@ -304,6 +323,7 @@ class DataSelection:
         *,
         training: bool = True,
         seed: int | None = None,
+        lmdb_seed: int | None = None,
         rank: int = 0,
         world_size: int = 1,
     ) -> DeepmdDataSystem | LmdbDataSystem | GroupedDataSystem:
@@ -317,8 +337,10 @@ class DataSelection:
             Register each group's pair-distance filter for training and statistics.
             Validation reads every selected frame without this filter.
         seed
-            Seed for group selection and LMDB sampling. Distributed readers
-            share a default seed so that each rank partitions the same draws.
+            Local seed for group selection. Defaults to zero on multiple ranks.
+        lmdb_seed
+            Shared seed for the global order of batches within each LMDB.
+            Defaults to ``seed`` when all readers use the same seed.
         rank
             Index of the current process in the LMDB sampler.
         world_size
@@ -344,6 +366,7 @@ class DataSelection:
                 type_map,
                 training=training,
                 seed=seed,
+                lmdb_seed=seed if lmdb_seed is None else lmdb_seed,
                 rank=rank,
                 world_size=world_size,
             )
@@ -358,6 +381,7 @@ class DataSelection:
         *,
         training: bool,
         seed: int | None,
+        lmdb_seed: int | None,
         rank: int,
         world_size: int,
     ) -> DeepmdDataSystem | LmdbDataSystem | GroupedDataSystem:
@@ -395,7 +419,7 @@ class DataSelection:
                         batch_size=source.batch_size,
                         auto_prob_style=group.auto_prob,
                         source_index=source.indices[0],
-                        seed=seed,
+                        seed=lmdb_seed,
                         rank=rank,
                         world_size=world_size,
                     )

@@ -164,19 +164,19 @@ def test_invalid_budget_scalars() -> None:
             )
 
 
-def test_epoch_lengths_are_pinned_to_rank_zero() -> None:
-    """A rank derives its run length from the broadcast value, not its own."""
+def test_epoch_lengths_are_pinned_to_the_training_plan() -> None:
+    """A rank derives its budget from the original lengths after repartitioning."""
     schedule = resolve_step_schedule(
         {"numb_epoch": 2.0},
         multi_task=False,
         tasks=_tasks("Default", batches=41),
-        broadcast=lambda lengths: [40] * len(lengths),
+        saved={"epoch_lengths": (40,)},
     )
 
     assert schedule.num_steps == 80
 
 
-def test_multi_task_budgets_use_epoch_lengths_from_rank_zero() -> None:
+def test_multi_task_budgets_use_saved_epoch_lengths() -> None:
     """Task weights include both the requested epochs and each epoch's batch count."""
     schedule = resolve_step_schedule(
         {
@@ -185,7 +185,7 @@ def test_multi_task_budgets_use_epoch_lengths_from_rank_zero() -> None:
         },
         multi_task=True,
         tasks=_tasks("model_1", "model_2", batches=11),
-        broadcast=lambda lengths: [40, 10],
+        saved={"epoch_lengths": (40, 10)},
     )
     assert schedule.num_steps == 60
     np.testing.assert_allclose(schedule.model_prob, [2 / 3, 1 / 3])
@@ -224,12 +224,12 @@ def test_multi_task_requires_a_run_length() -> None:
         )
 
 
-def test_fixed_step_epoch_weighting_uses_broadcast_batch_counts() -> None:
+def test_fixed_step_epoch_weighting_uses_saved_batch_counts() -> None:
     schedule = resolve_step_schedule(
         {"numb_steps": 12, "model_prob_policy": "epoch_length"},
         multi_task=True,
         tasks=_tasks("a", "b", batches=1),
-        broadcast=lambda counts: [6, 2],
+        saved={"epoch_lengths": (6, 2)},
     )
     assert schedule.num_steps == 12
     np.testing.assert_allclose(schedule.model_prob, [0.75, 0.25])

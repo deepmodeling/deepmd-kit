@@ -33,23 +33,26 @@ def make_task_rng(mode: str, seed: int | None, rank: int) -> np.random.Generator
     return np.random.default_rng(task_seed)
 
 
-def task_rng_rank_state(mode: str, rng: np.random.Generator) -> dict[str, Any]:
-    """Return the selection state to gather with each rank's data cursors."""
-    return {"task_rng": rng.bit_generator.state} if mode == "independent" else {}
+def task_rng_rank_state(
+    mode: str, seed: int | None, rng: np.random.Generator
+) -> dict[str, Any]:
+    """Keep the configured data seed local even with a shared task stream."""
+    state: dict[str, Any] = {"configured_seed": seed}
+    if mode == "independent":
+        state["task_rng"] = rng.bit_generator.state
+    return state
 
 
 def task_rng_checkpoint(
     mode: str,
-    seed: int | None,
     rng: np.random.Generator,
     ranks: list[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Record one synchronized task stream or an independent stream per rank."""
     progress = {
-        "version": 1,
+        "version": 2,
         "task_sampling": mode,
         "world_size": len(ranks),
-        "configured_seed": seed,
         "ranks": ranks,
     }
     if mode == "synchronized":
@@ -65,7 +68,7 @@ def validate_task_rng_checkpoint(
         raise ValueError("Data-progress checkpoint must be a mapping.")
     if (
         type(progress.get("version")) is not int
-        or progress["version"] != 1
+        or progress["version"] not in (1, 2)
         or progress.get("task_sampling") not in ("synchronized", "independent")
     ):
         raise ValueError(
@@ -87,21 +90,27 @@ def validate_task_rng_checkpoint(
 
 
 def restore_task_rng(
-    progress: Mapping[str, Any], *, seed: int | None, rank: int
+    progress: Mapping[str, Any], *, seed: int | None, rank: int, restart_streams: bool
 ) -> np.random.Generator:
     """Rebuild the stream without applying any state to a running trainer."""
     per_rank = progress["task_sampling"] == "independent"
-    if "configured_seed" not in progress or (
-        not per_rank and "task_rng" not in progress
-    ):
-        raise ValueError(
-            "Data-progress checkpoint lacks its seed or task RNG identity."
-        )
-    if progress["configured_seed"] != seed:
-        raise ValueError(
-            "Training data progress is incompatible: training.seed changed; "
-            "set training.reset_data_progress=true to restart data sampling."
-        )
+    # Version 1 recorded only the chief's seed and required every rank to
+    # match it. A missing version 2 rank seed cannot inherit that default.
+    settings = (progress,) if progress["version"] == 1 else progress["ranks"]
+    for index, state in enumerate(settings):
+        if "configured_seed" not in state or (
+            state["configured_seed"] is not None
+            and type(state["configured_seed"]) is not int
+        ):
+            raise ValueError(f"Invalid or missing sampling seed for rank {index}.")
+    if not restart_streams:
+        saved = settings[0 if progress["version"] == 1 else rank]
+        if saved["configured_seed"] != seed:
+            raise ValueError(
+                "Training data progress is incompatible: "
+                f"training.seed changed on rank {rank}; "
+                "set training.reset_data_progress=true to restart data sampling."
+            )
     # All ranks validate the same snapshot. Reuse an isolated generator
     # so a malformed remote stream cannot leave peers entering collectives.
     records = progress["ranks"] if per_rank else (progress,)
@@ -111,7 +120,7 @@ def restore_task_rng(
             rng.bit_generator.state = record["task_rng"]
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             raise ValueError(f"Invalid task RNG state for rank {index}.") from error
-    if per_rank:
+    if per_rank and not restart_streams:
         rng.bit_generator.state = records[rank]["task_rng"]
     return rng
 

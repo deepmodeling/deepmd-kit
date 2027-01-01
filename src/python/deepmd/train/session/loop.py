@@ -173,6 +173,9 @@ from deepmd.train.sampling.delivery.prefetch import (
     BatchPrefetch,
 )
 from deepmd.train.sampling.plan import rng as sampling_rng
+from deepmd.train.sampling.plan.sources import (
+    lmdb_plan_settings,
+)
 from deepmd.train.sampling.plan.tasks import (
     bind_task_selection,
 )
@@ -199,9 +202,9 @@ from deepmd.train.session.objective import (
 from deepmd.train.session.parallel import (
     active_contact_clamps,
     broadcast_model_stat,
-    check_replicas,
     check_settings,
     rank_operation,
+    replica_layout,
     run_on_chief,
 )
 from deepmd.train.session.step import (
@@ -276,62 +279,87 @@ class Trainer:
         *,
         compute_neighbor_stats: bool = True,
     ) -> None:
-        if torch.is_inference_mode_enabled():
-            raise RuntimeError("Training requires leaving torch.inference_mode().")
-        self._config = config
-        self._training, self._validating = output_options(config, bindings.launch_dir)
-        self._step_resources = ExitStack()
-        source = bindings.source
-        self.restart_training = source is not None and source.mode == "restart"
-        # The first replica check already uses NCCL's current device.
         with cuda_device(env.DEVICE), ExitStack() as resources:
-            self._configure_run()
-            require_learning_rate(config)
-            configs = prepare_task_configs(
-                config,
-                shared_links=bindings.shared_links,
-                compute_neighbor_stats=compute_neighbor_stats,
-                launch_dir=bindings.launch_dir,
-                tasks=bindings.tasks,
-                recorded=source.task_params
-                if source is not None and source.mode != "finetune"
-                else None,
-            )
-            registered = set()
+            with rank_operation("configure training"):
+                if torch.is_inference_mode_enabled():
+                    raise RuntimeError(
+                        "Training requires leaving torch.inference_mode()."
+                    )
+                self._config = config
+                self._training, self._validating = output_options(
+                    config, bindings.launch_dir
+                )
+                self._step_resources = ExitStack()
+                source = bindings.source
+                self.restart_training = source is not None and source.mode == "restart"
+                settings = self._configure_run(bindings)
+            if self.is_distributed:
+                check_settings(settings)
+            # Only LMDB pass order and synchronized task draws use the
+            # chief's stream. Group selection and NPY shuffles remain local.
+            lmdb_seed = self._configured_data_seed
+            task_state = None
+            if self.world_size > 1:
+                if (
+                    len(settings["tasks"]) > 1
+                    and self.task_sampling == "synchronized"
+                    and self._configured_data_seed is None
+                ):
+                    task_state = self._task_rng.bit_generator.state
+                lmdb_seed, task_state = self._broadcast_value_from_rank0(
+                    (lmdb_seed or 0, task_state)
+                )
+            with rank_operation("open training data and build tasks"):
+                if task_state is not None:
+                    self._task_rng.bit_generator.state = task_state
+                require_learning_rate(config)
+                configs = prepare_task_configs(
+                    config,
+                    shared_links=bindings.shared_links,
+                    compute_neighbor_stats=compute_neighbor_stats,
+                    launch_dir=bindings.launch_dir,
+                    tasks=bindings.tasks,
+                    recorded=source.task_params
+                    if source is not None and source.mode != "finetune"
+                    else None,
+                )
+                registered = set()
 
-            def register_reader(reader: Any) -> None:
-                close = getattr(reader, "close", None)
-                if close is not None and id(reader) not in registered:
-                    _close_on_exit(resources, close, "reader")
-                    registered.add(id(reader))
+                def register_reader(reader: Any) -> None:
+                    close = getattr(reader, "close", None)
+                    if close is not None and id(reader) not in registered:
+                        _close_on_exit(resources, close, "reader")
+                        registered.add(id(reader))
 
-            policy = ValidationPolicy.from_config(
-                config.get("validating") or {}, enable_compile=self.enable_compile
-            )
-            self.matmul_precision = MatmulPrecisionPolicy(
-                enable_tf32=bool(config["training"].get("enable_tf32", False)),
-                device=env.DEVICE,
-                eval_precision=policy.matmul_precision,
-            )
-            readers = load_readers(
-                configs.values(),
-                seed=self._configured_data_seed,
-                rank=self.rank,
-                world_size=self.world_size,
-                distributed=self.is_distributed,
-                register_reader=register_reader,
-            )
-            with validation_policy(policy):
-                self.tasks = build_tasks(config, configs, bindings, readers=readers)
+                policy = ValidationPolicy.from_config(
+                    config.get("validating") or {}, enable_compile=self.enable_compile
+                )
+                self.matmul_precision = MatmulPrecisionPolicy(
+                    enable_tf32=bool(config["training"].get("enable_tf32", False)),
+                    device=env.DEVICE,
+                    eval_precision=policy.matmul_precision,
+                )
+                readers = load_readers(
+                    configs.values(),
+                    seed=self._configured_data_seed,
+                    lmdb_seed=lmdb_seed,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    distributed=self.is_distributed,
+                    register_reader=register_reader,
+                )
+                with validation_policy(policy):
+                    self.tasks = build_tasks(config, configs, bindings, readers=readers)
             self._initialize(bindings, configs, validation=policy)
-            for task in self.tasks.values():
-                if self.change_bias_after_training:
-                    resources.callback(task.sample.clear)
-                else:
-                    task.sample.clear()
+            with rank_operation("release calibration samples"):
+                for task in self.tasks.values():
+                    if self.change_bias_after_training:
+                        resources.callback(task.sample.clear)
+                    else:
+                        task.sample.clear()
             self._readers = resources.pop_all()
 
-    def _configure_run(self) -> None:
+    def _configure_run(self, bindings: TrainingBindings) -> dict[str, Any]:
         """Check precision and resolve rank, sampling stream and reporting options."""
         require_dtype(env.DEVICE, NORM_DTYPE, "Training gradient norm")
         model_params = self._config["model"]
@@ -349,29 +377,6 @@ class Trainer:
         self.profiler = None
         self.tensorboard = TensorBoard(training_params)
         self.task_sampling = task_sampling_mode(training_params, num_tasks)
-        if self.is_distributed:
-            check_settings(
-                {
-                    "task_sampling": self.task_sampling,
-                    "tasks": tuple(model_params.get("model_dict", ())),
-                    "seed": self._configured_data_seed
-                    if self.task_sampling == "synchronized" and num_tasks > 1
-                    else None,
-                    "restart": self.restart_training,
-                    "reset_data_progress": training_params.get(
-                        "reset_data_progress", False
-                    ),
-                    "budget": (
-                        training_params.get("numb_steps"),
-                        training_params.get("numb_epoch"),
-                        training_params.get("num_epoch_dict"),
-                    ),
-                    "model_prob_policy": (
-                        bool(training_params.get("model_prob")),
-                        training_params.get("model_prob_policy"),
-                    ),
-                }
-            )
         # Keep task draws separate from rank-local data-loader draws.
         self._task_rng = make_task_rng(
             self.task_sampling, self._configured_data_seed, self.rank
@@ -382,15 +387,6 @@ class Trainer:
                 self.task_sampling,
                 self.rank,
                 self.world_size,
-            )
-        if (
-            self.is_distributed
-            and num_tasks > 1
-            and self._configured_data_seed is None
-            and self.task_sampling == "synchronized"
-        ):
-            self._task_rng.bit_generator.state = self._broadcast_value_from_rank0(
-                self._task_rng.bit_generator.state if self.rank == 0 else None
             )
         self.disp_file = training_params.get("disp_file", "lcurve.out")
         self.disp_freq = training_params.get("disp_freq", 1000)
@@ -406,6 +402,28 @@ class Trainer:
             training_params.get("enable_amp"), env.DEVICE
         )
 
+        return {
+            "task_sampling": self.task_sampling,
+            "tasks": tuple(model_params.get("model_dict", ())),
+            "seed": self._configured_data_seed
+            if self.task_sampling == "synchronized" and num_tasks > 1
+            else None,
+            "source": bindings.source.mode if bindings.source is not None else None,
+            "output": bindings.output is not None,
+            "finetune": bindings.finetune_links,
+            "shared": bindings.shared_links,
+            "reset_data_progress": training_params.get("reset_data_progress", False),
+            "budget": (
+                training_params.get("numb_steps"),
+                training_params.get("numb_epoch"),
+                training_params.get("num_epoch_dict"),
+            ),
+            "model_prob_policy": (
+                bool(training_params.get("model_prob")),
+                training_params.get("model_prob_policy"),
+            ),
+        }
+
     def _initialize(
         self,
         bindings: TrainingBindings,
@@ -414,40 +432,45 @@ class Trainer:
         validation: ValidationPolicy,
     ) -> None:
         """Bind statistics, sampling and execution in parameter dependency order."""
-        source = bindings.source
-        progress = source.progress if source is not None else TrainingProgress()
+        with rank_operation("bind task layouts and restore training data"):
+            source = bindings.source
+            progress = source.progress if source is not None else TrainingProgress()
 
-        # === Step 1. Restore task state and resolve data-dependent schedules ===
-        systems = [
-            path
-            for config in configs.values()
-            for split in (config.training_data, config.validation_data)
-            if split is not None
-            for path in split.systems
-        ]
-        self.wrapper = TrainingObjective(
-            self.tasks,
-            model_params=self._config["model"],
-            matmul_precision=self.matmul_precision,
-        )
-        observed = bind_task_layout(
-            self.wrapper,
-            configs,
-            source,
-            bindings.finetune_links,
-            bindings.shared_links,
-            inherit_model=bindings.inherit_model,
-        )
-        self.start_step = self.wrapper.train_infos["step"]
+            # === Step 1. Restore task state and resolve data-dependent schedules ===
+            systems = [
+                path
+                for config in configs.values()
+                for split in (config.training_data, config.validation_data)
+                if split is not None
+                for path in split.systems
+            ]
+            self.wrapper = TrainingObjective(
+                self.tasks,
+                model_params=self._config["model"],
+                matmul_precision=self.matmul_precision,
+            )
+            observed = bind_task_layout(
+                self.wrapper,
+                configs,
+                source,
+                bindings.finetune_links,
+                bindings.shared_links,
+                inherit_model=bindings.inherit_model,
+            )
+            self.start_step = self.wrapper.train_infos["step"]
 
-        data_progress, model_rng = self._prepare_data_progress(
-            progress.data_progress,
-            reset=self._training.get("reset_data_progress", False),
-        )
+            data_progress, model_rng = self._prepare_data_progress(
+                progress.data_progress,
+                reset=self._training.get("reset_data_progress", False),
+            )
+            if self.is_distributed:
+                plans = {
+                    key: lmdb_plan_settings(task.training_data)
+                    for key, task in self.tasks.items()
+                }
+        if self.is_distributed:
+            check_settings({"lmdb_plans": plans})
         self._bind_schedule(progress)
-        self._best_directory = self.ckpt_store.best_directory(
-            self._validating.get("save_best_dir")
-        )
         self._run_on_chief(
             partial(self._prepare_outputs, bindings, configs, systems),
             operation="preparing training outputs",
@@ -475,71 +498,72 @@ class Trainer:
             is_chief=self.rank == 0,
             run_on_chief=self._run_on_chief,
         )
-        # A survey of the target data supersedes any source checkpoint's
-        # minimum distance, including when the pretraining data differ.
-        for key, spec in configs.items():
-            if spec.min_nbor_dist is not None:
-                self.tasks[key].model.min_nbor_dist = spec.min_nbor_dist
-        self._contact_clamps = active_contact_clamps(self.wrapper)
-        if source is not None:
-            source.bind_references(
-                self.wrapper,
-                bindings.shared_links,
-                inherit_model=bindings.inherit_model,
-            )
-        parameters = optimizer_parameters(self.wrapper)
-        if source is not None:
-            source.validate_parameters(
-                self.wrapper, parameters, inherit_model=bindings.inherit_model
-            )
+        with rank_operation("bind model parameters and precision"):
+            # A survey of the target data supersedes any source checkpoint's
+            # minimum distance, including when the pretraining data differ.
+            for key, spec in configs.items():
+                if spec.min_nbor_dist is not None:
+                    self.tasks[key].model.min_nbor_dist = spec.min_nbor_dist
+            self._contact_clamps = active_contact_clamps(self.wrapper)
+            if source is not None:
+                source.bind_references(
+                    self.wrapper,
+                    bindings.shared_links,
+                    inherit_model=bindings.inherit_model,
+                )
+            parameters = optimizer_parameters(self.wrapper)
+            if source is not None:
+                source.validate_parameters(
+                    self.wrapper, parameters, inherit_model=bindings.inherit_model
+                )
 
-        # === Step 3. Bind all consumers to the live parameters ===
-        self._restore_precision(progress)
+            # === Step 3. Bind all consumers to the live parameters ===
+            self._restore_precision(progress)
         self._bind_optimizer(progress)
-        self.model_ema = ModelEMA.bind(
-            self.wrapper.branches,
-            self._training,
-            restart=self.restart_training,
-            state=progress.ema,
-        )
         self._bind_checkpointing(configs, parameters, progress)
-        self._bind_execution(validation)
-        self._resolved_input_path = bindings.output
-        self._shared_links = bindings.shared_links
+        with rank_operation("bind training and validation programs"):
+            self._bind_execution(validation)
+            self._resolved_input_path = bindings.output
+            self._shared_links = bindings.shared_links
+            restart_path = Path(source.path) if self.restart_training else None
         for validator in (self.full_validator, self.ema_full_validator):
             if validator is not None:
-                validator.restore(Path(source.path) if self.restart_training else None)
-        if self.rank == 0:
-            log_parameter_counts(
-                {key: count_parameters(task.model) for key, task in self.tasks.items()},
-                multi_task=self.wrapper.multi_task,
-            )
+                validator.restore(restart_path)
+        with rank_operation("restore random streams"):
+            if self.rank == 0:
+                log_parameter_counts(
+                    {
+                        key: count_parameters(task.model)
+                        for key, task in self.tasks.items()
+                    },
+                    multi_task=self.wrapper.multi_task,
+                )
 
-        # Statistics and setup can read batches. Resume the consumed stream
-        # only after every speculative read has completed.
-        if data_progress is not None:
-            with rank_operation("restore training data"):
+            # Statistics and setup can read batches. Resume the consumed stream
+            # only after every speculative read has completed.
+            if data_progress is not None:
                 restore_training_data_progress(
                     training_readers(self.tasks), data_progress
                 )
-        restore_model_rng(model_rng, env.DEVICE)
-        if (
-            self.rank == 0
-            and progress.data_progress is not None
-            and data_progress is None
-        ):
-            previous = progress.data_progress["world_size"]
-            reason = (
-                f"Checkpoint world size changed from {previous} to {self.world_size}. "
-                "Rank-local cursors cannot be remapped."
-                if previous != self.world_size
-                else "training.reset_data_progress is true."
-            )
-            log.warning(
-                "%s Model weights, optimizer state and step are restored. "
-                "Data order and task sampling start over, so batches may repeat.",
-                reason,
-            )
+            restore_model_rng(model_rng, env.DEVICE)
+            if (
+                self.rank == 0
+                and progress.data_progress is not None
+                and data_progress is None
+            ):
+                previous = progress.data_progress["world_size"]
+                reason = (
+                    f"Checkpoint world size changed from {previous} "
+                    f"to {self.world_size}. "
+                    "Rank-local cursors cannot be remapped."
+                    if previous != self.world_size
+                    else "training.reset_data_progress is true."
+                )
+                log.warning(
+                    "%s Model weights, optimizer state and step are restored. "
+                    "Data order and task sampling start over, so batches may repeat.",
+                    reason,
+                )
 
     def _run_files(self, bindings: TrainingBindings) -> list[Path]:
         """Resolve the run outputs independent of the measured step schedule."""
@@ -656,31 +680,31 @@ class Trainer:
 
     def _bind_schedule(self, state: TrainingProgress) -> None:
         """Choose tasks and reporting clocks against the restored data layout."""
-        training_params = self._training
-        saved = state.plan
-        if saved is not None and tuple(saved["task_probabilities"]) != tuple(
-            self.tasks
-        ):
-            raise ValueError("Checkpoint training plan has a different task order.")
-        schedule = resolve_step_schedule(
-            training_params,
-            saved=saved,
-            multi_task=self.wrapper.multi_task,
-            tasks=self.tasks,
-            world_size=self.world_size,
-            broadcast=self._broadcast_value_from_rank0,
-            rank=self.rank,
-        )
-        self.num_steps = schedule.num_steps
-        if self.num_steps < self.start_step:
-            raise ValueError(
-                f"Requested {self.num_steps} batches but the restart checkpoint "
-                f"has already consumed {self.start_step}."
+        with rank_operation("resolve the training budget"):
+            training_params = self._training
+            saved = state.plan
+            if saved is not None and tuple(saved["task_probabilities"]) != tuple(
+                self.tasks
+            ):
+                raise ValueError("Checkpoint training plan has a different task order.")
+            schedule = resolve_step_schedule(
+                training_params,
+                saved=saved,
+                multi_task=self.wrapper.multi_task,
+                tasks=self.tasks,
+                world_size=self.world_size,
+                rank=self.rank,
             )
-        self.training_amp.bind_steps(self.num_steps)
-        with (
-            rank_operation("bind training data") if saved is not None else nullcontext()
-        ):
+        if self.is_distributed and saved is None and schedule.epoch_lengths is not None:
+            schedule = self._broadcast_value_from_rank0(schedule)
+        with rank_operation("bind training data and schedules"):
+            self.num_steps = schedule.num_steps
+            if self.num_steps < self.start_step:
+                raise ValueError(
+                    f"Requested {self.num_steps} batches but the restart checkpoint "
+                    f"has already consumed {self.start_step}."
+                )
+            self.training_amp.bind_steps(self.num_steps)
             self.select_task = bind_task_selection(
                 self.tasks,
                 schedule.model_prob,
@@ -689,85 +713,90 @@ class Trainer:
                 if saved is not None and not training_params.get("reset_data_progress")
                 else None,
             )
-        self._training_plan = {
-            "num_steps": self.num_steps,
-            "learning_rate": self._config["learning_rate"],
-            "enable_amp": training_params.get("enable_amp"),
-            "epoch_lengths": schedule.epoch_lengths,
-            "task_probabilities": {
-                key: task.probability for key, task in self.tasks.items()
-            },
-        }
+            self._training_plan = {
+                "num_steps": self.num_steps,
+                "learning_rate": self._config["learning_rate"],
+                "enable_amp": training_params.get("enable_amp"),
+                "epoch_lengths": schedule.epoch_lengths,
+                "task_probabilities": {
+                    key: task.probability for key, task in self.tasks.items()
+                },
+            }
 
+            # The retention ratio depends on the resolved step count.
+            self.ckpt_store, self.ema_ckpt_store = build_checkpoint_stores(
+                training_params,
+                num_steps=self.num_steps,
+                rank=self.rank,
+            )
+
+            self._best_directory = self.ckpt_store.best_directory(
+                self._validating.get("save_best_dir")
+            )
+            self._periodic_stores = (self.ckpt_store,)
+            if training_params.get("enable_ema"):
+                self._periodic_stores += (self.ema_ckpt_store,)
+
+            self.clock = TrainingClock(self.start_step, state.scheduler_step)
+            self.lr_schedule = (
+                make_learning_rate_schedule(
+                    self._config["learning_rate"], self.num_steps
+                )
+                if self.num_steps
+                else None
+            )
+            if (
+                saved is not None
+                and self.rank == 0
+                and any(
+                    saved[name] != self._training_plan[name]
+                    for name in ("num_steps", "learning_rate", "enable_amp")
+                )
+            ):
+                log.info(
+                    "Recomputed training schedule with %d planned batches "
+                    "and %d requested. "
+                    "Next update index is %d. AMP cutoff is batch %d.",
+                    saved["num_steps"],
+                    self.num_steps,
+                    state.scheduler_step,
+                    self.training_amp.cutoff_step,
+                )
+
+            settings = {
+                "num_steps": self.num_steps,
+                "start_step": self.start_step,
+                "updates_applied": state.scheduler_step,
+                "task_probabilities": self._training_plan["task_probabilities"],
+                "task_stream": self._task_rng.bit_generator.state
+                if self.task_sampling == "synchronized" and len(self.tasks) > 1
+                else None,
+                "validation": (
+                    self._validating.get("full_validation"),
+                    self._validating.get("ema_full_validation"),
+                    self._validating.get("full_val_start"),
+                    self._validating.get("validation_freq"),
+                    self._validating.get("save_best"),
+                ),
+                "ema": (
+                    self._training.get("enable_ema"),
+                    self._training.get("ema_decay"),
+                ),
+                "change_bias_after_training": self.change_bias_after_training,
+                "compile": self.enable_compile,
+                "profiling": (
+                    self.trace_output.profile_file is not None,
+                    self.trace_output.profile_log_dir is not None,
+                ),
+                "reporting": (
+                    self.display_in_training,
+                    self.disp_freq,
+                    self.disp_avg,
+                    self.save_freq,
+                ),
+            }
         if self.is_distributed:
-            check_settings(
-                {
-                    "num_steps": self.num_steps,
-                    "start_step": self.start_step,
-                    "updates_applied": state.scheduler_step,
-                    "task_probabilities": self._training_plan["task_probabilities"],
-                    "task_stream": self._task_rng.bit_generator.state
-                    if self.task_sampling == "synchronized" and len(self.tasks) > 1
-                    else None,
-                    "validation": (
-                        self._validating.get("full_validation"),
-                        self._validating.get("ema_full_validation"),
-                        self._validating.get("full_val_start"),
-                        self._validating.get("validation_freq"),
-                        self._validating.get("save_best"),
-                    ),
-                    "ema": (
-                        self._training.get("enable_ema"),
-                        self._training.get("ema_decay"),
-                    ),
-                    "change_bias_after_training": self.change_bias_after_training,
-                    "compile": self.enable_compile,
-                    "profiling": (
-                        self.trace_output.profile_file is not None,
-                        self.trace_output.profile_log_dir is not None,
-                    ),
-                    "reporting": (
-                        self.display_in_training,
-                        self.disp_freq,
-                        self.disp_avg,
-                        self.save_freq,
-                    ),
-                }
-            )
-
-        # The retention ratio depends on the resolved step count.
-        self.ckpt_store, self.ema_ckpt_store = build_checkpoint_stores(
-            training_params,
-            num_steps=self.num_steps,
-            rank=self.rank,
-        )
-
-        self._periodic_stores = (self.ckpt_store,)
-        if training_params.get("enable_ema"):
-            self._periodic_stores += (self.ema_ckpt_store,)
-
-        self.clock = TrainingClock(self.start_step, state.scheduler_step)
-        self.lr_schedule = (
-            make_learning_rate_schedule(self._config["learning_rate"], self.num_steps)
-            if self.num_steps
-            else None
-        )
-        if (
-            saved is not None
-            and self.rank == 0
-            and any(
-                saved[name] != self._training_plan[name]
-                for name in ("num_steps", "learning_rate", "enable_amp")
-            )
-        ):
-            log.info(
-                "Recomputed training schedule with %d planned batches and %d requested. "
-                "Next update index is %d. AMP cutoff is batch %d.",
-                saved["num_steps"],
-                self.num_steps,
-                state.scheduler_step,
-                self.training_amp.cutoff_step,
-            )
+            check_settings(settings)
 
     def _restore_precision(self, progress: TrainingProgress) -> None:
         """Select the precision for the next batch and restore active scaling."""
@@ -789,79 +818,87 @@ class Trainer:
                 matmul_precision=self.matmul_precision.train_precision,
             )
 
-    def _bind_replicas(
+    def _replica_settings(
         self, plan: OptimizerPlan, trainable_tasks: tuple[str, ...]
-    ) -> None:
-        """Check unique parameter and buffer order before the first broadcast."""
-        self._reduction = None
-        if self.is_distributed:
-            scaler = self.training_amp.scaler
-            check_replicas(
-                self.wrapper,
-                {
-                    "diagnostics": {
-                        key: tuple(task.loss.training_metrics.items())
-                        for key, task in self.tasks.items()
-                    },
-                    "element_rows": self._element_rows.layout,
-                    "trainable_tasks": trainable_tasks,
-                    "optimizer": plan.config,
-                    "roles": plan.roles,
-                    "shard_optimizer": self.shard_optimizer,
-                    "gradient_max_norm": self.gradient_max_norm,
-                    "amp": self.training_amp.dtype,
-                    "cutoff_step": self.training_amp.cutoff_step,
-                    "scale": scaler.state_dict() if scaler is not None else None,
-                    "learning_rate": self._config["learning_rate"],
-                },
-            )
-            broadcast_model_stat(self.wrapper)
-            self._reduction = GradientReduction(
-                self._step_parameters, self._element_rows.count, env.DEVICE
-            )
-            if self.shard_optimizer:
-                log.info("ZeRO stage 1 partitions optimizer state across ranks.")
+    ) -> dict[str, Any]:
+        """Describe unique parameter and buffer order before the first broadcast."""
+        scaler = self.training_amp.scaler
+        return {
+            **replica_layout(self.wrapper),
+            "diagnostics": {
+                key: tuple(task.loss.training_metrics.items())
+                for key, task in self.tasks.items()
+            },
+            "element_rows": self._element_rows.layout,
+            "trainable_tasks": trainable_tasks,
+            "optimizer": plan.config,
+            "roles": plan.roles,
+            "shard_optimizer": self.shard_optimizer,
+            "gradient_max_norm": self.gradient_max_norm,
+            "amp": self.training_amp.dtype,
+            "cutoff_step": self.training_amp.cutoff_step,
+            "scale": scaler.state_dict() if scaler is not None else None,
+            "learning_rate": self._config["learning_rate"],
+        }
 
     def _bind_optimizer(self, progress: TrainingProgress) -> None:
         """Bind the optimizer to the selected rows and final shared parameters."""
-        training_params = self._training
-        self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
-        self._element_rows = ElementRows(self.wrapper.model, env.DEVICE)
-        trainable_tasks = tuple(
-            key
-            for key, task in self.tasks.items()
-            if task.probability > 0
-            and self._element_rows.can_update(
-                key, task.model, task.loss.required_outputs
+        with rank_operation("plan the optimizer and replicas"):
+            training_params = self._training
+            self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
+            self._element_rows = ElementRows(self.wrapper.model, env.DEVICE)
+            trainable_tasks = tuple(
+                key
+                for key, task in self.tasks.items()
+                if task.probability > 0
+                and self._element_rows.can_update(
+                    key, task.model, task.loss.required_outputs
+                )
             )
-        )
-        plan = OptimizerPlan(
-            self.wrapper,
-            self._config["optimizer"],
-            checkpoint=progress.optimizer,
-            selected_rows=self._element_rows.selected,
-        )
-        live_parameters = list(self.wrapper.parameters())
-        self._step_parameters = [
-            p for p in live_parameters if p.requires_grad and p.numel()
-        ]
-        self._bind_replicas(plan, trainable_tasks)
-        if not trainable_tasks:
-            raise ValueError(
-                "No trainable parameter contributes to the requested outputs of any "
-                "task with positive sampling probability."
+            plan = OptimizerPlan(
+                self.wrapper,
+                self._config["optimizer"],
+                checkpoint=progress.optimizer,
+                selected_rows=self._element_rows.selected,
             )
+            live_parameters = list(self.wrapper.parameters())
+            self._step_parameters = [
+                p for p in live_parameters if p.requires_grad and p.numel()
+            ]
+            if not trainable_tasks:
+                raise ValueError(
+                    "No trainable parameter contributes to the requested outputs "
+                    "of any task with positive sampling probability."
+                )
 
-        self.optimizer, self._deferred_optimizer = plan.bind(
-            live_parameters,
-            shard_optimizer=self.shard_optimizer,
-            initial_lr=float(self._config["learning_rate"]["start_lr"]),
-            multiple_tasks=len(self.tasks) > 1,
-            gradient_max_norm=self.gradient_max_norm,
-            device=env.DEVICE,
-        )
-        if self.lr_schedule is not None:
-            self._set_learning_rate()
+            self._reduction = None
+            if self.is_distributed:
+                settings = self._replica_settings(plan, trainable_tasks)
+                self._reduction = GradientReduction(
+                    self._step_parameters, self._element_rows.count, env.DEVICE
+                )
+                if self.shard_optimizer:
+                    log.info("ZeRO stage 1 partitions optimizer state across ranks.")
+        if self.is_distributed:
+            check_settings(settings)
+            broadcast_model_stat(self.wrapper)
+        with rank_operation("restore the optimizer and moving averages"):
+            self.optimizer, self._deferred_optimizer = plan.bind(
+                live_parameters,
+                shard_optimizer=self.shard_optimizer,
+                initial_lr=float(self._config["learning_rate"]["start_lr"]),
+                multiple_tasks=len(self.tasks) > 1,
+                gradient_max_norm=self.gradient_max_norm,
+                device=env.DEVICE,
+            )
+            if self.lr_schedule is not None:
+                self._set_learning_rate()
+            self.model_ema = ModelEMA.bind(
+                self.wrapper.branches,
+                self._training,
+                restart=self.restart_training,
+                state=progress.ema,
+            )
 
     def _bind_checkpointing(
         self,
@@ -870,15 +907,37 @@ class Trainer:
         progress: TrainingProgress,
     ) -> None:
         """Restore the display window and register its readers for the next save."""
-        self._configure_metrics()
-        pending = self.metric_accumulator if self.disp_avg else None
-        validation_readers = {}
-        seed = self._configured_data_seed
-        for index, task in enumerate(self.tasks.values()):
-            if task.validation_data is not None:
-                task.validation_rng = np.random.RandomState(
-                    None if seed is None else [seed % (2**32), index, 1]
+        with rank_operation("bind checkpoint state and metrics"):
+            self._configure_metrics()
+            pending = self.metric_accumulator if self.disp_avg else None
+            validation_readers = {}
+            seed = self._configured_data_seed
+            for index, task in enumerate(self.tasks.values()):
+                if task.validation_data is not None:
+                    task.validation_rng = np.random.RandomState(
+                        None if seed is None else [seed % (2**32), index, 1]
+                    )
+
+            ranking = progress.ema.get("validation_state") if progress.ema else None
+            if ranking is not None and not isinstance(ranking, dict):
+                raise TypeError(
+                    "EMA checkpoint field `validation_state` must be a dict."
                 )
+            self.checkpoints = CheckpointWriter(
+                wrapper=self.wrapper,
+                optimizer=self.optimizer,
+                parameters=parameters,
+                shard_optimizer=self.shard_optimizer,
+                rank=self.rank,
+                amp=self.training_amp,
+                clock=self.clock,
+                plan=self._training_plan,
+                stores=self._periodic_stores,
+                ema=self.model_ema,
+                ema_validation_state=dict(ranking or {}),
+                training_metrics=pending,
+                validation_readers=validation_readers,
+            )
 
         def bind_display() -> None:
             for key, config in configs.items():
@@ -887,33 +946,19 @@ class Trainer:
                     identity = {
                         "selection": config.validation_data.config,
                         "snapshot": task.validation_snapshot,
+                        "seed": seed,
                     }
                     validation_readers[key] = (identity, task)
             if progress.has_display:
-                progress.restore_display(pending, validation_readers, device=env.DEVICE)
+                reset = self._training.get("reset_data_progress", False)
+                progress.restore_display(
+                    pending, {} if reset else validation_readers, device=env.DEVICE
+                )
 
         if self.display_in_training:
             self._run_on_chief(
                 bind_display, operation="binding learning curve progress"
             )
-        ranking = progress.ema.get("validation_state") if progress.ema else None
-        if ranking is not None and not isinstance(ranking, dict):
-            raise TypeError("EMA checkpoint field `validation_state` must be a dict.")
-        self.checkpoints = CheckpointWriter(
-            wrapper=self.wrapper,
-            optimizer=self.optimizer,
-            parameters=parameters,
-            shard_optimizer=self.shard_optimizer,
-            rank=self.rank,
-            amp=self.training_amp,
-            clock=self.clock,
-            plan=self._training_plan,
-            stores=self._periodic_stores,
-            ema=self.model_ema,
-            ema_validation_state=dict(ranking or {}),
-            training_metrics=pending,
-            validation_readers=validation_readers,
-        )
 
     def _bind_execution(self, validation: ValidationPolicy) -> None:
         """Prepare each task's training and validation programs."""
@@ -1006,10 +1051,14 @@ class Trainer:
             else:
                 with sampling_rng.use(task.validation_rng):
                     batch = normalize_batch(task.validation_data.get_batch())
-        except (ValueError, RuntimeError) as error:
+        except (OSError, ValueError, RuntimeError) as error:
             split = "training" if is_train else "validation"
+            reader = task.training_data if is_train else task.validation_data
+            dataset = getattr(reader, "owned_dataset", None)
+            paths = dataset.paths if dataset is not None else ()
             error.add_note(
-                f"Rank {self.rank} reading {split} data for task {task_key!r}."
+                f"Rank {self.rank} reading {split} data for task {task_key!r}. "
+                f"Sources: {paths}."
             )
             raise
         task.validate_batch(batch, training=is_train)
@@ -1048,15 +1097,17 @@ class Trainer:
             )
             local_progress["cursor_digest"] = progress_digest(local_progress["tasks"])
             local_progress["model_rng"] = capture_model_rng(env.DEVICE)
-            local_progress.update(task_rng_rank_state(sampling, self._task_rng))
+            local_progress.update(
+                task_rng_rank_state(
+                    sampling, self._configured_data_seed, self._task_rng
+                )
+            )
         ranks: list[Any] = [local_progress]
         if self.is_distributed:
             ranks = [None] * self.world_size
             with cuda_device(env.DEVICE):
                 dist.all_gather_object(ranks, local_progress)
-        return task_rng_checkpoint(
-            sampling, self._configured_data_seed, self._task_rng, ranks
-        )
+        return task_rng_checkpoint(sampling, self._task_rng, ranks)
 
     def _prepare_data_progress(
         self, progress: Mapping[str, Any] | None, *, reset: bool = False
@@ -1076,10 +1127,9 @@ class Trainer:
         restarting_streams = reset or saved_world_size != self.world_size
         task_rng = restore_task_rng(
             progress,
-            seed=progress.get("configured_seed")
-            if reset
-            else self._configured_data_seed,
-            rank=0 if restarting_streams else self.rank,
+            seed=self._configured_data_seed,
+            rank=self.rank,
+            restart_streams=restarting_streams,
         )
         if restarting_streams:
             readers = training_readers(self.tasks)
@@ -1091,14 +1141,11 @@ class Trainer:
                     )
             return None, model_rng
         local_progress = ranks[self.rank]
-        with rank_operation("restore training data"):
-            prepare_training_data_schedule(training_readers(self.tasks), local_progress)
-            if local_progress.get("cursor_digest") != progress_digest(
-                local_progress["tasks"]
-            ):
-                raise ValueError(
-                    f"Damaged training data progress for rank {self.rank}."
-                )
+        prepare_training_data_schedule(training_readers(self.tasks), local_progress)
+        if local_progress.get("cursor_digest") != progress_digest(
+            local_progress["tasks"]
+        ):
+            raise ValueError(f"Damaged training data progress for rank {self.rank}.")
         self._task_rng = task_rng
         return local_progress, model_rng
 
@@ -1146,17 +1193,19 @@ class Trainer:
                 yield
 
     def _switch_training_precision(self, step: int) -> None:
-        self._set_training_precision(step)
-        if self._prefetch is not None:
-            self._prefetch.reset_planner()
-        executors = [task.executor for task in self.tasks.values() if task.executor]
-        if self.enable_compile:
-            for executor in executors:
-                executor.discard_training_graph()
+        with rank_operation("switch training precision"):
+            self._set_training_precision(step)
+            if self._prefetch is not None:
+                self._prefetch.reset_planner()
+            if not self.enable_compile:
+                return
+            for task in self.tasks.values():
+                if task.executor is not None:
+                    task.executor.discard_training_graph()
             gc.collect()
             if env.DEVICE.type == "cuda":
                 torch.cuda.empty_cache()
-            self._precompile_outside_collectives()
+        self._precompile_outside_collectives()
 
     @contextmanager
     def _warmup_context(self) -> Iterator[None]:
@@ -1186,18 +1235,18 @@ class Trainer:
             return
         # A process group may outlive several training runs starting at the
         # same step. Allocate a distinct rendezvous before ranks start work.
-        store = dist.distributed_c10d._get_default_store()
-        generation = self._broadcast_value_from_rank0(
-            store.add("deepmd/precompile", 1) if self.rank == 0 else None
-        )
-        log.info(
-            "Compiling training graphs before gradient synchronization.",
-            extra={"rank_scope": "all"},
-        )
-        start = time.time()
+        with rank_operation("open the compilation rendezvous"):
+            store = dist.distributed_c10d._get_default_store()
+            generation = store.add("deepmd/precompile", 1) if self.rank == 0 else None
+        generation = self._broadcast_value_from_rank0(generation)
         key = f"deepmd/precompile/{generation}"
         completed = False
         try:
+            log.info(
+                "Compiling training graphs before gradient synchronization.",
+                extra={"rank_scope": "all"},
+            )
+            start = time.time()
             with self._warmup_context():
                 for task in tasks:
                     batch = self.next_batch(is_train=True, task_key=task.key)
@@ -1218,16 +1267,16 @@ class Trainer:
                             )
             if env.DEVICE.type == "cuda":
                 torch.cuda.synchronize(env.DEVICE)
+            log.info(
+                "Training graphs ready in %.1f s. Waiting for the other ranks.",
+                time.time() - start,
+                extra={"rank_scope": "all"},
+            )
             completed = True
         finally:
             # A failed rank must also release peers when the host keeps the
             # process group alive. Missing ranks are subject to the store timeout.
             store.set(f"{key}/{self.rank}", "ready" if completed else "failed")
-        log.info(
-            "Training graphs ready in %.1f s. Waiting for the other ranks.",
-            time.time() - start,
-            extra={"rank_scope": "all"},
-        )
         world_size = dist.get_world_size()
         states = store.multi_get([f"{key}/{rank}" for rank in range(world_size)])
         failed = [rank for rank, state in enumerate(states) if state != b"ready"]
@@ -1238,7 +1287,9 @@ class Trainer:
     @torch.enable_grad()
     def run(self) -> TrainingResult:
         """Publish the resolved input and train."""
-        with cuda_device(env.DEVICE), self._readers, self._step_resources:
+        with cuda_device(env.DEVICE), ExitStack() as resources:
+            resources.enter_context(self._readers)
+            resources.enter_context(self._step_resources)
             consumed = self.start_step
             published = None
             if consumed < self.num_steps:
@@ -1255,6 +1306,10 @@ class Trainer:
                 log.info("Training from step %d to step %d.", consumed, self.num_steps)
                 self._precompile_outside_collectives()
                 published = self._run_steps()
+            # On failure the stack unwinds with the original exception. On
+            # success every rank must finish flushing before returning to the host.
+            with rank_operation("release training resources"):
+                resources.close()
             return TrainingResult(
                 batches_consumed=self.clock.batches_consumed,
                 updates_applied=self.clock.updates_applied,
@@ -1388,13 +1443,14 @@ class Trainer:
         """Advance the consumed-batch clock, including rejected AMP updates."""
         start_step, num_steps = self.start_step, self.num_steps
         published = None
-        self.on_train_begin()
+        with rank_operation("start training"):
+            self.on_train_begin()
+            timer = TrainingTimer(
+                start_step=start_step,
+                num_steps=num_steps,
+                disp_freq=self.disp_freq,
+            )
         fout = self._open_reports()
-        timer = TrainingTimer(
-            start_step=start_step,
-            num_steps=num_steps,
-            disp_freq=self.disp_freq,
-        )
         select_task = self.select_task
         for step in range(start_step, num_steps):
             task = select_task()
@@ -1438,7 +1494,8 @@ class Trainer:
                 ):
                     self.profiler.step()
 
-        self._log_average_step_time(timer)
+        with rank_operation("finish training reports"):
+            self._log_average_step_time(timer)
         return published
 
     def _display(

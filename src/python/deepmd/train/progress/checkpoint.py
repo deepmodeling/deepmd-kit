@@ -367,6 +367,13 @@ class TrainingProgress:
         for key, (params, task) in readers.items():
             if key in validation:
                 saved, cursor = validation[key]
+                # Version 1 stored the chief's seed with training progress.
+                # Validation runs on the chief regardless of the rank count.
+                if (
+                    self.data_progress is not None
+                    and self.data_progress["version"] == 1
+                ):
+                    saved = {**saved, "seed": self.data_progress["configured_seed"]}
                 if params == saved:
                     task.validation_rng.set_state(
                         sampling_rng.numpy_state(cursor["rng"])
@@ -810,14 +817,18 @@ class CheckpointWriter:
 
     def collect(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Collect the complete optimizer state alongside the chief's model."""
-        model = self.wrapper.state_dict()
-        if self.shard_optimizer:
-            from deepmd.train.optimizer.zero import (
-                collect_optimizer_state,
-            )
+        if not self.shard_optimizer:
+            return self.wrapper.state_dict(), self.optimizer.state_dict()
+        from deepmd.train.optimizer.zero import (
+            collect_optimizer_state,
+        )
+        from deepmd.train.session.parallel import (
+            rank_operation,
+        )
 
-            return model, collect_optimizer_state(self.optimizer)
-        return model, self.optimizer.state_dict()
+        with rank_operation("capture the model before gathering optimizer shards"):
+            model = self.wrapper.state_dict() if self.rank == 0 else {}
+        return model, collect_optimizer_state(self.optimizer)
 
     def _write(
         self,

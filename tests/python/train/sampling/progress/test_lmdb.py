@@ -43,6 +43,7 @@ from deepmd.train.sampling.plan.group import (
 from deepmd.train.sampling.plan.sources import (
     DataSelection,
     bind_batches,
+    lmdb_plan_settings,
 )
 from tests.cases.sources.lmdb import (
     _create_lmdb,
@@ -452,6 +453,45 @@ def test_grouped_checkpoint_resumes_without_replaying_prior_epoch(
 
 
 @pytest.mark.cpu_ci
+def test_shared_mixed_passes_resume_at_local_offsets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interleave two local cursors against complete serial passes of unequal size."""
+    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
+    path = _create_mixed_nloc_lmdb(str(tmp_path / "mixed.lmdb"))
+    selection = DataSelection({"systems": path, "batch_size": "mix:24"})
+    with closing(selection.open(["O", "H"], seed=1)) as serial:
+        serial.use_ragged_batches(True)
+        first = [serial.get_batch()["fid"] for _ in range(5)]
+        second = [serial.get_batch()["fid"] for _ in range(4)]
+        for batches in (first, second):
+            assert sorted(key for batch in batches for key in batch) == list(range(10))
+    padded = first + first[:1] + second
+    plans = []
+    for rank, consumed in enumerate((1, 4)):
+        options = {"seed": 1 + rank, "lmdb_seed": 1, "rank": rank, "world_size": 2}
+        with closing(selection.open(["O", "H"], **options)) as data:
+            data.use_ragged_batches(True)
+            history = _draw(data, consumed)
+            data.peek_batch()
+            plans.append(lmdb_plan_settings(data))
+            saved = data.state_dict()
+        with closing(selection.open(["O", "H"], **options)) as resumed:
+            resumed.use_ragged_batches(True)
+            resumed.prepare_initial_epoch(saved)
+            assert resumed.get_epoch_batch_counts(2) == [3]
+            resumed.load_state_dict(saved)
+            for step in range(consumed, 5):
+                pair = padded[2 * step : 2 * step + 2]
+                assert resumed.uniform_sampling_mass == 2 / sum(map(len, pair))
+                history.extend(_draw(resumed, 1))
+        assert [frames for frames, _ in history] == padded[rank::2]
+        assert [length for _, length in history] == [3, 3, 3, 2, 2]
+    assert plans[0] == plans[1]
+    assert plans[0][0]["seed"] == 1
+
+
+@pytest.mark.cpu_ci
 @pytest.mark.parametrize("seed,consumed", [(None, 1), (7, 3), (7, 4)])
 def test_equal_rank_cursors_reconstruct_each_shard(lmdb_path, seed, consumed):
     """Equal progress reconstructs each rank's partition of the same pass."""
@@ -654,7 +694,13 @@ def test_late_configuration_mismatch_is_checked_before_decode(tmp_path, field):
 @pytest.mark.cpu_ci
 @pytest.mark.parametrize(
     ("key", "value"),
-    [("version", 99), ("epoch", -1), ("batch_index", 1.5), ("seed", None)],
+    [
+        ("version", 99),
+        ("epoch", -1),
+        ("batch_index", 1.5),
+        ("seed", None),
+        ("seed", 8),
+    ],
 )
 def test_invalid_state_is_rejected(lmdb_path, key, value):
     with closing(_system(lmdb_path)) as data:

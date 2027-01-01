@@ -590,10 +590,17 @@ class LmdbBatchSampler:
         return config
 
     def set_seed(self, seed: int) -> None:
-        """Restore the effective seed, invalidating any cached pass."""
-        if seed != self._seed:
-            self._seed = seed
-            self._batches = None
+        """Restore entropy only for a single reader with no configured seed."""
+        if seed == self._seed:
+            return
+        if self._configured_seed is not None or self.world_size > 1:
+            raise ValueError(
+                f"LMDB data progress for {self._reader.lmdb_path!r} has seed "
+                f"{seed}, expected {self._seed}. "
+                "Set training.reset_data_progress=true to restart sampling."
+            )
+        self._seed = seed
+        self._batches = None
 
     def set_epoch(self, epoch: int) -> None:
         """Select the pass to serve, discarding any pass still pending.

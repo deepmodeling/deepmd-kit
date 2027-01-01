@@ -28,6 +28,9 @@ from deepmd.train.progress.checkpoint import (
 from deepmd.train.progress.sampling import (
     preserve_training_data_progress,
 )
+from deepmd.train.sampling.lmdb.stream import (
+    LmdbDataSystem,
+)
 from deepmd.train.sampling.plan import rng as sampling_rng
 from deepmd.train.session.loop import (
     Trainer,
@@ -36,13 +39,22 @@ from deepmd.train.session.tasks import (
     TrainingBindings,
     training_readers,
 )
+from tests.cases.model_inputs.se_a import (
+    se_a_water_model,
+)
 from tests.cases.sources.npy import (
     write_system,
+)
+from tests.cases.training.config import (
+    _make_config,
 )
 from tests.cases.training.restart import (
     _config,
     _write_directory,
     _write_lmdb,
+)
+from tests.integration.distributed.training import (
+    _trainer,
 )
 from tests.integration.distributed.two_ranks import (
     spawn_two_ranks,
@@ -57,6 +69,48 @@ pytestmark = [
     pytest.mark.cpu_ci,
     pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo"),
 ]
+
+
+def _restart_after_open_failure(rank: int) -> None:
+    group = dist.group.WORLD
+    path = str(Path.cwd() / "data")
+    config = _make_config(path, path, numb_steps=3, model=se_a_water_model())
+    config["training"].update(seed=19 + rank, save_freq=2)
+    if rank == 1:
+        with (
+            patch(
+                "deepmd.train.sampling.plan.sources.Dataset",
+                side_effect=OSError("unreadable"),
+            ),
+            pytest.raises(OSError, match="unreadable") as failure,
+        ):
+            run(config, process_group=group, skip_neighbor_stat=True)
+        notes = " ".join(failure.value.__notes__)
+        assert "Rank 1" in notes and "Default" in notes and path in notes
+    else:
+        with pytest.raises(ValueError, match="Rank 1"):
+            run(config, process_group=group, skip_neighbor_stat=True)
+    assert dist.group.WORLD is group
+    dist.barrier(group)
+
+    expected = _record_training(_trainer(config), snapshot=_snapshot_update)
+    assert len(expected) == 3
+    config["training"]["save_dir"] = "replay"
+    changed = deepcopy(config)
+    changed["training"]["seed"] += rank
+    reason = "Rank 1" if rank == 0 else r"training\.seed changed on rank 1"
+    with pytest.raises(ValueError, match=reason):
+        run(changed, process_group=group, restart="model.ckpt-2.pt")
+
+    source = TrainingSource.load(restart_model="model.ckpt-2.pt")
+    actual = _record_training(_trainer(config, source), snapshot=_snapshot_update)
+    _assert_records_equal(expected[2:], actual)
+
+
+def test_single_task_restart_after_rank_local_open_failure(tmp_path: Path) -> None:
+    """Reuse the caller's group and resume the next NPY batch under each local seed."""
+    _write_directory(tmp_path / "data")
+    spawn_two_ranks(_restart_after_open_failure, tmp_path, timeout=30)
 
 
 def _check_task_draws(config: dict, sampling: str) -> None:
@@ -90,7 +144,8 @@ def _ddp_restart_worker(
     root = Path.cwd()
     path = root / ("data" if mode == "directory" else "data.lmdb")
     config = _config(path, mode=mode, task_sampling=sampling)
-    config["training"]["seed"] = seed
+    seeds = (seed, seed + 1) if seed is not None and mode == "lmdb" else (seed, seed)
+    config["training"]["seed"] = seeds[rank]
     config["training"].update(
         save_ckpt=str(root / "model.ckpt"),
         disp_file=str(root / "lcurve.out"),
@@ -103,15 +158,33 @@ def _ddp_restart_worker(
         for task in config["training"]["data_dict"].values():
             task["training_data"]["batch_size"] = 2
     _check_task_draws(config, sampling)
+    if mode == "lmdb":
+        incompatible = deepcopy(config)
+        first_task = incompatible["training"]["data_dict"]["first"]
+        first_task["training_data"]["batch_size"] = 1 + rank
+        with (
+            pytest.raises(ValueError, match="lmdb_plans"),
+            closing(Trainer(incompatible)),
+        ):
+            pytest.fail("Training accepted different batch sizes for the same LMDB.")
     sampling_rng.seed([rank, 19])
     trainer = Trainer(deepcopy(config))
     readers = training_readers(trainer.tasks)
     with preserve_training_data_progress(readers):
         first = next(iter(readers.values()))
-        frames = [np.asarray(first.get_batch()["coord"]).tolist() for _ in range(8)]
+        frames = [np.asarray(first.get_batch()["fid"]).tolist() for _ in range(8)]
     ranks = [None, None]
     dist.all_gather_object(ranks, frames)
     assert ranks[0] != ranks[1]
+    if mode == "lmdb":
+        # Interleaving local draws recovers the chief's complete unpadded pass.
+        with closing(
+            LmdbDataSystem(str(path), None, batch_size=1, seed=seed)
+        ) as serial:
+            for start in range(0, 8, 2):
+                order = [ids[i][0] for i in (start, start + 1) for ids in ranks]
+                assert sorted(order) == [0, 1, 2, 3]
+                assert order == [serial.get_batch()["fid"][0] for _ in range(4)]
     torch.manual_seed(17 + rank)
 
     def save_checkpoint(step: int, **kwargs: object) -> object:
@@ -134,7 +207,7 @@ def _ddp_restart_worker(
         assert ranks[0] == ranks[1]
     else:
         for index, sequence in enumerate(ranks):
-            rng = np.random.default_rng([seed, index])
+            rng = np.random.default_rng([seeds[index], index])
             expected_keys = rng.choice(
                 ["first", "second"], size=len(sequence), p=[0.5, 0.5]
             )
