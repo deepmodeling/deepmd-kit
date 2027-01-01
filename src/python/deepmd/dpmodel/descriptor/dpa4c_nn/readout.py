@@ -539,8 +539,11 @@ class GeometricCalibrationAccumulator:
         ]
         self._s0_sq = np.zeros(readout.degree_channels[0], dtype=np.float64)
         self._l0_sq = np.zeros(readout.degree_channels[0], dtype=np.float64)
-        self._sp_sq = np.zeros(readout.degree_channels[1], dtype=np.float64)
-        self._lp_sq = np.zeros(readout.degree_channels[1], dtype=np.float64)
+        # Each non-scalar degree uses a prefix of the same edge amplitudes.
+        # Explicit profiles can assign the widest prefix to any degree.
+        angular_width = max(readout.degree_channels[1:])
+        self._sp_sq = np.zeros(angular_width, dtype=np.float64)
+        self._lp_sq = np.zeros(angular_width, dtype=np.float64)
 
     def observe(
         self,
@@ -561,14 +564,14 @@ class GeometricCalibrationAccumulator:
         div = to_numpy_array(divisors).astype(np.float64, copy=False)
 
         readout = self._readout
-        c0, c1 = readout.degree_channels[0], readout.degree_channels[1]
+        c0, angular_width = self._s0_sq.size, self._sp_sq.size
         s0_sq = np.zeros((n_nodes, c0), dtype=np.float64)
         l0 = np.zeros((n_nodes, c0), dtype=np.float64)
-        sp_sq = np.zeros((n_nodes, c1), dtype=np.float64)
-        lp = np.zeros((n_nodes, c1), dtype=np.float64)
+        sp_sq = np.zeros((n_nodes, angular_width), dtype=np.float64)
+        lp = np.zeros((n_nodes, angular_width), dtype=np.float64)
         np.add.at(s0_sq, dst_idx, amp * amp)
         np.add.at(l0, dst_idx, np.abs(amp))
-        ang = amp[:, :c1] * env[:, None]
+        ang = amp[:, :angular_width] * env[:, None]
         np.add.at(sp_sq, dst_idx, ang * ang)
         np.add.at(lp, dst_idx, np.abs(ang))
         s0_sq /= div[:, :1] ** 2
