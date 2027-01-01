@@ -63,8 +63,8 @@ def check_metadata_only(
         assert full.get_model_size()["total"] == sum(
             p.numel() for p in model.parameters()
         )
-        assert full.get_observed_types() == {"type_num": 0, "observed_type": []}
         for dp in (full, meta):
+            assert dp.get_observed_types() == {"type_num": None, "observed_type": None}
             assert dp.session.get_numb_dos() == 0
             assert not dp.supports_hessian
             with pytest.raises(NotImplementedError, match="Hessian"):
@@ -89,7 +89,6 @@ def check_metadata_only(
                 np.testing.assert_array_equal(value, reference)
         for method in (
             meta.get_model_size,
-            meta.get_observed_types,
             meta.serialize,
             meta.eval_typeebd,
         ):

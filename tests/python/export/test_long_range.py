@@ -10,12 +10,14 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.checkpoint import (
+    read,
+)
 from deepmd.dpmodel.serialization import (
     model_to_array_records,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
-    restore_checkpoint_head,
 )
 from deepmd.execution.bindings.records import (
     deserialize_export_model,
@@ -298,7 +300,7 @@ def test_deployed_mesh_and_checkpoint_grid(
     torch.save(
         {"model": ModelState(model, model_params=config).state_dict()}, checkpoint
     )
-    restored, _, _ = restore_checkpoint_head(str(checkpoint))
+    restored = read(checkpoint).restore().eval()
     restored.to(env.DEVICE)
     assert restored.atomic_model.long_range.k_grid_mode == grid_mode
 

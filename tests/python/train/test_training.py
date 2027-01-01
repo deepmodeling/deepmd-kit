@@ -19,6 +19,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.checkpoint import (
+    read,
+)
 from deepmd.data.distance import (
     compute_min_pair_margin_batch,
 )
@@ -27,9 +30,6 @@ from deepmd.execution.bindings.factory import (
 )
 from deepmd.execution.bindings.state import (
     ModelState,
-)
-from deepmd.execution.checkpoint import (
-    read_checkpoint,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -531,17 +531,22 @@ def test_ema_full_validation_selects_its_own_best(
     (live_path,) = Path.cwd().glob("best.ckpt.*.pt")
     assert ema_path.name == f"best_ema.ckpt.{ema_record['file_id']}-2.t-1.pt"
     assert live_path.name == f"best.ckpt.{live_record['file_id']}-1.t-1.pt"
-    _, progress = read_checkpoint(str(live_path))
+    progress = read(live_path, include_progress=True).progress
     assert progress is not None
     (first_ema,) = progress["ema"]["validation_state"][records]
     assert (first_ema["metric"], first_ema["step"]) == (2.0, 1)
-    best_ema, best_progress = read_checkpoint(str(ema_path))
-    periodic_ema, periodic_progress = read_checkpoint("model_ema.ckpt.pt")
-    assert best_progress == periodic_progress == {}
-    assert best_ema.keys() == periodic_ema.keys()
-    for key, value in periodic_ema.items():
+    best_ema = read(ema_path, include_progress=True)
+    periodic_ema = read("model_ema.ckpt.pt", include_progress=True)
+    for saved_ema in (best_ema, periodic_ema):
+        assert saved_ema.progress == {}
+        info = saved_ema.state["_extra_state"]["train_infos"]
+        assert info["step"] == 2 and info[records] == [ema_record]
+    assert best_ema.state.keys() == periodic_ema.state.keys()
+    for key, value in periodic_ema.state.items():
         if torch.is_tensor(value):
-            torch.testing.assert_close(best_ema[key], value, rtol=0, atol=0, msg=key)
+            torch.testing.assert_close(
+                best_ema.state[key], value, rtol=0, atol=0, msg=key
+            )
 
     regular = TrainingSource.load(restart_model="model.ckpt-2.pt")
     replay = copy.deepcopy(config)
@@ -935,13 +940,13 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
         if platform.system() != "Windows":
             assert alias.resolve() == directory.resolve() / f"{prefix}.ckpt-3.pt"
     saved = directory / "model.ckpt-3.pt"
-    live, progress = read_checkpoint(str(saved))
-    deployment, ema_progress = read_checkpoint("model_ema.ckpt.pt")
-    assert progress is not None and "ema" in progress
-    assert ema_progress == {}
+    live = read(saved, include_progress=True)
+    deployment = read("model_ema.ckpt.pt", include_progress=True)
+    assert live.progress is not None and "ema" in live.progress
+    assert deployment.progress == {}
     assert any(
-        not torch.equal(value, live[key])
-        for key, value in deployment.items()
+        not torch.equal(value, live.state[key])
+        for key, value in deployment.state.items()
         if isinstance(value, torch.Tensor) and torch.is_floating_point(value)
     )
     # A replacement under a recorded name belongs to a different writer.

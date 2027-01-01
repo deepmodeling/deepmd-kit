@@ -16,8 +16,6 @@ from deepmd.execution.heads import (
 from deepmd.execution.layers.module import (
     Module,
     cached_inference_weights,
-    matching_weights,
-    share_parameters,
 )
 from deepmd.execution.layers.radial import (
     BaseInteractionKernel,
@@ -106,15 +104,10 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
         if case_embd is not None:
             self.charge_net.case_embd.copy_(case_embd)
 
-    def _check_shared_kernel(self, source: "LatentChargeLongRange") -> None:
-        if type(self.kernel) is not type(source.kernel):
-            raise ValueError("Shared long-range kernels require matching types.")
-
     def validate_sharing(self, source: "LatentChargeLongRange", level: int) -> None:
         """Check the charge readout and kernel independently of task grids."""
-        self._check_shared_kernel(source)
         self.charge_net.validate_sharing(source.charge_net, level)
-        matching_weights(self.kernel, source.kernel)
+        self.kernel.validate_sharing(source.kernel, level)
 
     def share_params(
         self,
@@ -124,14 +117,13 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
         resume: bool = False,
     ) -> None:
         """Share the charge readout and kernel while keeping task conditions and grids."""
-        self._check_shared_kernel(base_class)
         self.charge_net.share_params(
             base_class.charge_net,
             shared_level,
             model_prob=model_prob,
             resume=resume,
         )
-        share_parameters(self.kernel, base_class.kernel)
+        self.kernel.share_params(base_class.kernel, shared_level)
 
     def canonical_readout(
         self, *, fused: bool, composed: bool

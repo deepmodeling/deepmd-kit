@@ -84,6 +84,9 @@ def model_output_kind(model: Any) -> str:
 class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
     """Public model operations shared by reference and production implementations."""
 
+    # Charge and multiplicity used to fold a state-dependent expert router.
+    fixed_charge_spin: tuple[float, float] | None = None
+
     _descriptor_base = BaseDescriptor
     _fitting_base = BaseFitting
 

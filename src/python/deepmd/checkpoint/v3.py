@@ -39,3 +39,39 @@ def merge_network_aliases(state: dict[str, Any]) -> None:
                 raise ValueError(
                     f"Conflicting checkpoint weights at {key!r} and {alias!r}."
                 )
+
+
+def model_key(key: str) -> str | None:
+    """Map a task weight to its model key, excluding compiled graph artifacts.
+
+    The wrapper owns only the level directly below the task. A task or a
+    submodule of its underlying model can independently use the same names.
+    """
+    if not key.startswith("model."):
+        return key
+    task, _, name = key.removeprefix("model.").partition(".")
+    if name.startswith(("compiled_forward_lower.", "_task_")):
+        return None
+    return f"model.{task}.{name.removeprefix('original_model.')}"
+
+
+def decode_weights(state: dict[str, Any]) -> None:
+    """Decode pt_expt component layouts and reject classic PyTorch layers."""
+    import torch
+
+    for name, value in state.items():
+        if name.endswith(".matrix") and (
+            ".layers." in name or ".attention_layer." in name
+        ):
+            raise ValueError(
+                f"Unsupported legacy PT layer {name!r}. "
+                "Expected a pt_expt checkpoint or a version 4 model."
+            )
+        # LES stores the logarithm of its inverse width as a scalar in v3.
+        if (
+            name.endswith(".long_range.kernel.log_alpha")
+            and isinstance(value, torch.Tensor)
+            and value.ndim == 0
+        ):
+            state[name] = value.reshape(1)
+    merge_network_aliases(state)

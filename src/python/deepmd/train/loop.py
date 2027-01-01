@@ -88,6 +88,7 @@ from deepmd.train.batches import (
     to_device,
 )
 from deepmd.train.input import (
+    output_options,
     resolved_input,
 )
 from deepmd.train.objective import (
@@ -309,6 +310,7 @@ class Trainer:
         compute_neighbor_stats: bool = True,
     ) -> None:
         self._config = config
+        self._training, self._validating = output_options(config, bindings.launch_dir)
         self._step_resources = ExitStack()
         source = bindings.source
         self.restart_training = source is not None and source.mode == "restart"
@@ -317,6 +319,7 @@ class Trainer:
         configs = prepare_task_configs(
             config,
             compute_neighbor_stats=compute_neighbor_stats,
+            launch_dir=bindings.launch_dir,
             recorded=source.task_params
             if source is not None and self.restart_training
             else None,
@@ -363,7 +366,7 @@ class Trainer:
         if env.DEVICE.type == "cuda":
             torch.cuda.set_device(env.DEVICE)
         model_params = self._config["model"]
-        training_params = self._config["training"]
+        training_params = self._training
         self._configured_data_seed = training_params.get("seed")
         named = "model_dict" in model_params
         num_tasks = len(model_params["model_dict"]) if named else 1
@@ -447,11 +450,11 @@ class Trainer:
 
         data_progress, model_rng = self._prepare_data_progress(
             progress.data_progress,
-            reset=self._config["training"].get("reset_data_progress", False),
+            reset=self._training.get("reset_data_progress", False),
         )
         self._bind_schedule(progress)
         self._best_directory = self.ckpt_store.best_directory(
-            (self._config.get("validating") or {}).get("save_best_dir")
+            self._validating.get("save_best_dir")
         )
         self._run_on_chief(
             partial(self._prepare_outputs, bindings, configs, systems),
@@ -487,6 +490,12 @@ class Trainer:
             if spec.min_nbor_dist is not None:
                 self.tasks[key].model.min_nbor_dist = spec.min_nbor_dist
         self._contact_clamps = active_contact_clamps(self.wrapper)
+        if source is not None:
+            source.bind_references(
+                self.wrapper,
+                bindings.shared_links,
+                inherit_model=bindings.inherit_model,
+            )
         parameters = optimizer_parameters(self.wrapper)
         if source is not None:
             source.validate_parameters(
@@ -565,7 +574,7 @@ class Trainer:
         writable = []
         for config in configs.values():
             if bindings.reference_state is None:
-                protected.extend(map(Path, config.pair_tables()))
+                protected.extend(map(Path, config.pair_tables))
             spec = config.stat_file_spec
             path = spec.target
             if path is not None:
@@ -576,7 +585,7 @@ class Trainer:
                     writable.append(path)
 
         stores = self._periodic_stores
-        enable_ema = self._config["training"].get("enable_ema", False)
+        enable_ema = self._training.get("enable_ema", False)
         if self.restart_training and source is not None:
             if len(stores) != len(source.progress.recent):
                 raise ValueError(
@@ -594,7 +603,7 @@ class Trainer:
         if self.ckpt_store.pointer_file is not None:
             reserved.append(self.ckpt_store.pointer_file)
         outputs = self._run_files(bindings)
-        validating = self._config.get("validating") or {}
+        validating = self._validating
         _, live, ema = full_validation_schedule(
             validating, self.num_steps, enable_ema=enable_ema
         )
@@ -650,7 +659,7 @@ class Trainer:
 
     def _bind_schedule(self, state: TrainingProgress) -> None:
         """Choose tasks and reporting clocks against the restored data layout."""
-        training_params = self._config["training"]
+        training_params = self._training
         saved = state.plan
         if saved is not None and tuple(saved["task_probabilities"]) != tuple(
             self.tasks
@@ -725,7 +734,7 @@ class Trainer:
 
     def _bind_optimizer(self, progress: TrainingProgress) -> None:
         """Plan the update before sharding and restore the successful-update clock."""
-        training_params = self._config["training"]
+        training_params = self._training
         self.gradient_max_norm = training_params.get("gradient_max_norm", 0.0)
         self.nonfinite_grad_guard = NonFiniteGradGuard()
         self._element_rows = ElementRows(self.wrapper.model, env.DEVICE)
@@ -883,8 +892,8 @@ class Trainer:
 
     def _bind_execution(self, *, compile_infer: bool) -> None:
         """Prepare each task's training and validation programs."""
-        training_params = self._config["training"]
-        validating_params = self._config.get("validating") or {}
+        training_params = self._training
+        validating_params = self._validating
         configure_neighbor_graph_method(
             self.tasks, training_params.get("neighbor_graph_method", "auto")
         )

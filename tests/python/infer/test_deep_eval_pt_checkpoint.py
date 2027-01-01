@@ -609,11 +609,12 @@ class TestTorchLoadPtMultiTask(unittest.TestCase):
         self.assertEqual(dp.head, name)
         self.assertEqual(dp.get_type_map(), source.get_type_map())
         self.assertEqual(dp.get_model_def_script(), self.model_params)
-        observed = ["foo"] if name == "head_a" else ["foo", "bar"]
-        self.assertEqual(
-            dp.get_observed_types(),
-            {"type_num": len(observed), "observed_type": observed},
+        expected = (
+            {"type_num": 1, "observed_type": ["foo"]}
+            if name == "head_a"
+            else {"type_num": None, "observed_type": None}
         )
+        self.assertEqual(dp.get_observed_types(), expected)
         counts = dp.get_model_size()
         for key, module in (
             ("total", source),

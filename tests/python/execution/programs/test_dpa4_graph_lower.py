@@ -8,6 +8,9 @@ from pathlib import (
 import pytest
 import torch
 
+from deepmd.checkpoint import (
+    read,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -19,7 +22,6 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.execution.bindings.factory import (
     get_model,
-    restore_model_state,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -113,10 +115,6 @@ class TestDpa4GraphLower:
         from deepmd.execution.bindings.state import (
             ModelState,
         )
-        from deepmd.execution.checkpoint import (
-            load_model_state,
-            select_checkpoint_head,
-        )
 
         model = _make_message_sensitive_model(self.device).eval()
         reference = model.call_common(
@@ -131,8 +129,7 @@ class TestDpa4GraphLower:
             state[key] = torch.tensor(disabled)
         path = tmp_path / "model.pt"
         torch.save({"model": state}, path)
-        selected = select_checkpoint_head(load_model_state(str(path)))
-        restored = restore_model_state(selected.state).to(self.device).eval()
+        restored = read(path).restore().to(self.device).eval()
         assert not model_uses_bounded_neighbors(restored)
         assert restored.get_sel() == [1]
         neighbors = build_neighbor_graph(

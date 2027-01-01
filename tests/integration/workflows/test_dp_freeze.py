@@ -12,19 +12,17 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.checkpoint import (
+    read,
+)
 from deepmd.cli.main import (
     main,
 )
 from deepmd.execution.bindings.factory import (
     get_model,
-    restore_model_state,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
-)
-from deepmd.execution.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
 )
 from deepmd.infer import (
     DeepPot,
@@ -181,14 +179,14 @@ def test_multitask_data_selection(
 ) -> None:
     """A shared task must agree across sources unless the data task is explicit."""
     root = bounded_checkpoint.parent
-    trained = select_checkpoint_head(load_model_state(str(bounded_checkpoint)))
+    trained = read(bounded_checkpoint)
     branches = {
         "other": {**model_se_e2_a, "model_branch_alias": []},
-        "water": {**trained.params, "model_branch_alias": ["Default", "H2O"]},
+        "water": {**trained.definition, "model_branch_alias": ["Default", "H2O"]},
     }
     models = {
         "other": get_model(deepcopy(model_se_e2_a)),
-        "water": restore_model_state(trained.state),
+        "water": trained.restore(),
     }
     state = ModelState(models, model_params={"model_dict": branches})
     checkpoint = tmp_path / "multi.pt"

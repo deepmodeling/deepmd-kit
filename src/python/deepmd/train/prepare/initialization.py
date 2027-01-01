@@ -13,6 +13,9 @@ from dataclasses import (
 from functools import (
     partial,
 )
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -21,9 +24,6 @@ from typing import (
 import torch
 import torch.distributed as dist
 
-from deepmd.dpmodel.array_api import (
-    to_numpy_array,
-)
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
 )
@@ -99,7 +99,6 @@ from deepmd.train.update.gradient import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-        Iterable,
         Mapping,
         Sequence,
     )
@@ -136,6 +135,7 @@ def prepare_task_configs(
     config: dict[str, Any],
     *,
     compute_neighbor_stats: bool,
+    launch_dir: Path = Path("."),
     recorded: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, TrainingTaskConfig]:
     """Resolve each task once, keeping measured selections in the run script."""
@@ -147,7 +147,7 @@ def prepare_task_configs(
                     f"model.model_dict.{name} conflicts with a PyTorch module attribute."
                 )
     tasks = {}
-    for task in bind_tasks(config):
+    for task in bind_tasks(config, launch_dir=launch_dir):
         if not task.model_params.get("type_map"):
             raise ValueError(
                 f"Training task {task.key!r} requires a nonempty model.type_map."
@@ -165,7 +165,7 @@ def prepare_task_configs(
                 config["model"]["model_dict"][task.key] = model
             else:
                 config["model"] = model
-        tasks[task.key] = task
+        tasks[task.key] = task.bind_pair_tables(launch_dir)
     return tasks
 
 
@@ -203,10 +203,6 @@ def build_tasks(
             loss,
             *readers[key],
             valid_numb_batch=params.valid_numb_batch,
-        )
-    if source is None and "model_dict" in config["model"]:
-        _assign_case_codes(
-            {key: task.model for key, task in tasks.items()}, list(tasks)
         )
     return tasks
 
@@ -277,6 +273,8 @@ def bind_task_layout(
 
     if shared_links:
         wrapper.prepare_shared_parameters(shared_links, calibrate=source is None)
+    if source is None and wrapper.multi_task:
+        _assign_case_codes(wrapper.model, shared_links)
     for key, task in wrapper.tasks.items():
         bind_task_data(task, configs[key])
     return observed
@@ -672,73 +670,87 @@ def _descriptor_group_owner(
     return _first_owner(eligible, preferred - new_tasks or preferred)
 
 
-def _assign_case_codes(
-    models: Mapping[str, torch.nn.Module],
-    fresh: list[str],
+def _allocate_columns(
+    heads: Mapping[str, torch.nn.Module],
+    fresh: set[str],
+    group: str,
     *,
-    inherited: tuple[str, ...] = (),
-    group: str | None = None,
-    charge: bool = False,
+    charge: bool,
 ) -> None:
-    """Keep distinct initial codes and reserve inherited columns on each network."""
-    parts = {
-        key: [
-            part
-            for part in learned_atomic_models(models[key].atomic_model)
-            if getattr(part.fitting_net, "dim_case_embd", 0)
-            and (not charge or part.long_range is not None)
-        ]
-        for key in (*inherited, *fresh)
-    }
-    widths = {
-        key: {part.fitting_net.dim_case_embd for part in terms} or {0}
-        for key, terms in parts.items()
-    }
-    dimensions = set.union(*widths.values())
-    if len(dimensions) != 1:
-        raise ValueError(
-            f"All tasks must use the same fitting_net.dim_case_embd. Got {widths}."
-        )
-    dimension = dimensions.pop()
-    if not dimension:
+    """Reserve inherited one-hot codes and keep compatible local fitting codes."""
+    keys = sorted(fresh.intersection(heads))
+    if not keys:
         return
+    dimension = heads[keys[0]].dim_case_embd
 
-    def codes(keys: Iterable[str]) -> set[tuple[float, ...]]:
-        result = set()
-        for key in keys:
-            for part in parts[key]:
-                head = part.long_range.charge_net if charge else part.fitting_net
-                result.add(tuple(to_numpy_array(head.case_embd).tolist()))
-        return result
+    def column(head: torch.nn.Module) -> int | None:
+        code = head.case_embd.tolist()
+        if code.count(0.0) == dimension - 1 and 1.0 in code:
+            return code.index(1.0)
+        return None
 
-    def one_hot(code: tuple[float, ...]) -> bool:
-        return code.count(0.0) == dimension - 1 and 1.0 in code
-
-    reserved = codes(inherited)
-    # Only a fresh charge readout can have a code from its local fitting.
-    # A newly initialized fitting's zero vector leaves every column unused.
-    if charge:
-        initial = codes(fresh)
-        if (
-            len(initial) == len(fresh)
-            and all(map(one_hot, initial))
-            and reserved.isdisjoint(initial)
-        ):
-            return
-    occupied = {code.index(1.0) for code in reserved if one_hot(code)}
-    required = len(fresh) + len(occupied)
+    occupied = {
+        index
+        for key, head in heads.items()
+        if key not in fresh and (index := column(head)) is not None
+    }
+    required = len(keys) + len(occupied)
     if required > dimension:
-        label = f"shared readout {group!r}" if group is not None else "the model"
         raise ValueError(
-            f"dim_case_embd={dimension} is too small for {label}. "
+            f"dim_case_embd={dimension} is too small for {group}. "
             f"At least {required} columns are required for distinct case indices."
         )
+    pending = []
+    for key in keys:
+        preferred = column(heads[key]) if charge else None
+        if preferred is None or preferred in occupied:
+            pending.append(key)
+        else:
+            occupied.add(preferred)
     available = (index for index in range(dimension) if index not in occupied)
-    for key in sorted(fresh):
-        index = next(available)
-        for part in parts[key]:
-            owner = part.long_range if charge else part
-            owner.set_case_embd(index)
+    for key in pending:
+        heads[key].set_case_embd(next(available))
+
+
+def _assign_case_codes(
+    models: Mapping[str, torch.nn.Module],
+    groups: Mapping[str, SharedGroup] | None,
+    transfers: Mapping[str, TaskTransfer] | None = None,
+) -> None:
+    """Allocate codes per network, resolving local fittings before charge networks."""
+    parts = [
+        (key, part)
+        for key, model in models.items()
+        for part in learned_atomic_models(model.atomic_model)
+        if getattr(part.fitting_net, "dim_case_embd", 0)
+    ]
+    for field in ("fitting_net", "long_range.charge_net"):
+        charge = field == "long_range.charge_net"
+        shared = {
+            ref.task: name
+            for name, group in (groups or {}).items()
+            for ref in group.links
+            if ref.field == field or (charge and ref.field == "long_range")
+        }
+        heads: dict[str, dict[str, torch.nn.Module]] = {}
+        fresh = set()
+        for key, part in parts:
+            if charge and part.long_range is None:
+                continue
+            head = part.long_range.charge_net if charge else part.fitting_net
+            if key in shared:
+                heads.setdefault(shared[key], {})[key] = head
+            if transfers is not None:
+                new = transfers[key].long_range if charge else transfers[key].fitting
+                if part not in new:
+                    continue
+            fresh.add(key)
+            if charge:
+                part.long_range.copy_case_embd(part.fitting_net.case_embd)
+            elif key not in shared:
+                head.set_case_embd(0)
+        for name, members in heads.items():
+            _allocate_columns(members, fresh, f"{field} {name!r}", charge=charge)
 
 
 def _finetune_binding(
@@ -756,10 +768,11 @@ def _finetune_binding(
     spin = {key for key, rule in rules.items() if rule.convert_to_native_spin}
     fitting = {key for key, fresh in transfers.items() if fresh.fitting}
     long_range = {key for key, fresh in transfers.items() if fresh.long_range}
-    new_kernels = {key for key, fresh in transfers.items() if fresh.kernel_changed}
+    new_kernels = long_range | {
+        key for key, fresh in transfers.items() if fresh.kernel_changed
+    }
     new_tasks = {key for key, rule in rules.items() if rule.random_fitting}
     merge: dict[str, SharedGroup] = {}
-    charge_groups = []
     for name, group in (groups or {}).items():
         links = group.links
         field = links[0].field
@@ -769,44 +782,26 @@ def _finetune_binding(
             )
             if chosen is not None:
                 owners[name] = chosen
-        elif field in ("fitting_net", "long_range"):
-            if any(
-                ref.field != field or ref.index is not None or ref.level != 0
-                for ref in links
-            ):
-                continue
-            # RANDOM assigns a new case code even when an MoE fitting keeps
-            # its shared weights. Long-range networks can be new on their own.
-            if field == "fitting_net":
-                new, pending = new_tasks, fitting
-            else:
-                new = pending = long_range
-            keys = [ref.task for ref in links]
-            fresh = [key for key in keys if key in new]
-            candidates = set(keys) - new
-            if field == "long_range":
-                if fresh:
-                    charge_groups.append((name, fresh, tuple(candidates)))
-                # A retained kernel and charge network take precedence over
-                # a retained charge network paired with an untrained kernel.
-                candidates = candidates - new_kernels or candidates
-            elif fresh:
-                _assign_case_codes(
-                    models, fresh, inherited=tuple(candidates), group=name
-                )
+            continue
+
+        keys = {ref.task for ref in links}
+        if field == "long_range.kernel":
+            candidates = keys - new_kernels
+        else:
+            # An inherited network supplies both weights and input moments.
+            # Only a group of entirely new networks pools training statistics.
+            pending = fitting if field == "fitting_net" else long_range
+            candidates = keys - (new_tasks if field == "fitting_net" else pending)
             if candidates:
-                pending.difference_update(fresh)
-                chosen = _first_owner(links, candidates)
-                if chosen is not None:
-                    owners[name] = chosen
-            elif fresh[0] in pending:
+                pending.difference_update(keys)
+            elif keys.issubset(pending):
                 merge[name] = group
-    # Resolve charge readouts after all local codes, on every training rank.
-    for readout in transfers.values():
-        for owner in readout.long_range:
-            owner.long_range.copy_case_embd(owner.fitting_net.case_embd)
-    for name, fresh, inherited in charge_groups:
-        _assign_case_codes(models, fresh, inherited=inherited, group=name, charge=True)
+            if field == "long_range":
+                candidates = candidates - new_kernels or candidates
+        chosen = _first_owner(links, candidates)
+        if chosen is not None:
+            owners[name] = chosen
+    _assign_case_codes(models, groups, transfers)
     return _FinetuneBinding(owners, spin, fitting, long_range, merge)
 
 

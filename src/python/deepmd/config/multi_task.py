@@ -25,9 +25,14 @@ from deepmd.options import (
 
 # References to a component in ``shared_dict`` bind its parameters across
 # branches. References to settings provide a copy for each branch.
-SHARED_COMPONENTS = ("descriptor", "fitting_net", "long_range")
+MODEL_COMPONENTS = ("descriptor", "fitting_net", "long_range")
+LONG_RANGE_COMPONENTS = ("charge_net", "kernel")
+SHARED_COMPONENTS = (
+    *MODEL_COMPONENTS,
+    *(f"long_range.{name}" for name in LONG_RANGE_COMPONENTS),
+)
 SHARED_SETTINGS = ("type_map", "spin", "preset_out_bias")
-SHARED_ENTRIES = (*SHARED_SETTINGS, *SHARED_COMPONENTS)
+SHARED_ENTRIES = (*SHARED_SETTINGS, *MODEL_COMPONENTS)
 
 
 def split_shared_reference(reference: str) -> tuple[str, str | None]:
@@ -37,7 +42,7 @@ def split_shared_reference(reference: str) -> tuple[str, str | None]:
 
 
 class SharedReference(NamedTuple):
-    """A task's use of a shared field or one member of a hybrid descriptor."""
+    """A component path in a task, optionally indexed within a hybrid descriptor."""
 
     task: str
     field: str
@@ -53,7 +58,9 @@ class SharedReference(NamedTuple):
 
     def recorded_value(self, tasks: dict[str, Any]) -> Any:
         """Read the corresponding component of an expanded task record."""
-        value = tasks.get(self.task, {}).get(self.field)
+        value = tasks.get(self.task, {})
+        for field in self.field.split("."):
+            value = value.get(field) if isinstance(value, dict) else None
         if self.index is None:
             return value
         children = value.get("list", ()) if isinstance(value, dict) else ()
@@ -67,10 +74,13 @@ class SharedReference(NamedTuple):
     def assign(self, tasks: dict[str, Any], value: Any) -> None:
         """Set the component or reference at this task's declared position."""
         branch = tasks[self.task]
+        *parents, field = self.field.split(".")
+        for parent in parents:
+            branch = branch[parent]
         if self.index is None:
-            branch[self.field] = value
+            branch[field] = value
         else:
-            branch[self.field]["list"][self.index] = value
+            branch[field]["list"][self.index] = value
 
     def link(self) -> dict[str, Any]:
         """Encode the component location and sharing level for the model state."""
@@ -127,7 +137,7 @@ class SharedGroup:
 def shared_references(
     branches: dict[str, Any],
 ) -> dict[str, list[SharedReference]]:
-    """Group direct and hybrid references by declaration, in input order."""
+    """Group uses of each shared declaration in input order."""
     groups: dict[str, list[SharedReference]] = {}
 
     def add(task: str, field: str, reference: str, index: int | None = None) -> None:
@@ -157,6 +167,14 @@ def shared_references(
         for field, value in branch.items():
             if field in SHARED_ENTRIES and isinstance(value, str):
                 add(task, field, value)
+            elif (
+                field == "long_range"
+                and isinstance(value, dict)
+                and value.get("type") == "latent_charge"
+            ):
+                for child in LONG_RANGE_COMPONENTS:
+                    if isinstance(value.get(child), str):
+                        add(task, f"{field}.{child}", value[child])
             elif (
                 field == "descriptor"
                 and isinstance(value, dict)

@@ -16,6 +16,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.checkpoint import (
+    read,
+)
 from deepmd.cli.main import (
     main,
 )
@@ -33,13 +36,9 @@ from deepmd.dpmodel.model.expert_merge import (
 )
 from deepmd.execution.bindings.factory import (
     get_model,
-    restore_model_state,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
-)
-from deepmd.execution.checkpoint import (
-    select_checkpoint_head,
 )
 from deepmd.execution.runtime.env import (
     DEVICE,
@@ -765,14 +764,12 @@ def test_shared_spin_finetune_restart(
     config["training"]["save_dir"] = "replay"
     Path("input.json").write_text(json.dumps(config))
     main([*command, "--restart", "model.ckpt-2.pt"])
-    continuous = torch.load("model.ckpt-3.pt", map_location=DEVICE, weights_only=True)
-    resumed = torch.load(
-        "replay/model.ckpt-3.pt", map_location=DEVICE, weights_only=True
-    )
+    continuous = read("model.ckpt-3.pt", include_progress=True)
+    resumed = read("replay/model.ckpt-3.pt", include_progress=True)
 
     # Geometry is shared by all three tasks, spin weights only by the magnetic pair.
-    slots = continuous["optimizer_parameters"]
-    previous = torch.load("model.ckpt-2.pt", map_location=DEVICE, weights_only=True)
+    slots = continuous.progress["optimizer_parameters"]
+    previous = read("model.ckpt-2.pt")
     geometry_keys = dict(source.named_parameters())
     magnetic = []
     registered = set()
@@ -791,17 +788,16 @@ def test_shared_spin_finetune_restart(
             magnetic.append(names[0])
         assert set(names) == {f"model.{key}.{path}" for key in owners}
     assert any(
-        not torch.equal(previous["model"][key], continuous["model"][key])
-        for key in magnetic
+        not torch.equal(previous.state[key], continuous.state[key]) for key in magnetic
     )
-    assert slots == resumed["optimizer_parameters"]
-    torch.testing.assert_close(continuous["optimizer"], resumed["optimizer"])
+    assert slots == resumed.progress["optimizer_parameters"]
+    torch.testing.assert_close(
+        continuous.progress["optimizer"], resumed.progress["optimizer"]
+    )
     for name in tasks:
         sample = geometry if name == "plain" else inputs
-        reference = select_checkpoint_head(continuous["model"], name)
-        restored = select_checkpoint_head(resumed["model"], name)
-        before = restore_model_state(reference.state).eval()(**sample)
-        after = restore_model_state(restored.state).eval()(**sample)
+        before = continuous.restore(name).eval()(**sample)
+        after = resumed.restore(name).eval()(**sample)
         assert before["force"][0, 1].norm() == 0
         assert before["force"][0, 0].norm() > 1e-8
         torch.testing.assert_close(before, after)

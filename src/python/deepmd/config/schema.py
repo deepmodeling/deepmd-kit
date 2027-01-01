@@ -14,6 +14,8 @@ from deepmd.config.loss import (
     ENERGY_LOSS_FUNCTIONS,
 )
 from deepmd.config.multi_task import (
+    LONG_RANGE_COMPONENTS,
+    MODEL_COMPONENTS,
     SHARED_COMPONENTS,
     SHARED_ENTRIES,
 )
@@ -154,8 +156,8 @@ def _allow_reference(field: dict[str, Any], name: str) -> dict[str, Any]:
     return {"anyOf": [field, reference]}
 
 
-def _shared_hybrid_schema(model: dict[str, Any]) -> None:
-    """Allow named children only in a task's own hybrid descriptor."""
+def _shared_child_schema(model: dict[str, Any]) -> None:
+    """Allow named children in a task's hybrid descriptor and latent-charge term."""
     for variant in model["allOf"]:
         fields = variant.get("then", {}).get("properties", {})
         descriptor = fields.get("descriptor", {})
@@ -166,6 +168,14 @@ def _shared_hybrid_schema(model: dict[str, Any]) -> None:
             ):
                 children = clause["then"]["properties"]["list"]
                 children["items"] = _allow_reference(children["items"], "descriptor")
+        for clause in fields.get("long_range", {}).get("allOf", ()):
+            if (
+                "if" in clause
+                and "latent_charge" in clause["if"]["properties"]["type"]["enum"]
+            ):
+                terms = clause["then"]["properties"]
+                for name in LONG_RANGE_COMPONENTS:
+                    terms[name] = _allow_reference(terms[name], f"long_range.{name}")
 
 
 def _with_defaults(
@@ -374,7 +384,7 @@ def with_model_presets(
     base["properties"]["model_branch_alias"]["not"] = {"contains": reserved}
     _linear_model_schema(base)
     if multi_task:
-        _shared_hybrid_schema(base)
+        _shared_child_schema(base)
         branches = {
             "type": "object",
             "minProperties": 1,
@@ -451,7 +461,7 @@ def with_model_presets(
     # A parent component can supply defaults to multiple task variants.
     # Check references independently of the variant consuming the component.
     shared = {
-        name: _allow_reference({"type": "object"}, name) for name in SHARED_COMPONENTS
+        name: _allow_reference({"type": "object"}, name) for name in MODEL_COMPONENTS
     }
     inherited_fields = {
         name: {}

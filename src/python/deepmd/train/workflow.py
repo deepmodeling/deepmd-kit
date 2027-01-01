@@ -8,7 +8,6 @@ from __future__ import (
 import logging
 import os
 from contextlib import (
-    chdir,
     contextmanager,
 )
 from copy import (
@@ -30,10 +29,6 @@ from deepmd.config.presets import (
 )
 from deepmd.config.training import (
     require_learning_rate,
-)
-from deepmd.execution.checkpoint import (
-    apply_pt_checkpoint_defaults,
-    normalize_pt_model_params,
 )
 from deepmd.options import (
     read_json,
@@ -89,6 +84,7 @@ def resolve_training(
     model_branch: str = "",
     use_pretrain_script: bool = False,
     preserve_descriptor_task: bool = False,
+    launch_dir: Path = Path("."),
 ) -> tuple[dict[str, Any], TrainingBindings]:
     """Resolve one training script before constructing a trainer.
 
@@ -117,6 +113,10 @@ def resolve_training(
     requested, shared_links = resolve_model_input(model, recorded=recorded)
     finetune_links = None
     if inherited:
+        from deepmd.checkpoint.definition import (
+            resolve_property_defaults,
+        )
+
         if not source.model_params:
             raise ValueError(
                 f"Cannot use --use-pretrain-script without model parameters "
@@ -125,7 +125,7 @@ def resolve_training(
         # Expanded checkpoints can omit links supplied by the input.
         if source.shared_links is not None:
             shared_links = source.shared_links
-        config["model"] = normalize_pt_model_params(deepcopy(source.model_params))
+        config["model"] = resolve_property_defaults(deepcopy(source.model_params))
     elif mode == "finetune":
         from deepmd.train.prepare.inheritance import (
             get_finetune_rules,
@@ -140,9 +140,13 @@ def resolve_training(
             preserve_descriptor_task=preserve_descriptor_task,
         )
     elif source is not None:
+        from deepmd.checkpoint.definition import (
+            apply_checkpoint_defaults,
+        )
+
         defaults = recorded if restarting else source.model_defaults(requested)
         config["model"] = deepcopy(requested)
-        apply_pt_checkpoint_defaults(config["model"], defaults, restart=restarting)
+        apply_checkpoint_defaults(config["model"], defaults, restart=restarting)
         if restarting and not shared_links:
             shared_links = source.shared_links
     else:
@@ -155,6 +159,7 @@ def resolve_training(
     config = normalize(
         config,
         bias_files=bias_files,
+        launch_dir=launch_dir,
         pretrained=source is not None,
         recorded=recorded,
     )
@@ -164,6 +169,7 @@ def resolve_training(
         finetune_links=finetune_links,
         inherit_model=inherited,
         bias_files=tuple(sorted(bias_files)),
+        launch_dir=launch_dir,
     )
 
 
@@ -226,8 +232,8 @@ def run(
     init_model, finetune, restart : str, Path or TrainingSource, optional
         Mutually exclusive sources for initialization, transfer or continuation.
     launch_dir : str or Path
-        Working directory for all relative paths. Training owns the process
-        working directory for the duration of this call.
+        Base directory for relative paths. The caller's working directory
+        remains unchanged.
     process_group : ProcessGroup, optional
         Borrow the caller's initialized default process group.
     model_branch : str
@@ -259,33 +265,48 @@ def run(
         initializing=init_model is not None,
         finetuning=finetune is not None,
     )
-    with chdir(launch_dir):
-        source = TrainingSource.load(
-            init_model=init_model,
-            restart_model=restart,
-            finetune_model=finetune,
-        )
-        if isinstance(config, (str, Path)):
-            input_file = str(config)
-            log.info("Configuration path: %s", input_file)
-            config = read_json(input_file)
-        config, bindings = resolve_training(
-            config,
-            source,
-            model_branch=model_branch,
-            use_pretrain_script=use_pretrain_script,
-            preserve_descriptor_task=preserve_descriptor_task,
-        )
-        log_training_summary()
-        with _training_process_group(process_group):
-            from deepmd.train.loop import (
-                Trainer,
-            )
+    base = Path(launch_dir).absolute()
+    if not base.is_dir():
+        raise NotADirectoryError(f"Training launch directory does not exist: {base}")
 
-            trainer = Trainer(
-                config,
-                replace(bindings, input_file=input_file, output=output),
-                compute_neighbor_stats=not skip_neighbor_stat,
-            )
-            del bindings, source, init_model, finetune, restart
-            return trainer.run()
+    def source_path(
+        source: str | Path | TrainingSource | None,
+    ) -> Path | TrainingSource | None:
+        return base / source if isinstance(source, (str, Path)) else source
+
+    source = TrainingSource.load(
+        init_model=source_path(init_model),
+        restart_model=source_path(restart),
+        finetune_model=source_path(finetune),
+    )
+    if isinstance(config, (str, Path)):
+        input_file = str(base / config)
+        log.info("Configuration path: %s", input_file)
+        config = read_json(input_file)
+    elif input_file is not None:
+        input_file = str(base / input_file)
+    config, bindings = resolve_training(
+        config,
+        source,
+        model_branch=model_branch,
+        use_pretrain_script=use_pretrain_script,
+        preserve_descriptor_task=preserve_descriptor_task,
+        launch_dir=base,
+    )
+    log_training_summary()
+    with _training_process_group(process_group):
+        from deepmd.train.loop import (
+            Trainer,
+        )
+
+        trainer = Trainer(
+            config,
+            replace(
+                bindings,
+                input_file=input_file,
+                output=str(base / output) if output is not None else None,
+            ),
+            compute_neighbor_stats=not skip_neighbor_stat,
+        )
+        del bindings, source, init_model, finetune, restart
+        return trainer.run()

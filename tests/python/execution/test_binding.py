@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from deepmd import (
+    checkpoint,
     execution,
 )
 from deepmd.dpmodel.computation import (
@@ -18,9 +19,6 @@ from deepmd.dpmodel.computation import (
 )
 from deepmd.dpmodel.model.ener_model import (
     EnergyOutput,
-)
-from deepmd.execution.bindings.factory import (
-    restore_checkpoint_head,
 )
 from deepmd.quantities import (
     QuantitySpec,
@@ -142,8 +140,7 @@ def test_shared_readouts_and_curvature(compile: bool) -> None:
 def test_joint_checkpoint_prediction() -> None:
     """Use one descriptor call for the force and the invariant features."""
     path = REFERENCE / "pt_expt" / "trained.pt"
-    model, _, _ = restore_checkpoint_head(str(path))
-    model.cpu()
+    model = checkpoint.read(path).restore().cpu().eval()
     with np.load(path.with_suffix(".npz")) as reference:
         positions = torch.full((1, 3, 3), torch.nan, dtype=torch.float64)
         positions[0, [0, 2]] = torch.tensor(reference["coord"][-1])

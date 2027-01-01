@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Differentiable interaction kernels on the pair graph."""
 
-from typing import (
-    Any,
-)
-
 import torch
 
 from deepmd.dpmodel.long_range import (
@@ -12,6 +8,8 @@ from deepmd.dpmodel.long_range import (
 )
 from deepmd.execution.layers.module import (
     Module,
+    matching_weights,
+    share_parameters,
 )
 
 
@@ -19,6 +17,28 @@ class BaseInteractionKernel(
     Module, kernel.BaseInteractionKernel, registry=kernel.BaseInteractionKernel
 ):
     """Interaction kernel with a pair-parallel reduction for symbolic batches."""
+
+    def _check_kernel(self, source: "BaseInteractionKernel", level: int) -> None:
+        if level != 0 or type(self) is not type(source):
+            raise ValueError(
+                "Shared long-range kernels require matching types at level 0."
+            )
+
+    def validate_sharing(self, source: "BaseInteractionKernel", level: int) -> None:
+        """Check the radial law and the precision and trainability of its weights."""
+        self._check_kernel(source, level)
+        matching_weights(self, source)
+
+    def share_params(
+        self,
+        base_class: "BaseInteractionKernel",
+        shared_level: int,
+        model_prob: float | None = 1.0,
+        resume: bool = False,
+    ) -> None:
+        """Bind only radial parameters. Summation grids belong to each task."""
+        self._check_kernel(base_class, shared_level)
+        share_parameters(self, base_class)
 
     def pair_coefficients(
         self, r_sq: torch.Tensor, src: torch.Tensor, n: int
@@ -40,14 +60,6 @@ class BaseInteractionKernel(
 
 class LESKernel(BaseInteractionKernel, kernel.LESKernel):
     """Gaussian charge interaction with a positive inverse width."""
-
-    def _load_from_state_dict(
-        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
-    ) -> None:
-        key = prefix + "log_alpha"
-        if key in state_dict and state_dict[key].ndim == 0:
-            state_dict[key] = state_dict[key].reshape(1)
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
 class SOGKernel(BaseInteractionKernel, kernel.SOGKernel):

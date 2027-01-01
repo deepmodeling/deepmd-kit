@@ -34,6 +34,7 @@ from typing import (
 )
 
 from deepmd import (
+    checkpoint,
     execution,
 )
 from deepmd.batch_size import (
@@ -43,6 +44,7 @@ from deepmd.cache import (
     BoundedCache,
 )
 from deepmd.device import (
+    parameter_placement,
     resolve_device,
 )
 from deepmd.execution.runtime import (
@@ -320,7 +322,7 @@ class Session:
 
 @torch.inference_mode(False)
 def open_session(
-    source: str | os.PathLike[str] | torch.nn.Module | Package,
+    source: str | os.PathLike[str] | torch.nn.Module | checkpoint.Checkpoint | Package,
     *,
     task: str | None = None,
     device: str | torch.device | None = None,
@@ -343,16 +345,14 @@ def open_session(
     file = None
     if isinstance(source, (str, os.PathLike)):
         path = resolve_model_path(Path(source), suffixes=(".pt", ".pt2"))
-        if not path.endswith((".pt", ".pt2")):
-            raise ValueError(f"Expected a .pt or .pt2 file, got {path!r}")
-        file = InputFile(path)
-        source = Path(path)
-    if isinstance(source, torch.nn.Module) or (
-        file is not None and source.suffix == ".pt"
-    ):
+        if path.endswith(".pt"):
+            source = checkpoint.read(path)
+        else:
+            file = InputFile(path)
+    if isinstance(source, (torch.nn.Module, checkpoint.Checkpoint)):
         if expected is not None:
             raise ValueError("A deployment identity requires a .pt2 archive")
-        return _open_model(source, file, task, device)
+        return _open_model(source, task, device)
 
     from deepmd.deploy.package import (
         Package,
@@ -407,24 +407,25 @@ def open_session(
 
 
 def _open_model(
-    source: Path | torch.nn.Module,
-    file: InputFile | None,
+    source: checkpoint.Checkpoint | torch.nn.Module,
     task: str | None,
     device: str | torch.device | None,
 ) -> Session:
     borrowed = False
-    if isinstance(source, Path):
-        from deepmd.execution.bindings.factory import (
-            restore_checkpoint_head,
-        )
-
+    file = None
+    if isinstance(source, checkpoint.Checkpoint):
+        name = source.tasks.resolve(task)
+        task = source.tasks.definition(name).get("task")
+        file = source.source_file
         target = resolve_device(device)
-        with kernel_target(target), torch.random.fork_rng(devices=[]):
-            model, _, params = restore_checkpoint_head(str(source), task)
-            model.to(target)
-        task = params.get("task")
+        with (
+            kernel_target(target),
+            parameter_placement(torch.device("cpu")),
+            torch.random.fork_rng(devices=[]),
+        ):
+            model = source.restore(name).eval().to(target)
     else:
-        selected = getattr(source, "task", None)
+        selected = getattr(source, "definition", {}).get("task")
         if task is not None and task != selected:
             raise ValueError(f"The supplied model has task {selected!r}, got {task!r}")
         task = selected

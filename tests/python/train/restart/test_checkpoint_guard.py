@@ -94,6 +94,8 @@ def test_restart_checks_order_and_aliases_before_sharding(tmp_path: Path) -> Non
     left = torch.nn.Linear(2, 2, device="cpu")
     right = torch.nn.Linear(2, 2, device="cpu")
     right.weight = left.weight
+    left.register_buffer("mean", torch.zeros_like(left.bias))
+    right.register_buffer("mean", left.mean)
     wrapper = ModelState({"peer": peer, "left": left, "right": right})
     parameters = optimizer_parameters(wrapper)
     optimizer = torch.optim.Adam(wrapper.parameters())
@@ -113,6 +115,15 @@ def test_restart_checks_order_and_aliases_before_sharding(tmp_path: Path) -> Non
         ),
     )
     source.validate_parameters(wrapper, parameters)
+    initialized = TrainingSource(source.path, "init", {}, wrapper.state_dict())
+    for key in ("mean", "weight"):
+        name = "model.right." + key
+        value = initialized.model_state[name]
+        initialized.model_state[name] = value + 1
+        with pytest.raises(ValueError, match=rf"left\.{key}.*right\.{key}"):
+            initialized.validate_parameters(wrapper, parameters)
+        initialized.model_state[name] = value.clone()
+    initialized.validate_parameters(wrapper, parameters)
     slots = source.progress.optimizer["param_groups"][0]["params"]
     assert slots[3] not in source.progress.optimizer["state"]
 

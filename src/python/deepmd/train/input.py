@@ -14,6 +14,10 @@ from copy import (
 )
 from dataclasses import (
     dataclass,
+    replace,
+)
+from pathlib import (
+    Path,
 )
 from typing import (
     TYPE_CHECKING,
@@ -188,6 +192,7 @@ def normalize(
     *,
     pretrained: bool = False,
     bias_files: set[str] | None = None,
+    launch_dir: Path = Path("."),
     recorded: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Normalize training options, preserving pretrained expert slots on transfer."""
@@ -198,7 +203,7 @@ def normalize(
         validate_tasks(model["model_dict"])
     if isinstance(model, dict):
         model = resolve_preset_out_bias_tables(
-            model, recorded=recorded, files=bias_files
+            model, recorded=recorded, files=bias_files, base=launch_dir
         )
         data["model"] = model
         tasks = model.get("model_dict", {"": model})
@@ -234,6 +239,52 @@ def normalize(
     return data
 
 
+def _bind_files(options: Mapping[str, Any], base: Path, *keys: str) -> dict[str, Any]:
+    """Resolve only declared path fields, preserving omitted and empty options."""
+    return {
+        **options,
+        **{key: str(base / options[key]) for key in keys if options.get(key)},
+    }
+
+
+def output_options(
+    config: Mapping[str, Any], base: Path
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Bind output paths without changing the normalized script written to disk."""
+    training = _bind_files(
+        config["training"],
+        base,
+        "save_ckpt",
+        "save_dir",
+        "disp_file",
+        "profiling_file",
+        "tensorboard_log_dir",
+    )
+    validating = _bind_files(
+        config.get("validating") or {}, base, "full_val_file", "save_best_dir"
+    )
+    return training, validating
+
+
+def _data_paths(
+    split: dict[str, Any] | list[dict[str, Any]], base: Path
+) -> dict[str, Any] | list[dict[str, Any]]:
+    """Keep repeated roots and search patterns in their original group order."""
+
+    def group_paths(group: dict[str, Any]) -> dict[str, Any]:
+        roots = group["systems"]
+        systems = (
+            str(base / roots)
+            if isinstance(roots, str)
+            else [str(base / path) for path in roots]
+        )
+        return {**group, "systems": systems}
+
+    if isinstance(split, list):
+        return [group_paths(group) for group in split]
+    return group_paths(split)
+
+
 @dataclass(frozen=True)
 class TrainingTaskConfig:
     """Normalized config view for one training task."""
@@ -246,18 +297,35 @@ class TrainingTaskConfig:
     stat_file_spec: StatFileSpec
     valid_numb_batch: int
     min_nbor_dist: float | None = None
+    pair_tables: tuple[str, ...] = ()
 
-    def pair_tables(self) -> Iterator[str]:
-        """Yield files used to construct a switching or linear pair potential."""
-        if "use_srtab" in self.model_params:
-            yield self.model_params["use_srtab"]
-        for term in self.model_params.get("models", ()):
-            if term.get("type") == "pairtab":
-                yield term["tab_file"]
+    def bind_pair_tables(self, base: Path) -> TrainingTaskConfig:
+        """Use the same paths for model construction and input protection."""
+        tables = []
+
+        def bind(model: Mapping[str, Any], key: str) -> dict[str, Any]:
+            path = str(base / model[key])
+            tables.append(path)
+            return {**model, key: path}
+
+        model = self.model_params
+        if "use_srtab" in model:
+            model = bind(model, "use_srtab")
+        if "models" in model:
+            terms = [
+                bind(term, "tab_file") if term.get("type") == "pairtab" else term
+                for term in model["models"]
+            ]
+            model = {**model, "models": terms}
+        if not tables:
+            return self
+        return replace(self, model_params=model, pair_tables=tuple(tables))
 
 
 def bind_tasks(
     config: Mapping[str, Any],
+    *,
+    launch_dir: Path = Path("."),
 ) -> Iterator[TrainingTaskConfig]:
     """Pair normalized models with their losses and data in model order."""
     from deepmd.data.sources import (
@@ -278,15 +346,21 @@ def bind_tasks(
     for name, definition in models.items():
         task = data[name]
         validation = task.get("validation_data")
+        cache = task.get("stat_file")
         yield TrainingTaskConfig(
             key=name,
             model_params=definition,
             loss_params=losses[name],
-            training_data=DataSelection(task["training_data"]),
-            validation_data=DataSelection(validation)
+            training_data=DataSelection(_data_paths(task["training_data"], launch_dir)),
+            validation_data=DataSelection(_data_paths(validation, launch_dir))
             if validation is not None
             else None,
-            stat_file_spec=StatFileSpec(task.get("stat_file"), task["stat_file_mode"]),
+            stat_file_spec=StatFileSpec(
+                str(launch_dir / Path(cache).expanduser())
+                if cache is not None
+                else None,
+                task["stat_file_mode"],
+            ),
             valid_numb_batch=validation["numb_btch"] if validation is not None else 1,
         )
 

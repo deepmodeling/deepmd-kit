@@ -167,13 +167,17 @@ class InvarFitting(GeneralFitting):
         references = data.pop("remove_vaccum_contribution") if version == 6 else None
         obj = super().deserialize(data)
         if version == 6:
-            if not obj.mixed_types or obj.vacuum_ref or references != [True]:
-                raise ValueError(
-                    "A shared zero descriptor reference requires a mixed-type "
-                    "fitting with vacuum_ref disabled and reference mask [True]."
-                )
-            obj.zero_reference_mask = (True,)
+            obj.restore_zero_reference(references)
         return obj
+
+    def restore_zero_reference(self, references: list[bool]) -> None:
+        """Retain subtraction after dropping the last prescribed element."""
+        if not self.mixed_types or self.vacuum_ref or references != [True]:
+            raise ValueError(
+                "A shared zero descriptor reference requires a mixed-type "
+                "fitting with vacuum_ref disabled and reference mask [True]."
+            )
+        self.zero_reference_mask = (True,)
 
     def parameter_types(self) -> Iterator[tuple[Array, set[int], set[int]]]:
         """Match each network to the atom types that read its projections."""

@@ -197,7 +197,10 @@ class ModelFactory:
                     f"which {type(descriptor).__name__} does not provide."
                 )
             fitting_data["embedding_width"] = width
+        zero_reference = fitting_data.pop("_zero_reference", False)
         fitting = fitting_cls(**fitting_data)
+        if zero_reference:
+            fitting.restore_zero_reference([True])
         return descriptor, fitting
 
     def _learned_components(self, data: dict) -> dict:
@@ -209,6 +212,8 @@ class ModelFactory:
             "fitting": fitting,
             "data_stat_protect": data.get("data_stat_protect", DEFAULT_STAT_PROTECT),
         }
+        if "_vacuum_ref" in data:
+            components["recorded_vacuum_ref"] = data["_vacuum_ref"]
         if config is not None:
             options = copy.deepcopy(config)
             long_range = self.atomic_models.DPAtomicModel.base_long_range_cls
@@ -280,7 +285,7 @@ class ModelFactory:
             data["use_srtab"],
             descriptor.get_rcut(),
             descriptor.get_sel(),
-            type_map=data["type_map"],
+            type_map=data.get("_srtab_type_map", data["type_map"]),
         )
         return self.model_base.get_class_by_type("zbl")(
             learned,

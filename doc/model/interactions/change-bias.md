@@ -9,17 +9,20 @@ At fixed composition this shift has zero coordinate and strain derivatives. It c
 After training, run these commands from the `water/` directory created by the {ref}`quickstart <water-example>`.
 
 ```bash
-dp test -m model.ckpt-2.pt -s datasets/water/tiny -n 2 &&
+dp test -m model.ckpt-2.pt -s datasets/water/tiny &&
 dp change-bias model.ckpt-2.pt -s datasets/water/tiny --mode change -o calibrated.pt &&
-dp test -m calibrated.pt -s datasets/water/tiny -n 2
+dp test -m calibrated.pt -s datasets/water/tiny
 ```
 
 `dp change-bias` reports the residual fit and writes `calibrated.pt`. Compare the energy RMSE per atom over the same two frames.
 In the CPU example with `quickstart/dpa4c.json`, it falls from about 0.286 eV to 0.00524 eV. The force RMSE stays at about 0.859 eV/Å.
 This example reuses training frames to demonstrate the operation. Use separate calibration and validation sets to estimate transfer accuracy.
 
-The input must be a training checkpoint (`.pt`). For a multi-task checkpoint, supply `--task` with a [stored name or alias](../selection/inspect.md).
-Use a labeled NPY system for this fit. By default the fit makes one pass with the [frame copy counts](../../data/system.md#inputs-and-labels). Use `-n` to limit the number of samples per system.
+Use a source checkpoint (`.pt`). For a multi-task checkpoint, supply `--task` with a [stored name or alias](../selection/inspect.md).
+Pass a directory containing labeled NPY systems or LMDB datasets with `-s`, or list their paths one per line with `-f`.
+The default fit uses all selected frames, including [NPY frame copies](../../data/system.md#inputs-and-labels).
+For `dp change-bias`, `-n` limits the frames per NPY system or per LMDB group of compatible atom counts and indexed labels.
+The adjusted `.pt` contains model weights without optimizer or sampling progress.
 [Freeze](../../freeze/freeze.md) the calibrated checkpoint again for deployment.
 
 ## Choose what to fit

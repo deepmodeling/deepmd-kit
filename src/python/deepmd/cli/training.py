@@ -171,7 +171,8 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--numb-batch",
         default=0,
         type=int,
-        help="Maximum frames per system. Zero selects all frames (default).",
+        help="Maximum frames per NPY system or LMDB statistics group. "
+        "Zero selects all frames (default).",
     )
     bias.add_argument(
         "-m",

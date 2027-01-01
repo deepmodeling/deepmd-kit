@@ -8,6 +8,9 @@ from unittest.mock import (
 
 import torch
 
+from deepmd.checkpoint.tasks import (
+    restore_task,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -22,7 +25,6 @@ from deepmd.dpmodel.stats import (
 )
 from deepmd.execution.bindings.factory import (
     get_model,
-    restore_model_state,
 )
 from deepmd.execution.bindings.models import (
     LinearEnergyModel,
@@ -198,7 +200,7 @@ class TestLinearEnerWeights(unittest.TestCase):
                 child.load_state_dict(ref.atomic_model.state_dict())
             if isinstance(weights, list):
                 state = ModelState(model, model_params=params).state_dict()
-                model = restore_model_state(state).to(self.device).eval()
+                model = restore_task(state).to(self.device).eval()
             cases.append((model, a, b))
 
         for builder in (None, DefaultNeighborList()):

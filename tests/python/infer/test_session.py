@@ -4,6 +4,9 @@
 from collections.abc import (
     Mapping,
 )
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import pytest
@@ -122,3 +125,26 @@ def test_automatic_retry_resumes_at_first_uncommitted_frame(
         model.capacity = 0
         with pytest.raises(OutOfMemoryError, match="Frame 0"):
             session.predict(frames, outputs=names)
+
+
+def test_loaded_source_does_not_reopen_the_checkpoint(tmp_path: Path) -> None:
+    """An open source retains its selected weights and the original file identity."""
+    from deepmd import (
+        checkpoint,
+    )
+
+    from ...cases.paths import (
+        REFERENCE,
+    )
+
+    path = tmp_path / "selected.pt"
+    path.write_bytes((REFERENCE / "pt_expt" / "hybrid.pt").read_bytes())
+    saved = checkpoint.read(path)
+    path.unlink()
+    frames = AtomicFrames(np.array([[0.0, 0, 0], [1.25, 0, 0]]), [0, 1])
+    with infer.open_session(saved, device="cpu") as session:
+        assert session.source_file.path == path
+        result = session.predict(frames, outputs=("energy",))
+    np.testing.assert_allclose(
+        result["energy"], [-0.327412338804217], atol=1e-11, rtol=1e-11
+    )

@@ -94,8 +94,8 @@ def select_source(
             raise ValueError(f"Expected selected task {source.task!r}, got {task!r}")
         return source
 
-    from deepmd.execution.bindings.factory import (
-        restore_checkpoint_head,
+    from deepmd import (
+        checkpoint,
     )
 
     path = Path(source)
@@ -103,14 +103,11 @@ def select_source(
         path /= "model.ckpt.pt"
     else:
         path = Path(resolve_model_path(source, suffixes=(".pt",)))
-    if path.suffix != ".pt":
-        raise ValueError(f"Freezing requires a .pt checkpoint, got {path}")
-    file = InputFile(path)
+    saved = checkpoint.read(path)
+    name = saved.tasks.resolve(task, require_explicit=True)
     with torch.random.fork_rng(devices=[]):
-        model, _, params = restore_checkpoint_head(
-            str(file.path), task, require_head=True
-        )
-    return SelectedSource(model, params.get("task"), file)
+        model = saved.restore(name).eval()
+    return SelectedSource(model, model.definition.get("task"), saved.source_file)
 
 
 def _entry(index: int, program: Program, columns: Mapping[str, str]) -> Entry:

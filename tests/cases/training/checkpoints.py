@@ -127,6 +127,9 @@ def _save_pt_checkpoint(
     wrapper = ModelState(model, model_params=model_params)
     state = wrapper.state_dict()
     if compiled:
+        # Compiler wrapper paths belong to unversioned pt_expt snapshots.
+        state["_extra_state"].pop("model_version")
+        state["_extra_state"].pop("references", None)
         state = _compiled_layout(state)
         for head in wrapper.model:
             prefix = f"model.{head}."

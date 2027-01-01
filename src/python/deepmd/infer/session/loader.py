@@ -129,12 +129,18 @@ def restore_live_model(
     target = backend_device() if device is None else resolve_device(device)
     with kernel_target(target), validation_policy(None):
         if isinstance(source, str):
-            from deepmd.execution.bindings.factory import (
-                restore_checkpoint_head,
+            from deepmd import (
+                checkpoint,
             )
 
-            model, script, params = restore_checkpoint_head(source, head)
-            return LiveWeights(model, target, script, params)
+            saved = checkpoint.read(source)
+            name = saved.tasks.resolve(head)
+            return LiveWeights(
+                saved.restore(name).eval(),
+                target,
+                saved.definition,
+                saved.tasks.definition(name),
+            )
         if isinstance(source, dict):
             script = deepcopy(source.get("model_def_script") or {})
             model, support = restore_feature_model(source)

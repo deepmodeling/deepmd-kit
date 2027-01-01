@@ -318,13 +318,17 @@ if __name__ == "__main__":
     else:
         import torch
 
+        from deepmd.checkpoint import (
+            read,
+        )
         from deepmd.execution.bindings.factory import (
             get_model,
-            restore_checkpoint_head,
         )
 
         path = "model.ckpt-1.pt"
-        model, _, params = restore_checkpoint_head(path)
+        source = read(path)
+        model = source.restore().eval()
+        params = source.definition
         assert params["descriptor"]["type"] == "external"
         assert params["fitting_net"]["type"] == "paired"
         assert params["fitting_net"]["label"] == "responses"

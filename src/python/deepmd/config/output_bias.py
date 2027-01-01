@@ -21,6 +21,8 @@ from typing import (
 
 from deepmd.dpmodel.elements.output_bias import (
     BUNDLED_TABLES_FILE,
+    REFERENCE_CHARGE_SPIN_KEY,
+    REFERENCE_SPIN_KEY,
     CanonicalBias,
     bundled_preset_out_bias_tables,
     canonical_bias,
@@ -28,7 +30,7 @@ from deepmd.dpmodel.elements.output_bias import (
 
 
 def load_preset_out_bias_table(
-    spec: str, *, files: set[str] | None = None
+    spec: str, *, files: set[str] | None = None, base: Path = Path(".")
 ) -> dict[str, Any]:
     """Look up a preset table by its bundled name or read it from a JSON file.
 
@@ -36,10 +38,12 @@ def load_preset_out_bias_table(
     ----------
     spec
         The name of a bundled table, or the path of a JSON file keyed by
-        element name, relative to the working directory or absolute. A
+        element name, relative to the given base directory or absolute. A
         bundled name takes precedence.
     files
         Record the table's source file for output conflict checks.
+    base
+        Directory for relative file references after bundled name lookup.
 
     Returns
     -------
@@ -57,15 +61,16 @@ def load_preset_out_bias_table(
         if files is not None:
             files.add(str(BUNDLED_TABLES_FILE))
         return tables[spec]
-    if not Path(spec).is_file():
+    path = base / spec
+    if not path.is_file():
         raise ValueError(
             f"Unknown preset_out_bias table {spec!r}. Use a bundled table from "
             f"{sorted(tables)} or a path to a JSON file."
         )
-    with open(spec) as stream:
+    with path.open() as stream:
         table = json.load(stream)
     if files is not None:
-        files.add(str(Path(spec).absolute()))
+        files.add(str(path.absolute()))
     if not isinstance(table, dict):
         raise ValueError(
             f"The preset_out_bias table {spec!r} must be a JSON object keyed by "
@@ -100,13 +105,22 @@ def _restart_table(
             for key, spec in preset.items()
             if not isinstance(spec, str) or key not in reference
         }
-        if overrides and canonical_bias(reference | overrides, types) != canonical_bias(
-            reference, types
-        ):
-            raise ValueError(
-                "Restart preset_out_bias differs from the checkpoint's "
-                "isolated-atom reference values or conditions."
-            )
+        # An inline override can name a condition within an energy entry.
+        # Decode it independently of the archived per-type condition columns.
+        if overrides:
+            stored = canonical_bias(reference, types)
+            for key, values in canonical_bias(overrides, types).items():
+                expected = stored.get(key)
+                if key in (REFERENCE_CHARGE_SPIN_KEY, REFERENCE_SPIN_KEY) and expected:
+                    values = [
+                        old if new is None else new
+                        for new, old in zip(values, expected, strict=True)
+                    ]
+                if values != expected:
+                    raise ValueError(
+                        "Restart preset_out_bias differs from the checkpoint's "
+                        f"isolated-atom reference values or conditions for {key!r}."
+                    )
     return deepcopy(reference)
 
 
@@ -115,6 +129,7 @@ def resolve_preset_out_bias_tables(
     *,
     recorded: dict[str, Any] | None = None,
     files: set[str] | None = None,
+    base: Path = Path("."),
 ) -> dict[str, Any]:
     """Embed named or file-based tables throughout one model configuration.
 
@@ -124,7 +139,7 @@ def resolve_preset_out_bias_tables(
     the recorded values and isolated-atom conditions even if an external
     table has changed. Explicit entries must describe the same reference.
     """
-    read = cache(partial(load_preset_out_bias_table, files=files))
+    read = cache(partial(load_preset_out_bias_table, files=files, base=base))
 
     def resolve(
         model: dict[str, Any], saved: dict[str, Any], types: list[str] | None = None

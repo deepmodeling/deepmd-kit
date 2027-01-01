@@ -68,7 +68,10 @@ def finetune_definition(
 ) -> dict[str, Any]:
     """Bind inherited neighborhoods and input widths to the target composition."""
     prefix = f"model.{rule.model_branch}.atomic_model."
-    script = expand_model_composition(source.task_params[rule.model_branch])
+    saved = source.task_params[rule.model_branch]
+    if "_fixed_charge_spin" in saved:
+        params = {**params, "_fixed_charge_spin": saved["_fixed_charge_spin"]}
+    script = expand_model_composition(saved)
     children = {
         index: part
         for index, part in enumerate(script.get("models", [script]))

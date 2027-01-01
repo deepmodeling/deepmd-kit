@@ -14,15 +14,11 @@ from unittest.mock import (
 import numpy as np
 import pytest
 
+from deepmd.checkpoint import (
+    read,
+)
 from deepmd.cli.main import (
     main,
-)
-from deepmd.execution.bindings.factory import (
-    restore_model_state,
-)
-from deepmd.execution.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
 )
 from deepmd.train import (
     run,
@@ -106,12 +102,13 @@ def test_train_and_resume_from_prefix(
     Path("input.json").write_text(json.dumps(config))
     main(["train", "input.json", "-o", "resolved.json"])
     resolved = json.loads(Path("resolved.json").read_text())
-    first = select_checkpoint_head(load_model_state("model.ckpt-1.pt"))
+    first = read("model.ckpt-1.pt")
     selection = resolved["model"]["descriptor"]["sel"]
     assert (
-        isinstance(selection, list) and selection == first.params["descriptor"]["sel"]
+        isinstance(selection, list)
+        and selection == first.definition["descriptor"]["sel"]
     )
-    minimum = restore_model_state(first.state).get_min_nbor_dist()
+    minimum = first.restore().get_min_nbor_dist()
     assert minimum is not None and minimum > 0
 
     # An unnamed model and a named task called Default use different EMA keys.
@@ -139,9 +136,65 @@ def test_train_and_resume_from_prefix(
     resolved["training"]["numb_steps"] = 2
     Path("resume.json").write_text(json.dumps(resolved))
     main(["train", "resume.json", "--restart", "model.ckpt-1", "--skip-neighbor-stat"])
-    resumed = select_checkpoint_head(load_model_state("model.ckpt-2.pt"))
-    assert resumed.params == first.params
-    assert restore_model_state(resumed.state).get_min_nbor_dist() == minimum
+    resumed = read("model.ckpt-2.pt")
+    assert resumed.definition == first.definition
+    assert resumed.restore().get_min_nbor_dist() == minimum
+
+
+def test_training_launch_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The launch directory binds paths while names and shared references survive."""
+    from ...cases.training.restart import (
+        _config,
+        _write_directory,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    base = Path("job")
+    (base / "inputs").mkdir(parents=True)
+    _write_directory(base / "data")
+    (base / "atoms.json").write_text(json.dumps({"O": -1.0, "H": -0.1}))
+    (base / "omat24").write_text("not a bias table")
+    config = _config("data", mode="directory")
+    first, second = config["model"]["model_dict"].values()
+    config["model"]["shared_dict"] = {"features": first["descriptor"]}
+    first.update(descriptor="features", preset_out_bias={"energy": "atoms.json"})
+    second.update(descriptor="features", preset_out_bias={"energy": "omat24"})
+    training = config["training"]
+    training.update(
+        numb_steps=1, save_freq=1, save_ckpt="models/net.ckpt", save_dir="numbered"
+    )
+    group = training["data_dict"]["first"]
+    group.update(
+        stat_file="cache", training_data=[{"systems": "data", "batch_size": 1}]
+    )
+    source = base / "inputs" / "input.json"
+    text = json.dumps(config)
+    source.write_text(text)
+    with patch(
+        "os.chdir", side_effect=AssertionError("changed the caller's directory")
+    ):
+        result = run("inputs/input.json", launch_dir=base, output="resolved.json")
+        training["numb_steps"] = 2
+        original = deepcopy(config)
+        resumed = run(config, launch_dir=base, restart="models/net.ckpt")
+    assert config == original
+    assert source.read_text() == text
+    assert list(Path.cwd().iterdir()) == [base.absolute()]
+    assert result.final_checkpoint.path == base.absolute() / "numbered/net.ckpt-1.pt"
+    assert resumed.final_checkpoint.path == base.absolute() / "numbered/net.ckpt-2.pt"
+    assert (base / "lcurve.out").is_file()
+    assert (base / "cache").is_dir()
+    effective = json.loads((base / "resolved.json").read_text())
+    assert effective["training"]["save_ckpt"] == "models/net.ckpt"
+    assert (
+        effective["training"]["data_dict"]["first"]["training_data"][0]["systems"]
+        == "data"
+    )
+    assert [
+        task["descriptor"] for task in effective["model"]["model_dict"].values()
+    ] == ["features", "features"]
 
 
 def test_training_process_group_ownership(monkeypatch: pytest.MonkeyPatch) -> None:

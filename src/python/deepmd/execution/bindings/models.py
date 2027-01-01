@@ -8,6 +8,9 @@ from typing import (
 
 import torch
 
+from deepmd.checkpoint.definition import (
+    record_definition,
+)
 from deepmd.dpmodel import model as dp
 from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
 from deepmd.dpmodel.model.density_model import (
@@ -57,6 +60,17 @@ class BaseModel(BaseModelDP, registry=BaseModelDP):
 
     _descriptor_base = BaseDescriptor
     _fitting_base = BaseFitting
+
+    @property
+    def definition(self) -> dict[str, Any]:
+        """Return the construction options in the current element order."""
+        return record_definition(self, self._definition)
+
+    @definition.setter
+    def definition(self, value: dict[str, Any]) -> None:
+        self._definition = value
+        if (names := (value.get("info") or {}).get("observed_type")) is not None:
+            self.atomic_model.observed_type = names
 
     @classmethod
     @torch.inference_mode(False)

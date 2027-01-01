@@ -6,14 +6,17 @@ from __future__ import (
 )
 
 import logging
+from contextlib import (
+    closing,
+)
+from copy import (
+    copy,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
 )
 
-from deepmd.data.array.system import (
-    DeepmdDataSystem,
-)
 from deepmd.data.batch import (
     frame_label,
 )
@@ -21,7 +24,6 @@ from deepmd.data.fields import (
     DataRequirementItem,
 )
 from deepmd.data.paths import (
-    process_systems,
     read_system_list,
     system_files,
 )
@@ -29,12 +31,14 @@ from deepmd.data.samples import (
     atomic_stat_label,
     make_stat_input,
 )
+from deepmd.data.sources import (
+    DataSelection,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.files import (
     check_output_paths,
-    staged_file_path,
 )
 from deepmd.loggers import (
     log_destinations,
@@ -55,6 +59,9 @@ if TYPE_CHECKING:
 
     import torch
 
+    from deepmd.checkpoint import (
+        Checkpoint,
+    )
     from deepmd.execution.bindings.state import (
         ModelState,
     )
@@ -109,28 +116,27 @@ def change_model_out_bias_by_task(tasks: Iterable[TrainingTask]) -> None:
 
 
 def _calibration_buffers(
-    state: dict[str, Any], task: ModelState
-) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-    """Pair original task-local calibration tensors with their working copies."""
-    import torch
-
-    # A sample for one task cannot replace moments pooled across tasks.
+    source: Checkpoint, task: ModelState
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Identify task-local calibration tensors by their original checkpoint paths."""
     persistent = task.state_dict(keep_vars=True)
+    references = source.tensor_references
+    # A calibration sample cannot replace moments shared with another task.
+    # Independent buffers may occupy disjoint views of the same storage.
     shared = {
-        tensor.data_ptr()
-        for key, tensor in state.items()
-        if key not in persistent and torch.is_tensor(tensor)
+        owner
+        for key, owner in references.items()
+        if (key in persistent) != (owner in persistent)
     }
     for path, component in task.named_modules(remove_duplicate=False):
         for name in getattr(component, "calibration_buffers", ()):
             key = f"{path}.{name}"
-            target = state.get(key)
             if (
-                target is not None
+                key in source.state
                 and key in persistent
-                and target.data_ptr() not in shared
+                and references.get(key, key) not in shared
             ):
-                yield target, persistent[key]
+                yield key, persistent[key]
 
 
 def _bias_labels(atomic_model: Any) -> list[DataRequirementItem]:
@@ -167,12 +173,15 @@ def change_bias(
     model_branch: str | None = None,
     output: str | None = None,
 ) -> None:
-    """Change the output bias of a trained model.
+    """Save a standalone model with the selected task's calibrated output bias.
+
+    The source weights and training progress remain in the original checkpoint.
+    The output retains the task definitions and shared model state.
 
     Parameters
     ----------
     input_file : str
-        Path to the model file (.pt training checkpoint).
+        Path to the source model (.pt).
     mode : str
         ``"change"`` or ``"set"``.
     bias_value : list or None
@@ -180,9 +189,9 @@ def change_bias(
     datafile : str or None
         File listing data system paths.
     system : str
-        Data system path (used when *datafile* is None).
+        NPY or LMDB directory or their common parent when *datafile* is None.
     numb_batch : int
-        Number of batches for statistics (0 = all).
+        Frame limit per NPY system or LMDB statistics group (0 = all).
     model_branch : str or None
         Branch name or alias for multi-task models.
     output : str or None
@@ -192,15 +201,11 @@ def change_bias(
     output_path = bias_output_path(input_file, output)
     check_checkpoint_output(input_file, output_path)
 
-    from deepmd.execution.bindings.factory import (
-        restore_model_state,
+    from deepmd import (
+        checkpoint,
     )
     from deepmd.execution.bindings.state import (
         ModelState,
-    )
-    from deepmd.execution.checkpoint import (
-        read_checkpoint,
-        select_checkpoint_head,
     )
     from deepmd.execution.runtime import (
         torch,
@@ -216,17 +221,19 @@ def change_bias(
     else:
         raise ValueError(f"Unsupported mode '{mode}'. Expected 'change' or 'set'.")
 
-    model_state_dict, run_state = read_checkpoint(input_file)
-    selected = select_checkpoint_head(model_state_dict, model_branch, require_head=True)
-    branch = selected.head
+    source = checkpoint.read(input_file)
+    branch = source.tasks.resolve(model_branch, require_explicit=True)
     if branch is not None:
         log.info("Adjusting the output bias for task %s.", branch)
-    model_to_change = restore_model_state(selected.state)
+    model_to_change = source.restore(branch)
     type_map = model_to_change.get_type_map()
     wrapper = ModelState(
         model_to_change if branch is None else {branch: model_to_change}
     )
 
+    # Keep the checkpoint's precision and storage aliases. Only the selected
+    # task's modified buffers receive new storage.
+    updated = copy(source.state)
     if bias_value is not None:
         if "energy" not in model_to_change.model_output_type():
             raise ValueError("--bias-value requires an energy model.")
@@ -239,19 +246,17 @@ def change_bias(
         # Virtual sites follow the physical species in a DeepSpin table.
         # Only the public element rows of the scalar energy are adjustable.
         row = model_to_change.atomic_model.bias_keys.index("energy")
-        bias = next(
-            (
-                target
-                for target, value in _calibration_buffers(model_state_dict, wrapper)
-                if value is old_bias
-            ),
-            None,
+        # Direct assignment does not recalibrate any pooled input moments.
+        # The archive validates every explicit tensor reference on publication.
+        key = next(
+            (key for key, value in wrapper.named_buffers() if value is old_bias), None
         )
-        if bias is None:
+        if key is None or key not in source.state:
             raise ValueError(
                 "The checkpoint lacks an independent energy bias for this task."
             )
-        stored = bias[row, : len(type_map), 0]
+        updated[key] = source.state[key].clone()
+        stored = updated[key][row, : len(type_map), 0]
         values = stored.new_tensor(bias_value)
         if not torch.isfinite(values).all():
             raise ValueError(
@@ -268,41 +273,42 @@ def change_bias(
         if datafile is not None:
             check_output_paths([output_path], [datafile])
         paths = read_system_list(datafile) if datafile is not None else system
-        data_systems = process_systems(paths, formats=("deepmd",))
-        if not data_systems:
-            raise ValueError(f"No NPY systems found for {paths!r}.")
+        selection = DataSelection({"systems": paths, "batch_size": 1})
         outputs = [output_path, *log_destinations()]
-        check_output_paths(outputs, system_files(data_systems, outputs=outputs))
-        data = DeepmdDataSystem(systems=data_systems, batch_size=1, type_map=type_map)
-        data.add_data_requirements(_bias_labels(model_to_change.atomic_model))
-        data.add_data_requirements(
-            get_additional_data_requirement(model_to_change, selected.params)
-        )
-        sampled_data = make_stat_input(data, numb_batch or None)
+        check_output_paths(outputs, system_files(selection.systems, outputs=outputs))
+        with closing(selection.open(type_map, training=False)) as data:
+            data.add_data_requirements(
+                [
+                    *_bias_labels(model_to_change.atomic_model),
+                    *get_additional_data_requirement(
+                        model_to_change, model_to_change.definition
+                    ),
+                ]
+            )
+            sampled_data = make_stat_input(data, numb_batch or None)
         if not sampled_data:
             raise ValueError(
                 "No frames available for bias fitting. Check --numb-batch "
                 "and the numb_copy values in the selected systems."
             )
-        model_to_change = change_model_out_bias(
+        change_model_out_bias(
             model_to_change,
             sampled_data,
             bias_adjust_mode=bias_adjust_mode,
             preset_out_bias={},
         )
 
-        # Restoration can cast statistics to the active interface precision.
-        # Only write the entries that changed at that precision.
-        for target, value in _calibration_buffers(model_state_dict, wrapper):
-            value = value.to(target.device)
-            changed = value != target.to(value.dtype)
-            target[changed] = value[changed].to(target.dtype)
+        # Residual calibration changes only the additive offsets. Label fits
+        # may also replace private scales and input statistics. Compare at
+        # runtime precision to preserve unaffected higher-precision entries.
+        for key, value in _calibration_buffers(source, wrapper):
+            if mode == "change" and value is not model_to_change.get_out_bias():
+                continue
+            stored = source.state[key]
+            value = value.to(stored.device)
+            changed = value != stored.to(value.dtype)
+            if changed.any():
+                updated[key] = torch.where(changed, value.to(stored.dtype), stored)
 
-    updated = (
-        model_state_dict
-        if run_state is None
-        else {"model": model_state_dict, **run_state}
-    )
-    with staged_file_path(output_path) as staged:
-        torch.save(updated, staged)
+    checkpoint.write(output_path, updated)
     log.info(f"Saved model to {output_path}")

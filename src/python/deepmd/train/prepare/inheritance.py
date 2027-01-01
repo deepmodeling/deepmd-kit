@@ -32,6 +32,9 @@ from dargs.dargs import (
 from deepmd.config.factory import (
     resolve_fitting_widths,
 )
+from deepmd.config.multi_task import (
+    SharedReference,
+)
 from deepmd.dpmodel.elements.type_map import (
     map_atom_exclude_types,
     map_pair_exclude_types,
@@ -214,7 +217,9 @@ def get_finetune_rules(
         # that reference. Case codes and output calibration remain task-local.
         for (key, field), owner in owners.items():
             if field != "descriptor":
-                targets[key][field] = deepcopy(targets[owner][field])
+                source_ref = SharedReference(owner, field)
+                target_ref = SharedReference(key, field)
+                target_ref.assign(targets, deepcopy(source_ref.recorded_value(targets)))
     shared = {k: deepcopy(v) for k, v in model_config.items() if k != "model_dict"}
     return {**shared, "model_dict": targets}, rules
 
@@ -787,6 +792,14 @@ def _inherit_networks(
         # trainability settings of the target task.
         long_range = deepcopy(source["long_range"])
         overrides = target.get("long_range", {})
+        inherited = long_range.get("kernel", {}).get("type", "les")
+        requested = overrides.get("kernel", {}).get("type", inherited)
+        if requested != inherited:
+            raise ValueError(
+                f"Requested long_range.kernel.type={requested!r} conflicts with "
+                f"{inherited!r} from pretrained task {rule.model_branch!r}. "
+                "Omit --use-pretrain-script to fine-tune with the target kernel."
+            )
         for part in ("charge_net", "kernel"):
             long_range.setdefault(part, {})["trainable"] = overrides.get(part, {}).get(
                 "trainable", True

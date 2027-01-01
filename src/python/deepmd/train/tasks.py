@@ -15,6 +15,9 @@ from dataclasses import (
 from functools import (
     cached_property,
 )
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -103,6 +106,7 @@ class TrainingBindings:
     input_file: str | None = None
     output: str | None = None
     bias_files: tuple[str, ...] = ()
+    launch_dir: Path = Path(".")
 
     @property
     def reference_state(self) -> Mapping[str, Any] | None:

@@ -1366,21 +1366,3 @@ def test_gated_scalar_readout(data: tuple[str, str]) -> None:
     )
     config = _make_config(*data, numb_steps=2, model=model)
     _check_updates(config)
-
-
-def test_les_state_dict_contract() -> None:
-    """Load the legacy scalar LES log_alpha into the element axis."""
-    from deepmd.execution.layers.radial import (
-        LESKernel,
-    )
-
-    kernel = LESKernel(alpha=1.0)
-    assert kernel.log_alpha.shape == (1,)
-    kernel.load_state_dict(
-        {"log_alpha": torch.tensor(float(np.log(0.5)), dtype=torch.float64)}
-    )
-    assert kernel.log_alpha.shape == (1,)
-    torch.testing.assert_close(
-        kernel.log_alpha.cpu(),
-        torch.tensor([float(np.log(0.5))], dtype=torch.float64),
-    )

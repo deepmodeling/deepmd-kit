@@ -472,8 +472,9 @@ def test_progress_omission_during_restart_init_and_finetune(
     metadata = state["model"]["_extra_state"].pop("model_params")
     torch.save(state, missing)
     state["model"]["_extra_state"]["model_params"] = metadata
-    with pytest.raises(ValueError, match=r"model_params.*--init-model"):
-        _resume(config, missing)
+    for mode in ("restart", "init", "finetune"):
+        with pytest.raises(ValueError, match=r"missing '_extra_state\.model_params'"):
+            TrainingSource.from_path(str(missing), mode=mode)
 
     # A deliberately unsupported version proves these paths do not restore it.
     state[DATA_PROGRESS_CHECKPOINT_KEY] = {"version": -1}

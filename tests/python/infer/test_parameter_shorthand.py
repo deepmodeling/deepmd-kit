@@ -153,7 +153,7 @@ def test_batch_views_and_parameter_order(
 def test_reordered_elements_require_a_new_session(tmp_path: Path) -> None:
     """Element indices belong to the loaded weights, including after a checkpoint reload."""
     from deepmd.inspection import (
-        inspect_model,
+        checkpoint_report,
     )
 
     config = _config("dpa1", 0, 0)
@@ -169,10 +169,10 @@ def test_reordered_elements_require_a_new_session(tmp_path: Path) -> None:
             dp.eval_typeebd()
         _save_pt_checkpoint(model, {**config, "type_map": model.get_type_map()}, path)
     with DeepEval(path) as dp:
-        task = inspect_model(path, ["type-map"])["tasks"]["Default"]
+        report = checkpoint_report(str(path), {"type-map", "observed-type"}, None)
+        task = report["tasks"]["Default"]
         assert task["type-map"] == dp.get_type_map() == ["O", "Ni"]
-        observed = inspect_model(path, ["observed-type"])["tasks"]["Default"]
-        assert observed["observed-type"] == dp.get_observed_types()["observed_type"]
+        assert task["observed-type"] == dp.get_observed_types()["observed_type"]
         np.testing.assert_allclose(dp.eval(_COORDS, None, 1 - _TYPES)[0], original)
 
 

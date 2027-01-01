@@ -99,12 +99,14 @@ biases even in the default mode. For example, to increase a stored
 −8 eV bias by 0.1 eV, use −7.9 eV for that element. This operation
 requires no data and preserves input normalization.
 
-Run this example with labeled NPY data in `water/finetune`.
+Fit offsets from labeled NPY or LMDB data. Use `-s` for a directory
+or `-f` for a list of dataset paths. The output is a model-only `.pt`
+and cannot resume the training run. Run this example in `water/finetune`.
 
 ```bash
-dp test -m ../model.ckpt-2.pt -s datasets/water/tiny -n 0 &&
+dp test -m ../model.ckpt-2.pt -s datasets/water/tiny &&
 dp change-bias ../model.ckpt-2.pt -s datasets/water/tiny -o calibrated.pt &&
-dp test -m calibrated.pt -s datasets/water/tiny -n 0
+dp test -m calibrated.pt -s datasets/water/tiny
 ```
 
 Compare both water frames before and after calibration. The energy RMSE

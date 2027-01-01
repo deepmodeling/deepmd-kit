@@ -297,6 +297,10 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         """Return the declared model elements or those found during statistics."""
         return self._observed_type
 
+    @observed_type.setter
+    def observed_type(self, elements: list[str] | None) -> None:
+        self._observed_type = None if elements is None else list(elements)
+
     def _collect_and_set_observed_type(
         self,
         sampled_func: Callable[[], list[dict]],
@@ -671,6 +675,8 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         """
         remap_index = source_rows_for_target_types(self.type_map, type_map)
         self.type_map = list(type_map)
+        if self._observed_type is not None:
+            self._observed_type = [x for x in self._observed_type if x in type_map]
         # Each component remaps its own exclusions from its original type order.
         BaseAtomicModel._set_atom_exclude(
             self, map_atom_exclude_types(self.atom_exclude_types, remap_index)

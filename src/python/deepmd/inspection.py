@@ -5,15 +5,9 @@ from __future__ import (
     annotations,
 )
 
-from contextlib import (
-    contextmanager,
-)
 from dataclasses import (
+    asdict,
     dataclass,
-)
-from functools import (
-    cache,
-    partial,
 )
 from itertools import (
     groupby,
@@ -21,37 +15,21 @@ from itertools import (
 from operator import (
     itemgetter,
 )
-from pathlib import (
-    Path,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
 )
 
-from deepmd.dpmodel.elements import (
-    sort_element_type,
-)
 from deepmd.options import (
-    resolve_checkpoint_head,
-)
-from deepmd.pretrained import (
-    resolve_model_path,
+    DEFAULT_TASK_KEY,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
-        Iterator,
         Mapping,
-        Sequence,
     )
 
     import torch
-
-    from deepmd.dpmodel.model.base_model import (
-        BaseModel,
-    )
 
 
 _DEFINITION_FIELDS = {
@@ -59,14 +37,6 @@ _DEFINITION_FIELDS = {
     "descriptor": "descriptor",
     "fitting-net": "fitting_net",
 }
-INSPECTION_FIELDS = (
-    "model-branch",
-    *_DEFINITION_FIELDS,
-    "size",
-    "observed-type",
-    "serialization-tree",
-    "deployment",
-)
 
 
 def _variable_size(value: Any) -> int:
@@ -166,229 +136,103 @@ def count_parameters(model: torch.nn.Module) -> dict[str, int]:
     }
 
 
-def observed_types(
-    params: Mapping[str, Any], get_model: Callable[[], BaseModel]
-) -> dict[str, Any]:
-    """Read observed types, consulting the bias mask only for missing metadata."""
+def observed_types(params: Mapping[str, Any]) -> dict[str, Any]:
+    """Distinguish an absent training record from an explicitly empty list."""
     observed = params.get("info", {}).get("observed_type")
     if observed is None:
-        observed = sort_element_type(get_model().get_observed_type_list())
-    return {"type_num": len(observed), "observed_type": observed}
+        return {"type_num": None, "observed_type": None}
+    return {"type_num": len(observed), "observed_type": list(observed)}
 
 
-def inspect_model(
-    input_file: str | Path,
-    attributes: Sequence[str] = (),
-    *,
-    head: str | None = None,
+def checkpoint_report(
+    path: str, requested: set[str], task: str | None
 ) -> dict[str, Any]:
-    """Return model declarations and selected weight statistics for each task.
-
-    Parameters
-    ----------
-    input_file : str or Path
-        Checkpoint, deployment archive or model prefix.
-    attributes : sequence of str
-        Fields to report, using the names accepted by ``dp show``. An empty
-        sequence returns each selected task's stored definition.
-    head : str, optional
-        Name or alias of a task. Omit to include all tasks.
-
-    Returns
-    -------
-    dict
-        A multi-task flag and the selected fields keyed by canonical task name.
-    """
-    requested = set(attributes)
-    unknown = requested.difference(INSPECTION_FIELDS)
-    if unknown:
-        raise ValueError(f"Unknown model attributes: {sorted(unknown)}.")
-    source = resolve_model_path(input_file)
-    if "deployment" in requested and source.endswith(".pt"):
-        raise ValueError(
-            "The 'deployment' attribute requires a .pt2 or .pte deployment archive."
-        )
-    if source.endswith(".pt"):
-        tasks, branches = _checkpoint_tasks(source, requested, head)
-    else:
-        branches = None
-        tasks = {"Default": _archive_fields(source, requested, head)}
-
-    if "model-branch" in requested:
-        if branches is None:
-            raise RuntimeError("The 'model-branch' option requires a multitask model.")
-        for name, fields in tasks.items():
-            branch = branches[name]
-            fields["model-branch"] = {
-                "alias": branch.get("model_branch_alias", []),
-                "info": branch.get("info", {}),
-            }
-    return {"multitask": branches is not None, "tasks": tasks}
-
-
-@contextmanager
-def _inspect_weights() -> Iterator[None]:
-    """Restore tensors on the host independently of prediction and training."""
-    from deepmd.execution.runtime import (
-        torch,
-    )
-    from deepmd.execution.runtime.policy import (
-        validation_policy,
-    )
-    from deepmd.execution.runtime.target import (
-        kernel_target,
+    """Resolve the task once and reconstruct weights only for structural queries."""
+    from deepmd import (
+        checkpoint,
     )
 
-    with kernel_target(torch.device("cpu")), validation_policy(None):
-        yield
-
-
-def _checkpoint_tasks(
-    source: str, requested: set[str], head: str | None
-) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
-    """Share checkpoint storage across tasks and restore only requested weights."""
-    from deepmd.execution.checkpoint import (
-        checkpoint_head_state,
-        checkpoint_model_params,
-        load_model_state,
-        normalize_pt_model_params,
-    )
-
-    state = load_model_state(source)
-    script = checkpoint_model_params(state)
+    source = checkpoint.read(path)
+    script = source.definition
     branches = script.get("model_dict")
-    definitions = branches if branches is not None else {"Default": script}
-    if head is not None:
-        selected = resolve_checkpoint_head(branches, head)
-        if selected is not None:
-            definitions = {selected: branches[selected]}
+    definitions = branches if branches is not None else {DEFAULT_TASK_KEY: script}
+    if task is not None:
+        name = source.tasks.resolve(task)
+        if name is not None:
+            definitions = {name: definitions[name]}
 
-    @cache
-    def resolved_script() -> dict[str, Any]:
-        return normalize_pt_model_params(checkpoint_model_params(state))
-
-    def restore(name: str) -> BaseModel:
-        from deepmd.execution.bindings.factory import (
-            restore_model_state,
-        )
-
-        weights = checkpoint_head_state(
-            state, resolved_script(), name if branches is not None else None
-        )
-        with _inspect_weights():
-            return restore_model_state(weights)
-
-    tasks = {
-        name: _fields(params, requested, partial(restore, name))
-        for name, params in definitions.items()
-    }
-    return tasks, branches
-
-
-def _archive_fields(
-    source: str, requested: set[str], head: str | None
-) -> dict[str, Any]:
-    """Read an archive without loading a compiled program."""
-    resolve_checkpoint_head(None, head)
-
-    def metadata_only(params: dict[str, Any]) -> bool:
-        if not requested.isdisjoint(("size", "serialization-tree")):
-            return False
-        return (
-            "observed-type" not in requested
-            or params.get("info", {}).get("observed_type") is not None
-        )
-
-    from deepmd.execution.programs.archive import (
-        read_archive,
-    )
-
-    archive = read_archive(
-        source,
-        metadata_only=metadata_only,
-        mode="inspect" if "deployment" in requested else "weights",
-    )
-    params = dict(archive.model_def_script or {})
-    if "type_map" in archive.metadata and (
-        "type-map" in requested or not requested or "type_map" not in params
-    ):
-        params["type_map"] = archive.metadata["type_map"]
-    # The serialized tree and parameter counts can share the decoded record.
-    load_record = cache(archive.model_record)
-
-    def restore_archive() -> BaseModel:
-        from deepmd.execution.bindings.records import (
-            deserialize_export_model,
-        )
-
-        with _inspect_weights():
-            return deserialize_export_model(load_record())
-
-    fields = _fields(params, requested, restore_archive, load_record)
-    if "deployment" in requested:
-        fields["deployment"] = _deployment_summary(source, archive.metadata)
-    return fields
-
-
-def _deployment_summary(source: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
-    """Return validated archive declarations for target, graph, outputs and conditions."""
-    fields = (
-        "lower_input_kind",
-        "canonical_evaluator",
-        "bounded_neighbors",
-        "graph_selection_limit",
-        "graph_edge_dtype",
-        "graph_coord_dtype",
-        "rcut",
-        "auxiliary_tables",
-        "topologies",
-        "canonical_has_long_range",
-        "output_kind",
-        "output_keys",
-        "do_atomic_virial",
-        "supports_embedding",
-        "dim_fparam",
-        "dim_aparam",
-        "dim_chg_spin",
-        "is_spin",
-        "spin_scheme",
-        "has_message_passing",
-        "graph_main_halo",
-        "has_comm_artifact",
-        "graph_replicated_domain",
-        "graph_reads_n_global",
-    )
-    return {
-        "format": Path(source).suffix.lstrip("."),
-        "device": metadata["program_layout"]["device"],
-        **{key: metadata.get(key) for key in fields},
-        "charge_state_rebuild": "charge_state_constants" in metadata,
-        "has_checkpoint_program": bool(metadata.get("canonical_checkpoint")),
-    }
-
-
-def _fields(
-    params: dict[str, Any],
-    requested: set[str],
-    restore: Callable[[], BaseModel],
-    load_record: Callable[[], dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Materialize the model at most once when a requested field needs it."""
     if not requested:
-        return dict(params)
-    fields = {
-        key: params[name]
-        for key, name in _DEFINITION_FIELDS.items()
-        if key in requested and name in params
-    }
-    model = cache(restore)
-    if "type-map" in requested and "type-map" not in fields:
-        fields["type-map"] = model().get_type_map()
-    if "size" in requested:
-        fields["size"] = count_parameters(model())
-    if "observed-type" in requested:
-        fields["observed-type"] = observed_types(params, model)["observed_type"]
-    if "serialization-tree" in requested:
-        tree = model().serialize() if load_record is None else load_record()["model"]
-        fields["serialization-tree"] = str(Node.deserialize(tree))
-    return fields
+        return {"multitask": branches is not None, "tasks": definitions}
+    tasks = {}
+    report: dict[str, Any] = {"multitask": branches is not None, "tasks": tasks}
+
+    models = {}
+    if requested.intersection(("size", "serialization-tree")):
+        from deepmd.execution.runtime import (
+            torch,
+        )
+        from deepmd.execution.runtime.policy import (
+            validation_policy,
+        )
+        from deepmd.execution.runtime.target import (
+            kernel_target,
+        )
+
+        with kernel_target(torch.device("cpu")), validation_policy(None):
+            models = source.restore_tasks(definitions)
+        if "size" in requested:
+            # Earlier multi-task checkpoints can lack the sharing topology.
+            # Tensor values and storage addresses do not establish identity.
+            total = None
+            if (
+                len(models) == 1
+                or source.shared_links is not None
+                or source.tensor_references
+            ):
+                total = sum(p.numel() for p in models.parameters())
+            report["size"] = {"total": total}
+
+    for name, params in definitions.items():
+        fields = {
+            field: params.get(key)
+            for field, key in _DEFINITION_FIELDS.items()
+            if field in requested
+        }
+        if "model-branch" in requested:
+            fields["model-branch"] = {
+                "alias": params.get("model_branch_alias", []),
+                "info": params.get("info", {}),
+            }
+        if "observed-type" in requested:
+            fields["observed-type"] = observed_types(params)["observed_type"]
+        if "size" in requested:
+            fields["size"] = count_parameters(models[name])
+        if "serialization-tree" in requested:
+            fields["serialization-tree"] = str(
+                Node.deserialize(models[name].serialize())
+            )
+        tasks[name] = fields
+    return report
+
+
+def deployment_report(
+    path: str, requested: set[str], task: str | None
+) -> dict[str, Any]:
+    """Describe the selected program without binding a runtime or loading weights."""
+    from deepmd.deploy.package import (
+        inspect,
+    )
+
+    info = inspect(path)
+    if task is not None and task != info.task:
+        raise ValueError(f"Expected deployed task {info.task!r}, got {task!r}.")
+    fields = {}
+    if not requested or "type-map" in requested:
+        fields["type-map"] = list(info.type_map)
+    if not requested or "deployment" in requested:
+        fields["deployment"] = {
+            "task": info.task,
+            "cutoff": info.cutoff,
+            "entries": [asdict(entry) for entry in info.entries],
+        }
+    return {"multitask": False, "tasks": {info.task or DEFAULT_TASK_KEY: fields}}

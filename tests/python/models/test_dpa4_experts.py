@@ -16,6 +16,9 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd import (
+    checkpoint,
+)
 from deepmd.cli.main import (
     main,
 )
@@ -43,17 +46,12 @@ from deepmd.dpmodel.nn.expert_route import (
 )
 from deepmd.execution.bindings.factory import (
     get_model,
-    restore_model_state,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
-)
-from deepmd.execution.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
 )
 from deepmd.execution.programs.tracing import (
     model_structure_key,
@@ -165,7 +163,7 @@ def _shared_models(model: dict) -> tuple[dict[str, BaseModel], dict]:
                 "model_prob": dict.fromkeys(model["model_dict"], 0.5),
                 "numb_steps": 1,
             },
-        }
+        },
     )
     models = {
         key: get_model(copy.deepcopy(params)).to(DEVICE)
@@ -200,14 +198,16 @@ def trained_like(model: BaseModel, seed: int = 2) -> BaseModel:
 
 
 def load_checkpoint(path: Path) -> tuple[BaseModel, dict]:
-    selected = select_checkpoint_head(load_model_state(str(path)))
-    return restore_model_state(selected.state).to(DEVICE).eval(), selected.params
+    saved = checkpoint.read(path, include_progress=True)
+    assert not saved.progress
+    assert "train_infos" not in saved.state["_extra_state"]
+    return saved.restore().to(DEVICE).eval(), saved.definition
 
 
 def save_checkpoint(
     path: Path, models: BaseModel | dict[str, BaseModel], params: dict
 ) -> None:
-    torch.save({"model": ModelState(models, model_params=params).state_dict()}, path)
+    checkpoint.write(path, ModelState(models, model_params=params))
 
 
 def assert_same_output(actual: dict, expected: dict, atol: float = 1e-10) -> None:
@@ -399,6 +399,7 @@ def test_merge_entry_point(tmp_path: Path) -> None:
         assert merged_params[key]["moe"]["n_experts"] == 0
         assert merged_params[key]["moe"]["element"] == ["H", "C", "O"]
     assert merged_params["descriptor"]["default_chg_spin"] == [1.0, 2.0]
+    assert merged.fixed_charge_spin == (1.0, 2.0)
     for kwargs in ({}, {"charge_spin": state_cs}):
         assert_same_output(merged(*batch, **kwargs), expected)
 

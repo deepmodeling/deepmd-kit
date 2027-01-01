@@ -181,15 +181,14 @@ def test_mesh_graph_signature_preserves_static_inputs(tmp_path: Path) -> None:
     ]
     assert lower.metadata["topologies"] == ["all_pairs", "pme_mesh"]
     assert lower.metadata["graph_source_csr"] is True
-    from deepmd.inspection import (
-        inspect_model,
-    )
 
     path = tmp_path / "mesh.pt2"
     _write_archive(path, {}, lower.metadata)
-    report = inspect_model(str(path), ["deployment"])
-    deployment = report["tasks"]["Default"]["deployment"]
-    assert deployment["device"] == lower.metadata["program_layout"]["device"]
+    deployment = read_archive(str(path), mode="inspect").metadata
+    assert (
+        deployment["program_layout"]["device"]
+        == lower.metadata["program_layout"]["device"]
+    )
     assert deployment["topologies"] == ["all_pairs", "pme_mesh"]
     path = tmp_path / "reordered.pt2"
     _write_archive(

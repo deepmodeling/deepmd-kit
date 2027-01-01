@@ -44,17 +44,16 @@ def read_checkpoint_type_map(
     branch: str | None = None,
 ) -> list[str]:
     """Read the element order of a selected checkpoint task."""
-    from deepmd.execution.checkpoint import (
-        load_model_state,
-        select_checkpoint_head,
+    from deepmd import (
+        checkpoint,
     )
     from dpa_adapt._validation import (
         resolve_pretrained,
     )
 
-    source = resolve_pretrained(pretrained)
-    selected = select_checkpoint_head(load_model_state(source), branch)
-    return list(selected.params["type_map"])
+    source = checkpoint.read(resolve_pretrained(pretrained))
+    name = source.tasks.resolve(branch)
+    return list(source.tasks.definition(name)["type_map"])
 
 
 def data_type_map(system: dpdata.System) -> list[str]:

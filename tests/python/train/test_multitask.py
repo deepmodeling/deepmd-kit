@@ -26,6 +26,7 @@ import pytest
 import torch
 
 from deepmd import (
+    checkpoint,
     sampling_rng,
 )
 from deepmd.config.multi_task import (
@@ -332,9 +333,10 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
         resumed = Trainer(*resolve_training(deepcopy(config), source))
         self.assertEqual(resumed.start_step, 1)
         resumed.close()
-        for changed in (frozen, rebound):
-            with self.assertRaisesRegex(ValueError, "optimizer parameter"):
-                Trainer(*resolve_training(deepcopy(changed), source))
+        with self.assertRaisesRegex(ValueError, "optimizer parameter"):
+            Trainer(*resolve_training(frozen, source))
+        with self.assertRaisesRegex(ValueError, "shared_links and references"):
+            Trainer(*resolve_training(rebound, source))
 
     def test_multitask_finetune_model_params(self) -> None:
         """Pretrained settings may replace the cutoff but preserve trainability."""
@@ -607,6 +609,24 @@ def test_steps_and_prob_follow_epoch_targets(
     trainer.close()
 
 
+def test_disjoint_task_parameters() -> None:
+    """Interleaved matrices can be independent even when their storage is common."""
+    storage = torch.zeros(2, 4)
+    first = torch.nn.Linear(2, 2, bias=False)
+    second = torch.nn.Linear(2, 2, bias=False)
+    first.weight = torch.nn.Parameter(storage[:, ::2])
+    second.weight = torch.nn.Parameter(storage[:, 1::2])
+    first.register_buffer("mean", torch.ones(2, dtype=torch.float64))
+    second.register_buffer("mean", first.mean)
+    models = ModelState({"A": first, "B": second})
+    assert len(list(models.parameters())) == 2
+    models.float()
+    assert first.mean is second.mean
+    second.weight = torch.nn.Parameter(storage[:, 1:3])
+    with pytest.raises(ValueError, match=r"A\.weight.*B\.weight.*overlap"):
+        ModelState({"A": first, "B": second})
+
+
 def test_shared_fitting_checks_features_before_statistics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -656,6 +676,54 @@ def test_partial_sharing_checks_owner_before_statistics(
         "type": "DescrptDPA1",
         "links": [ref.link() for ref in expected],
     }
+    archive = checkpoint.read("model.ckpt.pt")
+    models = archive.restore_tasks()
+    checkpoint.write("weights.pt", models)
+    source = TrainingSource.load(init_model="weights.pt")
+    assert source.shared_links == models.shared_links == archive.shared_links
+    # A v3 state records the component groups with a tensor at each use.
+    expanded = deepcopy(archive.state)
+    del expanded["_extra_state"]["model_version"]
+    references = expanded["_extra_state"].pop("references")
+    checkpoint.write("converted.pt", expanded)
+    converted = checkpoint.read("converted.pt")
+    assert converted.state["_extra_state"]["references"] == references
+
+    # Direct bindings need no component group to identify optimizer slots.
+    explicit = deepcopy(converted.state)
+    explicit["_extra_state"]["shared_links"] = {}
+    checkpoint.write("explicit.pt", explicit)
+    for path in ("weights.pt", "explicit.pt"):
+        original["training"]["save_dir"] = f"initialized-{path}"
+        source = TrainingSource.load(init_model=path)
+        with closing(
+            Trainer(*resolve_training(original, source, use_pretrain_script=True))
+        ) as trainer:
+            assert optimizer_parameters(trainer.wrapper) == optimizer_parameters(models)
+
+    models.change_type_map(["H", "O"])
+    checkpoint.write("reordered.pt", models)
+    reordered = checkpoint.read("reordered.pt").restore_tasks()
+    left, right = (model.get_descriptor() for model in reordered.values())
+    assert left.get_type_map() == right.get_type_map() == ["H", "O"]
+    assert set(left.parameters()) & set(right.parameters()) == set(
+        left.type_embedding.parameters()
+    )
+
+    # Equal values in independent tensors do not establish shared identity.
+    raw = saved["model"]
+    aliases = raw["_extra_state"]["references"]
+    alias = next(iter(aliases))
+    raw[alias] = raw[aliases.pop(alias)].clone()
+    with pytest.raises(ValueError, match="shared_links and references"):
+        checkpoint.write("split.pt", raw)
+
+    torch.save(saved, "split-training.pt")
+    for mode in ("init", "restart"):
+        broken = TrainingSource.from_path("split-training.pt", mode=mode)
+        with pytest.raises(ValueError, match="shared_links and references"):
+            Trainer(*resolve_training(original, broken))
+
     source = TrainingSource.load(restart_model="model.ckpt.pt")
     resumed = Trainer(*resolve_training(config, source))
     try:
@@ -935,6 +1003,82 @@ def _shared_potential_config() -> dict:
     }
     config["model"]["long_range"] = "interaction"
     return config
+
+
+@pytest.mark.usefixtures("deterministic_reductions")
+@pytest.mark.parametrize("component", ["charge_net", "kernel"])
+def test_shared_interaction_component(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, component: str
+) -> None:
+    """Only the referenced network shares parameters and input moments on restart."""
+    from ...cases.training.restart import (
+        _assert_records_equal,
+        _record_training,
+        _snapshot_update,
+        _write_lmdb,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
+    config = _shared_potential_config()
+    model = config["model"]
+    shared = model["shared_dict"]
+    interaction = shared.pop(model.pop("long_range"))
+    fitting = shared.pop("my_fitting")
+    shared["common"] = (
+        interaction["charge_net"] if component == "charge_net" else {"type": "les"}
+    )
+    training = config["training"]
+    training.update(seed=11, save_freq=1, model_prob={"model_1": 0.25, "model_2": 0.75})
+    for i, (key, branch) in enumerate(model["model_dict"].items()):
+        branch["fitting_net"] = {
+            **fitting,
+            "dim_case_embd": 2,
+            "numb_fparam": 1,
+            "default_fparam": [[2.0], [6.0]][i],
+        }
+        branch["long_range"] = {
+            **interaction,
+            "kernel": {"type": ("les", "sog")[i]},
+            component: "common",
+        }
+        path = tmp_path / f"{key}.lmdb"
+        _write_lmdb(path, mixed=True, periodic=False, seed=10 + i)
+        task = training["data_dict"][key]
+        task.pop("validation_data")
+        task["training_data"] = {"systems": str(path), "batch_size": "mix:7"}
+
+    resolved, bindings = resolve_training(config)
+    trainer = Trainer(resolved, bindings)
+    records = _record_training(trainer, snapshot=_snapshot_update)
+    assert [key for key, *_ in records] == ["model_1", "model_2"]
+    restart = TrainingSource.load(restart_model="model.ckpt-1.pt")
+    assert restart.shared_links == bindings.shared_links
+    resolved["training"]["save_dir"] = "replay"
+    resumed = Trainer(*resolve_training(resolved, restart))
+    a, b = (task.model.atomic_model for task in resumed.tasks.values())
+    assert set(a.fitting_net.parameters()).isdisjoint(b.fitting_net.parameters())
+    assert (
+        a.fitting_net.case_embd.tolist() == b.fitting_net.case_embd.tolist() == [1, 0]
+    )
+    left, right = a.long_range, b.long_range
+    common = set(getattr(left, component).parameters())
+    assert common and common == set(left.parameters()).intersection(right.parameters())
+    assert all(resumed.optimizer.state[p]["step"] == 1 for p in common)
+    x, y = left.charge_net, right.charge_net
+    assert x.default_fparam_tensor.item() == 2 and y.default_fparam_tensor.item() == 6
+    if component == "charge_net":
+        assert type(left.kernel) is not type(right.kernel)
+        assert x.fparam_avg is y.fparam_avg and x.fparam_avg.item() == 5
+        assert x.case_embd.tolist() == [1, 0] and y.case_embd.tolist() == [0, 1]
+    else:
+        assert x.fparam_avg.item() == 2 and y.fparam_avg.item() == 6
+        assert x.case_embd.tolist() == y.case_embd.tolist() == [1, 0]
+    _assert_records_equal(
+        records[1:], _record_training(resumed, snapshot=_snapshot_update)
+    )
+    resumed.wrapper.float()
+    assert (x.fparam_avg is y.fparam_avg) == (component == "charge_net")
 
 
 @pytest.mark.usefixtures("deterministic_reductions")
@@ -1433,18 +1577,18 @@ def test_finetune_shared_owner_and_restart(
         trainer.close()
 
     ckpt1 = tmp_path / "model.ckpt-1.pt"
-    saved = torch.load(ckpt1, map_location="cpu", weights_only=True)
+    saved = checkpoint.read(ckpt1, include_progress=True)
     # Step 1 (task A) moves shared descriptor and A's fitting; B's fitting moves iff shared.
     desc_key = f"model.A.atomic_model.descriptor.{stamp}"
     fit_a_key = f"model.A.atomic_model.fitting_net.nets.{fit_stamp}"
     fit_b_key = f"model.B.atomic_model.fitting_net.nets.{fit_stamp}"
-    assert not torch.equal(expected_tensors[desc_key].cpu(), saved["model"][desc_key])
-    assert not torch.equal(expected_tensors[fit_a_key].cpu(), saved["model"][fit_a_key])
+    assert not torch.equal(expected_tensors[desc_key].cpu(), saved.state[desc_key])
+    assert not torch.equal(expected_tensors[fit_a_key].cpu(), saved.state[fit_a_key])
     assert (
-        not torch.equal(expected_tensors[fit_b_key].cpu(), saved["model"][fit_b_key])
+        not torch.equal(expected_tensors[fit_b_key].cpu(), saved.state[fit_b_key])
     ) == share_fitting
 
-    slots = saved["optimizer_parameters"]
+    slots = saved.progress["optimizer_parameters"]
     cross = [
         (names, list(dict.fromkeys(n.split(".")[1] for n in names)))
         for names, _ in slots
@@ -1459,7 +1603,7 @@ def test_finetune_shared_owner_and_restart(
     restart_cases = [("expanded", ckpt1)]
     if share_fitting:
         legacy_ckpt = tmp_path / "legacy_first_link.pt"
-        legacy = deepcopy(saved)
+        legacy = torch.load(ckpt1, map_location="cpu", weights_only=True)
         for group in legacy["model"]["_extra_state"]["shared_links"].values():
             group["links"] = list(reversed(group["links"]))
         torch.save(legacy, legacy_ckpt)

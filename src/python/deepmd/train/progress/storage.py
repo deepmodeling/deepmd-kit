@@ -391,12 +391,13 @@ def _has_record(path: Path, file_id: str) -> bool:
     A winner records its own identity before its final size is known.
     Loading metadata alone detects an unrelated in-place replacement.
     """
-    import torch
+    from deepmd.checkpoint.archive import (
+        read_training_info,
+    )
 
     if not zipfile.is_zipfile(path):
         return False
-    payload = torch.load(path, weights_only=True, map_location="meta", mmap=True)
-    state = payload.get("model", {}).get("_extra_state", {}).get("train_infos", {})
+    state = read_training_info(path)
     return any(
         record["file_id"] == file_id
         for record in state.get("full_validation_topk_records", ())

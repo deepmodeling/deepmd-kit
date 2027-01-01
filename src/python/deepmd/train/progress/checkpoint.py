@@ -12,9 +12,6 @@ import logging
 import math
 import os
 import shutil
-from collections.abc import (
-    Mapping,
-)
 from copy import (
     deepcopy,
 )
@@ -25,6 +22,9 @@ from dataclasses import (
 from functools import (
     cached_property,
 )
+from itertools import (
+    chain,
+)
 from pathlib import (
     Path,
 )
@@ -34,11 +34,22 @@ from typing import (
     Literal,
 )
 
+from deepmd import (
+    checkpoint,
+)
+from deepmd.checkpoint.archive import (
+    write_snapshot,
+)
+from deepmd.checkpoint.tasks import (
+    TaskDirectory,
+    check_tensor_layout,
+    project_state,
+    restore_task,
+    shared_links,
+    task_state,
+)
 from deepmd.config.factory import (
     expand_model_composition,
-)
-from deepmd.config.multi_task import (
-    SharedGroup,
 )
 from deepmd.data.progress import (
     DATA_PROGRESS_CHECKPOINT_KEY,
@@ -53,12 +64,6 @@ from deepmd.dpmodel.nn.experts import (
 from deepmd.dpmodel.spin import (
     spin_selection,
 )
-from deepmd.execution.checkpoint import (
-    checkpoint_head_state,
-    normalize_pt_model_params,
-    project_checkpoint_state,
-    read_checkpoint,
-)
 from deepmd.files import (
     check_output_paths,
 )
@@ -67,7 +72,6 @@ from deepmd.loggers import (
 )
 from deepmd.options import (
     DEFAULT_TASK_KEY,
-    resolve_checkpoint_head,
     validate_tasks,
 )
 from deepmd.pretrained import (
@@ -85,10 +89,14 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
+        Mapping,
     )
 
     import torch
 
+    from deepmd.config.multi_task import (
+        SharedGroup,
+    )
     from deepmd.execution.bindings.state import (
         ModelState,
     )
@@ -515,21 +523,27 @@ class TrainingSource:
         # Output checks may run in a different working directory. Preserve
         # the selected entry as well as any numbered target it points to.
         path = str(Path(path).absolute())
-        state, run = read_checkpoint(path)
-        extra = state.get("_extra_state", {})
-        if not isinstance(extra, dict):
-            raise ValueError(f"Invalid '_extra_state' in '{path}'.")
-        params = extra.get("model_params", {})
-        if not isinstance(params, dict) or (mode == "finetune" and not params):
-            raise ValueError(f"Invalid '_extra_state.model_params' in '{path}'.")
+        from deepmd.checkpoint.definition import (
+            MODEL_VERSION,
+        )
+
+        saved = checkpoint.read(path, include_progress=mode == "restart")
+        progress = TrainingProgress()
         if mode == "restart":
+            if saved.version != MODEL_VERSION:
+                raise ValueError(
+                    f"Cannot restart '{path}' from a version {saved.version} checkpoint. "
+                    "Use --init-model or --finetune for its weights."
+                )
             progress = TrainingProgress.from_checkpoint(
-                path, run, extra.get("train_infos")
+                path, saved.progress, saved.state["_extra_state"].get("train_infos")
             )
-            return cls(path, mode, params, state, progress=progress)
-        if mode == "finetune":
-            normalize_pt_model_params(params)
-        return cls(path, mode, params, state)
+        params = (
+            saved.definition
+            if mode == "finetune"
+            else saved.state["_extra_state"]["model_params"]
+        )
+        return cls(path, mode, params, saved.state, progress=progress)
 
     @cached_property
     def task_params(self) -> dict[str, dict[str, Any]]:
@@ -544,44 +558,63 @@ class TrainingSource:
         """Select one source task and preserve its original name and weights."""
         if self.mode != "finetune":
             raise ValueError("Selecting a transfer task requires a fine-tuning source.")
-        tasks = self.model_params.get("model_dict")
-        name = resolve_checkpoint_head(tasks, head)
+        tasks = TaskDirectory(self.model_params)
+        name = tasks.resolve(head)
         if name is None:
             return self, self.model_params, DEFAULT_TASK_KEY
-        state = checkpoint_head_state(
+        state = task_state(
             self.model_state, self.model_params, name, preserve_name=True
         )
         script = state["_extra_state"]["model_params"]
         source = TrainingSource(self.path, self.mode, script, state)
-        return source, tasks[name], name
+        return source, tasks.definition(name), name
 
     def restore_finetune_model(
         self, head: str
     ) -> tuple[torch.nn.Module, dict[str, Any]]:
         """Return an independent model for type remapping and its source script."""
-        from deepmd.execution.bindings.factory import (
-            restore_model_state,
-        )
-
-        state = checkpoint_head_state(
+        state = task_state(
             self.model_state,
             self.model_params,
             head if "model_dict" in self.model_params else None,
         )
-        return restore_model_state(state), state["_extra_state"]["model_params"]
+        return restore_task(state), state["_extra_state"]["model_params"]
 
     @cached_property
     def shared_links(self) -> dict[str, SharedGroup] | None:
         """Return the sharing topology of an expanded multi-task script."""
-        records = self.model_state.get("_extra_state", {}).get("shared_links")
-        if records is None:
-            return None
-        if not isinstance(records, Mapping):
-            raise ValueError("Checkpoint shared_links must map names to groups.")
-        return {
-            name: SharedGroup.from_checkpoint(record)
-            for name, record in records.items()
-        }
+        return shared_links(self.model_state)
+
+    def bind_references(
+        self,
+        wrapper: ModelState,
+        groups: Mapping[str, SharedGroup] | None,
+        *,
+        inherit_model: bool,
+    ) -> None:
+        """Resolve archived identities before selecting optimizer slots.
+
+        Restart and definition inheritance preserve every reference. An
+        explicit initialization target owns its sharing layout. When the
+        original groups are retained, check their saved uses, excluding
+        expert banks introduced by the target.
+        """
+        if not wrapper.multi_task or self.mode == "finetune":
+            return
+        extra = self.model_state["_extra_state"]
+        if extra.get("model_version", 3) == 3:
+            return
+        references = extra.get("references", {})
+        if self.mode == "restart" or inherit_model:
+            wrapper.restore_references(references)
+            return
+        if groups and self.shared_links:
+            # Component names and the declaration order do not determine
+            # identity. Each selected use includes its sharing level.
+            source = {frozenset(g.links) for g in self.shared_links.values()}
+            target = {frozenset(g.links) for g in groups.values()}
+            if source == target:
+                wrapper.restore_references(references, included=self.model_state.keys())
 
     def model_defaults(self, target: dict[str, Any]) -> dict[str, Any]:
         """Match the input layout before using the checkpoint to expand presets.
@@ -648,19 +681,19 @@ class TrainingSource:
         import torch
 
         extra = wrapper.get_extra_state()
-        state = project_checkpoint_state(
+        state = project_state(
             self.model_state,
             lambda name: (
                 name if self.mode == "restart" or not _task_type_table(name) else None
             ),
         )
-        state["_extra_state"] = extra
         tables = {
             name: value
             for name, value in wrapper.named_buffers(remove_duplicate=False)
             if _task_type_table(name)
         }
         if self.mode == "restart":
+            additions = check_tensor_layout(wrapper.model, state)
             # The input must describe the same effective exclusions, including
             # symmetric pairs and any type remapping in a composed model.
             for name, table in tables.items():
@@ -674,31 +707,54 @@ class TrainingSource:
             extra["train_infos"] = deepcopy(
                 self.model_state["_extra_state"]["train_infos"]
             )
-            wrapper.load_state_dict(state)
-            return
-
-        # Initialization and fine-tuning use the target task's type tables.
-        # An absent expert bank starts at zero only for weight transfer.
-        state.update(tables)
-        missing, unexpected = wrapper.load_state_dict(state, strict=False)
+        else:
+            # Initialization keeps the target's type tables and may add
+            # complete expert banks without inheriting their values.
+            state.update(tables)
+            additions = check_tensor_layout(
+                wrapper.model,
+                state,
+                additions=_added_expert_banks(wrapper, self.task_params),
+            )
+        state["_extra_state"] = extra
+        missing, unexpected = wrapper.load_state_dict(
+            state, strict=self.mode == "restart"
+        )
         if unexpected:
             raise ValueError(
                 "The checkpoint contains entries absent from the target model: "
                 f"{', '.join(unexpected[:5])}"
             )
-        if not missing:
-            return
-        # An addition must be absent in its entirety. A partial bank cannot
-        # represent the source declared in the checkpoint.
-        required = set(missing)
-        for added in _added_expert_banks(wrapper, self.task_params):
-            if added <= required:
-                required -= added
-        if required:
+        if missing and (required := set(missing) - additions):
             raise ValueError(
                 "The checkpoint is missing required entries: "
                 f"{', '.join(sorted(required)[:5])}"
             )
+
+    def _validate_shared_values(self, wrapper: ModelState) -> None:
+        """Require one archived value for every shared destination tensor."""
+        import torch
+
+        # Restart checks parameter aliases against the optimizer slot table.
+        # Initialization can bind independent sources to a shared target.
+        slots = wrapper.named_buffers(remove_duplicate=False)
+        if self.mode == "init":
+            slots = chain(slots, wrapper.named_parameters(remove_duplicate=False))
+        owners: dict[torch.Tensor, str] = {}
+        for name, slot in slots:
+            value = self.model_state.get(name)
+            if value is None:
+                continue
+            owner = owners.setdefault(slot, name)
+            if owner == name:
+                continue
+            first = self.model_state[owner]
+            if not first.is_set_to(value) and not torch.equal(first, value):
+                raise ValueError(
+                    f"Conflicting values for shared state in {self.path!r} at "
+                    f"{owner!r} and {name!r}. Select a common source or use "
+                    "independent components."
+                )
 
     def _matches_sharing(self, parameters: list[tuple[list[str], bool]]) -> bool:
         """Check that saved tensors identify the expected parameter owners."""
@@ -744,6 +800,8 @@ class TrainingSource:
         inherit_model: bool = False,
     ) -> None:
         """Check the effective sharing and ordering before distributing parameters."""
+        if wrapper.multi_task and self.mode in ("init", "restart"):
+            self._validate_shared_values(wrapper)
         if self.mode != "restart":
             if (
                 inherit_model
@@ -812,25 +870,6 @@ class TrainingSource:
                 )
 
 
-def _matches_snapshot(saved: Any, expected: Any) -> bool:
-    """Check the entire staged snapshot against the state supplied to the writer."""
-    import torch
-
-    if type(saved) is not type(expected):
-        return False
-    if isinstance(saved, torch.Tensor):
-        return saved.dtype == expected.dtype and torch.equal(saved, expected.cpu())
-    if isinstance(saved, dict):
-        return tuple(saved) == tuple(expected) and all(
-            _matches_snapshot(value, expected[key]) for key, value in saved.items()
-        )
-    if isinstance(saved, (list, tuple)):
-        return len(saved) == len(expected) and all(
-            _matches_snapshot(a, b) for a, b in zip(saved, expected, strict=True)
-        )
-    return saved == expected
-
-
 @dataclass
 class CheckpointWriter:
     """Publish the training state of one update or its EMA weights alone.
@@ -874,8 +913,6 @@ class CheckpointWriter:
         progress: dict[str, Any] | None = None,
         validation_state: dict[str, Any] | None = None,
     ) -> None:
-        import torch
-
         from deepmd.train.update.ema import (
             EMA_MODEL_STATE_KEY,
         )
@@ -899,15 +936,7 @@ class CheckpointWriter:
             progress["progress_digests"] = _progress_digests(
                 progress, model["_extra_state"]["train_infos"]
             )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"model": model, **progress}, path)
-        # Map the staged file without allocating a second copy of the model
-        # and optimizer. A truncated archive must never reach a public name.
-        stored = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
-        if not _matches_snapshot(stored, {"model": model, **progress}):
-            raise ValueError(
-                f"Checkpoint at {path} differs from the snapshot at batch {step}."
-            )
+        write_snapshot(path, model, progress=progress)
 
     def write_restart_checkpoint(
         self,

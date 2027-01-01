@@ -10,16 +10,25 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.checkpoint import (
+    read,
+    write,
+)
+from deepmd.checkpoint.definition import (
+    apply_checkpoint_defaults,
+)
+from deepmd.checkpoint.tasks import (
+    TaskDirectory,
+)
+from deepmd.config.multi_task import (
+    SharedGroup,
+    SharedReference,
+)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
-)
-from deepmd.execution.checkpoint import (
-    apply_pt_checkpoint_defaults,
-    read_checkpoint,
-    select_checkpoint_head,
 )
 from deepmd.infer import (
     DeepPot,
@@ -32,11 +41,13 @@ from ...cases.models.dpa4c import (
     _compressed_config,
     activate_blocks,
 )
+from ...cases.models.long_range import _config as long_range_model_config
 from ...cases.paths import (
     REFERENCE,
 )
 from ...cases.training.checkpoints import (
     _build_model_and_params,
+    model_params,
 )
 
 
@@ -57,6 +68,31 @@ def test_pt_expt_network_aliases(tmp_path: Path) -> None:
     torch.save(state, path)
     with pytest.raises(ValueError, match="Conflicting checkpoint weights"):
         TrainingSource.from_path(str(path), mode="finetune")
+
+
+def test_pt_expt_scalar_les_width(tmp_path: Path) -> None:
+    """Decode a v3 scalar LES width into its 1D axis and reject it in v4."""
+    config = long_range_model_config("les")
+    config["long_range"]["kernel"]["precision"] = "float64"
+    model = get_model(config).cpu()
+    state = ModelState(model, config).state_dict()
+    key = "model.Default.atomic_model.long_range.kernel.log_alpha"
+    assert state[key].shape == (1,)
+    assert state[key].dtype == torch.float64
+    scalar = torch.tensor(float(np.log(0.5)), dtype=torch.float64)
+    state[key] = scalar
+    path = tmp_path / "les.pt"
+    torch.save(state, path)
+    with pytest.raises(ValueError, match=r"log_alpha.*\(1,\).*\(\)"):
+        read(path).restore()
+    state["_extra_state"].pop("model_version")
+    torch.save(state, path)
+    restored = read(path).restore()
+    actual = restored.atomic_model.long_range.kernel.log_alpha
+    assert isinstance(actual, torch.nn.Parameter)
+    assert actual.shape == (1,)
+    assert actual.dtype == torch.float64
+    torch.testing.assert_close(actual.cpu(), scalar.reshape(1), atol=0, rtol=0)
 
 
 def test_hybrid_requires_saved_slot_cutoff(tmp_path: Path) -> None:
@@ -85,19 +121,20 @@ def test_hybrid_requires_saved_slot_cutoff(tmp_path: Path) -> None:
 def test_checkpoint_requires_exact_case_for_ambiguous_tasks() -> None:
     """Ignore case only when all matching aliases refer to one task."""
     tasks = {"A": {"model_branch_alias": ["Water", "WATER"]}}
-    state = {"_extra_state": {"model_params": {"model_dict": tasks}}}
-    assert select_checkpoint_head(state, "water").params["task"] == "A"
+    directory = TaskDirectory({"model_dict": tasks})
+    assert directory.resolve("water") == "A"
 
     tasks["A"]["model_branch_alias"] = ["Water"]
     tasks["B"] = {"model_branch_alias": ["WATER"]}
-    assert select_checkpoint_head(state, "Water").params["task"] == "A"
-    assert select_checkpoint_head(state, "WATER").params["task"] == "B"
+    assert directory.resolve("Water") == "A"
+    assert directory.resolve("WATER") == "B"
     with pytest.raises(ValueError, match="ambiguous"):
-        select_checkpoint_head(state, "water", require_head=True)
+        directory.resolve("water", require_explicit=True)
 
 
 def test_property_head_restores_only_omitted_settings(
     caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
 ) -> None:
     """A selected head inherits archived defaults without changing the source."""
     script = {
@@ -118,18 +155,20 @@ def test_property_head_restores_only_omitted_settings(
         },
         "models": [{"fitting_net": {"type": "property"}}],
     }
-    state = {"_extra_state": {"model_params": script}}
-    with caplog.at_level(logging.WARNING, logger="deepmd.execution.checkpoint"):
-        selected = select_checkpoint_head(state, "water")
+    path = tmp_path / "heads.pt"
+    torch.save({"_extra_state": {"model_params": script}}, path)
+    with caplog.at_level(logging.WARNING, logger="deepmd.checkpoint.definition"):
+        source = read(path)
+        selected = source.tasks.definition(source.tasks.resolve("water"))
 
-    assert selected.params["task"] == "inline"
-    assert selected.params["fitting_net"]["distinguish_types"] is False
-    assert selected.script["shared_dict"]["properties"]["distinguish_types"] is False
-    branches = selected.script["model_dict"]
+    assert selected["task"] == "inline"
+    assert selected["fitting_net"]["distinguish_types"] is False
+    assert source.definition["shared_dict"]["properties"]["distinguish_types"] is False
+    branches = source.definition["model_dict"]
     assert branches["explicit"]["fitting_net"]["distinguish_types"] is True
     assert "distinguish_types" not in branches["energy"]["fitting_net"]
     assert branches["energy"]["info"] == script["model_dict"]["energy"]["info"]
-    assert selected.script["models"][0]["fitting_net"]["distinguish_types"] is False
+    assert source.definition["models"][0]["fitting_net"]["distinguish_types"] is False
     assert "distinguish_types" not in script["model_dict"]["inline"]["fitting_net"]
     assert len(caplog.records) == 1
     assert "distinguish_types" in caplog.text
@@ -146,8 +185,8 @@ def test_checkpoint_defaults_preserve_explicit_config(
         "fitting_net": {"type": "property", "property_name": "foo"},
     }
 
-    with caplog.at_level(logging.WARNING, logger="deepmd.execution.checkpoint"):
-        apply_pt_checkpoint_defaults(model_params, checkpoint_params)
+    with caplog.at_level(logging.WARNING, logger="deepmd.checkpoint.definition"):
+        apply_checkpoint_defaults(model_params, checkpoint_params)
 
     assert model_params["fitting_net"]["distinguish_types"] is False
     assert len(caplog.records) == 1
@@ -162,17 +201,17 @@ def test_checkpoint_defaults_preserve_explicit_config(
             "distinguish_types": True,
         },
     }
-    with caplog.at_level(logging.WARNING, logger="deepmd.execution.checkpoint"):
-        apply_pt_checkpoint_defaults(explicit_params, checkpoint_params)
+    with caplog.at_level(logging.WARNING, logger="deepmd.checkpoint.definition"):
+        apply_checkpoint_defaults(explicit_params, checkpoint_params)
 
     assert explicit_params["fitting_net"]["distinguish_types"] is True
 
     # An explicit mode in a weight source does not replace fresh input defaults.
-    apply_pt_checkpoint_defaults(checkpoint_params, model_params)
+    apply_checkpoint_defaults(checkpoint_params, model_params)
     assert "distinguish_types" not in checkpoint_params["fitting_net"]
-    apply_pt_checkpoint_defaults(checkpoint_params, model_params, restart=True)
+    apply_checkpoint_defaults(checkpoint_params, model_params, restart=True)
     assert checkpoint_params["fitting_net"]["distinguish_types"] is False
-    apply_pt_checkpoint_defaults(explicit_params, model_params, restart=True)
+    apply_checkpoint_defaults(explicit_params, model_params, restart=True)
     assert explicit_params["fitting_net"]["distinguish_types"] is True
     assert not caplog.records
 
@@ -187,7 +226,7 @@ def test_checkpoint_rejects_external_model_references(tmp_path: Path) -> None:
         state = {"_extra_state": {"model_params": params}}
         torch.save({"model": state} if wrapped else state, path)
         with pytest.raises(ValueError, match="type='frozen'"):
-            read_checkpoint(str(path))
+            read(path)
 
 
 def test_charge_survives_selection_and_initialization(tmp_path: Path) -> None:
@@ -201,7 +240,7 @@ def test_charge_survives_selection_and_initialization(tmp_path: Path) -> None:
         "model_branch_alias": ["ion"],
         "descriptor": {**config["descriptor"], "default_chg_spin": [2.0, 3.0]},
     }
-    model = get_model(charged).cpu().eval()
+    model = get_model(config).cpu().eval()
     descriptor = model.get_descriptor()
     activate_blocks(descriptor)
     with torch.no_grad():
@@ -210,8 +249,14 @@ def test_charge_survives_selection_and_initialization(tmp_path: Path) -> None:
     neutral.load_state_dict(model.state_dict())
     state = ModelState(
         {"charged": model, "neutral": neutral},
-        {"model_dict": {"charged": charged, "neutral": config}},
+        {
+            "model_dict": {
+                "charged": {**config, "model_branch_alias": ["ion"]},
+                "neutral": config,
+            }
+        },
     )
+    descriptor.default_chg_spin[:] = [2.0, 3.0]
     path = str(tmp_path / "heads.pt")
     torch.save({"model": state.state_dict()}, path)
     source = TrainingSource.from_path(path, mode="finetune")
@@ -255,3 +300,165 @@ def test_task_names_do_not_classify_weights() -> None:
         with pytest.raises(ValueError, match=key):
             source.restore_weights(models)
         state[key] = value
+
+
+def test_pt_expt_shared_tasks(tmp_path: Path) -> None:
+    """Shared descriptors require equal copies but allow task-local references."""
+    params = model_params()
+    params["fitting_net"]["vacuum_ref"] = True
+    tasks = {
+        "assigned": {**params, "preset_out_bias": {"energy": [1.0, 2.0]}},
+        "fitted": params,
+    }
+    models = ModelState({name: get_model(data) for name, data in tasks.items()})
+    shared = SharedGroup(tuple(SharedReference(key, "descriptor") for key in tasks))
+    models.share_params({"features": shared}, dict.fromkeys(tasks, 1.0))
+    state = models.state_dict()
+    extra = state["_extra_state"]
+    extra.pop("model_version")
+    references = extra.pop("references")
+    # v3 saves the request even when no preset activates the subtraction.
+    extra["model_params"]["model_dict"] = tasks
+    path = tmp_path / "source.pt"
+    torch.save(state, path)
+    source = read(path)
+    current = tmp_path / "current.pt"
+    write(current, source.state)
+    restored = read(current)
+    assert restored.tasks.names == source.tasks.names
+    assert restored.shared_links == source.shared_links
+    for name, model in restored.restore_tasks().items():
+        assert model.get_fitting_net().vacuum_ref == (name == "assigned")
+
+    key = next(name for name in references if name.endswith(".w"))
+    state[key] = state[key] + 1
+    torch.save(state, path)
+    with pytest.raises(ValueError, match="Conflicting shared tensors"):
+        read(path).restore_tasks()
+
+    extra.pop("shared_links")
+    torch.save(state, path)
+    write(current, read(path).restore_tasks())
+    assert read(current).shared_links is None
+
+
+def test_shared_checkpoint_round_trip(tmp_path: Path) -> None:
+    """A task may reference an unselected owner's weights but own its readout."""
+    params = model_params()
+    model = get_model(params)
+    models = {"source": model, "target": get_model(params), "peer": get_model(params)}
+    for name in ("target", "peer"):
+        models[name].atomic_model.descriptor = model.get_descriptor()
+    models["target"].get_fitting_net().load_state_dict(
+        model.get_fitting_net().state_dict()
+    )
+    path = tmp_path / "shared.pt"
+    write(path, models)
+    packed = torch.load(path, map_location="cpu", weights_only=True)["model"]
+    assert "train_infos" not in packed["_extra_state"]
+    assert not any(
+        key.startswith("model.target.atomic_model.descriptor.") for key in packed
+    )
+    source = read(path)
+    assert source.tasks.names == tuple(models)
+    assert source.restore("target").definition["task"] == "target"
+    selected = source.restore_tasks(["peer", "target"])
+    assert list(selected) == ["peer", "target"]
+    assert next(selected["peer"].get_descriptor().parameters()) is next(
+        selected["target"].get_descriptor().parameters()
+    )
+    full = source.restore_tasks()
+    for field in ("descriptor", "fitting_net"):
+        original = getattr(model.atomic_model, field)
+        peers = [getattr(task.atomic_model, field) for task in full.values()]
+        for values in zip(
+            original.parameters(), *(peer.parameters() for peer in peers), strict=True
+        ):
+            expected, owner, target, other = values
+            torch.testing.assert_close(expected, target)
+            if field == "descriptor":
+                assert owner is target is other
+            else:
+                assert owner is not target
+    alias = next(iter(packed["_extra_state"]["references"]))
+    packed["_extra_state"]["references"][alias] = "model.missing"
+    torch.save(packed, path)
+    with pytest.raises(ValueError, match="Invalid checkpoint tensor reference"):
+        read(path)
+
+
+def test_reject_legacy_pt_and_unknown_model_versions(tmp_path: Path) -> None:
+    """The file suffix alone cannot identify a pt_expt parameter layout."""
+    path = tmp_path / "source.pt"
+    state = torch.load(
+        REFERENCE / "pt_expt" / "trained.pt", map_location="cpu", weights_only=True
+    )["model"]
+    state["model.Default.atomic_model.fitting_net.nets.networks.0.layers.0.matrix"] = (
+        torch.ones(1)
+    )
+    torch.save(state, path)
+    with pytest.raises(ValueError, match="legacy PT layer"):
+        read(path)
+    state["_extra_state"]["model_version"] = 42
+    torch.save(state, path)
+    with pytest.raises(ValueError, match="model version 42"):
+        read(path)
+
+
+def test_checkpoint_with_single_precision_interface(tmp_path: Path) -> None:
+    """Default-precision layers and physical buffers can cross interface settings."""
+    params = model_params()
+    for field in ("descriptor", "fitting_net"):
+        params[field]["precision"] = "default"
+    source = get_model(params).float()
+    path = tmp_path / "single.pt"
+    write(path, source)
+    restored = read(path).restore()
+    torch.testing.assert_close(
+        restored.float().state_dict(), source.state_dict(), rtol=0, atol=0
+    )
+
+
+def test_failed_write_preserves_previous_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate staged values before replacing a readable model."""
+    model = get_model(model_params())
+    path = tmp_path / "snapshot.pt"
+    write(path, model)
+    before = path.read_bytes()
+    state = read(path).state
+    key = next(name for name in state if name.endswith(".w"))
+    weight = state.pop(key)
+    with pytest.raises(ValueError, match="missing required tensors"):
+        write(path, state)
+    assert path.read_bytes() == before
+
+    state[key] = weight.to(torch.int32)
+    malformed = tmp_path / "malformed.pt"
+    torch.save({"model": state}, malformed)
+    with pytest.raises(ValueError, match=r"torch\.int32"):
+        read(malformed).restore()
+    with pytest.raises(ValueError, match=r"torch\.int32"):
+        TrainingSource.load(init_model=str(malformed)).restore_weights(
+            ModelState(model)
+        )
+    with pytest.raises(ValueError, match=r"torch\.int32"):
+        write(path, state)
+    assert path.read_bytes() == before
+
+    state[key] = torch.full_like(weight, torch.inf)
+    with pytest.raises(ValueError, match="non-finite"):
+        write(path, state)
+    assert path.read_bytes() == before
+
+    save = torch.save
+
+    def wrong_model(payload: dict, staged: str) -> None:
+        save({"model": {}}, staged)
+
+    monkeypatch.setattr(torch, "save", wrong_model)
+    with pytest.raises(ValueError, match="differs from the supplied snapshot"):
+        write(path, model)
+    assert before == path.read_bytes()
+    read(path).restore()

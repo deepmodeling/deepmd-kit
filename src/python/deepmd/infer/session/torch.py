@@ -437,14 +437,8 @@ class InferenceSession(ModelEvaluator):
         return count_parameters(self._weights("get_model_size"))
 
     def get_observed_types(self) -> dict:
-        """Read selected-branch metadata, consulting the bias mask if absent."""
-        result = observed_types(
-            self._selected_params, lambda: self._weights("get_observed_types")
-        )
-        return {
-            "type_num": result["type_num"],
-            "observed_type": list(result["observed_type"]),
-        }
+        """Return recorded elements, or unknown values when unrecorded."""
+        return observed_types(self._selected_params)
 
     def serialize(self) -> dict[str, Any]:
         """Return the checkpoint or archived weights independently of the active state."""

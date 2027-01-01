@@ -213,8 +213,8 @@ def test_training_input_and_checkpoint_precision(tmp_path: Path) -> None:
     """An archived execution option is invalid in a training definition."""
     import torch
 
-    from deepmd.execution.checkpoint import (
-        read_checkpoint,
+    from deepmd.checkpoint import (
+        read,
     )
     from deepmd.train.progress.checkpoint import (
         TrainingSource,
@@ -231,7 +231,7 @@ def test_training_input_and_checkpoint_precision(tmp_path: Path) -> None:
     model.update(use_compile=False, enable_tf32=True, data_stat_full=False, lora=None)
     checkpoint = tmp_path / "model.pt"
     torch.save({"_extra_state": {"model_params": model}}, checkpoint)
-    state, _ = read_checkpoint(str(checkpoint))
+    state = read(checkpoint).state
     archived = state["_extra_state"]["model_params"]
     for mode in ("init", "finetune"):
         source = TrainingSource(str(checkpoint), mode, archived, state)
@@ -245,7 +245,7 @@ def test_training_input_and_checkpoint_precision(tmp_path: Path) -> None:
     model["lora"] = {"rank": 2}
     torch.save({"_extra_state": {"model_params": model}}, checkpoint)
     with pytest.raises(ValueError, match="LoRA"):
-        read_checkpoint(str(checkpoint))
+        read(checkpoint)
 
 
 @pytest.mark.parametrize(

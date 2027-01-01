@@ -440,20 +440,29 @@ def test_multi_task_branch_preset_and_shared_references(
     assert not validators[True].is_valid(_input(model, multi_task=True))
 
 
-def test_hybrid_references_are_task_local(
+def test_nested_references_are_task_local(
     validators: dict[bool, Draft202012Validator],
 ) -> None:
     local = {"type": "dpa4c", "seed": 1}
     hybrid = {"type": "hybrid", "list": ["emb:0", local]}
+    interaction = {"type": "latent_charge", "charge_net": "charges", "kernel": "les"}
     model = {
         "type_map": ["O", "H"],
-        "shared_dict": {"emb": {"type": "dpa4c"}},
-        "model_dict": {"a": {"descriptor": hybrid, "fitting_net": {}}},
+        "shared_dict": {
+            "emb": {"type": "dpa4c"},
+            "charges": {"neuron": [8]},
+            "les": {"type": "les"},
+        },
+        "model_dict": {
+            "a": {"descriptor": hybrid, "fitting_net": {}, "long_range": interaction}
+        },
     }
     _assert_valid(validators[True], _input(model, multi_task=True))
     model["preset"] = "dpa4c-nano-v20261111"
     _assert_valid(validators[True], _input(model, multi_task=True))
     single = {"preset": model["preset"], "descriptor": hybrid}
+    assert not validators[False].is_valid(_input(single))
+    single = {"preset": model["preset"], "long_range": interaction}
     assert not validators[False].is_valid(_input(single))
     local["seed"] = "invalid"
     assert not validators[True].is_valid(_input(model, multi_task=True))

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Construct live PyTorch models from input definitions and selected weights."""
 
+from copy import (
+    deepcopy,
+)
 from typing import (
     Any,
 )
@@ -14,22 +17,17 @@ from deepmd.config.factory import (
     ModelFactory,
     prepare_model_config,
 )
+from deepmd.dpmodel.charge_state import (
+    validate_charge_state,
+)
 from deepmd.execution.bindings import (
     atomic_model,
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
 )
-from deepmd.execution.bindings.state import (
-    ModelState,
-)
-from deepmd.execution.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
-)
 from deepmd.options import (
     DEFAULT_TASK_KEY,
-    CheckpointHead,
 )
 
 _FACTORY = ModelFactory(BaseModel, atomic_model)
@@ -63,23 +61,15 @@ def get_model(
         fitting_base=BaseModel._fitting_base,
         recorded=reference_state is not None,
     )
+    # Record expanded presets before injecting tensor-backed spline grids
+    # and priors. The saved definition must be independent of the input object.
+    recorded = deepcopy(definition if "preset" in data else data)
     if reference_state is not None:
         definition = restore_definition(definition, reference_state, prefix)
-    return _FACTORY.get_model(definition)
-
-
-def restore_model_state(state: dict[str, Any]) -> BaseModel:
-    """Bind the parameters and persistent buffers of one selected checkpoint."""
-    model = get_model(state["_extra_state"]["model_params"], reference_state=state)
-    ModelState(model).load_state_dict(state)
+    model = _FACTORY.get_model(definition)
+    model.definition = recorded
+    if "_fixed_charge_spin" in definition:
+        model.fixed_charge_spin = tuple(
+            validate_charge_state(definition["_fixed_charge_spin"])
+        )
     return model
-
-
-def restore_checkpoint_head(
-    path: str, head: CheckpointHead = None, *, require_head: bool = False
-) -> tuple[BaseModel, dict[str, Any], dict[str, Any]]:
-    """Read one checkpoint branch and return the eval model, full script and params."""
-    selected = select_checkpoint_head(
-        load_model_state(path), head, require_head=require_head
-    )
-    return restore_model_state(selected.state).eval(), selected.script, selected.params

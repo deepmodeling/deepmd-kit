@@ -7,6 +7,9 @@ from unittest.mock import (
 import pytest
 import torch
 
+from deepmd.checkpoint.definition import (
+    apply_checkpoint_defaults,
+)
 from deepmd.dpmodel.neighbor.spin import (
     site_indices,
 )
@@ -16,9 +19,6 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.bindings.models import (
     BaseModel,
     SpinModel,
-)
-from deepmd.execution.checkpoint import (
-    apply_pt_checkpoint_defaults,
 )
 from deepmd.execution.geometry.spin import (
     build_spin_graph,
@@ -473,7 +473,7 @@ def test_spin_hybrid_routes_explicit_env_protection(
     target_config["descriptor"].pop("env_protection")
     for leaf in target_config["descriptor"]["list"]:
         leaf.pop("env_protection", None)
-    apply_pt_checkpoint_defaults(target_config, config, restart=True)
+    apply_checkpoint_defaults(target_config, config, restart=True)
     target = get_model(target_config).to(env.DEVICE).eval()
     coord = torch.tensor(
         [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=dtype, device=env.DEVICE

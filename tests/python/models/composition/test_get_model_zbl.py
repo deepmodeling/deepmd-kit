@@ -11,9 +11,11 @@ from shutil import (
 import numpy as np
 import torch
 
+from deepmd.checkpoint import (
+    read,
+)
 from deepmd.execution.bindings.factory import (
     get_model,
-    restore_checkpoint_head,
 )
 from deepmd.execution.bindings.models import (
     EnergyModel,
@@ -72,7 +74,7 @@ def test_zbl_checkpoint_without_source_table(tmp_path: Path) -> None:
     checkpoint = tmp_path / "model.pt"
     torch.save(ModelState(model, params).state_dict(), checkpoint)
     table.unlink()
-    restored, _, _ = restore_checkpoint_head(str(checkpoint))
+    restored = read(checkpoint).restore().eval()
     restored.cpu()
 
     pair = restored.atomic_model.models[1]

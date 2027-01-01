@@ -20,12 +20,11 @@ from typing import (
 
 import numpy as np
 
+from deepmd import (
+    checkpoint,
+)
 from deepmd.evaluation.inputs import (
     model_conditions,
-)
-from deepmd.execution.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
 )
 from deepmd.train import (
     PublishedCheckpoint,
@@ -77,26 +76,19 @@ class NeuralTask:
         )
 
     def _restore(self) -> tuple[BaseModel, dict]:
-        from deepmd.execution.bindings.factory import (
-            restore_model_state,
-        )
-
         with self.checkpoint.open() as stream:
-            selected = select_checkpoint_head(
-                load_model_state(stream), self.task, require_head=True
-            )
-        if selected.head != self.task:
-            raise ValueError(
-                f"Expected formal task {self.task!r}, got {selected.head!r}."
-            )
-        model = restore_model_state(selected.state).eval()
+            source = checkpoint.read(stream)
+        name = source.tasks.resolve(self.task, require_explicit=True)
+        if name != self.task:
+            raise ValueError(f"Expected formal task {self.task!r}, got {name!r}.")
+        model = source.restore(name).eval()
         field = model.model_output_def().def_outp.readout()
         if field is None or field.name != self.output or field.size != self.width:
             raise ValueError(
                 f"Expected {self.output!r} of width {self.width} "
                 f"in {self.checkpoint.path} for task {self.task!r}."
             )
-        return model, selected.params
+        return model, source.tasks.definition(name)
 
     def freeze(self, output: str | Path = "frozen_model.pt2") -> Path | None:
         """Freeze the selected downstream task on rank zero."""

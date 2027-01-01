@@ -1,6 +1,6 @@
 # Inspect a checkpoint or frozen model
 
-Run `dp show` before preparing type indices, selecting a task or reusing a fitting network.
+Run `dp show` before preparing type indices, selecting a task or reusing a fitting network. With a checkpoint and no attributes, the command lists all tasks and summarizes their definitions, element coverage and parameter counts.
 From the `water/` directory created by the {ref}`quickstart <water-example>`, inspect the second checkpoint and compare its type order with the frozen model.
 
 ```bash
@@ -26,21 +26,21 @@ The JSON result has `multitask` set to `true`. The requested attributes appear u
 
 ## Interpret the attributes
 
-| Attribute                   | What to check                                                                                                                               |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `type-map`                  | Type names in model order. Use this order when passing integer type IDs.                                                                    |
-| `observed-type`             | Recorded or estimated elements. Verify coverage against the training systems.                                                               |
-| `descriptor`, `fitting-net` | Stored definitions, when present. Check cutoff, type embedding and predicted quantity.                                                      |
-| `size`                      | Parameter counts by component and task for a checkpoint or an archive with weights.                                                         |
-| `serialization-tree`        | Structure of the serialized model, where serialization is supported.                                                                        |
-| `deployment`                | Validated archive declarations (target device, layout, neighborhood, outputs, conditions and communication) for a `.pt2` or `.pte` archive. |
+| Attribute                   | What to check                                                                            |
+| --------------------------- | ---------------------------------------------------------------------------------------- |
+| `type-map`                  | Type names in model order. Use this order when passing integer type IDs.                 |
+| `observed-type`             | Elements recorded for the task during training. Missing records appear as unknown.       |
+| `descriptor`, `fitting-net` | Stored definitions, when present. Check cutoff, type embedding and predicted quantity.   |
+| `size`                      | Parameter counts by component and task, plus the total across selected checkpoint tasks. |
+| `serialization-tree`        | Structure of a serialized checkpoint model, where serialization is supported.            |
+| `deployment`                | Declared task, cutoff and ordered entries for a `.pt2` deployment program.               |
 
 The `observed-type` report uses `info.observed_type` when available. This list can come from training statistics, a declaration in the input or a restored checkpoint.
-If the record is missing, the model estimates the list from the first output bias. It includes an element when any component exceeds $10^{-6}$ in absolute value. A zero bias can hide a training element, and a nonzero preset bias can include an element absent from training.
+If the record is missing, the text report shows `unknown` and the JSON value is `null`. An explicitly empty record appears as `[]`. Output biases cannot establish training coverage. An observed element can have zero bias, and a preset can assign a nonzero bias to an element absent from the data.
 
-The `size` total counts each parameter once per task and excludes buffers. A shared parameter appears in every task that uses it. Adding task totals can therefore count the same weight more than once.
+The `size` report includes frozen parameters and excludes buffers. Each task counts the parameters it uses. In a multi-task JSON report, `size.total` counts each parameter once across the selected tasks. For example, two tasks with 802 parameters each and a shared backbone of 96 parameters have 1,508 unique parameters. If an older checkpoint lacks sharing records, the combined count is unknown.
 
-[Freezing](../../freeze/freeze.md) selects a single task. Use `dp show model.pt2 deployment` or add `--json` to inspect the declared inputs and outputs without loading the executable, importing PyTorch or requiring the target device. Text output omits unrecorded optional fields, while `--json` reports them as `null`. A deployment archive can report the type map and target even if it omits the training configuration.
+[Freezing](../../freeze/freeze.md) selects a single task. Use `dp show model.pt2 deployment` or add `--json` to inspect the declared entries without loading the executable, importing PyTorch or requiring the target device. The `type-map` attribute lists element names in program order. Compare the device, boundary conditions, tensor types and outputs of each entry before choosing a program. To check the training record or count parameters, inspect the source checkpoint.
 
 Verify device placement, kernel execution and host plugin support on the target machine.
 To check predictions, use `dp test` with a matching dataset.

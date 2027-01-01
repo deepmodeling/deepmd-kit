@@ -20,7 +20,13 @@ from unittest.mock import (
 import numpy as np
 import pytest
 import torch
+from torch.utils._pytree import (
+    tree_map_only,
+)
 
+from deepmd.checkpoint import (
+    read,
+)
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
 )
@@ -448,10 +454,10 @@ def test_expert_checkpoint(
     uninterrupted.run()
 
     checkpoint = "model.ckpt-2.pt"
-    saved = torch.load(checkpoint, map_location=DEVICE, weights_only=True)
+    saved = read(checkpoint, include_progress=True)
     weights = {
-        name.removeprefix("model."): value
-        for name, value in saved["model"].items()
+        name.removeprefix("model."): value.to(DEVICE)
+        for name, value in saved.state.items()
         if torch.is_tensor(value)
     }
     keys = list(config["model"].get("model_dict", ["Default"]))
@@ -476,10 +482,11 @@ def test_expert_checkpoint(
         torch.testing.assert_close(
             trainer.wrapper.model.state_dict(), weights, rtol=0, atol=0
         )
-    assert saved["optimizer"]["state"]
+    moments = saved.progress["optimizer"]["state"]
+    assert moments
     torch.testing.assert_close(
         resumed.optimizer.state_dict()["state"],
-        saved["optimizer"]["state"],
+        tree_map_only(torch.Tensor, lambda value: value.to(DEVICE), moments),
         rtol=0,
         atol=0,
     )

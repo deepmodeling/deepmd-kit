@@ -24,6 +24,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.checkpoint import (
+    read,
+)
 from deepmd.config.bridging import (
     expand_bridging_method,
 )
@@ -35,7 +38,6 @@ from deepmd.dpmodel.neighbor.contact_clamp import (
 )
 from deepmd.execution.bindings.factory import (
     get_model,
-    restore_checkpoint_head,
 )
 from deepmd.execution.bindings.state import (
     ModelState,
@@ -191,7 +193,7 @@ def test_hybrid_finetune_slot_cutoff(tmp_path: Path) -> None:
         trainer.run()
         updated = predict(model)
         assert not torch.allclose(updated["force"], expected["force"])
-    restored, _, _ = restore_checkpoint_head("model.ckpt.pt")
+    restored = read("model.ckpt.pt").restore().eval()
     torch.testing.assert_close(predict(restored.to(DEVICE)), updated)
 
     # A deliberately changed cutoff uses the target's slot convention.
@@ -522,26 +524,21 @@ def test_finetune_new_element_statistics() -> None:
 
 
 def test_explicit_bridge_case_codes() -> None:
-    """An analytical term before the network cannot hide its task code."""
+    """Each independent fitting owns its width and first code after a bridge."""
     config = _make_multitask_config(se_a_water_model()["descriptor"])
     branch = deepcopy(ZBL_CONFIG)
     branch["type_map"] = ["O", "H"]
     branch["fitting_net"]["dim_case_embd"] = 2
     explicit = expand_bridging_method(deepcopy(branch))
     explicit["models"].reverse()
+    branch["fitting_net"]["dim_case_embd"] = 3
     config["model"] = {"model_dict": {"model_1": explicit, "model_2": branch}}
     with closing(Trainer(*resolve_training(deepcopy(config)))) as trainer:
         codes = [
             task.model.get_fitting_net().case_embd.tolist()
             for task in trainer.tasks.values()
         ]
-        assert codes == [[1.0, 0.0], [0.0, 1.0]]
-
-    branch["fitting_net"]["dim_case_embd"] = 3
-    with pytest.raises(
-        ValueError, match=r"fitting_net\.dim_case_embd.*model_1.*2.*model_2.*3"
-    ):
-        Trainer(*resolve_training(config))
+        assert codes == [[1.0, 0.0], [1.0, 0.0, 0.0]]
 
 
 @pytest.mark.parametrize("family", ["dpa4", "dpa4c"])
@@ -1039,6 +1036,8 @@ class TestFinetuneComposition(unittest.TestCase):
         target = deepcopy(params)
         target["long_range"]["kernel"] = {"type": "sog", "n_gaussian": 3}
         config = _make_config(self.data_dir, target)
+        with pytest.raises(ValueError, match=r"long_range\.kernel\.type.*sog.*les"):
+            resolve_training(config, source, use_pretrain_script=True)
         with closing(Trainer(*resolve_training(config, source))) as trainer:
             readout = trainer.tasks["Default"].model.atomic_model.long_range
             torch.testing.assert_close(

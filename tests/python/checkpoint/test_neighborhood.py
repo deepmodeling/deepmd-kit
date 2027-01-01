@@ -127,3 +127,54 @@ def test_checkpoint_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> No
             equal_nan=False,
             err_msg=name,
         )
+
+
+def test_element_rows_survive_checkpoint(tmp_path: Path) -> None:
+    """A restored element name cannot revive rows removed by a subset."""
+    import torch
+
+    from deepmd.checkpoint import (
+        read,
+        write,
+    )
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+    from deepmd.execution.bindings.state import (
+        ModelState,
+    )
+
+    from ...cases.models.dpa1 import (
+        DPA1_CONFIG,
+    )
+
+    config = {
+        **DPA1_CONFIG,
+        "type_map": ["H", "O"],
+        "info": {"observed_type": ["H", "O"]},
+        "atom_exclude_types": [0],
+        "preset_out_bias": {"energy": [1.0, 8.0]},
+        "fitting_net": {**DPA1_CONFIG["fitting_net"], "atom_ener": [1.0, None]},
+    }
+    model = get_model(config).eval()
+    wrapper = ModelState(model, config)
+    bias = model.get_out_bias()
+    model.set_out_bias(bias.new_tensor([[[1.0], [8.0]]]))
+    path = tmp_path / "model.pt"
+    for names, expected in [
+        (["O", "H"], [8.0, 1.0]),
+        (["O"], [8.0]),
+        (["H", "O"], [0.0, 8.0]),
+    ]:
+        model.change_type_map(names)
+        assert model.definition["type_map"] == names
+        write(path, wrapper)
+        restored = read(path).restore()
+        assert restored.definition == model.definition
+        assert restored.get_type_map() == names
+        assert restored.get_out_bias()[0, :, 0].tolist() == expected
+        torch.testing.assert_close(restored.state_dict(), model.state_dict())
+    assert restored.definition["info"]["observed_type"] == ["O"]
+    assert restored.definition["preset_out_bias"]["energy"] == [None, [8.0]]
+    assert restored.get_fitting_net().zero_reference_mask == (True,)
+    assert config["atom_exclude_types"] == [0]

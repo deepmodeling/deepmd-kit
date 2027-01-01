@@ -197,6 +197,8 @@ def merge_experts(model: Any, scenario: ExpertScenario) -> None:
     for atomic_model, (descriptor, fitting) in zip(atomic_models, merged, strict=True):
         atomic_model.descriptor = descriptor
         atomic_model.fitting_net = fitting
+    if scenario.charge_spin is not None:
+        model.fixed_charge_spin = tuple(scenario.charge_spin)
 
 
 def _update_component_params(component_params: dict[str, Any], component: Any) -> None:

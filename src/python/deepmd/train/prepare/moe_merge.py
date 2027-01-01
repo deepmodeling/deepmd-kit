@@ -7,11 +7,8 @@ individual weight increments. Other elements use only the shared weights.
 
 import logging
 
-from deepmd.execution.runtime import (
-    torch,
-)
-from deepmd.files import (
-    staged_file_path,
+from deepmd import (
+    checkpoint,
 )
 from deepmd.train.progress.storage import (
     check_checkpoint_output,
@@ -28,7 +25,7 @@ def moe_merge(
     head: str | None = None,
 ) -> None:
     """
-    Merge the experts of an MoE checkpoint for one scenario.
+    Save a single-task model with experts merged for one scenario.
 
     Parameters
     ----------
@@ -48,7 +45,7 @@ def moe_merge(
     Raises
     ------
     ValueError
-        If the checkpoint is not a training checkpoint, the branch of
+        If the source is not a model checkpoint, the branch of
         a multi-task checkpoint is not given or unknown, a branch is given for
         a single-task checkpoint, ``all`` is given next to other elements, or
         the model cannot be merged for the scenario.
@@ -63,16 +60,6 @@ def moe_merge(
         ALL_ELEMENTS,
         ExpertScenario,
     )
-    from deepmd.execution.bindings.factory import (
-        restore_model_state,
-    )
-    from deepmd.execution.bindings.state import (
-        ModelState,
-    )
-    from deepmd.execution.checkpoint import (
-        load_model_state,
-        select_checkpoint_head,
-    )
     from deepmd.pretrained import (
         resolve_model_path,
     )
@@ -80,8 +67,9 @@ def moe_merge(
     # === Step 1. Load the MoE model ===
     source = resolve_model_path(input_file, suffixes=(".pt",))
     check_checkpoint_output(source, output)
-    selected = select_checkpoint_head(load_model_state(source), head, require_head=True)
-    if selected.head is None and head is not None:
+    saved = checkpoint.read(source)
+    name = saved.tasks.resolve(head, require_explicit=True)
+    if name is None and head is not None:
         raise ValueError(
             f"--task selects a branch of a multi-task checkpoint. "
             f"'{input_file}' is a single-task checkpoint."
@@ -97,14 +85,12 @@ def moe_merge(
         charge_spin=charge_spin,
         elements=ALL_ELEMENTS if elements == [ALL_ELEMENTS] else tuple(elements),
     )
-    merged = restore_model_state(selected.state)
+    merged = saved.restore(name)
     merge_experts(merged, scenario)
 
     # === Step 3. Save the merged definition and state without training progress ===
-    params = merged_model_params(selected.params, merged)
-    state = ModelState(merged, model_params=params).state_dict()
-    with staged_file_path(output) as staged:
-        torch.save({"model": state}, staged)
+    merged.definition = merged_model_params(merged.definition, merged)
+    checkpoint.write(output, merged)
     log.info(
         "Saved merged model to %s. Elements retaining individual weight increments: %s.",
         output,
