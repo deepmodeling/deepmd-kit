@@ -323,7 +323,6 @@ if TRITON_AVAILABLE:
 # Dispatch, operator registration and public API
 # ======================================================================
 def _use_triton(tensor: Tensor) -> bool:
-    # CUDA value training also uses this basis without binding a Triton stack.
     return (
         TRITON_AVAILABLE
         and tensor.dtype is torch.float32

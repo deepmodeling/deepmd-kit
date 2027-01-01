@@ -114,8 +114,17 @@ introduce truncation error and a very small one can amplify roundoff.
 Check sensitivity to $h$ on representative frames. Omit `displacement`
 for exact products.
 
-Both displaced forces must come from the same energy function. Set
-`moe.mat_prob` to zero for element-specific experts. For Uni-Mol, set
+Choose a step large enough to resolve the motion. DeePMD rejects a step
+if either displaced coordinate is nonfinite or a nonzero shift rounds
+back to the original coordinate at input precision. For a neighbor
+pair active on both sides, DeePMD also rejects a step if the atoms
+move relative to each other but the same image gives identical
+displacement vectors at the precision used by the model. A uniform
+translation is a valid probe even when both forces agree.
+
+For element-specific experts, you can keep `moe.mat_prob` nonzero.
+The center and both sides of every probe share the same MAT draws.
+For Uni-Mol, set
 `dropout`, `emb_dropout`, `attention_dropout` and `activation_dropout`
 to zero. Both methods evaluate other supervised quantities at the
 undisplaced coordinates.

@@ -113,6 +113,28 @@ def _detach(value: Output) -> Output:
     return value.detach()
 
 
+def supports_ragged_batches(model: Model) -> bool:
+    """Check the row layout before planning training and validation batches.
+
+    The built-in selector preserves its site reduction across modes. Training
+    draws and contact observations change only the inputs to the site call.
+    The bound program checks the selected outputs before accepting this layout.
+    """
+    from deepmd.dpmodel.composition.evaluation.selection import (
+        has_graph_reduction,
+    )
+    from deepmd.execution.compile.capture import (
+        has_module_hooks,
+    )
+
+    return (
+        has_graph_reduction(model)
+        and not has_module_hooks(model)
+        and model.ragged_batches
+        and model.can_use_full_neighbors()
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Evaluator:
     """A reusable calculation that borrows state from one selected model.
@@ -140,6 +162,28 @@ class Evaluator:
     @property
     def frame_requirements(self) -> FrameRequirements:
         return self.computation.frame_requirements
+
+    @property
+    def compact_sites(self) -> Callable | None:
+        """Expose the selected site function only for an equivalent graph reduction."""
+        from deepmd.dpmodel.composition.evaluation.atomic import (
+            AtomicEvaluation,
+        )
+        from deepmd.execution.compile.capture import (
+            has_module_hooks,
+        )
+
+        compute = self.computation.compute
+        if (
+            type(compute) is AtomicEvaluation
+            and compute.model is self.model
+            and compute.graph_neighborhood is not None
+            and compute.graph_neighborhood is self.computation.neighborhood
+            and compute.outputs == self.responses.direct_outputs
+            and not has_module_hooks(self.model)
+        ):
+            return compute.sites
+        return None
 
     def prepare_graph(self, frames: AtomicFrames) -> PreparedGraph:
         """Prepare the central neighborhood without observing training history."""
@@ -522,7 +566,12 @@ def _check_precision(model: Model, selected: Computation, target: Target) -> Non
 
 
 def _resolve(
-    model: Model, request: Request, target: Target, *, deployment: bool = False
+    model: Model,
+    request: Request,
+    target: Target,
+    *,
+    deployment: bool = False,
+    frame_layout: Literal["padded", "packed"] | None = None,
 ) -> Evaluator:
     from deepmd.execution.kernels.matching.composition import (
         match,
@@ -534,6 +583,20 @@ def _resolve(
 
     needs = requirements(model, request)
     selected = model.select_computation(needs.direct_outputs, request.features)
+    if frame_layout is not None and frame_layout != selected.frame_requirements.layout:
+        if (
+            frame_layout != "packed"
+            or target.layout != "padded"
+            or not supports_ragged_batches(model)
+            or request.features
+        ):
+            raise ValueError(f"This calculation cannot use {frame_layout!r} frames")
+        selected = replace(
+            selected,
+            frame_requirements=replace(
+                selected.frame_requirements, layout=frame_layout
+            ),
+        )
     if selected.neighborhood is not None and target.geometry_dtype is None:
         from deepmd.execution.runtime.env import (
             GLOBAL_PT_FLOAT_PRECISION,
@@ -628,52 +691,45 @@ def bind(
     *,
     graph_method: str | None = None,
     compile: bool = False,
+    frame_layout: Literal["padded", "packed"] | None = None,
 ) -> Evaluator:
     """Bind live state and the required derivatives for one execution target.
 
     A selected graph search admits prefetched batches of the same layout.
     A compiled call traces the tensor operations after discrete selection.
+    A packed reader requires a program that also accepts concatenated rows.
     """
-    evaluator = _resolve(model, request, target)
+    evaluator = _resolve(model, request, target, frame_layout=frame_layout)
     if evaluator.kernel is not None:
         return evaluator
     if target.layout != "padded":
         if graph_method is not None or compile:
             raise ValueError("External neighbors cannot use an internal graph plan")
         return evaluator
-    if graph_method is None and not compile:
-        from deepmd.execution.geometry.candidates import (
-            bind_search,
-        )
-
-        return bind_search(evaluator)
+    packed = evaluator.frame_requirements.layout == "packed"
     if evaluator.computation.neighborhood is not None:
-        from deepmd.dpmodel.composition.evaluation.atomic import (
-            AtomicEvaluation,
-        )
-        from deepmd.execution.geometry.frames import (
-            graph_plan,
-        )
-
-        computation = evaluator.computation
-        compute = computation.compute
-        # The compact graph program implements the selected atomic reduction.
-        # A different callable can add terms even with identical parameters.
-        if (
-            type(compute) is AtomicEvaluation
-            and compute.model is model
-            and compute.neighborhood is computation.neighborhood
-            and not compute.features
-        ):
-            evaluator = replace(
-                evaluator, graph_method=graph_method, plan=graph_plan(evaluator)
+        compact = graph_method is not None or compile or packed
+        sites = evaluator.compact_sites if compact else None
+        if sites is not None:
+            from deepmd.execution.geometry.frames import (
+                graph_plan,
             )
-        else:
+
+            evaluator = replace(
+                evaluator, graph_method=graph_method, plan=graph_plan(evaluator, sites)
+            )
+        elif packed:
+            raise ValueError("The selected neighborhood requires padded frames")
+        elif (
+            evaluator.supports_candidates and evaluator.computation.site_offsets is None
+        ):
+            # Query points and paired sites own their search. A physical
+            # atom graph cannot represent their additional endpoints.
             from deepmd.execution.geometry.candidates import (
                 bind_search,
             )
 
-            method = graph_method or "auto"
+            method = graph_method or ("auto" if compile else None)
             evaluator = bind_search(
                 replace(evaluator, graph_method=method), method=method
             )

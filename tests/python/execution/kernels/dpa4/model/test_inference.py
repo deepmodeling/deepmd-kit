@@ -467,6 +467,63 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
 
     @pytest.mark.cuda_ci
+    @pytest.mark.usefixtures("triton_device")
+    @pytest.mark.parametrize("cuda_level", [0, 1])
+    def test_triton_rotation_provider(
+        self, monkeypatch: pytest.MonkeyPatch, cuda_level: int
+    ) -> None:
+        """Eager replay and export use the packed provider only with CUDA permission."""
+        if not wigner_runs.op_available():
+            pytest.skip("Requires the CUDA Wigner runs operator")
+
+        from unittest.mock import (
+            patch,
+        )
+
+        from deepmd.execution.kernels.device.nv.dpa4.triton.mixing import (
+            so2_rotate_mix,
+        )
+        from deepmd.execution.runtime.target import (
+            kernel_target,
+        )
+
+        monkeypatch.setenv("DP_TRITON_INFER", "2")
+        monkeypatch.setenv("DP_CUDA_INFER", str(cuda_level))
+        monkeypatch.setenv("DP_ACT_INFER", "1")
+        data = kernel_descriptor(self.nt, self.sel_mix, self.rcut).serialize()
+        data = jitter_zero_arrays(data, np.random.default_rng(29))
+        descriptor = DescrptDPA4.deserialize(data).to(self.device).eval()
+        functions = selected(descriptor)
+        assert functions.checkpoint
+        monkeypatch.setenv("DP_CUDA_INFER", str(1 - cuda_level))
+        monkeypatch.setenv("DP_TRITON_INFER", "0")
+        levels = {"DP_CUDA_INFER": str(cuda_level), "DP_TRITON_INFER": "2"}
+        snapshot = deepcopy(descriptor)
+        with kernel_target(self.device, trace_levels=levels):
+            frozen = select_functions(snapshot, device=self.device, deployment=True)
+        assert not frozen.checkpoint
+        for model, bound in ((descriptor, functions), (snapshot, frozen)):
+            for block in model.blocks:
+                conv = bound.layers[block.so2_conv]
+                assert conv.triton_value_path is not None
+                assert (conv.inference_runs is not None) is bool(cuda_level)
+
+        coord, *neighbors = self.inputs(torch.float32)
+        with patch.object(
+            so2_rotate_mix, "_rotate_mix_op", wraps=so2_rotate_mix._rotate_mix_op
+        ) as rotate:
+            output = descriptor(
+                coord.requires_grad_(), *neighbors, functions=functions
+            )[0]
+            forward = rotate.call_count
+            (gradient,) = torch.autograd.grad(output.sum(), coord)
+        assert gradient.abs().max() > 1e-10
+        assert rotate.call_count > forward == len(descriptor.blocks)
+        # Both invocations consume dense matrices or packed rows per edge.
+        for call in rotate.call_args_list:
+            assert call.args[4].ndim == (2 if cuda_level else 3)
+
+    @pytest.mark.cuda_ci
     @pytest.mark.parametrize(
         ("backend", "env_exp"),
         [("triton", None), ("cuda", None), ("cuda", 5), ("cutile", 5)],
@@ -514,7 +571,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         if backend == "triton":
             assert so2.flash_atten_fn is not None
             assert so2.triton_value_path is not None
-            assert functions.layers[wigner].keywords["target"].infer
+            assert functions.layers[wigner].keywords["target"].triton_infer
         elif backend == "cuda":
             assert so2.cuda_conv_fn is not None
             assert functions.geometry.__self__.radial is not None
@@ -522,7 +579,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         else:
             assert so2.flash_atten_fn is not None
             assert so2.cutile_value_path is not None
-            assert functions.layers[wigner].keywords["cutile"]
+            assert functions.layers[wigner].keywords["target"].cutile
 
         calls = trace_so2(monkeypatch, accelerated)
         actual = self._step(accelerated)
@@ -939,7 +996,7 @@ class TestDPA4RuntimeFeatures(RuntimeFrame):
         model = DescrptDPA4.deserialize(data).cpu().eval()
         functions = selected(model)
         so2 = next(x for x in model.modules() if isinstance(x, SO2Convolution))
-        assert functions.layers[so2].target.infer >= 1
+        assert functions.layers[so2].target.triton_infer >= 1
         assert functions.layers[so2].rotate_to_local_fn is not None
         assert functions.layers[so2].rotate_back_fn is not None
         mixers = [x for x in model.modules() if isinstance(x, DynamicRadialDegreeMixer)]

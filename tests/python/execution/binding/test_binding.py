@@ -2,7 +2,11 @@
 from dataclasses import (
     replace,
 )
+from functools import (
+    partial,
+)
 from typing import (
+    Any,
     ClassVar,
 )
 
@@ -22,6 +26,9 @@ from deepmd.atomistic.quantities import (
 from deepmd.dpmodel.composition.evaluation.computation import (
     Computation,
     DirectValues,
+)
+from deepmd.dpmodel.composition.evaluation.selection import (
+    EnergyModel,
 )
 from deepmd.dpmodel.composition.models.energy import (
     EnergyOutput,
@@ -270,6 +277,34 @@ def test_joint_checkpoint_prediction() -> None:
         torch.testing.assert_close(activations[name], standalone[name])
 
 
+def test_descriptor_hook_changes_features() -> None:
+    """A graph implementation must preserve the descriptor module call."""
+    from deepmd.dpmodel import (
+        build,
+    )
+    from deepmd.dpmodel.descriptor.representation.features import (
+        GraphFeatures,
+    )
+    from tests.cases.model_inputs.dpa4c import (
+        _config,
+    )
+
+    def shift(
+        module: torch.nn.Module, args: tuple[Any, ...], features: GraphFeatures
+    ) -> GraphFeatures:
+        return features._replace(invariant=features.invariant + 1)
+
+    model = build(_config()).cpu().eval()
+    positions = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64)
+    frames = AtomicFrames(positions, torch.tensor([[0, 1]]))
+    request = execution.Request(features=("descriptor",))
+    target = execution.Target(positions.device)
+    reference = execution.bind(model, request, target)(frames)
+    with model.get_descriptor().register_forward_hook(shift):
+        actual = execution.bind(model, request, target)(frames)
+    torch.testing.assert_close(actual["descriptor"], reference["descriptor"] + 1)
+
+
 def test_reciprocal_virial() -> None:
     """The wave vectors vary with the cell at fixed fractional coordinates."""
     positions, types = _batch()
@@ -313,26 +348,38 @@ def test_open_pair_virial_with_periodic_model() -> None:
     torch.testing.assert_close(joint["atom_virial"].sum(1), joint["virial"])
 
 
-@pytest.mark.parametrize("method", [None, "auto", "dense"])
-def test_selected_energy_and_prepared_graph(method: str | None) -> None:
-    """A selected readout scales both the force and its parameter derivative."""
+def _scaled_pair(variant: str) -> tuple[EnergyModel, EnergyModel]:
+    """Share one set of weights between the original and doubled equations."""
     from deepmd.dpmodel import (
         build,
     )
-    from deepmd.dpmodel.composition.evaluation.selection import (
-        EnergyModel,
-    )
 
-    class Twice(EnergyModel):
-        def select_computation(self, direct_outputs, features):
+    def twice(values: DirectValues) -> DirectValues:
+        for name in values.outputs:
+            values.outputs[name] = 2 * values.outputs[name]
+        return values
+
+    class TwiceSelected(EnergyModel):
+        def select_computation(
+            self, direct_outputs: tuple[str, ...], features: tuple[str, ...]
+        ) -> Computation:
             selected = super().select_computation(direct_outputs, features)
 
-            def compute(*args, **kwargs):
-                values = selected.compute(*args, **kwargs)
-                values.outputs["energy"] = 2 * values.outputs["energy"]
-                return values
+            def compute(*args: Any, **kwargs: Any) -> DirectValues:
+                return twice(selected.compute(*args, **kwargs))
 
             return replace(selected, compute=compute)
+
+    class TwiceForward(EnergyModel):
+        def forward(self, *args: Any, **kwargs: Any) -> DirectValues:
+            return twice(super().forward(*args, **kwargs))
+
+    class TwiceReduction(EnergyModel):
+        def _reduce_outputs(
+            self, outputs: tuple[str, ...], site: dict[str, torch.Tensor], *args: Any
+        ) -> None:
+            scaled = {**site, "energy": 2 * site["energy"]}
+            super()._reduce_outputs(outputs, scaled, *args)
 
     base = build(
         {
@@ -350,33 +397,97 @@ def test_selected_energy_and_prepared_graph(method: str | None) -> None:
             "fitting_net": {"neuron": [4], "precision": "float64", "seed": 17},
         }
     ).cpu()
-    model = Twice(atomic_model_=base.atomic_model)
+    kind = {
+        "compute": TwiceSelected,
+        "forward": TwiceForward,
+        "reduction": TwiceReduction,
+        "hook": EnergyModel,
+    }[variant]
+    model = kind(atomic_model_=base.atomic_model).cpu().train()
+    if variant == "hook":
+        model.register_forward_hook(lambda module, args, values: twice(values))
+    return base, model
+
+
+@pytest.mark.parametrize("variant", ["compute", "forward", "reduction", "hook"])
+@pytest.mark.parametrize(
+    ("method", "compile"),
+    [(None, False), ("auto", False), ("dense", False), ("dense", True)],
+)
+def test_selected_energy_and_prepared_graph(
+    variant: str, method: str | None, compile: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Search and capture preserve the whole equation through a force update."""
+    from torch._dynamo.testing import (
+        CompileCounterWithBackend,
+    )
+
+    base, model = _scaled_pair(variant)
     positions = torch.zeros((1, 2, 3), dtype=torch.float64)
     positions[0, 1, 0] = 1.0
     frames = AtomicFrames(positions, torch.tensor([[0, 1]]))
-    request = execution.Request(("energy", "force"), parameter_gradients=("force",))
+    direct = ("atom_energy", "energy")
+    request = execution.Request((*direct, "force"), parameter_gradients=("force",))
     target = execution.Target(positions.device)
     fitting = base.get_fitting_net()
     members = set(vars(fitting))
-    reference = execution.bind(base, request, target)(frames)
-    evaluate = execution.bind(model, request, target, graph_method=method)
-    assert set(vars(fitting)) == members
     weights = tuple(p for p in model.parameters() if p.requires_grad)
 
-    def gradients(result):
-        return torch.autograd.grad(result["force"][0, 1, 0], weights, allow_unused=True)
+    def reference() -> dict[str, torch.Tensor]:
+        # Differentiate the original module directly, outside execution.bind.
+        x = positions.clone().requires_grad_()
+        batch = AtomicFrames(x, frames.atom_types)
+        selected = base.select_computation(direct, ())
+        values = selected.compute(batch, *selected.neighborhood(batch))
+        expected = {name: 2 * values.outputs[name] for name in direct}
+        (slope,) = torch.autograd.grad(expected["energy"].sum(), x, create_graph=True)
+        return {**expected, "force": -slope}
 
-    expected = gradients(reference)
+    expected = reference()
+    gradients = torch.autograd.grad(
+        expected["force"].square().sum(), weights, allow_unused=True
+    )
+    assert any(g is not None and g.abs().max() > 1e-8 for g in gradients)
+    if compile:
+        counter = CompileCounterWithBackend("aot_eager")
+        monkeypatch.setattr(torch, "compile", partial(torch.compile, backend=counter))
+    evaluate = execution.bind(
+        model, request, target, graph_method=method, compile=compile
+    )
+    assert set(vars(fitting)) == members
     prepared = evaluate.prepare_graph(frames)
+    optimizer = torch.optim.SGD(weights, lr=1e-3)
     for batch in (None, prepared):
+        optimizer.zero_grad(set_to_none=True)
         actual = evaluate(frames, prepared_batch=batch)
         for name in request.outputs:
-            torch.testing.assert_close(actual[name], 2 * reference[name])
-        for value, original in zip(gradients(actual), expected, strict=True):
-            if original is None:
-                assert value is None
-            else:
-                torch.testing.assert_close(value, 2 * original)
+            torch.testing.assert_close(actual[name], expected[name])
+        actual["force"].square().sum().backward()
+        torch.testing.assert_close(tuple(p.grad for p in weights), gradients)
+    if compile:
+        assert counter.frame_count > 0
+    optimizer.step()
+    updated = reference()
+    assert not torch.allclose(updated["force"], expected["force"], rtol=1e-7, atol=1e-7)
+    reused = evaluate(frames, prepared_batch=prepared)
+    fresh = execution.bind(model, request, target)(frames)
+    model.eval()
+    if compile:
+        before_validation = counter.frame_count
+    validate = execution.bind(
+        model,
+        execution.Request(request.outputs),
+        target,
+        graph_method=method,
+        compile=compile,
+    )
+    with torch.no_grad():
+        prediction = validate(frames)
+    if compile:
+        assert counter.frame_count > before_validation
+    for name in request.outputs:
+        for result in (reused, fresh, prediction):
+            torch.testing.assert_close(result[name], updated[name])
     positions[0, 1, 0] += 0.1
     with pytest.raises(ValueError, match="different binding or frame batch"):
         evaluate(frames, prepared_batch=prepared)

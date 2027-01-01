@@ -49,13 +49,15 @@ from deepmd.dpmodel.neighbor.local.selection import (
 from deepmd.dpmodel.neighbor.local.sites import (
     bind_molecular_edges,
 )
+from deepmd.dpmodel.neighbor.local.virtual_sites import (
+    site_indices,
+)
 from deepmd.execution.search import method as graph_builder
 from deepmd.execution.search.dense import (
     build_bounded_graph,
 )
 from deepmd.execution.search.method import build_ranked_graph as device_ranked_graph
 from deepmd.tensors.array_api import (
-    xp_check_all,
     xp_type_indices,
 )
 
@@ -168,25 +170,34 @@ class BatchGraph(NamedTuple):
         return self._replace(graph=ordered_edge_view(graph, order))
 
     def reconnect(
-        self, positions: torch.Tensor, strain: torch.Tensor | None
+        self,
+        positions: torch.Tensor,
+        strain: torch.Tensor | None,
+        *,
+        grid: torch.Tensor | None,
+        offsets: torch.Tensor | None,
     ) -> "BatchGraph":
-        """Attach the current Cartesian and strain pullbacks to selected edges.
+        """Attach current input variations while retaining the selected images.
 
-        A lattice image has the same Cartesian increment as its source.
-        Its strain increment uses the original image position, including
-        the cell translation. Keeping the two endpoint values separate
-        preserves each descriptor's rounding before subtraction.
+        The zero-valued Cartesian increments preserve rounded image endpoints.
+        Strain moves the physical images and leaves Cartesian moments fixed.
+        Complete molecules additionally consume the compact coordinates.
         """
+        if (
+            strain is None
+            and not positions.requires_grad
+            and (grid is None or not grid.requires_grad)
+            and (offsets is None or not offsets.requires_grad)
+        ):
+            return self
         graph = self.graph
         index = self.node_index
-        if (
-            index is None
-            or graph.coord is not None
-            or len(index) != positions.numel() // 3
-        ):
-            raise ValueError("Frame pullbacks require one selected row per atom slot")
-        source, center = graph.edge_index
+        assert index is not None
+        if grid is not None:
+            positions = torch.cat((positions, grid), dim=1)
         delta = (positions - positions.detach()).reshape(-1, 3)[index]
+        source, center = graph.edge_index
+        selection = graph.selection
 
         def deform(
             value: torch.Tensor, shift: torch.Tensor, row: torch.Tensor
@@ -197,25 +208,57 @@ class BatchGraph(NamedTuple):
             transform = strain[row // positions.shape[1]].to(value.dtype)
             return value + (transform @ value.unsqueeze(-1)).squeeze(-1)
 
-        selection = graph.selection
+        if offsets is not None:
+            assert selection is not None and selection.displacements is not None
+            local = graph.n_local // 2 if graph.n_local is not None else None
+            sites = site_indices(graph.n_node // 2, local, len(index))
+            first, second = sites.owner[source], sites.owner[center]
+            # Cancel common motion before summation. Coincident partners can
+            # exert opposite forces much larger than the net force on an atom.
+            shift = torch.where(
+                (first != second)[:, None], delta[first] - delta[second], 0.0
+            )
+            physical = deform(selection.displacements, shift, index[second])
+            offset = offsets.reshape(-1, 3)[index]
+            change = torch.where(
+                sites.is_virtual[:, None], (offset - offset.detach())[sites.owner], 0.0
+            )
+            motion = physical - physical.detach() + (change[source] - change[center])
+            # The paired-site selection assigns the full relative variation
+            # to the source, including for views that cast endpoints separately.
+            sources = selection.sources
+            if sources is not None:
+                sources = sources + motion.to(sources.dtype)
+            selection = replace(selection, sources=sources, displacements=physical)
+            vectors = graph.edge_vec + motion.to(graph.edge_vec.dtype)
+            return self._replace(
+                graph=replace(graph, edge_vec=vectors, selection=selection)
+            )
+
         shift = delta[source] - delta[center]
         rows = index[center]
-        vectors = deform(graph.edge_vec, shift, rows)
+        displacement = selection.displacements if selection is not None else None
+        if displacement is None:
+            vectors = deform(graph.edge_vec, shift, rows)
+        else:
+            displacement = deform(displacement, shift, rows)
+            motion = displacement - displacement.detach()
+            vectors = graph.edge_vec + motion.to(graph.edge_vec.dtype)
         if selection is not None:
             sources = selection.sources
             if sources is not None:
                 sources = deform(sources, delta[source], rows)
-            displacements = selection.displacements
-            if displacements is not None:
-                displacements = deform(displacements, shift, rows)
             selection = replace(
                 selection,
                 centers=deform(selection.centers, delta, index),
                 sources=sources,
-                displacements=displacements,
+                displacements=displacement,
             )
+        coord = graph.coord
+        if coord is not None:
+            coord = deform(coord, delta, index)
         return self._replace(
-            graph=replace(graph, edge_vec=vectors, selection=selection)
+            graph=replace(graph, edge_vec=vectors, selection=selection, coord=coord)
         )
 
     def bind_molecular_edges(
@@ -266,13 +309,24 @@ class BatchGraph(NamedTuple):
         )
 
 
-def _geometry_inputs(frames: "AtomicFrames") -> tuple[torch.Tensor, ...]:
-    return (
-        frames.positions,
-        frames.atom_types,
-        *((frames.cell,) if frames.pbc else ()),
-        *(value.values for value in frames.conditions.values() if value is not None),
-    )
+def check_preparable(frames: "AtomicFrames") -> None:
+    """A selected graph stores Cartesian endpoints without integer image shifts."""
+    if frames.pbc is True and frames.cell.requires_grad:
+        raise ValueError(
+            "Prepared graphs do not retain integer image shifts for cell gradients. "
+            "Evaluate directly or request virial for strain."
+        )
+
+
+def _geometry_inputs(frames: "AtomicFrames") -> dict[str, torch.Tensor]:
+    check_preparable(frames)
+    tensors = {"positions": frames.positions, "atom_types": frames.atom_types}
+    if frames.pbc is True:
+        tensors["cell"] = frames.cell
+    for name, value in frames.conditions.items():
+        if value is not None:
+            tensors[f"conditions.{name}"] = value.values
+    return tensors
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,7 +335,7 @@ class PreparedGraph:
 
     owner: "Evaluator"
     batch: BatchGraph
-    inputs: tuple[tuple[torch.Tensor, int], ...]
+    inputs: dict[str, tuple[torch.Tensor, int]]
     offsets: torch.Tensor | None
 
     @classmethod
@@ -289,36 +343,43 @@ class PreparedGraph:
         cls, owner: "Evaluator", frames: "AtomicFrames", batch: BatchGraph
     ) -> "PreparedGraph":
         tensors = _geometry_inputs(frames)
-        if any(value.is_inference() for value in tensors):
+        if any(value.is_inference() for value in tensors.values()):
             raise ValueError("Graph preparation requires versioned input tensors")
+        # Training reconstructs boundaries from frame counts on each call.
+        # Keep their values independent of writes through the original view.
+        offsets = frames.slot_offsets
         return cls(
             owner,
             batch,
-            tuple((value, value._version) for value in tensors),
-            frames.slot_offsets,
+            {name: (value, value._version) for name, value in tensors.items()},
+            offsets.clone() if offsets is not None else None,
         )
 
     def consume(self, owner: "Evaluator", frames: "AtomicFrames") -> BatchGraph:
         tensors = _geometry_inputs(frames)
+        offsets = frames.slot_offsets
         if (
             owner is not self.owner
-            or len(tensors) != len(self.inputs)
-            or (self.offsets is None) != (frames.slot_offsets is None)
+            or tensors.keys() != self.inputs.keys()
+            or (self.offsets is None) != (offsets is None)
             or any(
-                not current.is_set_to(original) or original._version != version
-                for current, (original, version) in zip(
-                    tensors, self.inputs, strict=True
-                )
+                original._version != version
+                or tensors[name].is_inference()
+                or tensors[name]._version != version
+                or tensors[name].dtype != original.dtype
+                or tensors[name].is_neg() != original.is_neg()
+                or not tensors[name].is_set_to(original)
+                for name, (original, version) in self.inputs.items()
             )
         ):
             raise ValueError(
                 "Prepared graph belongs to a different binding or frame batch"
             )
-        if self.offsets is not None:
-            xp_check_all(
-                self.offsets == frames.slot_offsets,
-                "Prepared graph requires the same frame boundaries",
-            )
+        if self.offsets is not None and (
+            self.offsets.device != offsets.device
+            or not torch.equal(self.offsets, offsets)
+        ):
+            raise ValueError("Prepared graph requires the same frame boundaries")
         return self.batch
 
 

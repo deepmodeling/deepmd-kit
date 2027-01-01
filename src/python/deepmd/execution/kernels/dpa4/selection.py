@@ -67,8 +67,10 @@ from deepmd.dpmodel.descriptor.embedding import (
 )
 from deepmd.execution.kernels.device.nv.launch.policy import (
     cuda_infer_level,
+    cuda_train_level,
     triton_infer_level,
     triton_train_level,
+    use_cute_infer,
     use_cutile_infer,
 )
 from deepmd.execution.kernels.matching.compact import (
@@ -125,7 +127,7 @@ def bind_gated_activation(
         and not layer.mlp_bias
         and layer.experts is None
         and register_footprint_ok
-        and max(target.infer, target.train) >= 1
+        and target.triton_enabled
     ):
         from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.gated_activation import (
             fused_gated_activation,
@@ -144,7 +146,7 @@ def gated_activation(
     target: KernelTarget,
     kernel: Callable,
 ) -> torch.Tensor | None:
-    if gate is None and target.active(layer, x):
+    if gate is None and target.triton_active(layer, x):
         n_focus, n_edge = x.shape[0], x.shape[1]
         weight = layer.gate_linear.weight.view(
             layer.channels, layer.n_focus, layer.lmax * layer.channels
@@ -166,7 +168,7 @@ def bind_equivariant_norm(
     # One program reduces one packed node. The largest tile spans
     # 64 values per lane across eight warps.
     width = (layer.lmax + 1) ** 2 * layer.channels
-    if target.train and layer.n_focus == 1 and width <= 16384:
+    if target.triton_train and layer.n_focus == 1 and width <= 16384:
         from deepmd.execution.kernels.device.nv.launch.triton_operands import (
             TRITON_AVAILABLE,
         )
@@ -208,7 +210,7 @@ def bind_zonal_product(
     # (E, D-1, C) tensor that dominates the cost of this module. The fused
     # operator keeps it in registers and reduces through the destination CSR.
     if (
-        cuda_infer_level() >= 1
+        target.cuda_infer >= 1
         and get_xp_precision(torch, layer.precision) is torch.float32
     ):
         from deepmd.execution.kernels.device.nv.dpa4.cuda.zonal_scatter import (
@@ -274,12 +276,11 @@ def _accelerated_monomials(
     max_power: int,
     *,
     target: KernelTarget,
-    cutile: bool,
 ) -> torch.Tensor | None:
     """Evaluate a supported inference basis on the selected CUDA backend."""
     exponents = layer._monomial_exponents_flat.get(exp_name)
-    use_cutile = cutile and target.export_device is None and edge_quaternion.is_cuda
-    use_triton = target.infer and is_nvidia(target.device(edge_quaternion))
+    use_cutile = target.cutile and edge_quaternion.is_cuda
+    use_triton = target.triton_infer and is_nvidia(target.device(edge_quaternion))
     if (
         exponents is not None
         and not layer.training
@@ -466,12 +467,12 @@ def bind_grid(layer: BaseGridNet, target: KernelTarget) -> GridProduct | None:
         return None
     slots = layer.projector.coeff_dim
     inference, full = None, False
-    if cuda_infer_level() >= 1:
+    if target.cuda_infer >= 1:
         inference, full = _cuda_product(layer, slots, target)
     training = None
     # Inversion uses disjoint parity tiles at every width. Ordinary
     # training grids cross the measured fusion threshold at 75 slots.
-    if target.train and (layer._project_inversion or slots >= 75):
+    if target.triton_train and (layer._project_inversion or slots >= 75):
         from deepmd.execution.kernels.device.nv.launch.triton_operands import (
             TRITON_AVAILABLE,
         )
@@ -693,16 +694,27 @@ def select_functions(
     canonical: bool = False,
 ) -> DPA4Functions:
     """Select operations by exact equation type, keeping the parameter owners live."""
+    # Live modules may alternate between training and validation. A frozen
+    # evaluation never consumes the training implementations.
+    training = not deployment or module.training
     target = KernelTarget(
-        triton_infer_level(), triton_train_level(), device if deployment else None
+        triton_infer=triton_infer_level(),
+        triton_train=triton_train_level() if training else 0,
+        cuda_infer=cuda_infer_level(),
+        cuda_train=cuda_train_level() if training else 0,
+        cute=not deployment and use_cute_infer(),
+        cutile=not deployment and use_cutile_infer(),
+        export_device=device if deployment else None,
     )
+    if sum((target.triton_infer > 0, target.cute, target.cutile)) > 1:
+        raise ValueError(
+            "Enable at most one of DP_TRITON_INFER, DP_CUTE_INFER and DP_CUTILE_INFER."
+        )
     layers = {}
     for layer in module.modules():
         if type(layer) is WignerDCalculator:
-            if target.infer or use_cutile_infer():
-                layers[layer] = partial(
-                    _accelerated_monomials, target=target, cutile=use_cutile_infer()
-                )
+            if target.triton_infer or target.cutile:
+                layers[layer] = partial(_accelerated_monomials, target=target)
         elif (select := _IMPLEMENTATIONS.get(type(layer))) is not None:
             operation = select(layer, target)
             if operation is not None:
@@ -744,7 +756,7 @@ def _geometry(
         if all(block.supports_packed_wigner(training=True) for block in blocks):
             training_runs = widest.cuda_value_train
     radial = wigner = None
-    if cuda_infer_level() >= 1:
+    if target.cuda_infer >= 1:
         from deepmd.execution.kernels.device.nv.dpa4.cuda.edge_radial import (
             make_cuda_edge_radial,
         )

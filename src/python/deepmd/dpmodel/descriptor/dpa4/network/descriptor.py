@@ -1440,6 +1440,11 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         descriptor = xp.reshape(features.invariant, (nf, nloc, self.get_dim_out()))
         return descriptor, None, None, None, None
 
+    @property
+    def geometry_precision(self) -> str:
+        """Precision of the edge vectors entering the equivariant basis."""
+        return self.compute_precision
+
     def graph_output_dtype(self, xp: Any, edge_dtype: Any) -> Any:
         """The invariant readout uses the global floating-point precision."""
         return get_xp_precision(xp, "global")

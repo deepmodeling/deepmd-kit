@@ -3,6 +3,9 @@ from __future__ import (
     annotations,
 )
 
+from typing import (
+    TYPE_CHECKING,
+)
 from unittest.mock import (
     Mock,
 )
@@ -46,11 +49,19 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.kernels.matching.registration import (
     torch_operators_only,
 )
+from tests.cases.model_inputs.dpa4c import (
+    _compressed_config,
+)
 from tests.python.execution.graph_inputs.differentiable import (
     _fx_identity,
     _h3,
     _ser_model,
 )
+
+if TYPE_CHECKING:
+    from deepmd.execution.binding.evaluator import (
+        Evaluator,
+    )
 
 
 def test_joint_readout_fparam_energy_force_and_weights() -> None:
@@ -495,6 +506,81 @@ def test_hvp_and_joint_hessian_mixed_derivatives(custom: bool) -> None:
                 (g_fp,) = torch.autograd.grad(out["hessian"].square().sum(), fp)
                 hess_got[tag] = (out["hessian"].detach(), g_fp)
             torch.testing.assert_close(hess_got["compiled"], hess_got["eager"])
+
+
+@pytest.mark.parametrize(
+    ("method", "compile"), [(None, False), ("dense", False), ("auto", True)]
+)
+def test_force_difference_geometry_precision(
+    method: str | None, compile: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resolved FP64 probe can disappear in the FP32 edge calculation."""
+    model = build(_compressed_config()).cpu().eval()
+    coord = torch.zeros((1, 4, 3), dtype=torch.float64)
+    coord[0, :, 0] = coord.new_tensor([0, 0, 1, 9])
+    frames = AtomicFrames(coord, torch.tensor([[0, -1, 1, 0]]))
+    target = execution.Target(coord.device, geometry_dtype=coord.dtype)
+    probe = coord.new_zeros((3, 3, 1))
+    probe[:, 0, 0] = coord.new_tensor([-1, 1, -1])
+
+    def bind(step: float) -> Evaluator:
+        request = execution.Request(
+            ("hvp",),
+            hvp_method="finite_difference",
+            step=step,
+            parameter_gradients=("hvp",),
+        )
+        evaluate = execution.bind(
+            model, request, target, graph_method=method, compile=compile
+        )
+        if compile:
+            monkeypatch.setattr(evaluate.executor, "_compiler", _fx_identity)
+        return evaluate
+
+    small = bind(1e-9)
+    prepared = small.prepare_graph(frames)
+    for batch in (None, prepared):
+        with pytest.raises(ValueError, match="working geometry precision"):
+            small(
+                frames,
+                hvp_probe=probe,
+                prepared_batch=batch,
+                geometries=[] if batch is not None else None,
+            )
+    # Only the isolated atom moves relative to the translating pair.
+    rigid = probe.clone()
+    rigid[0, 0] = 1
+    result = small(frames, hvp_probe=rigid, prepared_batch=prepared)
+    torch.testing.assert_close(result["hvp"], torch.zeros_like(result["hvp"]))
+
+    records = []
+    resolved = bind(1e-3)(frames, hvp_probe=probe, geometries=records)
+    assert len(records) == 3
+    weights = tuple(p for p in model.parameters() if p.requires_grad)
+    gradients = torch.autograd.grad(
+        resolved["hvp"].square().sum(), weights, allow_unused=True
+    )
+    assert any(g is not None and g.abs().max() > 0 for g in gradients)
+
+
+def test_force_difference_across_periodic_images() -> None:
+    """Moving by a lattice vector can reproduce a bond with a different image."""
+    model = build(_compressed_config()).cpu().eval()
+    coord = torch.zeros((1, 2, 3), dtype=torch.float64)
+    coord[0, 1, 0] = 5
+    frames = AtomicFrames(
+        coord, torch.tensor([[0, 1]]), pbc=True, cell=8 * torch.eye(3).double()
+    )
+    probe = coord.new_zeros((2, 3, 1))
+    probe[1, 0] = 1
+    evaluate = execution.bind(
+        model,
+        execution.Request(("hvp",), hvp_method="finite_difference", step=4.0),
+        execution.Target(coord.device, geometry_dtype=coord.dtype),
+        graph_method="dense",
+    )
+    result = evaluate(frames, hvp_probe=probe)
+    torch.testing.assert_close(result["hvp"], torch.zeros_like(result["hvp"]))
 
 
 def test_eval_mixed_derivatives_bypass_first_order_fused_operators() -> None:

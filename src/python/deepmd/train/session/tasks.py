@@ -20,6 +20,7 @@ from pathlib import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
 )
 
 from deepmd.atomistic.frames import (
@@ -172,6 +173,14 @@ class TrainingTask:
     def executor(self) -> ModelExecutor | None:
         """The training compiler owns the graphs discarded at precision changes."""
         return self.training_evaluator.executor if self.training_evaluator else None
+
+    def frame_layout(self, *, training: bool) -> Literal["packed", "padded"]:
+        """Require packed support if any source in this split delivers flat rows."""
+        data = self.training_data if training else self.validation_data
+        for source in iter_data_sources(data):
+            if getattr(source, "ragged_batches", False):
+                return "packed"
+        return "padded"
 
     @cached_property
     def validation_snapshot(self) -> str:
@@ -351,8 +360,8 @@ def bind_task_data(task: TrainingTask, config: TrainingTaskConfig) -> None:
     Generalized forces and full Hessians require rectangular batches. Under
     mix:N the batch layout also determines the nominal step count of an epoch.
     """
-    from deepmd.execution.kernels.matching.compact import (
-        model_supports_ragged_batches,
+    from deepmd.execution.binding.evaluator import (
+        supports_ragged_batches,
     )
 
     # Retain the readout axes until the reader projects labels onto the
@@ -376,9 +385,9 @@ def bind_task_data(task: TrainingTask, config: TrainingTaskConfig) -> None:
                 "input or batch metadata. Choose a different label name."
             )
     requirements = [*labels, *task.conditions]
-    ragged = (
-        model_supports_ragged_batches(task.model) and task.loss.supports_ragged_batches
-    )
+    # The budget precedes calibration and parameter sharing. Only promise
+    # layouts that execution can guarantee before binding the live weights.
+    ragged = task.loss.supports_ragged_batches and supports_ragged_batches(task.model)
     for split, data in (
         ("training", task.training_data),
         ("validation", task.validation_data),

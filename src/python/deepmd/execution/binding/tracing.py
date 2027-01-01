@@ -2,6 +2,9 @@
 """Symbolic traces of graph models with live parameter bindings."""
 
 import json
+from contextlib import (
+    nullcontext,
+)
 from dataclasses import (
     replace,
 )
@@ -42,7 +45,6 @@ from deepmd.execution.compile.capture import (
 from deepmd.execution.compile.state import (
     StateSlot,
     bind_state,
-    slot_values,
 )
 from deepmd.execution.geometry.frames import (
     GraphCall,
@@ -164,12 +166,11 @@ def _descriptor_key(descriptor: torch.nn.Module) -> tuple:
 def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
     """Identify energy branches that can share the same compiled lower.
 
-    FX captures shared trainable weights, the spin masks and cutoff schedule,
-    the reference convention, and analytical terms. Branch-specific frozen
-    weights, contact edges, vacuum conditions and biases enter as live inputs.
+    The spin masks, cutoff schedule, reference convention and analytical
+    terms can change the operations recorded by FX. Registered tensors
+    read by those operations enter as live inputs.
     Only the plain sum of one learned model and an analytical potential can
-    share a composition trace. Other combinations capture their own weights
-    and type mappings.
+    share a composition trace. Other combinations keep separate traces.
     """
     atomic = getattr(model, "atomic_model", None)
     if atomic is None or model_output_kind(model) != "ener":
@@ -241,6 +242,7 @@ def model_program(
     inputs: GraphInputs,
     *,
     slots: tuple[StateSlot, ...],
+    state: tuple[torch.Tensor, ...],
     joint: bool,
     topology_names: tuple[str, ...],
     probes: torch.Tensor | None = None,
@@ -262,7 +264,9 @@ def model_program(
     inputs
         Graph fields bound to the current physical batch.
     slots
-        Task state promoted to FX placeholders.
+        Explicit state bindings for a joint trace.
+    state
+        Registered tensors in the bound task slot order.
     joint
         Whether to differentiate the original function before lowering.
     topology_names
@@ -281,7 +285,6 @@ def model_program(
     model = call.model
     geometry = inputs.graph
     trace_device = geometry.edge_vec.device
-    state = slot_values(slots)
     probe_count = 0 if probes is None else probes.shape[-1]
     if compute_hessian:
         probe_count = 1
@@ -355,7 +358,7 @@ def model_program(
         n_global = (
             values[arguments.global_arg] if arguments.global_arg is not None else None
         )
-        with bind_state(slots, values[arguments.state]):
+        with bind_state(slots, values[arguments.state]) if joint else nullcontext():
             result = graph.evaluate(
                 model,
                 topologies,
@@ -376,7 +379,8 @@ def model_program(
 
     return TensorProgram(
         fn,
-        arguments.tensor_args(state),
+        arguments.tensor_args(state) if joint else arguments.data,
+        captured_state=() if joint else state,
         joint=joint,
         direction_arg=arguments.direction_arg if compute_hessian else None,
         bounded=selection is not None,

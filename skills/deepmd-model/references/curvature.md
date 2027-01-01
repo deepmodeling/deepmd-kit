@@ -74,8 +74,19 @@ square root of that average.
 
 For finite differences each coordinate moves by `±displacement`.
 The estimate is `[F(x − step z) − F(x + step z)] / (2 step)`. Energy,
-force and virial targets still refer to `x`. For element-specific
-experts set `moe.mat_prob` to zero. For Uni-Mol disable `dropout`,
+force and virial targets still refer to `x`.
+
+Choose a step large enough to resolve the motion. DeePMD rejects a step
+if either displaced coordinate is nonfinite or a nonzero shift rounds
+back to the original coordinate at input precision. For a neighbor
+pair active on both sides, DeePMD also rejects a step if the atoms
+move relative to each other but the same image gives identical
+displacement vectors at the precision used by the model. A uniform
+translation is a valid probe even when both forces agree.
+
+For element-specific experts, you can keep `moe.mat_prob` nonzero.
+The center and both sides of every probe share the same MAT draws.
+For Uni-Mol disable `dropout`,
 `emb_dropout`, `attention_dropout` and `activation_dropout` so the
 two displaced evaluations use the same energy function.
 

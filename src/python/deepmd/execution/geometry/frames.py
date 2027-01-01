@@ -65,6 +65,8 @@ from deepmd.execution.geometry.layout import (
 )
 from deepmd.execution.response.curvature import (
     assemble_hessian,
+    expand_directions,
+    force_difference,
     physical_hessians,
 )
 from deepmd.execution.response.edges import (
@@ -79,6 +81,7 @@ if TYPE_CHECKING:
         AtomicFrames,
     )
     from deepmd.dpmodel.composition.evaluation.computation import (
+        Computation,
         DirectValues,
     )
     from deepmd.dpmodel.neighbor.local.ownership import (
@@ -192,7 +195,7 @@ class GraphPlan(NamedTuple):
     displaced: GraphCall | None
 
 
-def graph_plan(evaluate: "Evaluator") -> GraphPlan:
+def graph_plan(evaluate: "Evaluator", sites: Callable) -> GraphPlan:
     """Lower resolved physical responses to the compact graph tensor layout.
 
     The graph program names response slots by their physical operation. Public
@@ -218,7 +221,6 @@ def graph_plan(evaluate: "Evaluator") -> GraphPlan:
         keys = keys | {"mask_mag"}
     if request.step is not None:
         keys = keys - {"hvp"}
-    sites = evaluate.computation.compute.sites
     center = GraphCall(
         model,
         keys,
@@ -800,6 +802,7 @@ def evaluate_frames(
     plan: GraphPlan,
     frames: "AtomicFrames",
     *,
+    computation: "Computation",
     method: str | None,
     executor: "ModelExecutor | None",
     prepared: BatchGraph | None,
@@ -814,10 +817,6 @@ def evaluate_frames(
     from deepmd.dpmodel.composition.evaluation.computation import (
         DirectValues,
     )
-    from deepmd.execution.response.differentiate import (
-        _expand,
-        force_difference,
-    )
 
     positions, types = frames.positions, frames.atom_types
     counts = None if frames.slot_offsets is None else frames.slot_offsets.diff()
@@ -829,10 +828,14 @@ def evaluate_frames(
     full = plan.center.fields.second and "hessian" in plan.center.request
     probes = None
     if directions is not None and displaced is None:
-        probes = _expand(directions, rows, positions).movedim(0, -1)
+        probes = expand_directions(directions, rows, positions).movedim(0, -1)
 
     def submit(
-        call: GraphCall, coord: torch.Tensor, *, center: bool
+        call: GraphCall,
+        coord: torch.Tensor,
+        records: list[BatchGraph] | None,
+        *,
+        center: bool,
     ) -> dict[str, torch.Tensor]:
         return evaluate_batch(
             call,
@@ -844,7 +847,7 @@ def evaluate_frames(
             executor=executor,
             prepared_batch=prepared if center else None,
             displaced=not center,
-            geometries=geometries,
+            geometries=records,
             geometry_dtype=coord.dtype,
             compute_hessian=full and center,
             probes=None if full else probes,
@@ -852,15 +855,22 @@ def evaluate_frames(
             **conditions,
         )
 
-    output = submit(plan.center, positions, center=True)
+    output = {}
+    if (
+        not plan.center.mask_only
+        or plan.center.observe is not None
+        or geometries is not None
+    ):
+        output = submit(plan.center, positions, geometries, center=True)
     if displaced is not None:
 
-        def force_at(coord: torch.Tensor) -> torch.Tensor:
-            return submit(plan.displaced, coord, center=False)["force"].reshape(-1, 3)[
-                rows
-            ]
+        def force_at(coord: torch.Tensor, sides: list[BatchGraph]) -> torch.Tensor:
+            side = submit(plan.displaced, coord, sides, center=False)
+            return side["force"].reshape(-1, 3)[rows]
 
-        output["hvp"] = force_difference(force_at, displaced, step)
+        output["hvp"] = force_difference(
+            force_at, displaced, directions, step, computation, frames, geometries
+        )
     elif probes is not None:
         if full:
             # A complete matrix already contains all force pullbacks. Its

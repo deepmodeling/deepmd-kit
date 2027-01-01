@@ -8,6 +8,9 @@ from dataclasses import (
     dataclass,
     replace,
 )
+from functools import (
+    partial,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -127,6 +130,49 @@ def _element_tables(atomic: BaseAtomicModel) -> dict[str, TypeEmbedding]:
     return tables
 
 
+def _edge_geometry(
+    component: BaseAtomicModel | BaseDescriptor,
+    graph: NeighborGraph,
+    types: Array,
+) -> list[tuple[NeighborGraph, str | None]]:
+    """Resolve the same local views as the site calculation without evaluating it."""
+    from deepmd.dpmodel.descriptor.representation.hybrid import (
+        DescrptHybrid,
+    )
+
+    if isinstance(component, LinearEnergyAtomicModel):
+        weights = component.constant_weights()
+        indices = [
+            i for i in range(len(component.models)) if weights is None or weights[i]
+        ]
+        inputs = component._child_inputs(graph, types, indices)
+        return [
+            view
+            for i, (child, nodes) in zip(indices, inputs, strict=True)
+            for view in _edge_geometry(component.models[i], child, nodes)
+        ]
+    if isinstance(component, DPAtomicModel):
+        component = component.descriptor
+    if isinstance(component, DescrptHybrid):
+        return [
+            view
+            for leaf, child in zip(
+                component.descrpt_list, component.child_graphs(graph), strict=True
+            )
+            for view in _edge_geometry(leaf, child, types)
+        ]
+    precision = None
+    if isinstance(component, BaseDescriptor):
+        layers = component.response_layers(graph, types)
+        if layers is not None:
+            graph = replace(graph, edge_mask=layers[0])
+        if graph.selection is None:
+            precision = getattr(component, "geometry_precision", None) or getattr(
+                component, "precision", None
+            )
+    return [(graph, precision)]
+
+
 @dataclass(frozen=True, slots=True)
 class AtomicEvaluation:
     """Selected readouts and the site calculation that supplies their inputs."""
@@ -135,9 +181,11 @@ class AtomicEvaluation:
     outputs: tuple[str, ...]
     features: tuple[str, ...]
     sites: Callable
-    neighborhood: Neighborhood
+    graph_neighborhood: Neighborhood | None
 
     def bind_functions(self, choose: Callable) -> "AtomicEvaluation":
+        if self.sites is not self.model.atomic_model:
+            return self
         return replace(self, sites=self.model.atomic_model.bind_functions(choose))
 
     def __call__(
@@ -316,6 +364,10 @@ class DPModelBase:
         self, direct_outputs: tuple[str, ...], features: tuple[str, ...]
     ) -> Computation:
         """Select one graph calculation for the requested outputs and features."""
+        from deepmd.dpmodel.composition.evaluation.selection import (
+            has_graph_reduction,
+        )
+
         atomic = self.atomic_model
         if direct_outputs and self.output_kind == "ener":
             shape = self.atomic_output_def()["energy"].shape
@@ -363,8 +415,15 @@ class DPModelBase:
             precision = getattr(term.fitting_net, "precision", None)
             if not descriptor_only and precision:
                 precisions[f"Fitting {index}"] = precision
+        # The compact program replaces the frame call and reduction together.
+        # A feature projection or a different frame equation needs the full call.
+        graph_neighborhood = (
+            neighborhood if not features and has_graph_reduction(self) else None
+        )
         return Computation(
-            AtomicEvaluation(self, direct_outputs, features, atomic, neighborhood),
+            AtomicEvaluation(
+                self, direct_outputs, features, atomic, graph_neighborhood
+            ),
             FrameRequirements(
                 conditions, precision={"cell": "float64"} if reciprocal else {}
             ),
@@ -393,6 +452,7 @@ class DPModelBase:
             site_offsets=self.site_offsets,
             observe_contacts=atomic.observe_contacts if observe else None,
             operation_precisions=precisions,
+            edge_geometry=partial(_edge_geometry, atomic),
         )
 
     def needs_first_atom_type(self) -> bool:

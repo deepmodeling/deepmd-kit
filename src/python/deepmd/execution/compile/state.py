@@ -13,10 +13,6 @@ from typing import (
     NamedTuple,
 )
 
-from deepmd.dpmodel.neighbor.environment.contact_clamp import (
-    ContactClamp as ContactClampDP,
-)
-
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
@@ -75,55 +71,60 @@ def bind_state(
             slot.storage[slot.name] = value
 
 
-# A bias adjustment can replace a tensor even in a single-task model. A
-# composition can carry statistics on both the parent and its learned child.
-_TASK_BUFFER_NAMES = frozenset(
-    {
-        "out_bias",
-        "out_std",
-        "bias_atom_e",
-        "case_embd",
-        "vacuum_charge_spin",
-        "vacuum_spin",
-        "reference_charge_spin",
-    }
-)
+type StateSignature = tuple[
+    tuple[int, torch.Size, tuple[int, ...], torch.dtype, torch.device, bool], ...
+]
 
 
-def branch_state_paths(models: tuple[torch.nn.Module, ...]) -> frozenset[str]:
-    """Find the parameter and buffer slots that differ across compatible branches."""
-    if len(models) < 2:
-        return frozenset()
-    bindings = [
-        {slot.path: slot.storage[slot.name] for slot in module_slots(model)[0]}
-        for model in models
-    ]
-    return frozenset(
-        name
-        for name in set().union(*bindings)
-        if any(branch.get(name) is not bindings[0].get(name) for branch in bindings[1:])
-    )
+def state_signature(state: tuple[torch.Tensor, ...]) -> StateSignature:
+    """Identify fixed state layouts and the partition of slots into aliases.
 
-
-def task_slots(
-    model: torch.nn.Module,
-    *,
-    joint: bool,
-    branch_paths: frozenset[str] = frozenset(),
-) -> tuple[StateSlot, ...]:
-    """Pass task-local state or every tensor for a joint derivative trace."""
-    slots, _ = module_slots(model)
-    if joint:
-        return slots
+    FX sees one object when two names refer to the same tensor. Splitting
+    or tying those names changes which slots a trace can read independently.
+    A replacement with the same layout and aliasing needs no retracing.
+    """
+    owners: dict[int, int] = {}
     return tuple(
-        slot
-        for slot in slots
-        if slot.path in branch_paths
-        or slot.name in _TASK_BUFFER_NAMES
-        or (
-            slot.name in ("edges", "start")
-            and isinstance(
-                model.get_submodule(slot.path.rpartition(".")[0]), ContactClampDP
-            )
+        (
+            owners.setdefault(id(value), index),
+            value.shape,
+            value.stride(),
+            value.dtype,
+            value.device,
+            value.requires_grad,
         )
+        for index, value in enumerate(state)
     )
+
+
+def lift_state(
+    traced: torch.fx.GraphModule, state: tuple[torch.Tensor, ...]
+) -> tuple[int, ...]:
+    """Turn reads of registered tensors into positional inputs after the batch.
+
+    The forward trace records views and packing operations on their source
+    tensors. Match only exact objects, since unrelated constants and views
+    can share storage. Rebuilding the derivative graph drops unused attributes.
+    """
+    if not state:
+        return ()
+    owners: dict[int, int] = {}
+    for index, value in enumerate(state):
+        owners.setdefault(id(value), index)
+    graph = traced.graph
+    first = next(node for node in graph.nodes if node.op != "placeholder")
+    inputs: dict[int, torch.fx.Node] = {}
+    for node in tuple(graph.nodes):
+        if node.op != "get_attr" or not node.users:
+            continue
+        index = owners.get(id(getattr(traced, node.target)))
+        if index is None:
+            continue
+        if index not in inputs:
+            with graph.inserting_before(first):
+                inputs[index] = graph.placeholder(f"state_{index}")
+        node.replace_all_uses_with(inputs[index])
+    for node in tuple(graph.nodes):
+        if node.op == "get_attr" and not node.users:
+            graph.erase_node(node)
+    return tuple(inputs)

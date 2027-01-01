@@ -59,7 +59,11 @@ def match(model: Model, evaluate: Evaluator) -> Evaluator:
     physical response. Otherwise the ordinary response remains in charge.
     """
     atomic = getattr(model, "atomic_model", None)
-    if not hasattr(atomic, "fused_decomposition"):
+    if (
+        not hasattr(atomic, "fused_decomposition")
+        or evaluate.frame_requirements.layout == "packed"
+        or evaluate.compact_sites is not atomic
+    ):
         return evaluate
     from deepmd.execution.kernels.matching.compact import (
         ModelParts,

@@ -31,6 +31,9 @@ from deepmd.dpmodel.descriptor.representation.hybrid import (
 from deepmd.dpmodel.fitting.heads.energy import (
     EnergyFittingNet,
 )
+from deepmd.execution.compile.capture import (
+    has_module_hooks,
+)
 from deepmd.execution.kernels.graph.tabulation import (
     TABULATED_DESCRIPTORS,
     tabulate_points,
@@ -57,7 +60,24 @@ def choose(
 ) -> Callable:
     """Return a callable that reads the original parameters and execution mode."""
     if type(component) is EnergyFittingNet:
+        if (
+            getattr(equation, "__func__", None) is not EnergyFittingNet.call_graph
+            or equation.__self__ is not component
+            or has_module_hooks(*component.modules())
+        ):
+            return equation
         return partial(evaluate_fitting, component)
+    if not isinstance(component, BaseDescriptor) or equation is not component:
+        return equation
+    # A direct graph kernel may bypass both the module call and operations
+    # inside the descriptor. Keep the selected equation for an observed tree.
+    if (
+        has_module_hooks(*component.modules())
+        or getattr(component.forward, "__func__", None) is not type(component).forward
+        or getattr(component.call_graph, "__func__", None)
+        is not type(component).call_graph
+    ):
+        return equation if component.manages_amp else partial(_descriptor, component)
     if type(component) is DescrptDPA4C:
         from deepmd.execution.kernels.dpa4c.selection import (
             bind_descriptor,
@@ -89,6 +109,6 @@ def choose(
         return partial(component, children=children)
     if type(component) in TABULATED_DESCRIPTORS and component.compress:
         return partial(_descriptor, component, lookup=tabulate_points)
-    if isinstance(component, BaseDescriptor) and not component.manages_amp:
+    if not component.manages_amp:
         return partial(_descriptor, component)
     return equation

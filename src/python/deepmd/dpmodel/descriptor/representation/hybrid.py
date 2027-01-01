@@ -752,6 +752,35 @@ class DescrptHybrid(BaseDescriptor):
         combined = _combine_features(features)
         return combined.invariant, combined.rot_mat, None, None, None
 
+    def child_graphs(self, graph: NeighborGraph) -> list[NeighborGraph]:
+        """Resolve the physical edge selection and endpoint precision of each child."""
+        radii = self.block_rcut
+        parent_rcut = max(radii)
+        full_views = None
+        if self.requires_full_neighbors():
+            if graph.selection is not None or not self.uses_full_neighbors():
+                raise ValueError(
+                    "A full neighbor list cannot be combined with bounded selection."
+                )
+            full_views = full_graph_views(graph, parent_rcut, radii)
+        graphs = []
+        views = {}
+        for child, radius in zip(self.descrpt_list, radii, strict=True):
+            view = graph
+            if full_views is not None:
+                view = full_views[radius]
+            elif needs_ranked_view(child):
+                view = ranked_graph_view(
+                    graph,
+                    child.get_nsel(),
+                    precision=child.ranked_edge_precision(),
+                    rcut=radius if radius < parent_rcut else None,
+                    prefix=child.mixed_types(),
+                    views=views,
+                )
+            graphs.append(view)
+        return graphs
+
     def call_graph(
         self,
         graph: NeighborGraph,
@@ -776,33 +805,11 @@ class DescrptHybrid(BaseDescriptor):
         charge_spin = self._resolve_charge_spin(
             charge_spin, graph.n_node.shape[0], graph.edge_vec
         )
-        radii = self.block_rcut
-        parent_rcut = max(radii)
-        full_views = None
-        if self.requires_full_neighbors():
-            if graph.selection is not None or not self.uses_full_neighbors():
-                raise ValueError(
-                    "A full neighbor list cannot be combined with bounded selection."
-                )
-            full_views = full_graph_views(graph, parent_rcut, radii)
         features = []
-        views = {}
         operations = self.descrpt_list if children is None else children
-        for child, radius, evaluate in zip(
-            self.descrpt_list, radii, operations, strict=True
+        for child, view, evaluate in zip(
+            self.descrpt_list, self.child_graphs(graph), operations, strict=True
         ):
-            view = graph
-            if full_views is not None:
-                view = full_views[radius]
-            elif needs_ranked_view(child):
-                view = ranked_graph_view(
-                    graph,
-                    child.get_nsel(),
-                    precision=child.ranked_edge_precision(),
-                    rcut=radius if radius < parent_rcut else None,
-                    prefix=child.mixed_types(),
-                    views=views,
-                )
             kwargs: dict[str, Any] = {}
             if child.supports_charge_spin() and child.get_dim_chg_spin():
                 kwargs["charge_spin"] = charge_spin

@@ -227,8 +227,9 @@ def loss_ener() -> list[Argument]:
                     doc=(
                         "Use exact energy derivatives (`exact`) or centered force "
                         "differences (`finite_difference`). Finite differences "
-                        "require deterministic forces. Disable dropout and set "
-                        "``moe.mat_prob`` to zero for element-specific experts."
+                        "require dropout to be disabled. With nonzero "
+                        "``moe.mat_prob``, the center and both sides of every "
+                        "probe share the same MAT draws."
                     ),
                 ),
                 Argument(
@@ -243,7 +244,12 @@ def loss_ener() -> list[Argument]:
                     [float, int],
                     optional=True,
                     doc="Positive displacement per Cartesian component in Å. "
-                    "Required only for `finite_difference`.",
+                    "Required only for `finite_difference`. "
+                    "Both shifts must remain finite and distinguishable from "
+                    "the original coordinates at input precision. A step is "
+                    "rejected if a common active neighbor image loses its "
+                    "relative motion at the model's geometry precision. "
+                    "Uniform translations are valid even if forces agree.",
                 ),
             ],
         ),

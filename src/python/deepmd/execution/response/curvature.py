@@ -5,6 +5,9 @@ from collections.abc import (
     Callable,
     Sequence,
 )
+from typing import (
+    TYPE_CHECKING,
+)
 
 import torch
 from torch._subclasses.fake_tensor import (
@@ -14,9 +17,19 @@ from torch.fx.experimental.proxy_tensor import (
     get_proxy_mode,
 )
 
+from deepmd.atomistic.cell import (
+    inverse_cell,
+)
+from deepmd.dpmodel.definition.precision import (
+    get_xp_precision,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
     expand_node_values,
+    frame_id_from_n_node,
+)
+from deepmd.dpmodel.neighbor.local.virtual_sites import (
+    site_indices,
 )
 from deepmd.dpmodel.neighbor.topology.all_pairs import (
     PairGraph,
@@ -32,6 +45,194 @@ from deepmd.execution.response.topology import (
     active_topology_leaves,
     topology_force_virial,
 )
+from deepmd.tensors.array_api import (
+    xp_check_all,
+)
+
+if TYPE_CHECKING:
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
+    from deepmd.dpmodel.composition.evaluation.computation import (
+        Computation,
+    )
+    from deepmd.execution.geometry.batch import (
+        BatchGraph,
+    )
+
+
+def expand_directions(
+    directions: torch.Tensor, rows: torch.Tensor, positions: torch.Tensor
+) -> torch.Tensor:
+    """Scatter K directions to slots without changing the identity of an atom."""
+    packed = directions.new_zeros((len(directions), positions.numel() // 3, 3))
+    return packed.index_copy(1, rows, directions).view(
+        len(directions), *positions.shape
+    )
+
+
+def displaced_positions(
+    positions: torch.Tensor,
+    directions: torch.Tensor,
+    step: float,
+    original: torch.Tensor,
+    rows: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Displace every probe in the search precision and check both input dtypes."""
+    delta = step * directions.to(positions.dtype)
+    minus, plus = positions - delta, positions + delta
+    moving = directions != 0
+    valid = torch.isfinite(minus) & torch.isfinite(plus)
+    valid &= ~moving | ((minus != positions) & (plus != positions))
+    if original.dtype != positions.dtype:
+        # Promotion before the search must not hide a lost input displacement.
+        coord = original.reshape(-1, 3)[rows]
+        probe = directions.reshape(len(directions), -1, 3)[:, rows]
+        left, right = coord - step * probe, coord + step * probe
+        finite = torch.isfinite(left) & torch.isfinite(right)
+        distinct = (probe == 0) | ((left != coord) & (right != coord))
+        valid = valid.all() & (finite & distinct).all()
+    xp_check_all(
+        valid,
+        "Expected finite, distinguishable displacements at the input precision",
+    )
+    return minus, plus
+
+
+def _image_shifts(
+    graph: NeighborGraph,
+    positions: torch.Tensor,
+    reciprocal: torch.Tensor,
+) -> torch.Tensor:
+    """Recover integer images relative to the original, unwrapped atoms."""
+    source, center = graph.edge_index
+    vector = graph.edge_vec
+    if graph.selection is not None and graph.selection.displacements is not None:
+        vector = graph.selection.displacements
+    translation = vector - (positions[source] - positions[center])
+    fractional = translation.double().unsqueeze(1) @ reciprocal[center]
+    return fractional.squeeze(1).round().long()
+
+
+def _resolved_edges(
+    left: NeighborGraph,
+    right: NeighborGraph,
+    precision: str | None,
+    directions: torch.Tensor,
+    positions: tuple[torch.Tensor, torch.Tensor],
+    reciprocal: torch.Tensor | None,
+) -> torch.Tensor:
+    """Require a change of vector for moving pairs selected on both sides."""
+    source, center = torch.cat((left.edge_index, right.edge_index), dim=1).long()
+    active = torch.cat((left.edge_mask, right.edge_mask))
+    moving = (directions[source] != directions[center]).any(dim=-1)
+    pair = torch.where(active & moving, source * len(directions) + center, -1)
+    vectors = torch.cat((left.edge_vec, right.edge_vec))
+    if precision is not None:
+        vectors = vectors.to(get_xp_precision(torch, precision))
+
+    # Only a common directed image can lose its relative motion to rounding.
+    # Two distinct images may have identical vectors after a cell crossing.
+    if reciprocal is not None and len(pair):
+        shifts = torch.cat(
+            [
+                _image_shifts(graph, coord, reciprocal)
+                for graph, coord in zip((left, right), positions, strict=True)
+            ]
+        )
+        # Encode occupied image ranges on device, independently of node count.
+        shifts = torch.where(active[:, None], shifts, 0)
+        shifts = shifts - shifts.amin(dim=0)
+        x, y, z = shifts.unbind(-1)
+        image = (x * (y.max() + 1) + y) * (z.max() + 1) + z
+        order = image.argsort()
+        order = order[pair[order].argsort(stable=True)]
+    else:
+        order = pair.argsort()
+    first, second = order[:-1], order[1:]
+    opposite = (first < len(left.edge_vec)) != (second < len(left.edge_vec))
+    same_pair = (pair[first] >= 0) & (pair[first] == pair[second])
+    if reciprocal is not None and len(pair):
+        same_pair &= (shifts[first] == shifts[second]).all(dim=-1)
+    same_vector = (vectors[first] == vectors[second]).all(dim=-1)
+    return ~(opposite & same_pair & same_vector).any()
+
+
+@torch.no_grad()
+def _resolved_geometry(
+    computation: "Computation",
+    left: "BatchGraph",
+    right: "BatchGraph",
+    direction: torch.Tensor,
+    positions: tuple[torch.Tensor, torch.Tensor],
+    inverse: torch.Tensor | None,
+) -> torch.Tensor:
+    """Compare the selected vectors at the precision of each local operation."""
+    graph = left.graph
+    directions = left.nodes(direction.reshape(-1, 3))
+    owner = None
+    if computation.site_offsets is not None:
+        local = graph.n_local // 2 if graph.n_local is not None else None
+        owner = site_indices(graph.n_node // 2, local, len(directions)).owner
+        directions = directions[owner]
+    reciprocal = None
+    if inverse is not None:
+        reciprocal = inverse[frame_id_from_n_node(graph.n_node, len(directions))]
+        positions = tuple(
+            batch.nodes(coord.reshape(-1, 3))
+            for batch, coord in zip((left, right), positions, strict=True)
+        )
+        if owner is not None:
+            positions = tuple(coord[owner] for coord in positions)
+    views = computation.edge_geometry
+    if views is None:
+        return _resolved_edges(
+            left.graph, right.graph, None, directions, positions, reciprocal
+        )
+    checks = [
+        _resolved_edges(a, b, precision, directions, positions, reciprocal)
+        for (a, precision), (b, _) in zip(
+            views(left.graph, left.atype), views(right.graph, right.atype), strict=True
+        )
+    ]
+    if not checks:
+        return direction.new_ones((), dtype=torch.bool)
+    return torch.stack(checks).all()
+
+
+def force_difference(
+    force_at: Callable[[torch.Tensor, "list[BatchGraph]"], torch.Tensor],
+    displaced: tuple[torch.Tensor, torch.Tensor],
+    directions: torch.Tensor,
+    step: float,
+    computation: "Computation",
+    frames: "AtomicFrames",
+    geometries: "list[BatchGraph] | None",
+) -> torch.Tensor:
+    """Project the Hessian by negative centered differences of physical forces."""
+    minus, plus = displaced
+    inverse = None
+    if computation.neighborhood is not None and frames.pbc:
+        inverse = inverse_cell(frames.cell.detach().double())
+    products, checks = [], []
+    for left, right, direction in zip(minus, plus, directions, strict=True):
+        sides = []
+        products.append((force_at(left, sides) - force_at(right, sides)) / (2 * step))
+        if sides:
+            checks.append(
+                _resolved_geometry(
+                    computation, *sides, direction, (left, right), inverse
+                )
+            )
+            if geometries is not None:
+                geometries.extend(sides)
+    if checks:
+        xp_check_all(
+            torch.stack(checks),
+            "Increase the force-difference step to resolve relative displacements "
+            "at the working geometry precision",
+        )
+    return torch.stack(products, dim=-1)
 
 
 def force_vjp(

@@ -31,6 +31,7 @@ from deepmd.execution.compile.fx import (
 )
 from deepmd.execution.compile.state import (
     StateSlot,
+    lift_state,
     module_slots,
 )
 from deepmd.execution.geometry.topology import (
@@ -212,8 +213,9 @@ class TensorProgram(NamedTuple):
     """A tensor function and representative inputs at a compilation boundary.
 
     Joint programs bind live state explicitly and differentiate the source
-    function. A forward trace can capture parameters directly when its
-    gradient boundaries are known.
+    function. A forward trace reads the original model and lifts only the
+    registered tensors that appear in the graph. At runtime the caller
+    appends current values in the order of ``captured_state``.
     """
 
     fn: Callable
@@ -221,6 +223,7 @@ class TensorProgram(NamedTuple):
     joint: bool
     bounded: bool = False
     direction_arg: int | None = None
+    captured_state: tuple[torch.Tensor, ...] = ()
 
     def compile(
         self,
@@ -245,6 +248,8 @@ class TensorProgram(NamedTuple):
         sample = self.sample
         with _trace_mode(grad_enabled=training):
             if actual is not None:
+                if self.captured_state:
+                    actual = actual[: -len(self.captured_state)]
                 if self.direction_arg is not None:
                     i = self.direction_arg
                     actual = (*actual[:i], sample[i], *actual[i:])
@@ -266,12 +271,25 @@ class TensorProgram(NamedTuple):
                     compute_hessian=self.direction_arg is not None, bounded=self.bounded
                 ),
             )(*sample)
-            return compiler(
+            indices = lift_state(traced, self.captured_state)
+            compiled = compiler(
                 differentiable_graph(traced),
                 device=device,
                 training=training,
                 direction_arg=self.direction_arg,
             )
+
+        if not self.captured_state:
+            return compiled
+        batch_size = len(sample) - int(self.direction_arg is not None)
+        positions = tuple(batch_size + index for index in indices)
+
+        def run(*inputs: torch.Tensor | None, **kwargs: Any) -> Any:
+            return compiled(
+                *inputs[:batch_size], *(inputs[i] for i in positions), **kwargs
+            )
+
+        return run
 
 
 def _compile_joint(

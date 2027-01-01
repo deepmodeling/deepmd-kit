@@ -51,6 +51,9 @@ from __future__ import (
     annotations,
 )
 
+from functools import (
+    partial,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -67,6 +70,9 @@ from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
 )
 from deepmd.dpmodel.descriptor.dpa4.equivariant.norm import (
     ScalarRMSNorm,
+)
+from deepmd.dpmodel.descriptor.dpa4.equivariant.wigner import (
+    WignerDCalculator,
 )
 from deepmd.execution.kernels.dpa4.so2 import (
     mixing_weights,
@@ -849,6 +855,11 @@ if op_available():
     )
 
 
+def _tensor_monomials(q: Tensor, *, exponents: Tensor, max_power: int) -> Tensor:
+    powers = WignerDCalculator._precompute_powers(q, max_power)
+    return WignerDCalculator._build_monomial_matrix(powers, exponents)
+
+
 class SO2ValueTrainCuda:
     """Per-convolution entry running the value path through the fused kernel.
 
@@ -869,23 +880,33 @@ class SO2ValueTrainCuda:
     construction.
     """
 
-    def __init__(self, conv: SO2Convolution) -> None:
+    def __init__(self, conv: SO2Convolution, *, triton: bool) -> None:
         self._conv = conv
+        device = next(conv.parameters()).device
+        run_coeff, exponents = wigner_run_tables(conv.lmax).host
+        self.run_coeff = run_coeff.to(device=device)
+        # The chosen basis owns both derivatives, including checkpoint replay.
+        if triton:
+            from deepmd.execution.kernels.device.nv.dpa4.triton.rotation.wigner_monomials import (
+                wigner_monomials,
+            )
 
-        run_coeff, run_exponents = wigner_run_tables(conv.lmax).host
-        self.run_coeff = run_coeff.to(device=next(conv.parameters()).device)
-        self._run_exponents = [int(value) for value in run_exponents.reshape(-1)]
+            self._monomials = partial(
+                wigner_monomials,
+                exponents=exponents.flatten().tolist(),
+                max_power=2 * conv.lmax,
+            )
+        else:
+            self._monomials = partial(
+                _tensor_monomials,
+                exponents=exponents.to(device=device, dtype=torch.int64),
+                max_power=2 * conv.lmax,
+            )
 
     @torch.amp.autocast("cuda", enabled=False)
     def _build_runs(self, quaternion: Tensor) -> Tensor:
         """Evaluate the training rotation in the quaternion's precision."""
-        from deepmd.execution.kernels.device.nv.dpa4.triton.rotation.wigner_monomials import (
-            wigner_monomials,
-        )
-
-        monomials = wigner_monomials(
-            quaternion, self._run_exponents, 2 * self._conv.lmax
-        )
+        monomials = self._monomials(quaternion)
         coeff = self.run_coeff.to(dtype=monomials.dtype)
         return torch.matmul(monomials, coeff.transpose(0, 1))
 
@@ -970,7 +991,9 @@ class SO2ValueTrainCuda:
         )
 
 
-def make_cuda_so2_value(conv: SO2Convolution) -> SO2ValueTrainCuda | None:
+def make_cuda_so2_value(
+    conv: SO2Convolution, *, triton: bool
+) -> SO2ValueTrainCuda | None:
     """Build the fused CUDA value-path entry for a convolution block.
 
     Returns ``None`` unless the CUDA operator is loaded and ``conv`` matches
@@ -985,4 +1008,4 @@ def make_cuda_so2_value(conv: SO2Convolution) -> SO2ValueTrainCuda | None:
     norm = conv.focus_compete_norm
     if norm is not None and not isinstance(norm, ScalarRMSNorm):
         return None
-    return SO2ValueTrainCuda(conv)
+    return SO2ValueTrainCuda(conv, triton=triton)

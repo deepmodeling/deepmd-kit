@@ -36,9 +36,10 @@ from deepmd.execution.compile.capture import (
     trace_precision,
 )
 from deepmd.execution.compile.state import (
-    branch_state_paths,
+    StateSignature,
+    module_slots,
     slot_values,
-    task_slots,
+    state_signature,
 )
 from deepmd.execution.geometry.frames import (
     GraphCall,
@@ -79,6 +80,7 @@ class _TraceKey(NamedTuple):
     device: torch.device
     method: str | None
     signature: tuple[tuple[torch.dtype, bool] | None, ...]
+    state: StateSignature
     selection: tuple[int, bool] | None
     destination_sorted: bool
     input_precision: torch.dtype | None = None
@@ -91,8 +93,8 @@ class ModelExecutor:
     """Compile task-local calls without registering parameters or model state.
 
     The original module determines the training mode. Compatible tasks share
-    one dictionary of traces. The trainable weights are shared by identity,
-    and task-specific frozen parameters and buffers are explicit inputs.
+    one dictionary of traces. Each branch supplies its current registered
+    tensors in the same slot order, including shared trainable weights.
     """
 
     def __init__(
@@ -105,7 +107,7 @@ class ModelExecutor:
         self._task_key: str | None = None
         self._compiler = compiler
         self.joint = needs_joint_trace(model)
-        self._slots = task_slots(model, joint=self.joint)
+        self._slots, _ = module_slots(model)
         self._graphs: BoundedCache[_TraceKey, Callable] = BoundedCache()
 
     def discard_training_graph(self) -> None:
@@ -175,7 +177,8 @@ class ModelExecutor:
         )
         outer_grad = self._differentiable(arguments.data)
         use_joint = self.joint and outer_grad
-        args = arguments.tensor_args(slot_values(self._slots))
+        state = slot_values(self._slots)
+        args = arguments.tensor_args(state)
         selection = graph.selection
         higher_order = call.fields.second or (
             not model.training and outer_grad and call.fields.needs_derivatives
@@ -199,7 +202,8 @@ class ModelExecutor:
                 precision=trace_precision(graph.edge_vec.device),
                 device=graph.edge_vec.device,
                 method=hvp_method(),
-                signature=input_signature(*args, grad_enabled=outer_grad),
+                signature=input_signature(*arguments.data, grad_enabled=outer_grad),
+                state=state_signature(state),
                 destination_sorted=graph.destination_sorted,
                 selection=(selection.limit, selection.preserve_holes)
                 if selection is not None
@@ -235,6 +239,7 @@ class ModelExecutor:
                     topology_names=key.topologies,
                     mesh_regimes=key.mesh_regimes,
                     slots=self._slots,
+                    state=state,
                     joint=use_joint,
                 )
                 compiled_lower = program.compile(
@@ -299,23 +304,14 @@ def _warn_compiled_attention(model: torch.nn.Module, task_key: str) -> None:
 
 def share_task_graphs(executors: Mapping[str, ModelExecutor]) -> None:
     """Share compatible task graphs within the same compiler binding."""
-    groups: dict[tuple[Any, ...], list[ModelExecutor]] = {}
+    caches: dict[tuple[Any, ...], BoundedCache[_TraceKey, Callable]] = {}
     for task_key, executor in executors.items():
         executor._task_key = task_key
         model = executor.model
         _warn_compiled_attention(model, task_key)
-        key = (id(executor._compiler), model_structure_key(model))
-        groups.setdefault(key, []).append(executor)
-    for group in groups.values():
-        if len(group) == 1:
-            continue
-        paths = branch_state_paths(tuple(executor.model for executor in group))
-        caches: dict[tuple, BoundedCache[_TraceKey, Callable]] = {}
-        for executor in group:
-            slots = task_slots(executor.model, joint=executor.joint, branch_paths=paths)
-            executor._slots = slots
-            schema = tuple(
-                (slot.path, value.shape, value.dtype, value.device)
-                for slot, value in zip(slots, slot_values(slots), strict=True)
-            )
-            executor._graphs = caches.setdefault(schema, executor._graphs)
+        key = (
+            id(executor._compiler),
+            model_structure_key(model),
+            tuple(slot.path for slot in executor._slots),
+        )
+        executor._graphs = caches.setdefault(key, executor._graphs)

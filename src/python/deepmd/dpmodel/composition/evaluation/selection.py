@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Physical model compositions and their registered output types."""
 
+from collections.abc import (
+    Callable,
+)
 from typing import (
     Any,
 )
@@ -181,3 +184,32 @@ BUILTIN_MODELS = frozenset(
         UniMolPretrainModel,
     }
 )
+
+
+def _graph_methods(model: Any) -> tuple[Callable, ...]:
+    """Identify the selector and the operations replaced by a compact graph."""
+    return (
+        model.select_computation,
+        model._select_neighborhood,
+        model.forward,
+        model._site_outputs,
+        model._reduce_outputs,
+    )
+
+
+# Capture the equations at registration. The type alone does not identify
+# the effective methods of an individual module.
+_GRAPH_METHODS = {
+    cls: _graph_methods(cls)
+    for cls in BUILTIN_MODELS
+    if cls.forward is DPModelBase.forward
+}
+
+
+def has_graph_reduction(model: Any) -> bool:
+    """Whether the selected model implements its registered graph reduction."""
+    methods = _GRAPH_METHODS.get(type(model))
+    return methods is not None and all(
+        getattr(bound, "__func__", None) is implementation and bound.__self__ is model
+        for bound, implementation in zip(_graph_methods(model), methods, strict=True)
+    )

@@ -11,11 +11,17 @@ from contextlib import (
 from copy import (
     deepcopy,
 )
+from dataclasses import (
+    replace,
+)
 from pathlib import (
     Path,
 )
 from shutil import (
     copytree,
+)
+from typing import (
+    Any,
 )
 from unittest.mock import (
     patch,
@@ -37,6 +43,14 @@ from deepmd.checkpoint import (
 )
 from deepmd.data.reading.fields import (
     DataRequirementItem,
+)
+from deepmd.dpmodel.composition.evaluation.computation import (
+    Computation,
+    DirectValues,
+)
+from deepmd.dpmodel.composition.evaluation.selection import (
+    BaseModel,
+    EnergyModel,
 )
 from deepmd.dpmodel.neighbor.environment.contact_clamp import (
     ContactClamp,
@@ -90,6 +104,7 @@ from tests.cases.model_inputs.se_a import (
 )
 from tests.cases.sources.lmdb import (
     _create_lmdb,
+    _create_lmdb_with_system_ids,
 )
 from tests.cases.training.config import (
     _DESCRIPTOR_DPA1_NO_ATTN,
@@ -111,6 +126,66 @@ def _resume(config: dict, checkpoint: str | Path) -> Trainer:
     """Resolve a fresh input for each restart of the same training experiment."""
     source = TrainingSource.load(restart_model=str(checkpoint))
     return Trainer(*resolve_training(deepcopy(config), source))
+
+
+@pytest.mark.usefixtures("preserve_data_rng")
+def test_mixed_batch_selected_computation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A custom computation pays for padding before the LMDB pass is planned."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
+    path = _create_lmdb_with_system_ids(
+        str(tmp_path / "data.lmdb"), [1, 1], natoms=[2, 3], type_map=["O", "H"]
+    )
+    config = _config(path, mode="ragged", multitask=False)
+    config["training"]["training_data"]["batch_size"] = "mix:6"
+    config["training"]["validation_data"]["batch_size"] = "mix:5"
+    config["loss"].update(start_pref_e=0.0, limit_pref_e=0.0)
+    selections = []
+
+    class Twice(EnergyModel):
+        def select_computation(
+            self, direct_outputs: tuple[str, ...], features: tuple[str, ...]
+        ) -> Computation:
+            selections.append(self.training)
+            selected = super().select_computation(direct_outputs, features)
+
+            def compute(*args: Any, **kwargs: Any) -> DirectValues:
+                values = selected.compute(*args, **kwargs)
+                values.outputs["energy"] = 2 * values.outputs["energy"]
+                return values
+
+            return replace(selected, compute=compute)
+
+    monkeypatch.setitem(BaseModel._plugins, "ener", Twice)
+    with closing(Trainer(config)) as trainer:
+        inputs, labels = trainer.next_batch()
+        types = inputs["atype"]
+        assert types.shape == (2, 3) and "n_node" not in inputs
+        labels["find_force"] = (types >= 0).sum(1) == 2
+        loss, *_ = trainer.wrapper(**inputs, label=labels, cur_lr=1e-3)
+
+        # The smaller budget gives the same supervised frame without padding.
+        singles = [trainer.next_batch(is_train=False) for _ in range(2)]
+        singles.sort(key=lambda batch: batch.inputs["atype"].shape[1])
+        assert [batch.inputs["atype"].shape for batch in singles] == [(1, 2), (1, 3)]
+        reference, *_ = trainer.wrapper(
+            **singles[0].inputs, label=singles[0].labels, cur_lr=1e-3
+        )
+        torch.testing.assert_close(loss, reference)
+        parameters = tuple(p for p in trainer.wrapper.parameters() if p.requires_grad)
+        gradients = torch.autograd.grad(loss, parameters, allow_unused=True)
+        assert any(g is not None and g.count_nonzero() for g in gradients)
+        torch.testing.assert_close(
+            gradients, torch.autograd.grad(reference, parameters, allow_unused=True)
+        )
+        trainer.wrapper.eval()
+        valid, *_ = trainer.wrapper(
+            **singles[0].inputs, label=singles[0].labels, cur_lr=1e-3
+        )
+        torch.testing.assert_close(valid, reference.detach())
+        assert selections == [True, False]
 
 
 @pytest.mark.usefixtures("preserve_data_rng")
@@ -168,9 +243,11 @@ def test_restart_matches_uninterrupted_training(
     sampling_rng.seed(19)
     uninterrupted = Trainer(deepcopy(config))
     if mode in {"ragged", "hessian"}:
-        sources = training_readers(uninterrupted.tasks)
-        assert sources["first"]._reader.ragged_batches == (mode == "ragged")
-        assert sources["second"]._reader.ragged_batches
+        for key, task in uninterrupted.tasks.items():
+            packed = key == "second" or mode == "ragged"
+            assert task.training_data.ragged_batches == packed
+            layout = task.training_evaluator.frame_requirements.layout
+            assert layout == ("packed" if packed else "padded")
     expected = _record_training(uninterrupted)
     checkpoint = tmp_path / "model.ckpt-5.pt"
     state = torch.load(checkpoint, weights_only=True)

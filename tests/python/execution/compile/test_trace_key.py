@@ -49,6 +49,9 @@ from deepmd.execution.geometry.frames import (
 from deepmd.execution.kernels.matching.compact import (
     ModelParts,
 )
+from deepmd.train.session.ema import (
+    ModelEMA,
+)
 from tests.cases.compositions.vacuum_reference import (
     CONFIG,
 )
@@ -197,6 +200,84 @@ def test_shared_parameters_with_distinct_readout_derivatives() -> None:
     # Changing frame count or replacing an offset reuses the existing
     # program. Unfreezing the first weight requires a different pullback.
     assert compiler.call_count == 6
+
+
+def test_live_statistics_and_weights_across_task_and_ema_calls() -> None:
+    """Recalibration and weight updates must reach existing forward traces."""
+    online = build(se_a_water_model()).cpu().train()
+    peer = build(se_a_water_model()).cpu().train()
+    _share_weights(peer, online)
+    ema = ModelEMA(online, decay=0.5)
+    averaged = ema.model_for_validation(online)
+    compiler = Mock(side_effect=lambda graph, **kwargs: graph)
+    executors = {
+        key: ModelExecutor(model, compiler=compiler)
+        for key, model in (("a", online), ("b", peer), ("ema", averaged))
+    }
+    share_task_graphs(executors)
+    coord = torch.tensor([[[0, 0, 0], [1, 0, 0.2], [0, 1, 0.5]]], dtype=torch.float64)
+    atype = torch.tensor([[0, 1, 0]])
+    request = frozenset({"energy", "force"})
+    layer = next(
+        m for m in online.get_fitting_net().modules() if isinstance(m, NativeLayer)
+    )
+
+    def check(key: str) -> torch.Tensor:
+        executor = executors[key]
+        model = executor.model
+        with torch.set_grad_enabled(model.training):
+            expected = forward_graph(model, coord, atype, request=request)
+            actual = forward_graph(
+                model, coord, atype, request=request, executor=executor
+            )
+            torch.testing.assert_close(actual, expected)
+            if model.training:
+                reference = torch.autograd.grad(
+                    expected["force"].square().sum(), layer.w
+                )
+                assert reference[0].any()
+                gradient = torch.autograd.grad(actual["force"].square().sum(), layer.w)
+                torch.testing.assert_close(gradient, reference)
+        return actual["force"].detach()
+
+    baseline = check("a")
+    torch.testing.assert_close(check("ema"), baseline)
+    descriptor = online.get_descriptor()
+    mean, scale = descriptor.get_stat_mean_and_stddev()
+    descriptor.set_stat_mean_and_stddev(mean + 0.1, scale * 1.5)
+    calibrated = check("a")
+    assert not torch.allclose(calibrated, baseline)
+    torch.testing.assert_close(check("ema"), calibrated)
+    torch.testing.assert_close(check("b"), baseline)
+
+    descriptor.dstd.mul_(1.25)
+    before = check("ema")
+    assert not torch.allclose(before, calibrated)
+    with torch.no_grad():
+        layer.w.mul_(0.5)
+    ema.update()
+    assert not torch.allclose(check("ema"), check("a"))
+    check("b")
+    layer.set_weight("w", layer.w.detach() * 0.75)
+    check("a")
+    assert compiler.call_count == 2
+
+
+def test_trace_distinguishes_split_statistic_aliases() -> None:
+    """Two slots sharing an initial tensor can become independent later."""
+    model = build(se_a_water_model()).cpu().train()
+    descriptor = model.get_descriptor()
+    scale = descriptor.dstd
+    descriptor.set_stat_mean_and_stddev(scale, scale)
+    executor = ModelExecutor(model, compiler=lambda graph, **kwargs: graph)
+    coord = torch.tensor([[[0, 0, 0], [1, 0, 0.2], [0, 1, 0.5]]], dtype=torch.float64)
+    atype = torch.tensor([[0, 1, 0]])
+    forward_graph(model, coord, atype, executor=executor)
+    descriptor.set_stat_mean_and_stddev(scale, scale * 2)
+    expected = forward_graph(model, coord, atype)
+    torch.testing.assert_close(
+        forward_graph(model, coord, atype, executor=executor), expected
+    )
 
 
 def test_shared_trace_reads_reference_conditions() -> None:

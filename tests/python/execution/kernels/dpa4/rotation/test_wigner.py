@@ -18,11 +18,8 @@ from deepmd.execution.kernels.device.nv.dpa4.cuda import (
 from deepmd.execution.kernels.device.nv.launch.triton_operands import (
     TRITON_AVAILABLE,
 )
-from deepmd.execution.kernels.dpa4.convolution import (
-    KernelTarget,
-)
 from deepmd.execution.kernels.dpa4.selection import (
-    _accelerated_monomials,
+    select_functions,
 )
 from deepmd.execution.runtime.target import (
     backend_device_type,
@@ -280,18 +277,29 @@ class TestWignerPacked:
             torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
 
-@pytest.mark.usefixtures("kernel_device")
 @pytest.mark.usefixtures("portable_baseline")
-@pytest.mark.cuda_ci
-@pytest.mark.skipif(
-    not is_nvidia(backend_device_type()), reason="Requires an NVIDIA GPU"
-)
-def test_export_disables_eager_monomials() -> None:
-    # cuTile monomials stay eager-only once an export target is bound.
-    wigner = WignerDCalculator(lmax=2, precision="float32").to("cuda").eval()
-    target = KernelTarget(0, 0, torch.device("cpu"))
-    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device="cuda", dtype=torch.float32)
-    assert (
-        _accelerated_monomials(wigner, quat, "exp_l2", 4, target=target, cutile=True)
-        is None
+def test_export_disables_eager_monomials(
+    monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
+) -> None:
+    """A CUDA trace excludes eager-only backends even with live inference enabled."""
+    from deepmd.execution.runtime.target import (
+        kernel_target,
     )
+    from tests.python.execution.kernels.dpa4.model.inputs import (
+        kernel_descriptor,
+    )
+
+    descriptor = kernel_descriptor(2, [4], 4.0).eval()
+    monkeypatch.setenv("DP_CUDA_TRAIN", "1")
+    monkeypatch.setenv("DP_TRITON_TRAIN", "1")
+    monkeypatch.setenv("DP_CUTILE_INFER", "1")
+    monkeypatch.setenv("DP_CUTE_INFER", "1")
+    with kernel_target(nvidia_target, trace_levels={}):
+        functions = select_functions(descriptor, device=nvidia_target, deployment=True)
+    assert descriptor.wigner_calc not in functions.layers
+    for block in descriptor.blocks:
+        conv = functions.layers[block.so2_conv]
+        assert conv.target.cuda_train == conv.target.triton_train == 0
+        assert conv.cute_value_path is None
+        assert conv.cutile_value_path is None
+        assert conv.flash_atten_fn is None

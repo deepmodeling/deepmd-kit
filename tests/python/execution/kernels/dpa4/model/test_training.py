@@ -221,8 +221,8 @@ def test_triton_mode_gate_binds_each_stage(
     for module in descriptor.modules():
         if isinstance(module, SO2Convolution):
             target = functions.layers[module].target
-            assert target.train == train_level
-            assert target.infer == infer_level
+            assert target.triton_train == train_level
+            assert target.triton_infer == infer_level
     if not requested:
         descriptor.eval()
         assert (
@@ -547,7 +547,7 @@ def test_cuda_train_gate_binds_the_value_stream(
         # The two layers are independent: the CUDA value stream does not
         # switch on any Triton stage, and the attention span stays dense
         # until the Triton gate asks for it.
-        assert conv.target.train == 0
+        assert conv.target.triton_train == 0
         assert conv.segment_softmax_fn is None
         assert conv.flash_atten_train_fn is None
 
@@ -670,6 +670,15 @@ class TestDPA4TrainPathParity(DPA4Frame):
             if "triton" in path:
                 assert conv.segment_softmax_fn is not None
 
+        from deepmd.execution.kernels.device.nv.dpa4.triton.rotation import (
+            wigner_monomials,
+        )
+
+        # Reversing both settings after binding must leave the value stream
+        # and its rotation derivatives unchanged.
+        monkeypatch.setenv("DP_CUDA_TRAIN", "0" if "cuda" in path else "1")
+        monkeypatch.setenv("DP_TRITON_TRAIN", "0" if "triton" in path else "1")
+
         def compare_step() -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
             # Each comparison starts from identical weights so optimizer
             # rounding cannot accumulate across the two evaluations.
@@ -682,13 +691,27 @@ class TestDPA4TrainPathParity(DPA4Frame):
                 calls.clear()
                 # Both convolutions have the same degree. Their rotation
                 # rows belong to this geometry and must be rebuilt on the next.
-                with patch.object(
-                    SO2ValueTrainCuda,
-                    "_build_runs",
-                    autospec=True,
-                    side_effect=SO2ValueTrainCuda._build_runs,
-                ) as runs:
+                with (
+                    patch.object(
+                        SO2ValueTrainCuda,
+                        "_build_runs",
+                        autospec=True,
+                        side_effect=SO2ValueTrainCuda._build_runs,
+                    ) as runs,
+                    patch.object(
+                        wigner_monomials,
+                        "_monomials_op",
+                        wraps=wigner_monomials._monomials_op,
+                    ) as basis,
+                    patch.object(
+                        wigner_monomials,
+                        "_monomials_bwd_op",
+                        wraps=wigner_monomials._monomials_bwd_op,
+                    ) as pullback,
+                ):
                     actual = self._step(fused, functions)
+                assert basis.called is (path == "cuda-triton")
+                assert pullback.called is (path == "cuda-triton")
                 assert runs.call_count == int("cuda" in path)
             blocks = set(range(len(fused.blocks)))
             assert calls.get("_cuda_value_train", set()) == (

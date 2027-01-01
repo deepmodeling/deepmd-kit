@@ -92,6 +92,7 @@ def bind_objective(
             execution.Target(device),
             graph_method=getattr(task.model, "neighbor_graph_method", "dense"),
             compile=compile,
+            frame_layout=task.frame_layout(training=training),
         )
 
 

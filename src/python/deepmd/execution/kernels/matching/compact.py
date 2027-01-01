@@ -96,11 +96,6 @@ class ModelParts(NamedTuple):
         return None
 
 
-def model_supports_ragged_batches(model: Any) -> bool:
-    """Keep training batches on their established sampling and loss axes."""
-    return getattr(model, "ragged_batches", False) and model.can_use_full_neighbors()
-
-
 def can_export_selected_graph(model: Any) -> bool:
     """Whether the selected head and its atomic implementation can be traced."""
     atomic = model.atomic_model

@@ -13,13 +13,13 @@ from types import (
 
 import pytest
 import torch
-from torch.func import (
-    functional_call,
-)
 from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.dpmodel.descriptor.dpa4.equivariant.wigner import (
+    WignerDCalculator,
+)
 from deepmd.execution.kernels.device.nv.dpa4.cuda.so2_value import (
     SO2ValueTrainCuda,
     float64_available,
@@ -34,6 +34,7 @@ from deepmd.execution.runtime.target import (
     is_nvidia,
 )
 from tests.python.execution.kernels.dpa4.rotation.so2 import (
+    _pack_wigner_rows,
     _ValuePathCase,
 )
 from tests.python.execution.kernels.probes.conditioning import (
@@ -63,7 +64,7 @@ class _EdgeRuns(torch.nn.Module):
         self.conv = torch.nn.Module()
         self.conv.lmax = lmax
         self.conv.weight = torch.nn.Parameter(torch.zeros(1, device="cuda"))
-        self.value_path = SO2ValueTrainCuda(self.conv)
+        self.value_path = SO2ValueTrainCuda(self.conv, triton=False)
 
     def forward(self, quaternion: torch.Tensor) -> torch.Tensor:
         return self.value_path.edge_runs(
@@ -86,28 +87,21 @@ def test_edge_runs_match_the_quaternion_dtype() -> None:
 
 
 @pytest.mark.cuda_ci
-def test_run_table_enters_every_trace_as_a_buffer() -> None:
-    """Every fake-tensor trace reads the run table as a convolution buffer.
-
-    A multi-task model traces its convolutions once per task, each time under
-    a new fake-tensor mode, with the module buffers as trace inputs. The run
-    table must reach every trace through those inputs, not as a tensor that an
-    earlier call left behind.
-    """
+def test_bound_rotation_tables_survive_independent_traces() -> None:
+    """Each trace captures immutable basis tables and reads fresh quaternions."""
     model = _EdgeRuns(lmax=2)
-    buffers = dict(model.named_buffers())
     generator = torch.Generator(device="cuda").manual_seed(325)
     quaternion = torch.randn(8, 4, device="cuda", generator=generator)
-
-    def runs(state: dict[str, torch.Tensor], q: torch.Tensor) -> torch.Tensor:
-        return functional_call(model, state, (q,))
-
-    graphs = [make_fx(runs, tracing_mode="fake")(buffers, quaternion) for _ in range(2)]
-    replacement = {name: value * 0.5 for name, value in buffers.items()}
-    expected = runs(replacement, quaternion)
-    assert not torch.equal(expected, model(quaternion))
+    graphs = [
+        make_fx(model, tracing_mode="fake", _allow_non_fake_inputs=True)(quaternion)
+        for _ in range(2)
+    ]
+    raw = torch.randn(8, 4, device="cuda", generator=generator)
+    q = raw / raw.norm(dim=-1, keepdim=True)
+    calculator = WignerDCalculator(2, precision="float64").to(q.device)
+    expected = _pack_wigner_rows(calculator(q.double())[0], 2)
     for graph in graphs:
-        torch.testing.assert_close(graph(replacement, quaternion), expected)
+        torch.testing.assert_close(graph(q).double(), expected, atol=2e-6, rtol=8e-6)
 
 
 # One representative per distinct projection, gather, gate and precision path.

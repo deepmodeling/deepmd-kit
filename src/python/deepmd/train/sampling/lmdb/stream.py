@@ -156,6 +156,11 @@ class LmdbDataSystem:
         """Return the file occurrence used by sampling and frame transforms."""
         return self._reader.decode_config.source_index
 
+    @property
+    def ragged_batches(self) -> bool:
+        """Whether this stream packs draws along a single atom axis."""
+        return self._reader.ragged_batches
+
     def use_ragged_batches(self, ragged: bool) -> None:
         """Select the layout :meth:`get_batch` delivers.
 

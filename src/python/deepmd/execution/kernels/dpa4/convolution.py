@@ -26,12 +26,6 @@ from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
     SO2Convolution,
     destination_operand,
 )
-from deepmd.execution.kernels.device.nv.launch.policy import (
-    cuda_infer_level,
-    cuda_train_enabled,
-    use_cute_infer,
-    use_cutile_infer,
-)
 from deepmd.execution.runtime.precision import (
     evaluation_amp_enabled,
     supports_block_kernels,
@@ -66,17 +60,25 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class KernelTarget:
-    """Triton levels and optional tracing device fixed at binding."""
+    """Kernel permissions and optional tracing device fixed at binding."""
 
-    infer: int
-    train: int
-    export_device: torch.device | None = None
+    triton_infer: int
+    triton_train: int
+    cuda_infer: int
+    cuda_train: int
+    cute: bool
+    cutile: bool
+    export_device: torch.device | None
+
+    @property
+    def triton_enabled(self) -> bool:
+        return self.triton_infer > 0 or self.triton_train > 0
 
     def device(self, value: torch.Tensor) -> torch.device:
         return self.export_device or value.device
 
-    def active(self, layer: torch.nn.Module, value: torch.Tensor) -> bool:
-        level = self.train if layer.training else self.infer
+    def triton_active(self, layer: torch.nn.Module, value: torch.Tensor) -> bool:
+        level = self.triton_train if layer.training else self.triton_infer
         return (
             level > 0
             and is_nvidia(self.device(value))
@@ -89,7 +91,7 @@ def bind_diagonal_matmul(layer: SO2Linear, target: KernelTarget) -> Callable:
     # The block GEMM reads strided operands directly when each
     # coefficient block is aligned to its output tile.
     kernel = None
-    if max(target.infer, target.train) >= 1:
+    if target.triton_enabled:
         from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.so2_block_gemm import (
             block_diag_gemm,
             slices_supported,
@@ -117,7 +119,7 @@ def diagonal_matmul(
         xp = array_api_compat.array_namespace(x_flat)
         weight = layer._build_so2_weight(xp, x_flat.device)
         return torch.einsum("fei,ifo->feo", x_flat, weight)
-    if kernel is None or not target.active(layer, x_flat):
+    if kernel is None or not target.triton_active(layer, x_flat):
         return None
     xp = array_api_compat.array_namespace(x_flat)
     blocks = layer._weight_blocks(xp, x_flat.device)
@@ -128,11 +130,7 @@ def bind_mix_compact(layer: DynamicRadialDegreeMixer, target: KernelTarget) -> C
     # The mmax=1 low-rank operator differentiates through the channel
     # basis and supports a second derivative for force-loss training.
     kernel = None
-    if (
-        max(target.infer, target.train) >= 1
-        and uniform_mixer(layer)
-        and layer.mmax == 1
-    ):
+    if target.triton_enabled and uniform_mixer(layer) and layer.mmax == 1:
         from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.radial_mix import (
             radial_mix_block,
         )
@@ -149,7 +147,7 @@ def mix_compact(
     target: KernelTarget,
     kernel: Callable | None,
 ) -> torch.Tensor | None:
-    if kernel is not None and target.active(layer, x_local):
+    if kernel is not None and target.triton_active(layer, x_local):
         return kernel(compact, x_local, layer.channel_basis, layer.lmax)
     return None
 
@@ -184,7 +182,7 @@ class Convolution:
         """Return the source and destination CSR requirements of the bound kernels."""
         if self.uses_cuda_convolution(layer):
             return True, True
-        if not self.target.infer:
+        if not self.target.triton_infer:
             return False, False
         source = (
             self.triton_value_path is not None or self.triton_rotate_mix is not None
@@ -347,7 +345,7 @@ class Convolution:
         edge_cache: EdgeCache,
         radial_feat: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if self.triton_rotate_mix is not None and self.target.active(layer, x):
+        if self.triton_rotate_mix is not None and self.target.triton_active(layer, x):
             u0, rad_feat = self.triton_rotate_mix(x, edge_cache, radial_feat)
             x_local = u0.view(
                 layer.n_focus,
@@ -365,7 +363,7 @@ class Convolution:
         edge_cache: EdgeCache,
         n_nodes: int,
     ) -> torch.Tensor | None:
-        if self.segment_softmax_fn is not None and self.target.active(
+        if self.segment_softmax_fn is not None and self.target.triton_active(
             layer, attn_logits
         ):
             # The fused operator runs the whole normalization as one
@@ -398,7 +396,7 @@ class Convolution:
     def rotate_to_local(
         self, layer: SO2Convolution, x: torch.Tensor, edge_cache: EdgeCache
     ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
-        if self.rotate_to_local_fn is not None and self.target.active(layer, x):
+        if self.rotate_to_local_fn is not None and self.target.triton_active(layer, x):
             rotation = (
                 (layer.lmax,)
                 if layer.mmax == 1
@@ -429,7 +427,9 @@ class Convolution:
         edge_cache: EdgeCache,
         n_edge: int,
     ) -> torch.Tensor | None:
-        if self.rotate_back_fn is not None and self.target.active(layer, x_local):
+        if self.rotate_back_fn is not None and self.target.triton_active(
+            layer, x_local
+        ):
             Dt_full = edge_cache.Dt_full
             if layer.mmax == 1:
                 # The block kernel consumes the (E, F, D_m, Cf) focus layout in
@@ -449,18 +449,10 @@ class Convolution:
 
 def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution:
     """Match complete and partial operators before evaluating the descriptor."""
-    use_triton = target.infer >= 1
-    use_cute = use_cute_infer()
-    use_cutile = use_cutile_infer()
-    if sum((use_triton, use_cute, use_cutile)) > 1:
-        raise ValueError(
-            "Enable at most one of DP_TRITON_INFER, DP_CUTE_INFER and DP_CUTILE_INFER."
-        )
-
     # Use order-block rotations at mmax=1 and dense rotations otherwise.
     rotate_to_local_fn = None
     rotate_back_fn = None
-    if max(target.infer, target.train) >= 1:
+    if target.triton_enabled:
         from deepmd.execution.kernels.device.nv.dpa4.triton.rotation.so2_rotation import (
             rotate_back_block_so2,
             rotate_back_dense,
@@ -481,19 +473,21 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     cute_value_path = None
     triton_value_path = None
     cutile_value_path = None
-    if target.infer >= 2:
+    if target.triton_infer >= 2:
         from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.so2_value_path import (
             make_triton_value_path,
         )
 
-        triton_value_path = make_triton_value_path(layer, infer_level=target.infer)
-    elif use_cute:
+        triton_value_path = make_triton_value_path(
+            layer, infer_level=target.triton_infer
+        )
+    elif target.cute:
         from deepmd.execution.kernels.device.nv.dpa4.cute.operator import (
             make_cute_value_path,
         )
 
         cute_value_path = make_cute_value_path(layer)
-    elif use_cutile:
+    elif target.cutile:
         from deepmd.execution.kernels.device.nv.dpa4.cutile.so2_value_path import (
             make_cutile_value_path,
         )
@@ -503,7 +497,7 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     # The rotate-mix operator supports the force-loss second derivative.
     # Its factory checks both the degree layout and the hidden width.
     triton_rotate_mix = None
-    if max(target.infer, target.train) >= 1:
+    if target.triton_enabled:
         from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.so2_value_path import (
             make_triton_rotate_mix,
         )
@@ -512,12 +506,12 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
 
     # Training fuses the value path up to attention aggregation.
     cuda_value_train = None
-    if cuda_train_enabled():
+    if target.cuda_train >= 1:
         from deepmd.execution.kernels.device.nv.dpa4.cuda.so2_value import (
             make_cuda_so2_value,
         )
 
-        cuda_value_train = make_cuda_so2_value(layer)
+        cuda_value_train = make_cuda_so2_value(layer, triton=target.triton_train > 0)
 
     # Select head aggregation independently for training and inference.
     flash_layout = (
@@ -530,7 +524,7 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     )
     flash_atten_fn = None
     flash_atten_train_fn = None
-    if flash_layout and use_cutile:
+    if flash_layout and target.cutile:
         from deepmd.execution.kernels.device.nv.dpa4.cutile.flash_attention import (
             flash_atten_aggregate,
             flash_layout_supported,
@@ -538,20 +532,20 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
 
         if flash_layout_supported(layer.so2_focus_dim, layer.n_atten_head):
             flash_atten_fn = flash_atten_aggregate
-    if flash_layout and (use_triton or target.train >= 1):
+    if flash_layout and target.triton_enabled:
         from deepmd.execution.kernels.device.nv.dpa4.triton.attention.flash_attention import (
             flash_atten_aggregate,
         )
 
-        if use_triton:
+        if target.triton_infer >= 1:
             flash_atten_fn = flash_atten_aggregate
-        if target.train >= 1:
+        if target.triton_train >= 1:
             flash_atten_train_fn = flash_atten_aggregate
 
     # A complete CUDA convolution takes precedence over separate value
     # and aggregation operators and forms its own logits.
     cuda_conv_fn = None
-    if cuda_infer_level() >= 2 and flash_layout:
+    if target.cuda_infer >= 2 and flash_layout:
         from deepmd.execution.kernels.device.nv.dpa4.cuda.so2_conv import (
             make_cuda_so2_conv,
         )
@@ -562,7 +556,7 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
 
     # Segment softmax and flash aggregation share destination CSR rows.
     segment_softmax_fn = None
-    if max(target.infer, target.train) >= 1 and layer.compute_precision == "float32":
+    if target.triton_enabled and layer.compute_precision == "float32":
         from deepmd.execution.kernels.device.nv.dpa4.triton.attention.segment_softmax import (
             MAX_CHANNELS,
             _segment_softmax_for_target,
@@ -581,7 +575,11 @@ def bind_convolution(layer: SO2Convolution, target: KernelTarget) -> Convolution
     inference_runs = None
     if cuda_conv_fn is not None:
         inference_runs = cuda_conv_fn.runs
-    elif triton_value_path is not None and flash_atten_fn is not None:
+    elif (
+        target.cuda_infer >= 1
+        and triton_value_path is not None
+        and flash_atten_fn is not None
+    ):
         # Without flash aggregation the inverse rotation needs the
         # dense matrix, even if the forward rotation accepts packed rows.
         from deepmd.execution.kernels.device.nv.dpa4.cuda.wigner_runs import (
