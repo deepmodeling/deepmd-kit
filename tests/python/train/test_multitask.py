@@ -56,12 +56,12 @@ from deepmd.execution.runtime.env import (
 from deepmd.options import (
     read_json,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
     optimizer_parameters,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.workflow import (
     resolve_training,
@@ -207,8 +207,10 @@ class MultiTaskTrainTest:
                 code = model.get_fitting_net().case_embd
                 expected = torch.eye(3, dtype=code.dtype, device=code.device)[index]
                 torch.testing.assert_close(code, expected)
-        resumed.run()
-        assert Path("model.ckpt-3.pt").is_file()
+        result = resumed.run()
+        assert result.tasks == tuple(resumed.tasks)
+        assert result.final_checkpoint.path == Path("model.ckpt-3.pt").resolve()
+        assert result.final_checkpoint.path.is_file()
 
     def _check_extended_rows(
         self, name: str, value: torch.Tensor, previous: torch.Tensor
@@ -303,6 +305,7 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
 
         # Expanded checkpoints without link metadata rely on the original
         # component references to reconstruct the shared parameter identities.
+        training["save_dir"] = "initialized"
         source = TrainingSource.load(init_model="without_parameter_names_and_links.pt")
         initialized = Trainer(
             *resolve_training(deepcopy(config), source, use_pretrain_script=True)
@@ -1039,6 +1042,7 @@ def test_shared_potential_restart(
     records = _record_training(trainer)
     assert [key for key, *_ in records] == ["model_1", "model_2"]
     restart = TrainingSource.load(restart_model="model.ckpt-1.pt")
+    training["save_dir"] = "replay"
     resumed = Trainer(*resolve_training(config, restart))
     _assert_records_equal(records[1:], _record_training(resumed))
     for run in (trainer, resumed):

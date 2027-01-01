@@ -41,7 +41,7 @@ def test_observed_types(
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.train.run import (
+    from deepmd.train.loop import (
         Trainer,
     )
     from deepmd.train.workflow import (

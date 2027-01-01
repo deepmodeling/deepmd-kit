@@ -266,7 +266,7 @@ def test_multitask_without_full_validation_has_no_default_loss(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Disabling full validation leaves each task's virial convention intact."""
-    from deepmd.train.run import (
+    from deepmd.train.loop import (
         Trainer,
     )
     from deepmd.train.workflow import (

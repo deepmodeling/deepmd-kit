@@ -34,11 +34,11 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.precision import (
     resolve_amp_mode,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.update.amp import (
     TrainingAmpPolicy,

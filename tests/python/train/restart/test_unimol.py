@@ -20,11 +20,11 @@ from deepmd.data.lmdb.unimol import (
 from deepmd.execution.bindings.models import (
     UniMolPretrainModel,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.workflow import (
     resolve_training,
@@ -134,7 +134,7 @@ def test_restart_reproduces_masking_and_dropout(tmp_path: Path) -> None:
     )
     assert not torch.equal(train["unimol_token_target"], valid["unimol_token_target"])
 
-    config["training"]["disp_freq"] = 1
+    config["training"].update(disp_freq=1, save_dir=str(tmp_path / "replay"))
     source = TrainingSource.load(restart_model=str(tmp_path / "model.ckpt-2.pt"))
     resumed = Trainer(*resolve_training(config, source))
     assert resumed.start_step == 2

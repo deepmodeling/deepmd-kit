@@ -28,6 +28,8 @@ from deepmd.files import (
 )
 from dpa_adapt._validation import (
     REGRESSORS,
+    validate_fparam_dim,
+    validate_pooling,
     validate_predictor_path,
 )
 from dpa_adapt.data.loader import (
@@ -106,6 +108,57 @@ def build_regressor(predictor_type: str, seed: int, n_outputs: int = 1) -> Pipel
     return make_pipeline(StandardScaler(), estimator)
 
 
+@dataclass(frozen=True)
+class DPARegressor:
+    """Fit a scikit-learn pipeline to pooled features from one checkpoint task."""
+
+    pretrained: str | Path
+    model_branch: str | None = None
+    predictor: str = "rf"
+    pooling: str = "mean"
+    seed: int = 42
+    fparam_dim: int = 0
+    type_map: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        validate_pooling(self.pooling)
+        validate_fparam_dim(self.fparam_dim)
+
+    def fit(
+        self,
+        data: _DataInput,
+        target_key: str | list[str] | None = None,
+        labels: np.ndarray | None = None,
+        fmt: str | None = None,
+    ) -> FittedRegressor:
+        """Fit named target columns or an array in the same frame order."""
+        systems = load_data(data, fmt=fmt)
+        extractor = DescriptorExtractor(
+            self.pretrained, self.model_branch, self.pooling, self.type_map
+        )
+        with ExitStack() as cleanup:
+            cleanup.callback(extractor.close)
+            extractor.check_target_keys(target_key, fparam_dim=self.fparam_dim)
+            values, width = regression_targets(systems, target_key, labels)
+            extractor.bind_checkpoint()
+            features = regression_features(
+                extractor.extract(systems), systems, self.fparam_dim
+            )
+            predictor = build_regressor(self.predictor, self.seed, width)
+            predictor.fit(features, values)
+            name = target_key if target_key is not None else "property"
+            result = FittedRegressor(
+                extractor,
+                predictor,
+                list(name) if isinstance(name, list) else name,
+                width,
+                self.predictor,
+                self.fparam_dim,
+            )
+            cleanup.pop_all()
+            return result
+
+
 @dataclass
 class FittedRegressor:
     """A fitted pipeline and its exact descriptor, condition and target layout."""
@@ -118,40 +171,15 @@ class FittedRegressor:
     fparam_dim: int
     condition_manager: ConditionManager | None = None
 
-    @classmethod
-    def fit(
-        cls,
-        systems: list[dpdata.System],
-        *,
-        extractor: DescriptorExtractor,
-        predictor_type: str,
-        seed: int,
-        fparam_dim: int,
-        target_key: str | list[str] | None,
-        labels: np.ndarray | None,
-    ) -> FittedRegressor:
-        """Own the inference session only after successful regression."""
-        with ExitStack() as cleanup:
-            cleanup.callback(extractor.close)
-            extractor.check_target_keys(target_key, fparam_dim=fparam_dim)
-            values, width = regression_targets(systems, target_key, labels)
-            extractor.bind_checkpoint()
-            features = regression_features(
-                extractor.extract(systems), systems, fparam_dim
-            )
-            predictor = build_regressor(predictor_type, seed, width)
-            predictor.fit(features, values)
-            name = target_key if target_key is not None else "property"
-            result = cls(
-                extractor,
-                predictor,
-                list(name) if isinstance(name, list) else name,
-                width,
-                predictor_type,
-                fparam_dim,
-            )
-            cleanup.pop_all()
-            return result
+    def close(self) -> None:
+        """Release the descriptor session without discarding the estimator."""
+        self.extractor.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        self.close()
 
     @classmethod
     def load(cls, path: str) -> FittedRegressor:
@@ -161,7 +189,7 @@ class FittedRegressor:
         validate_predictor_path(path)
         bundle = torch.load(path, map_location="cpu", weights_only=False)
         if not isinstance(bundle, dict) or "predictor" not in bundle:
-            raise ValueError("Expected a dpa_adapt predictor bundle from freeze().")
+            raise ValueError("Expected a dpa_adapt predictor bundle from save().")
         version = bundle.get("format_version")
         if version is not None and version != 1:
             raise ValueError(
@@ -171,7 +199,7 @@ class FittedRegressor:
         if "pooling" not in bundle:
             raise ValueError(
                 "The predictor bundle has no pooling method. "
-                "Save the fitted model again with freeze()."
+                "Save the fitted model again with save()."
             )
         source = bundle["pretrained"]
         digest = bundle.get("checkpoint_digest")
@@ -233,14 +261,16 @@ class FittedRegressor:
             self.condition_manager,
         )
 
-    def predict(self, systems: list[dpdata.System]) -> DotDict:
-        raw = self.predictor.predict(self.features(systems))
+    def predict(self, data: _DataInput) -> DotDict:
+        """Return one row per input frame, in the fitted target order."""
+        raw = self.predictor.predict(self.features(load_data(data)))
         return DotDict(predictions=np.asarray(raw).reshape(-1, self.task_dim))
 
     def evaluate(
-        self, systems: list[dpdata.System], predictions: np.ndarray | None = None
+        self, data: _DataInput, predictions: np.ndarray | None = None
     ) -> DotDict:
         """Score a single estimator or supplied committee mean on the same frames."""
+        systems = load_data(data)
         if predictions is None:
             predictions = self.predict(systems).predictions
         labels = load_labels(systems, self.target_key)
@@ -286,7 +316,7 @@ class DPAPredictor:
     Parameters
     ----------
     model_path : str
-        Path to a trusted sklearn predictor bundle from ``DPAFineTuner.freeze()``.
+        Path to a trusted sklearn predictor bundle from ``FittedRegressor.save()``.
     n_committee : int
         Number of committee members for uncertainty estimation.
         Default 1 uses the single estimator from the bundle unchanged.
@@ -447,7 +477,7 @@ class DPAPredictor:
         if isinstance(base, RandomForestRegressor):
             return _rf_tree_predictions(head, pipeline[:-1].transform(features))
         help_text = (
-            "Use DPAFineTuner with predictor='rf' or predictor='mlp'. "
+            "Use DPARegressor with predictor='rf' or predictor='mlp'. "
             "For an MLP, set n_committee > 1 and call DPAPredictor.fit()."
         )
         if isinstance(base, Ridge):

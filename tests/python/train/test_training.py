@@ -46,12 +46,15 @@ from deepmd.infer.session.torch import (
 from deepmd.metrics.reduction import (
     MetricTotal,
 )
+from deepmd.train import (
+    run,
+)
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
     optimizer_parameters,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.update.distributed import (
     run_on_chief,
@@ -61,7 +64,6 @@ from deepmd.train.update.hybrid_muon import (
 )
 from deepmd.train.workflow import (
     resolve_training,
-    train_from_config,
 )
 
 from ...cases.models.energy import (
@@ -229,12 +231,15 @@ def test_property_resume_with_omitted_distinguish_types(
         # writes the effective statistics mode into the checkpoint.
         input_config = copy.deepcopy(config)
         del input_config["model"]["fitting_net"]["distinguish_types"]
-        for path in (stored_path, checkpoint_path):
+        path = stored_path
+        for directory in ("first", "second"):
+            input_config["training"]["save_dir"] = directory
             restart = TrainingSource.load(restart_model=str(path))
             resumed = Trainer(*resolve_training(copy.deepcopy(input_config), restart))
             fitting = resumed.tasks["Default"].model.get_fitting_net()
             assert fitting.get_distinguish_types() is False
             resumed.save_checkpoint(resumed.start_step)
+            path = resumed.ckpt_store.path_for(resumed.start_step)
             resumed.close()
 
 
@@ -541,6 +546,7 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
     # The live snapshot predates eviction of the first EMA checkpoint. Its
     # missing record must leave a vacancy even for a worse validation score.
     saved_ema = ema_path.read_bytes()
+    config["training"]["save_ckpt"] = "replay.ckpt"
     resumed = Trainer(
         *resolve_training(config, TrainingSource.load(restart_model=str(live_path)))
     )
@@ -606,13 +612,14 @@ def test_restart_uses_checkpoint_reference_conditions(training_config: dict) -> 
     model["preset_out_bias"] = {"energy": str(table)}
     config["training"].update(numb_steps=2, save_freq=1)
     with pytest.raises(ValueError, match="conflicts with input"):
-        train_from_config(copy.deepcopy(config), output=str(table))
+        run(copy.deepcopy(config), output=str(table))
     assert json.loads(table.read_text()) == entries
     continuous = Trainer(*resolve_training(copy.deepcopy(config)))
     continuous.run()
 
     source = TrainingSource.load(restart_model="model.ckpt-1.pt")
     table.rename("moved.json")
+    config["training"]["save_dir"] = "replay"
     resumed = Trainer(*resolve_training(copy.deepcopy(config), source))
     resumed.run()
     torch.testing.assert_close(
@@ -803,6 +810,7 @@ def test_min_pair_distance_filter(water: dict) -> None:
     assert "pair_margin" not in validation
     trainer.run()
     assert Path("model.ckpt-1.pt").is_file()
+    water["training"]["save_dir"] = "filtered"
     with pytest.raises(RuntimeError, match="minimum pair distance filter"):
         _filtered_trainer(water, 100.0)
 
@@ -872,9 +880,10 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
     assert trainer.tasks["Default"].model.neighbor_graph_method == "dense"
     trainer.run()
     for prefix in ("model", "model_ema"):
-        assert sorted(directory.glob(f"{prefix}.ckpt-*.pt")) == [
-            directory / f"{prefix}.ckpt-{step}.pt" for step in (2, 3)
-        ]
+        steps = {2, 3, 900, 1000} if prefix == "model" else {2, 3}
+        assert set(directory.glob(f"{prefix}.ckpt-*.pt")) == {
+            directory / f"{prefix}.ckpt-{step}.pt" for step in steps
+        }
         alias = Path(f"{prefix}.ckpt.pt")
         assert alias.is_file()
         if platform.system() != "Windows":
@@ -919,9 +928,12 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
     )
     assert fresh.start_step == 0
     assert not fresh.optimizer.state
+    existing = set(directory.glob("model.ckpt-*.pt"))
     fresh.run()
     assert _logged_steps() == [1]
-    assert list(directory.glob("model.ckpt-*.pt")) == [directory / "model.ckpt-1.pt"]
+    assert set(directory.glob("model.ckpt-*.pt")) == existing | {
+        directory / "model.ckpt-1.pt"
+    }
 
 
 def test_compiled_restart(water: dict) -> None:

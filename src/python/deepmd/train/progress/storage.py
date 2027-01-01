@@ -9,6 +9,7 @@ from __future__ import (
     annotations,
 )
 
+import filecmp
 import logging
 import os
 import re
@@ -123,6 +124,7 @@ class CheckpointStore:
             else self.prefix.parent
         )
         self.max_keep = int(max_keep)
+        self._published: dict[int, os.stat_result] = {}
         self._numbered_name = re.compile(
             rf"{re.escape(self.prefix.name)}-({_STEP})\.pt"
         )
@@ -153,15 +155,52 @@ class CheckpointStore:
             and path.parent.resolve() == self.directory.resolve()
         )
 
-    def _numbered(self) -> Iterator[tuple[Path, int]]:
+    def _owns(self, step: int) -> bool:
+        """Check the entry and revision before retiring a published file."""
+        saved = self._published.get(step)
+        if saved is None:
+            return False
+        try:
+            current = self.path_for(step).lstat()
+        except FileNotFoundError:
+            return False
+        return (
+            os.path.samestat(current, saved)
+            and current.st_mtime_ns == saved.st_mtime_ns
+            and current.st_size == saved.st_size
+        )
+
+    def check_targets(self, start: int, stop: int, frequency: int) -> None:
+        """Reject occupied scheduled names before opening the run's outputs."""
+        if stop <= start:
+            return
         for path in self.directory.glob("*.pt"):
             step = self.step_of(path)
-            if step is not None and _is_checkpoint(path):
-                yield path, step
+            if step is None or not start < step <= stop:
+                continue
+            if step == stop or (frequency > 0 and step % frequency == 0):
+                raise FileExistsError(
+                    f"Checkpoint {path} already exists. Choose a separate save_dir."
+                )
 
-    def latest(self) -> tuple[Path | None, int]:
-        """Find the highest numbered checkpoint, or return (None, 0) if absent."""
-        return max(self._numbered(), key=lambda item: item[1], default=(None, 0))
+    def _check_alias(self, previous: Path | None) -> None:
+        """Recognize only stable names referring to a numbered publication."""
+        alias = self.alias
+        if not _mode(alias):
+            return
+        if previous is not None and _alias_matches(alias, previous):
+            return
+        if os.name == "nt":
+            if any(
+                self.step_of(path) is not None and _alias_matches(alias, path)
+                for path in self.directory.glob("*.pt")
+            ):
+                return
+        elif alias.is_symlink():
+            target = alias.parent / alias.readlink()
+            if self.holds(target) and _is_checkpoint(target):
+                return
+        raise FileExistsError(f"Unrecognized checkpoint alias at {alias}.")
 
     def _stage_aliases(
         self, transaction: _CheckpointTransaction, path: Path, source: Path
@@ -179,25 +218,18 @@ class CheckpointStore:
             pointer = transaction.stage(self.pointer_file)
             pointer.write_text(str(path))
 
-    def _prune(self, current_step: int, transaction: _CheckpointTransaction) -> None:
-        """Keep the current step and its most recent predecessors.
-
-        Higher steps belong to an earlier run over the same directory. They
-        cannot displace the current checkpoint from the retention window.
-        """
+    def _retain(
+        self, step: int, transaction: _CheckpointTransaction
+    ) -> dict[int, os.stat_result]:
+        """Propose this family's retention window without adopting it on failure."""
         if self.max_keep < 1:
-            return
-        current = self.path_for(current_step)
-        retained = []
-        for path, step in self._numbered():
-            if step > current_step:
-                transaction.remove(path)
-            elif path != current:
-                retained.append((step, path))
-        retained.sort()
-        excess = max(0, len(retained) + 1 - self.max_keep)
-        for _, path in retained[:excess]:
-            transaction.remove(path)
+            return {}
+        retained = {**self._published, step: self.path_for(step).lstat()}
+        for expired in list(retained)[: -self.max_keep]:
+            del retained[expired]
+            if self._owns(expired):
+                transaction.remove(self.path_for(expired))
+        return retained
 
 
 @dataclass(order=True, frozen=True)
@@ -329,6 +361,40 @@ def _is_checkpoint(path: Path) -> bool:
     return stat.S_ISREG(_mode(path))
 
 
+def _alias_matches(alias: Path, target: Path) -> bool:
+    if not _is_checkpoint(target):
+        return False
+    if os.name == "nt":
+        return _is_checkpoint(alias) and filecmp.cmp(alias, target, shallow=False)
+    return alias.is_symlink() and alias.resolve() == _entry_path(target)
+
+
+def _read_pointer(pointer: Path) -> Path:
+    """Recognize a restart pointer only with a matching stable alias."""
+    if _is_checkpoint(pointer):
+        with pointer.open("rb") as stream:
+            name = os.fsdecode(stream.read(4096))
+        target = Path(name)
+        match = re.fullmatch(rf"(.+)-({_STEP})\.pt", target.name)
+        if match and _alias_matches(pointer.parent / f"{match[1]}.pt", target):
+            return target
+    raise FileExistsError(f"Unrecognized checkpoint pointer at {pointer}.")
+
+
+def _check_references(stores: Sequence[CheckpointStore]) -> None:
+    """Check both members of the prior publication, even after a directory change."""
+    pointer = stores[0].pointer_file
+    saved = _read_pointer(pointer) if pointer is not None and _mode(pointer) else None
+    step = stores[0].step_of(saved) if saved is not None else None
+    for store in stores:
+        previous = (
+            saved.parent / store.path_for(step).name
+            if saved is not None and step is not None
+            else None
+        )
+        store._check_alias(previous)
+
+
 def check_checkpoint_conflicts(
     paths: Sequence[Path],
     stores: Sequence[CheckpointStore] = (),
@@ -426,6 +492,7 @@ def check_checkpoint_layout(stores: Sequence[CheckpointStore], step: int) -> set
                 )
     for path in outputs:
         _check_destination(path)
+    _check_references(stores)
     return folders
 
 
@@ -437,20 +504,27 @@ class _CheckpointTransaction:
     rollback: ExitStack
     pending: list[tuple[Path, Path]]
 
-    def _temporary(self, target: Path) -> Path:
+    def temporary(self, target: Path) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         directory = mkdtemp(dir=target.parent, prefix=".checkpoint-")
         self.workspace.callback(shutil.rmtree, directory)
         return Path(directory) / target.name
 
     def stage(self, target: Path) -> Path:
-        source = self._temporary(target)
+        source = self.temporary(target)
         self.pending.append((source, target))
         return source
 
     def publish(self) -> None:
         for source, target in self.pending:
             self.replace(source, target)
+
+    def install(self, source: Path, target: Path) -> None:
+        """Publish a numbered file only if its destination is still vacant."""
+        if not _is_checkpoint(source):
+            raise ValueError(f"Expected a regular staged checkpoint at {source}.")
+        os.link(source, target)
+        self.rollback.callback(target.unlink)
 
     def replace(self, source: Path, target: Path) -> None:
         """Replace one entry atomically while keeping its old inode for rollback."""
@@ -461,7 +535,7 @@ class _CheckpointTransaction:
             self.move(source, target)
             return
         # Back up a symlink itself, including a dangling link.
-        previous = self._temporary(target)
+        previous = self.temporary(target)
         os.link(target, previous, follow_symlinks=False)
         source.replace(target)
         self.rollback.callback(previous.replace, target)
@@ -472,7 +546,7 @@ class _CheckpointTransaction:
 
     def remove(self, path: Path) -> None:
         """Keep displaced checkpoints recoverable until publication succeeds."""
-        previous = self._temporary(path)
+        previous = self.temporary(path)
         self.move(path, previous)
         if not previous.is_symlink() and not _is_checkpoint(previous):
             raise FileExistsError(f"Refusing to remove unrecognized checkpoint {path}")
@@ -500,14 +574,21 @@ def checkpoint_files(
     check_checkpoint_layout(stores, step)
     paths = [store.path_for(step) for store in stores]
     with _checkpoint_transaction() as transaction:
-        staged = [transaction.stage(path) for path in paths]
+        staged = [transaction.temporary(path) for path in paths]
         yield staged
+        _check_references(stores)
         # The first family owns the restart pointer, published last.
         for index in reversed(range(len(stores))):
             stores[index]._stage_aliases(transaction, paths[index], staged[index])
+        for store, source, target in zip(stores, staged, paths, strict=True):
+            if store._owns(step):
+                transaction.replace(source, target)
+            else:
+                transaction.install(source, target)
         transaction.publish()
-        for store in stores:
-            store._prune(step, transaction)
+        windows = [store._retain(step, transaction) for store in stores]
+    for store, retained in zip(stores, windows, strict=True):
+        store._published = retained
 
 
 def write_validation_log(path: Path, text: str, *, append: bool) -> None:

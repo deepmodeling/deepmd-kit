@@ -8,6 +8,7 @@ from __future__ import (
 import logging
 import os
 from contextlib import (
+    chdir,
     contextmanager,
 )
 from copy import (
@@ -15,6 +16,9 @@ from copy import (
 )
 from dataclasses import (
     replace,
+)
+from pathlib import (
+    Path,
 )
 from typing import (
     TYPE_CHECKING,
@@ -51,6 +55,14 @@ from deepmd.train.tasks import (
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
+    )
+
+    from torch.distributed import (
+        ProcessGroup,
+    )
+
+    from deepmd.train.progress import (
+        TrainingResult,
     )
 
 log = logging.getLogger(__name__)
@@ -156,7 +168,9 @@ def resolve_training(
 
 
 @contextmanager
-def _training_process_group() -> Iterator[None]:
+def _training_process_group(
+    process_group: ProcessGroup | None = None,
+) -> Iterator[None]:
     """Keep externally initialized process groups alive across training runs."""
     import torch.distributed as dist
 
@@ -164,6 +178,8 @@ def _training_process_group() -> Iterator[None]:
         env,
     )
 
+    if process_group is not None and process_group is not dist.group.WORLD:
+        raise ValueError("Training requires the initialized default process group.")
     if "LOCAL_RANK" not in os.environ or (
         dist.is_available() and dist.is_initialized()
     ):
@@ -186,38 +202,52 @@ def _training_process_group() -> Iterator[None]:
         dist.destroy_process_group()
 
 
-def train(
-    input_file: str,
-    init_model: str | None = None,
-    restart: str | None = None,
-    finetune: str | None = None,
+def run(
+    config: str | Path | dict[str, Any],
+    *,
+    init_model: str | Path | TrainingSource | None = None,
+    finetune: str | Path | TrainingSource | None = None,
+    restart: str | Path | TrainingSource | None = None,
+    launch_dir: str | Path = ".",
+    process_group: ProcessGroup | None = None,
     model_branch: str = "",
     use_pretrain_script: bool = False,
+    preserve_descriptor_task: bool = False,
     skip_neighbor_stat: bool = False,
-    output: str = "out.json",
-) -> None:
-    """Run training with PyTorch.
+    input_file: str | None = None,
+    output: str | None = None,
+) -> TrainingResult:
+    """Train from a JSON file or an in-memory configuration.
 
     Parameters
     ----------
-    input_file : str
-        Path to a JSON training input.
-    init_model : str or None
-        Path to a checkpoint used to initialize weights.
-    restart : str or None
-        Path to a checkpoint to restart training from.
-    finetune : str or None
-        Path to a pretrained checkpoint to fine-tune from.
+    config : str, Path or dict
+        Training input before preset expansion and normalization.
+    init_model, finetune, restart : str, Path or TrainingSource, optional
+        Mutually exclusive sources for initialization, transfer or continuation.
+    launch_dir : str or Path
+        Working directory for all relative paths. Training owns the process
+        working directory for the duration of this call.
+    process_group : ProcessGroup, optional
+        Borrow the caller's initialized default process group.
     model_branch : str
-        Branch to select from a multi-task pretrained model.
+        Source task selected for fine-tuning.
     use_pretrain_script : bool
-        For initialization, use the source model definition. For fine-tuning,
-        inherit the selected branch's network settings according to the
-        task's fine-tuning rules.
+        Inherit the source definition for initialization or fine-tuning.
+    preserve_descriptor_task : bool
+        Retain the selected task's backbone state with a fresh readout.
     skip_neighbor_stat : bool
-        Use explicit neighbor capacities without surveying the dataset.
-    output : str
-        Path for the resolved training input.
+        Use explicit capacities without a neighbor survey.
+    input_file : str, optional
+        Protect this file when the caller supplies its contents in memory.
+    output : str, optional
+        Destination for the normalized input including measured selections.
+
+    Returns
+    -------
+    TrainingResult
+        Cumulative progress, the last online checkpoint published by this
+        call and the ordered target tasks.
     """
     _check_transfer_options(
         model_branch,
@@ -225,75 +255,33 @@ def train(
         initializing=init_model is not None,
         finetuning=finetune is not None,
     )
-
-    log.info("Configuration path: %s", input_file)
-    train_from_config(
-        source=TrainingSource.load(
+    with chdir(launch_dir):
+        source = TrainingSource.load(
             init_model=init_model,
             restart_model=restart,
             finetune_model=finetune,
-        ),
-        config=read_json(input_file),
-        model_branch=model_branch,
-        use_pretrain_script=use_pretrain_script,
-        skip_neighbor_stat=skip_neighbor_stat,
-        input_file=input_file,
-        output=output,
-    )
-
-
-def train_from_config(
-    config: dict[str, Any],
-    source: TrainingSource | None = None,
-    *,
-    model_branch: str = "",
-    use_pretrain_script: bool = False,
-    preserve_descriptor_task: bool = False,
-    skip_neighbor_stat: bool = False,
-    input_file: str | None = None,
-    output: str | None = None,
-) -> None:
-    """Train from a script and an optional in-memory checkpoint.
-
-    Parameters
-    ----------
-    config : dict
-        Training input before preset expansion and normalization.
-    source : TrainingSource or None
-        Loaded weights, optionally restricted to one source task.
-    model_branch : str
-        Task to inherit from a multi-task fine-tuning source.
-    use_pretrain_script : bool
-        Inherit the source definition for initialization or the selected
-        branch's network settings for fine-tuning.
-    preserve_descriptor_task : bool
-        Retain the selected descriptor's task-specific weights for a frozen
-        backbone with a fresh readout.
-    skip_neighbor_stat : bool
-        Use the supplied neighbor capacities without surveying the dataset.
-    input_file : str or None
-        Path of the recorded input, protected from training outputs.
-    output : str or None
-        Destination for the normalized script including measured selections.
-    """
-    config, bindings = resolve_training(
-        config,
-        source,
-        model_branch=model_branch,
-        use_pretrain_script=use_pretrain_script,
-        preserve_descriptor_task=preserve_descriptor_task,
-    )
-    log_training_summary()
-
-    with _training_process_group():
-        from deepmd.train.run import (
-            Trainer,
         )
-
-        trainer = Trainer(
+        if isinstance(config, (str, Path)):
+            input_file = str(config)
+            log.info("Configuration path: %s", input_file)
+            config = read_json(input_file)
+        config, bindings = resolve_training(
             config,
-            replace(bindings, input_file=input_file, output=output),
-            compute_neighbor_stats=not skip_neighbor_stat,
+            source,
+            model_branch=model_branch,
+            use_pretrain_script=use_pretrain_script,
+            preserve_descriptor_task=preserve_descriptor_task,
         )
-        del bindings, source
-        trainer.run()
+        log_training_summary()
+        with _training_process_group(process_group):
+            from deepmd.train.loop import (
+                Trainer,
+            )
+
+            trainer = Trainer(
+                config,
+                replace(bindings, input_file=input_file, output=output),
+                compute_neighbor_stats=not skip_neighbor_stat,
+            )
+            del bindings, source, init_model, finetune, restart
+            return trainer.run()

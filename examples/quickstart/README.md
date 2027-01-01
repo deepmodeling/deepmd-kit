@@ -51,20 +51,26 @@ input is in `out.json`.
 
 ## Resume from step 1
 
-This optional step repeats the second update. It replaces `model.ckpt-2.pt`
-and `out.json` and appends to `lcurve.out`. Save any files you want to
-compare first. Keep `DEVICE=cpu` in the same shell.
+Repeat the second update in a separate copy. The subshell leaves the
+uninterrupted run and its curve intact.
 
 <!-- water-restart -->
 
 ```bash
-dp train quickstart/dpa4c.json --restart model.ckpt-1.pt
+(
+    first="$PWD/model.ckpt-1.pt" &&
+    mkdir ../replay &&
+    cd ../replay &&
+    dp skills example water &&
+    cd water &&
+    DEVICE=cpu dp train quickstart/dpa4c.json --restart "$first"
+)
 ```
 
 <!-- /water-restart -->
 
-The step limit counts from the start of training. Check that the two
-rows for step 2 in `lcurve.out` report matching losses.
+The two-step budget includes the completed step. Compare the losses at
+step 2 in `lcurve.out` and `../replay/water/lcurve.out`.
 
 ## Check the checkpoint
 

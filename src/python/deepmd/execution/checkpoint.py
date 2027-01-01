@@ -16,6 +16,7 @@ from copy import (
 )
 from typing import (
     Any,
+    BinaryIO,
     NamedTuple,
 )
 
@@ -102,7 +103,9 @@ def project_checkpoint_state(
     return weights
 
 
-def read_checkpoint(filename: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+def read_checkpoint(
+    filename: str | BinaryIO,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Read the model and any accompanying run state once, on the host.
 
     A bare state dictionary has no enclosing record. A wrapped weight file
@@ -116,7 +119,7 @@ def read_checkpoint(filename: str) -> tuple[dict[str, Any], dict[str, Any] | Non
         torch,
     )
 
-    payload = torch.load(str(filename), map_location="cpu", weights_only=True)
+    payload = torch.load(filename, map_location="cpu", weights_only=True)
     if not isinstance(payload, dict):
         raise ValueError(f"Expected a checkpoint dictionary in '{filename}'.")
     if "model" in payload:
@@ -145,7 +148,7 @@ def read_checkpoint(filename: str) -> tuple[dict[str, Any], dict[str, Any] | Non
     ), run
 
 
-def load_model_state(filename: str) -> dict[str, Any]:
+def load_model_state(filename: str | BinaryIO) -> dict[str, Any]:
     """Read model weights on the host and release any training state."""
     return read_checkpoint(filename)[0]
 

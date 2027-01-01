@@ -44,6 +44,9 @@ from deepmd.execution.checkpoint import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.prepare.inheritance import (
     get_finetune_rules,
 )
@@ -53,9 +56,6 @@ from deepmd.train.prepare.spin import (
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.workflow import (
     resolve_training,
@@ -762,10 +762,13 @@ def test_shared_spin_finetune_restart(
     Path("input.json").write_text(json.dumps(config))
     command = ["train", "input.json", "--skip-neighbor-stat"]
     main([*command, "--finetune", "source.pt"])
-    uninterrupted = Path("model.ckpt-3.pt").rename("continuous.pt")
+    config["training"]["save_dir"] = "replay"
+    Path("input.json").write_text(json.dumps(config))
     main([*command, "--restart", "model.ckpt-2.pt"])
-    continuous = torch.load(uninterrupted, map_location=DEVICE, weights_only=True)
-    resumed = torch.load("model.ckpt-3.pt", map_location=DEVICE, weights_only=True)
+    continuous = torch.load("model.ckpt-3.pt", map_location=DEVICE, weights_only=True)
+    resumed = torch.load(
+        "replay/model.ckpt-3.pt", map_location=DEVICE, weights_only=True
+    )
 
     # Geometry is shared by all three tasks, spin weights only by the magnetic pair.
     slots = continuous["optimizer_parameters"]

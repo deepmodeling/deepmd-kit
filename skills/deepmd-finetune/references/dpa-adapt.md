@@ -83,26 +83,41 @@ Neural adaptation requires a descriptor. For a composite `linear_ener`
 source, use a sum of one DPA term and one `inner_potential` with the
 same ordered type map. Define exclusions on the composition.
 
-Use a fresh output directory when changing data, settings or source
-weights. Both `frozen_head` and `finetune` require validation data.
-They reuse the latest numbered checkpoint only if its step equals
-`--max-steps` and the recorded model, source task, system paths and
-training settings match. These include batch size, seed, loss and
-learning schedule. A lower limit raises an error. A higher limit starts
-a fresh fit from the source.
+Both `frozen_head` and `finetune` require validation data.
+Each fit starts a fresh experiment. Reserve a separate directory to
+avoid conflicts with existing checkpoints. The experiment records its
+published online checkpoint and downstream task in `result.json`.
 
 ```bash
 dpa-adapt data validate --data 'train/*' 'valid/*' &&
 dpa-adapt fit --strategy frozen_head --pretrained source.pt \
     --train-data 'train/*' --valid-data 'valid/*' --target-key gap \
     --batch-size 1 --max-steps 2 --disp-freq 1 --output-dir gap-head &&
-dp test -m gap-head/model.ckpt-2.pt -s valid -n 0
+dp test -m gap-head/model.ckpt-2.pt -s valid
 ```
 
 Inspect `gap-head/input.json`, the training and validation manifests,
 `gap-head/lcurve.out` and the number of validation frames. To train
 the descriptor as well, repeat with `--strategy finetune` in a fresh
 output directory and compare on the same validation systems.
+
+To reopen the run, keep `result.json` and the numbered checkpoint
+together. Prediction checks the recorded digest and reads only the
+required structure and condition columns. It works without `source.pt`.
+
+```python
+from dpa_adapt import NeuralTask
+
+task = NeuralTask.load("gap-head")
+print(task.checkpoint.path, task.task)
+values = task.predict("valid/*")
+print(task.evaluate("valid/*", include_arrays=False))
+```
+
+To train a DPA3 property model from scratch in Python, use
+`DPATrainer` with `type_map`, `property_name`, `train_systems` and
+`valid_systems`. Omit `pretrained` and keep `freeze_backbone=False`.
+Its `fit()` returns the same kind of `NeuralTask`.
 
 - Use `--no-intensive` for an extensive property summed over atoms.
   For a vector label, supply one array with shape `(n_frames, task_dim)`
@@ -136,11 +151,11 @@ dpa-adapt fit --strategy mft --pretrained source.pt --aux-data 'aux/*' \
     --max-steps 4 --disp-freq 1 --output-dir joint-gap &&
 dp show joint-gap/model.ckpt-4.pt model-branch --json &&
 cat joint-gap/lcurve.out &&
-dp test -m joint-gap/model.ckpt-4.pt --task property -s valid -n 0
+dp test -m joint-gap/model.ckpt-4.pt --task property -s valid
 ```
 
 Use one type map covering both datasets. It defaults to the energy
-head's map and can be specified with `--mft-type-map H,C,N,O` for those
+head's map and can be specified with `--type-map H,C,N,O` for those
 elements. A switched pair table requires the original order. The property
 task uses a new head. For `--aux-prob p` the sampling weights are `p`
 and `1 - p`. Confirm the validation frame count. With `--disp-freq 1`,
@@ -184,7 +199,7 @@ joint property model, run the command below. For a single-task fit,
 substitute its checkpoint and omit `--task property`.
 
 ```bash
-dp test -m joint-gap/model.ckpt-4.pt --task property -s test -n 0
+dp test -m joint-gap/model.ckpt-4.pt --task property -s test
 ```
 
 Confirm the number of test frames and report the gap errors in eV.

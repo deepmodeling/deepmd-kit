@@ -99,10 +99,15 @@ from deepmd.train.prepare.bias import (
 )
 from deepmd.train.prepare.initialization import (
     bind_parameters,
+    bind_task_layout,
     build_tasks,
     configure_neighbor_graph_method,
     initialize_statistics,
     prepare_task_configs,
+)
+from deepmd.train.progress import (
+    PublishedCheckpoint,
+    TrainingResult,
 )
 from deepmd.train.progress.checkpoint import (
     CheckpointWriter,
@@ -151,6 +156,7 @@ from deepmd.train.reporting.tensorboard import (
 )
 from deepmd.train.reporting.validation import (
     build_full_validators,
+    full_validation_schedule,
 )
 from deepmd.train.schedule import (
     resolve_step_schedule,
@@ -428,21 +434,17 @@ class Trainer:
             if split is not None
             for path in split.systems
         ]
-        protected = self._check_statistics_paths(bindings, configs, systems)
         self.wrapper = TrainingObjective(
             self.tasks,
             model_params=self._config["model"],
             matmul_precision=self.matmul_precision,
         )
-        changed = initialize_statistics(
+        observed = bind_task_layout(
             self.wrapper,
             configs,
             source,
             bindings.finetune_links,
             bindings.shared_links,
-            amp=self.training_amp.dtype is not None,
-            run_on_chief=self._run_on_chief,
-            broadcast=self._broadcast_value_from_rank0,
         )
         self.start_step = self.wrapper.train_infos["step"]
 
@@ -451,8 +453,26 @@ class Trainer:
             reset=self._config["training"].get("reset_data_progress", False),
         )
         self._bind_schedule(data_progress)
+        self._best_directory = self.ckpt_store.best_directory(
+            (self._config.get("validating") or {}).get("save_best_dir")
+        )
+        self._run_on_chief(
+            partial(self._prepare_outputs, bindings, configs, systems),
+            operation="preparing training outputs",
+        )
 
-        # === Step 2. Resolve shared parameter identities before sharding ===
+        # === Step 2. Calibrate and resolve shared parameter identities before sharding ===
+        changed = initialize_statistics(
+            self.wrapper,
+            configs,
+            source,
+            bindings.finetune_links,
+            bindings.shared_links,
+            observed,
+            amp=self.training_amp.dtype is not None,
+            run_on_chief=self._run_on_chief,
+            broadcast=self._broadcast_value_from_rank0,
+        )
         bind_parameters(
             self.wrapper,
             configs,
@@ -484,10 +504,6 @@ class Trainer:
         self._bind_execution(compile_infer=compile_infer)
         self._resolved_input_path = bindings.output
         self._shared_links = bindings.shared_links
-        self._run_on_chief(
-            partial(self._prepare_outputs, bindings, protected, systems),
-            operation="preparing training outputs",
-        )
         activate_file_logging()
         for validator in (self.full_validator, self.ema_full_validator):
             if validator is not None:
@@ -522,19 +538,20 @@ class Trainer:
         outputs.extend(log_destinations())
         return outputs
 
-    def _check_statistics_paths(
+    def _prepare_outputs(
         self,
         bindings: TrainingBindings,
         configs: Mapping[str, TrainingTaskConfig],
         systems: list[str],
-    ) -> list[Path]:
-        """Protect data before calibration and retain each cache as an input."""
+    ) -> None:
+        """Check the complete training layout before calibration can write a cache."""
         protected = [] if bindings.input_file is None else [Path(bindings.input_file)]
         protected.extend(map(Path, bindings.bias_files))
         source = bindings.source
         if source is not None and source.path and not self.restart_training:
             protected.append(Path(source.path))
         caches = []
+        cache_members = []
         writable = []
         for config in configs.values():
             if bindings.reference_state is None:
@@ -543,29 +560,14 @@ class Trainer:
             path = spec.target
             if path is not None:
                 caches.append(path)
+                if path.is_dir():
+                    cache_members.extend(path.rglob("*"))
                 if spec.mode == "update":
                     writable.append(path)
 
-        def check_paths() -> None:
-            # Calibration can publish caches before checkpoint names are known.
-            # Check the known outputs together on the chief before that write.
-            outputs = self._run_files(bindings)
-            check_output_paths(outputs, caches)
-            outputs.extend(writable)
-            check_output_paths(
-                outputs, chain(protected, system_files(systems, outputs=outputs))
-            )
-
-        if writable and not self.restart_training:
-            self._run_on_chief(check_paths, operation="checking statistics caches")
-        return protected + caches
-
-    def _prepare_outputs(
-        self, bindings: TrainingBindings, protected: list[Path], systems: list[str]
-    ) -> None:
-        """Validate the complete layout before creating checkpoint directories."""
         stores = [self.ckpt_store]
-        if self.model_ema is not None:
+        enable_ema = self._config["training"].get("enable_ema", False)
+        if enable_ema:
             stores.append(self.ema_ckpt_store)
         folders = check_checkpoint_layout(stores, self.num_steps)
         reserved = [store.alias for store in stores]
@@ -577,14 +579,15 @@ class Trainer:
         if self.ckpt_store.pointer_file is not None:
             reserved.append(self.ckpt_store.pointer_file)
         outputs = self._run_files(bindings)
-        validators = [
-            validator
-            for validator in (self.full_validator, self.ema_full_validator)
-            if validator is not None
-        ]
-        outputs.extend(validator.full_val_file for validator in validators)
+        validating = self._config.get("validating") or {}
+        _, live, ema = full_validation_schedule(
+            validating, self.num_steps, enable_ema=enable_ema
+        )
+        outputs.extend(path for path in (live, ema) if path is not None)
         # Creating an empty set directory alone changes the dataset.
-        directories = folders | {v.store.directory for v in validators if v.save_best}
+        directories = folders.copy()
+        if (live or ema) and validating.get("save_best", True):
+            directories.add(self._best_directory)
         if self.tensorboard.directory is not None:
             directories.add(Path(self.tensorboard.directory))
         if self.trace_output.profile_log_dir is not None:
@@ -592,13 +595,25 @@ class Trainer:
         new_dirs = [path for path in directories if not path.is_dir()]
         # Aliases share a destination but may create different intermediate directories.
         outputs.extend({path.resolve() for path in new_dirs})
-        check_checkpoint_conflicts(outputs + protected, stores)
+        check_checkpoint_conflicts(outputs + protected + caches + cache_members, stores)
         # A restart may use the current alias or numbered checkpoint itself.
         # Only ordinary text and trace outputs must avoid the source weights.
         if self.restart_training:
             check_output_paths(outputs, [bindings.source.path])
         files = outputs + reserved
-        check_checkpoint_conflicts(files, best_directory=self._best_directory)
+        check_checkpoint_conflicts(
+            files + caches + cache_members, best_directory=self._best_directory
+        )
+        check_output_paths(files, chain(caches, cache_members))
+        # Calibration can create members after the initial identity check.
+        for output in files:
+            for parent in output.resolve().parents:
+                if parent in caches:
+                    raise ValueError(
+                        f"Output {output} conflicts with input cache {parent}."
+                    )
+        if not self.restart_training:
+            files.extend(writable)
 
         def data_inputs() -> Iterator[Path]:
             # A column link may point at any step subject to replacement or pruning.
@@ -613,6 +628,8 @@ class Trainer:
                 )
 
         check_output_paths(files, chain(protected, data_inputs()))
+        for store in stores:
+            store.check_targets(self.start_step, self.num_steps, self.save_freq)
         for folder in folders:
             folder.mkdir(parents=True, exist_ok=True)
 
@@ -769,9 +786,6 @@ class Trainer:
             for key, executor in executors.items():
                 self.tasks[key].executor = executor
 
-        self._best_directory = self.ckpt_store.best_directory(
-            validating_params.get("save_best_dir")
-        )
         self.full_validator, self.ema_full_validator = build_full_validators(
             wrapper=self._unwrapped,
             validating_params=validating_params,
@@ -954,14 +968,15 @@ class Trainer:
             self.wrapper.named_parameters, synchronize=self.is_distributed
         )
 
-    def save_checkpoint(self, step: int) -> None:
+    def save_checkpoint(self, step: int) -> PublishedCheckpoint | None:
         self.ensure_finite_gradients_for_checkpoint()
-        self.checkpoints.publish(
+        return self.checkpoints.publish(
             step,
             self._collect_data_progress(),
             self.ckpt_store,
             self.ema_ckpt_store,
             self._run_on_chief,
+            final=step == self.num_steps,
         )
 
     def _set_training_precision(self, step: int) -> None:
@@ -1131,7 +1146,7 @@ class Trainer:
             raise RuntimeError(f"Training graph compilation failed on ranks {failed}.")
         log.info("All %d ranks compiled. Starting optimization.", world_size)
 
-    def run(self) -> None:
+    def run(self) -> TrainingResult:
         """Publish the resolved input and train."""
         with self._readers:
             if self._resolved_input_path is not None:
@@ -1148,10 +1163,7 @@ class Trainer:
             )
             self._precompile_outside_collectives()
             with self._step_resources:
-                self._run_steps()
-            if self.change_bias_after_training and self.num_steps > self.start_step:
-                self._change_bias_after_training()
-                self.save_checkpoint(self.num_steps)
+                return self._run_steps()
 
     def close(self) -> None:
         """Release resources of a trainer used outside the complete training loop."""
@@ -1345,9 +1357,11 @@ class Trainer:
         )
         return valid_results
 
-    def _run_steps(self) -> None:
+    def _run_steps(self) -> TrainingResult:
         """Advance the consumed-batch clock, including rejected AMP updates."""
         start_step, num_steps = self.start_step, self.num_steps
+        display_step = start_step
+        published = None
         self.on_train_begin()
         fout = self._open_reports()
         timer = TrainingTimer(
@@ -1366,6 +1380,8 @@ class Trainer:
                     available=step_result.available,
                 )
             display_step = step + 1
+            if display_step == num_steps and self.change_bias_after_training:
+                self._change_bias_after_training()
 
             if self._should_display(display_step):
                 self._run_on_chief(
@@ -1382,11 +1398,17 @@ class Trainer:
             # Each rank contributes its own consumed cursor, even in
             # replicated training without optimizer sharding.
             if self._should_save(display_step):
-                self.save_checkpoint(display_step)
+                published = self.save_checkpoint(display_step)
             if self.profiler is not None:
                 self.profiler.step()
 
         self._log_average_step_time(timer)
+        return TrainingResult(
+            batches_consumed=display_step,
+            updates_applied=self.scheduler.last_epoch,
+            final_checkpoint=self._broadcast_value_from_rank0(published),
+            tasks=tuple(self.tasks) if self._unwrapped.multi_task else (None,),
+        )
 
     def _display(
         self,

@@ -36,17 +36,14 @@ from dpa_adapt.evaluation import (
     check_regression_values,
     regression_scores,
 )
-from dpa_adapt.predictor import (
+from dpa_adapt.regression import (
+    DPARegressor,
     build_regressor,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
-    )
-
-    from dpa_adapt.finetuner import (
-        DPAFineTuner,
     )
 
 
@@ -137,7 +134,7 @@ def _fold_reader(
     groups: list[str],
     label_key: str,
     granularity: str,
-    model: DPAFineTuner,
+    model: DPARegressor,
 ) -> Callable[[set[str]], tuple[np.ndarray, np.ndarray]]:
     """Pool compositions once or read frame descriptors on demand."""
     from contextlib import (
@@ -359,13 +356,12 @@ def _validation_folds(groups: set[str], cv: str | int) -> list[set[str]]:
 
 
 def cross_validate(
-    model: DPAFineTuner,
+    model: DPARegressor,
     systems: list,
     label_key: str = "energy",
     cv: str | int = 5,
     group_by: str | list[str] | None = "formula",
     granularity: str = "frame",
-    allow_expensive_cv: bool = False,
     min_groups_warn: int = 30,
     seed: int = 42,
     manifest: str | None = None,
@@ -377,8 +373,8 @@ def cross_validate(
 
     Parameters
     ----------
-    model : DPAFineTuner
-        A tuner configured with the ``frozen_sklearn`` strategy.
+    model : DPARegressor
+        The fixed-feature model and estimator settings for every fold.
     systems : list[dpdata.System]
         Systems returned by ``load_dataset``.
     label_key : str
@@ -397,8 +393,6 @@ def cross_validate(
         ``"frame"`` (default) — one prediction per frame.
         ``"composition"`` — average descriptors and labels over all frames in
         each group selected by ``group_by``, yielding one prediction per group.
-    allow_expensive_cv : bool
-        Ignored for ``frozen_sklearn``. Retraining DeePMD models is unsupported.
     min_groups_warn : int
         Warn when the number of groups is below this threshold. Set to zero
         to disable the small-group warning.
@@ -417,8 +411,8 @@ def cross_validate(
         (list[str]), ``granularity``. The ``n_independent`` field counts the
         participating groups without testing statistical independence.
     """
-    if model.strategy != "frozen_sklearn":
-        raise ValueError("Cross-validation supports only frozen_sklearn.")
+    if not isinstance(model, DPARegressor):
+        raise TypeError("Cross-validation requires a fixed-feature DPARegressor.")
 
     if granularity not in ("frame", "composition"):
         raise ValueError(
@@ -449,7 +443,7 @@ def cross_validate(
     for val_groups in folds:
         Xtr, ytr = assemble(participating - val_groups)
         Xva, yva = assemble(val_groups)
-        head = build_regressor(model.predictor_type, seed)
+        head = build_regressor(model.predictor, seed)
         head.fit(Xtr, ytr)
 
         pred_tr = head.predict(Xtr)

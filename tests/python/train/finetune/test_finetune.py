@@ -43,6 +43,9 @@ from deepmd.execution.bindings.state import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.prepare.finetune import (
     finetune_definition,
     transfer_finetune_weights,
@@ -52,9 +55,6 @@ from deepmd.train.prepare.inheritance import (
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.workflow import (
     resolve_training,

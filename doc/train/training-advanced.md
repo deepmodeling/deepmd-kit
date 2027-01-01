@@ -4,7 +4,7 @@
 
 Use a full training checkpoint (`.pt`) and the input that defines the trained model. For a run started with `--use-pretrain-script`, use the resolved target network settings. Keep the architecture, task names and order, parameter sharing, trainability and optimizer settings unchanged. If an older checkpoint lacks sharing information, retain the original `shared_dict` references. Use the same run directory so relative paths still identify the same systems.
 
-The [water example](training.md) saves a checkpoint after each step. To simulate an interruption, restart from step 1. Save any files you want to compare first. Restarting replaces `model.ckpt-2.pt` and `out.json` and appends another step 2 row to `lcurve.out`. Keep `DEVICE=cpu` for this example.
+The [water example](training.md) saves a checkpoint after each step. To repeat step 2, restart from step 1 in a separate copy. Training stops if a numbered checkpoint it needs to write already exists.
 
 ```{include} ../../examples/quickstart/README.md
 ---
@@ -30,7 +30,7 @@ Keep the data, paths, HDF5 groups, batching, sampling rules, seed and number of 
 
 {ref}`save_ckpt <training/save_ckpt>` names the checkpoint prefix. Use `save_dir` to place numbered files in a separate directory. The latest-checkpoint link and `checkpoint` pointer stay beside the prefix, even with a separate `save_dir`. The default prefix gives `model.ckpt.pt` and `checkpoint` in the working directory. The multi-task example uses `multitask/model.ckpt.pt` and `multitask/checkpoint`. A run ending between `save_freq` intervals also saves its final step.
 
-{ref}`max_ckpt_keep <training/max_ckpt_keep>` sets the number of recent checkpoints to retain. With retention enabled, saving after a restart can also remove files from later steps of the same run. Keep independent runs in separate directories. Use `ckpt_keep_ratio` to set the retention window as a fraction of the scheduled saves. This overrides both `max_ckpt_keep` and `ema_ckpt_keep`.
+{ref}`max_ckpt_keep <training/max_ckpt_keep>` sets the number of recent checkpoints to retain from the current invocation. A restart leaves earlier numbered files in place. Keep independent runs in separate directories. Use `ckpt_keep_ratio` to set the retention window as a fraction of the scheduled saves. This overrides both `max_ckpt_keep` and `ema_ckpt_keep`.
 
 For an exponential moving average (EMA) of the parameters, set `training.enable_ema` to `true`. Each successful update retains the fraction `ema_decay` of the preceding average. Evaluate or [freeze](../freeze/freeze.md) the averaged weights from `model_ema.ckpt.pt`. Use the regular `model.ckpt.pt` to resume training with its EMA state.
 

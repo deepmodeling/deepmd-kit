@@ -18,7 +18,7 @@ from deepmd.execution.bindings.models import (
 from deepmd.options import (
     DEFAULT_TASK_KEY,
 )
-from deepmd.train.run import (
+from deepmd.train.loop import (
     Trainer,
 )
 from deepmd.train.workflow import (

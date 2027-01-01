@@ -56,7 +56,22 @@ Use the same :doc:`training input <train/training>` in Python and
 ``dp train``. To :doc:`evaluate a checkpoint <test/test>`, pass the
 model and labeled systems to ``evaluate_dataset``.
 
-.. autofunction:: deepmd.train.workflow.train
+.. autofunction:: deepmd.train.run
+
+.. autoclass:: deepmd.train.TrainingResult
+
+   ``batches_consumed`` counts training batches across restarts.
+   ``updates_applied`` counts successful optimizer updates. A skipped
+   update consumes a batch and leaves the update count unchanged.
+   ``tasks`` lists the target task names in model order. For an unnamed
+   model it is ``(None,)``.
+
+   Use ``final_checkpoint`` to find the numbered online weights from this
+   call, even when periodic checkpointing is disabled. If the call
+   consumes no new batches, ``final_checkpoint`` is ``None``.
+
+.. autoclass:: deepmd.train.PublishedCheckpoint
+   :members: open
 
 .. autofunction:: deepmd.evaluation.compare.evaluate_dataset
 

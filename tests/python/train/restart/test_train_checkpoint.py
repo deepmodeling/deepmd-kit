@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Publication, discovery and retention of training checkpoints."""
 
+import hashlib
 import os
 from pathlib import (
     Path,
@@ -8,7 +9,11 @@ from pathlib import (
 
 import numpy as np
 import pytest
+import torch
 
+from deepmd.train import (
+    run,
+)
 from deepmd.train.progress.storage import (
     CheckpointStore,
     build_checkpoint_stores,
@@ -42,12 +47,10 @@ def test_publish_and_locate_checkpoint(tmp_path: Path, separate: bool) -> None:
         save_dir=directory if separate else None,
         pointer_file=tmp_path / "checkpoint",
     )
-    assert store.latest() == (None, 0)
     with checkpoint_files([store], 3) as (staged,):
         staged.write_text("step 3")
     path = store.path_for(3)
     assert path == directory / "model.ckpt-3.pt"
-    assert store.latest() == (path, 3)
     latest = tmp_path / "model.ckpt.pt"
     _assert_prefix_alias(latest, path, path.relative_to(tmp_path).as_posix())
     assert (tmp_path / "checkpoint").read_text() == str(path)
@@ -63,8 +66,11 @@ def test_checkpoint_alias_through_symlinked_directory(tmp_path: Path) -> None:
         current / "model.ckpt", save_dir=tmp_path / "numbered", max_keep=1
     )
     store.directory.mkdir()
-    # Publication replaces the numbered entry, not its old symlink target.
-    store.path_for(10).symlink_to("missing")
+    # An unrelated entry cannot become managed through its name alone.
+    store.path_for(9).symlink_to("missing")
+    with pytest.raises(FileExistsError), checkpoint_files([store], 9) as (path,):
+        path.write_text("9")
+    assert store.path_for(9).is_symlink()
     for step in (10, 20):
         with checkpoint_files([store], step) as (path,):
             path.write_text(str(step))
@@ -108,8 +114,6 @@ def test_checkpoint_publication_rolls_back_both_families(
     stores = build_checkpoint_stores(
         {"enable_ema": True, "max_ckpt_keep": 1}, num_steps=2
     )
-    if os.name != "nt":
-        stores[0].alias.symlink_to("missing")
 
     def save(number: int, value: str) -> None:
         with checkpoint_files(stores, number) as paths:
@@ -119,7 +123,6 @@ def test_checkpoint_publication_rolls_back_both_families(
     def check(number: int, value: str) -> None:
         for store in stores:
             target = store.path_for(number)
-            assert store.latest() == (target, number)
             assert target.read_text() == f"{store.prefix} {value}"
             _assert_prefix_alias(store.alias, target.resolve(), target.name)
             assert not store.path_for(3 - number).exists()
@@ -152,35 +155,84 @@ def test_prune_keeps_the_newest_checkpoints(tmp_path: Path) -> None:
     for step in (1, 2, 10):
         with checkpoint_files([store], step) as (path,):
             path.write_text(str(step))
-        current = store.path_for(step)
-        assert store.latest() == (current, step)
         assert store.alias.exists()
         assert store.path_for(1).exists() == (step <= 2)
 
     assert store.path_for(2).exists()
 
 
-def test_prune_drops_checkpoints_left_by_a_longer_run(tmp_path: Path) -> None:
-    """A rerun in a finished directory keeps its own checkpoint.
-
-    Without dropping the higher-numbered remnants first, the retention window
-    would discard the checkpoint that was just written and leave the run with
-    no result at all.
-    """
-    store = CheckpointStore(
-        tmp_path / "model.ckpt", max_keep=2, pointer_file=tmp_path / "checkpoint"
+def test_run_identifies_its_own_final_checkpoint(
+    training_config: dict, tmp_path: Path
+) -> None:
+    """A larger step from another run cannot displace this run's online weights."""
+    from deepmd.infer import (
+        DeepEval,
     )
-    for step in (900, 950, 1000):
-        _write(store.path_for(step))
-    with checkpoint_files([store], 10) as (path,):
-        path.write_text("10")
-    current = store.path_for(10)
 
-    assert store.latest() == (current, 10)
-    assert (tmp_path / "checkpoint").read_text() == str(current)
-    assert not store.path_for(900).exists()
-    assert not store.path_for(950).exists()
-    assert not store.path_for(1000).exists()
+    training = training_config["training"]
+    training.update(numb_steps=3, save_freq=0, save_dir="weights", max_ckpt_keep=1)
+    earlier = run(training_config, launch_dir=tmp_path)
+    training["numb_steps"] = 1
+    result = run(training_config, launch_dir=tmp_path)
+    assert result.batches_consumed == result.updates_applied == 1
+    assert result.tasks == (None,)
+    final = result.final_checkpoint
+    assert final.path == tmp_path / "weights/model.ckpt-1.pt"
+    assert final.sha256 == hashlib.sha256(final.path.read_bytes()).hexdigest()
+    with final.open() as stream:
+        saved = torch.load(stream, weights_only=True, map_location="cpu")
+    assert saved["model"]["_extra_state"]["train_infos"]["step"] == 1
+
+    data = tmp_path / "data"
+    coords = np.load(data / "set.000/coord.npy")
+    box = np.load(data / "set.000/box.npy")
+    types = np.loadtxt(data / "type.raw", dtype=int)
+    with DeepEval(str(final.path)) as model:
+        energy = model.eval(coords, box, types)[0]
+    with DeepEval(str(earlier.final_checkpoint.path)) as model:
+        assert not np.array_equal(energy, model.eval(coords, box, types)[0])
+
+    done = run(training_config, restart=final.path, launch_dir=tmp_path)
+    assert done.final_checkpoint is None
+    assert done.batches_consumed == done.updates_applied == 1
+    curve = tmp_path / "lcurve.out"
+    curve.write_text("earlier result")
+    training["stat_file"] = "cache"
+    with pytest.raises(FileExistsError):
+        run(training_config, launch_dir=tmp_path)
+    assert curve.read_text() == "earlier result"
+    assert not Path("cache").exists()
+    _assert_prefix_alias(
+        tmp_path / "model.ckpt.pt", final.path, "weights/model.ckpt-1.pt"
+    )
+    earlier.final_checkpoint.path.replace(final.path)
+    with pytest.raises(ValueError, match="contents changed"), final.open():
+        pytest.fail("A different checkpoint reached the reader")
+
+
+@pytest.mark.parametrize("name", ["model.ckpt.pt", "checkpoint"])
+def test_publication_preserves_unrelated_files(
+    training_config: dict, name: str
+) -> None:
+    existing = Path(name)
+    other = _write(Path("other-20.pt"))
+    existing.write_text(other.name)
+    with pytest.raises(FileExistsError, match=name):
+        run(training_config)
+    assert existing.read_text() == other.name
+    assert not Path("lcurve.out").exists()
+
+
+def test_retention_preserves_replaced_checkpoint(tmp_path: Path) -> None:
+    store = CheckpointStore(tmp_path / "model.ckpt", max_keep=1)
+    with checkpoint_files([store], 1) as (path,):
+        path.write_text("1")
+    other = _write(tmp_path / "other")
+    other.replace(store.path_for(1))
+    with checkpoint_files([store], 2) as (path,):
+        path.write_text("2")
+    assert store.path_for(1).read_text() == "other"
+    assert store.path_for(2).read_text() == "2"
 
 
 def test_prune_ignores_foreign_names_and_symlinks(tmp_path: Path) -> None:
@@ -190,7 +242,6 @@ def test_prune_ignores_foreign_names_and_symlinks(tmp_path: Path) -> None:
         _write(tmp_path / f"model.ckpt-{number}.pt")
         for number in ("final", "02", "\uff12", "\u0662", "\u00b2")
     ]
-    assert store.latest() == (None, 0)
     assert all(not store.holds(path) for path in unnumbered)
     _write(store.path_for(0))
     foreign = _write(store.path_for(4) / "keep.txt")
@@ -205,16 +256,15 @@ def test_prune_ignores_foreign_names_and_symlinks(tmp_path: Path) -> None:
         assert link.is_symlink() and link.resolve() == other
     assert other.read_text() == other.name
     assert all(path.read_text() == path.name for path in unnumbered)
-    assert not store.path_for(0).exists()
+    assert store.path_for(0).read_text() == store.path_for(0).name
     assert foreign.exists()
-    assert store.latest() == (current, 2)
     _assert_prefix_alias(tmp_path / "model.ckpt.pt", current, "model.ckpt-2.pt")
 
 
 def test_prune_without_a_window_keeps_every_checkpoint(tmp_path: Path) -> None:
     """A disabled window deletes nothing, not even higher-numbered remnants."""
     store = CheckpointStore(tmp_path / "model.ckpt", max_keep=0)
-    for step in (1, 2, 900):
+    for step in (1, 900):
         _write(store.path_for(step))
 
     with checkpoint_files([store], 2) as (path,):

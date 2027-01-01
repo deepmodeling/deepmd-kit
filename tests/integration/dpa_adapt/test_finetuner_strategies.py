@@ -13,16 +13,9 @@ from deepmd.infer import (
     DeepEval,
 )
 from dpa_adapt import (
-    DPAFineTuner,
     DPATrainer,
+    NeuralTask,
 )
-
-
-@pytest.mark.cpu_ci
-def test_strategy_validation() -> None:
-    with pytest.raises(ValueError, match="strategy"):
-        DPAFineTuner("model.pt", strategy="nonexistent")
-    assert DPAFineTuner("model.pt").strategy == "frozen_sklearn"
 
 
 @pytest.mark.parametrize("strategy", ["frozen_head", "finetune"])
@@ -37,13 +30,14 @@ def test_train_selected_descriptor(
             np.save(folder / "fparam.npy", np.load(folder / "gap.npy"))
     output = tmp_path / "out"
     output.mkdir()
-    # A shorter checkpoint does not satisfy the requested training length.
-    (output / "model.ckpt-1.pt").touch()
-    tuner = DPAFineTuner(
+    decoy = output / "model.ckpt-99.pt"
+    decoy.touch()
+    trainer = DPATrainer(
         pretrained,
-        model_branch="source" if strategy == "frozen_head" else "first",
-        strategy=strategy,
-        init_branch=None if strategy == "frozen_head" else "source",
+        init_branch="source",
+        freeze_backbone=strategy == "frozen_head",
+        train_systems=systems_npy[0],
+        valid_systems=systems_npy[1],
         type_map=["O", "H"] if strategy == "frozen_head" else None,
         property_name="gap",
         fparam_dim=width,
@@ -78,11 +72,13 @@ def test_train_selected_descriptor(
             gradients.append(weight.grad.abs().max().item())
 
         with register_optimizer_step_pre_hook(verify_transfer):
-            checkpoint = tuner.fit(systems_npy, valid_data=systems_npy)
+            task = trainer.fit()
         assert gradients[0] > 0
     else:
-        checkpoint = tuner.fit(systems_npy, valid_data=systems_npy)
-    assert checkpoint == str(output / "model.ckpt-2.pt")
+        task = trainer.fit()
+    checkpoint = task.checkpoint.path
+    assert checkpoint == output / "model.ckpt-2.pt"
+    assert decoy.read_bytes() == b""
     config = json.loads((output / "input.json").read_text())
     expected_map = ["O", "H"] if strategy == "frozen_head" else ["H", "O"]
     assert config["model"]["type_map"] == expected_map
@@ -119,7 +115,7 @@ def test_train_selected_descriptor(
             updated = fitted.get_model().get_descriptor().repflows.edge_embd.w
             assert (initial - updated).abs().max() > 1e-8
 
-    result = tuner.evaluate(systems_npy)
+    result = task.evaluate(systems_npy)
     np.testing.assert_allclose(result.labels[:, 0], [3.0, 3.4, 3.6])
     assert result.predictions.shape == (3, 1)
     assert result.n_frames == 3
@@ -127,15 +123,17 @@ def test_train_selected_descriptor(
     errors = result.predictions - result.labels
     assert result.mae == pytest.approx(np.mean(np.abs(errors)))
     assert result.rmse == pytest.approx(np.sqrt(np.mean(errors**2)))
-    trainer = DPATrainer(
-        train_systems=systems_npy,
-        valid_systems=systems_npy,
-        type_map=["H", "O"],
-        output_dir=str(output),
-    )
-    assert trainer.evaluate(str(tmp_path / "system_*")) == {
-        key: result[key] for key in ("mae", "rmse", "n_frames", "n_systems")
-    }
+    Path(pretrained).unlink()
+    reopened = NeuralTask.load(output)
+    assert reopened == task
+    (Path(systems_npy[1]) / "set.000/gap.npy").unlink()
+    partial = reopened.evaluate(systems_npy)
+    np.testing.assert_array_equal(partial.comparable, [True, True, False])
+    assert partial.n_frames == 3 and partial.n_valid == 2
+    assert partial.mae == pytest.approx(np.abs(errors[:2]).mean())
+    (Path(systems_npy[0]) / "set.000/gap.npy").unlink()
+    predictions = reopened.predict(str(tmp_path / "system_*"))
+    np.testing.assert_allclose(predictions, result.predictions)
 
 
 @pytest.mark.parametrize(
@@ -200,18 +198,22 @@ def test_frozen_contact_geometry(
                 parameter.normal_(std=0.05, generator=generator)
     state = ModelState(model, params).state_dict()
     torch.save({"model": state}, source_path)
-    tuner = DPAFineTuner(
+    system = systems_npy[1]
+    trainer = DPATrainer(
         source_path,
-        strategy="frozen_head",
+        freeze_backbone=True,
+        train_systems=system,
+        valid_systems=systems_npy[0],
         property_name="gap",
+        fitting_net_params={"precision": "float64"},
         max_steps=1,
         batch_size=1,
         output_dir=str(tmp_path / "out"),
     )
     # A single short O-H contact would move the data edge of a trainable descriptor.
-    system = systems_npy[1]
     np.save(Path(system) / "set.000" / "coord.npy", [[0.0, 0.0, 0.0, 0.8, 0.0, 0.0]])
-    checkpoint = tuner.fit(system, valid_data=system)
+    task = trainer.fit()
+    checkpoint = task.checkpoint.path
     coords = np.zeros((2, 3, 3))
     coords[:, 1:, 0] = [[0.23, 2.0], [1.3, 2.8]]
     with (
@@ -221,15 +223,9 @@ def test_frozen_contact_geometry(
         before = source.eval_descriptor(coords, None, [0, 1, 1])
         after = fitted.eval_descriptor(coords, None, [0, 1, 1])
         if canonical:
-            expected_prop = fitted.eval(coords, None, [0, 1, 1])[0]
+            expected = fitted.predict(coords, None, [0, 1, 1], output="gap")["gap"]
     np.testing.assert_allclose(after, before, rtol=1e-10, atol=1e-12)
     if canonical:
-        frozen_path = tuner.freeze(tmp_path / "dpa4c_head.pte")
-        assert frozen_path == str((tmp_path / "dpa4c_head.pte").absolute())
-        with DeepEval(frozen_path) as frozen:
-            np.testing.assert_allclose(
-                frozen.eval(coords, None, [0, 1, 1])[0],
-                expected_prop,
-                rtol=1e-10,
-                atol=1e-12,
-            )
+        with DeepEval(task.freeze(tmp_path / "head.pt2")) as frozen:
+            predicted = frozen.predict(coords, None, [0, 1, 1], output="gap")["gap"]
+        np.testing.assert_allclose(predicted, expected, rtol=1e-10, atol=1e-12)

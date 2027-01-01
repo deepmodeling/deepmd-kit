@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Training inputs, physical frame alignment and reuse of numbered outputs."""
+"""Training inputs, physical frame alignment and identity of published outputs."""
 
 from pathlib import (
     Path,
@@ -9,16 +9,15 @@ import numpy as np
 import pytest
 
 from dpa_adapt import (
-    DPAFineTuner,
     DPATrainer,
     MFTFineTuner,
+    NeuralTask,
 )
 from dpa_adapt.data.errors import (
     DPADataError,
 )
 from dpa_adapt.evaluation import (
-    NeuralTask,
-    _ReadoutTester,
+    ReadoutTester,
     regression_scores,
 )
 
@@ -127,22 +126,6 @@ def test_selection_batch_rules_and_nested_systems(
 
 
 @pytest.mark.cpu_ci
-def test_invalid_checkpoint(tmp_path: Path, systems_npy: list[str]) -> None:
-    path = tmp_path / "model.ckpt-100.pt"
-    path.touch()
-    trainer = DPATrainer(
-        train_systems=systems_npy,
-        valid_systems=systems_npy,
-        type_map=["H", "O"],
-        max_steps=50,
-        output_dir=str(tmp_path),
-    )
-    with pytest.raises(EOFError):
-        trainer.fit()
-    assert path.read_bytes() == b""
-
-
-@pytest.mark.cpu_ci
 def test_conditions_per_set(systems_npy: list[str]) -> None:
     """Reject malformed conditions even in a later set of the validation systems."""
     first, second = (Path(path) / "set.000" for path in systems_npy)
@@ -168,30 +151,6 @@ def test_conditions_per_set(systems_npy: list[str]) -> None:
     assert config["model"]["fitting_net"]["numb_fparam"] == 2
 
 
-@pytest.mark.cpu_ci
-def test_conditions_in_hdf5_groups(tmp_path: Path) -> None:
-    from tests.cases.data.columns import (
-        write_system,
-    )
-
-    path = tmp_path / "train.h5"
-    write_system(path, np.array([0]), [{"coord": np.zeros((2, 3))}], group="samples")
-    trainer = DPATrainer(
-        train_systems=str(path), valid_systems=str(path), type_map=["O"], fparam_dim=1
-    )
-    with pytest.raises(DPADataError, match=r"samples/set\.000/fparam\.npy is missing"):
-        trainer._build_config()
-    group = write_system(
-        path,
-        np.array([0]),
-        [{"coord": np.zeros((2, 3)), "fparam": np.ones((2, 1))}],
-        group="valid[0]",
-    )
-    trainer.train_systems = trainer.valid_systems = group
-    _, selected = trainer._build_config()
-    assert selected["training_data"] == selected["validation_data"] == [group]
-
-
 def test_joint_conditions(pretrained: str, systems_npy: list[str]) -> None:
     tuner = MFTFineTuner("model.pt", property_name="gap", fparam_dim=3)
     with pytest.raises(DPADataError, match="is missing"):
@@ -209,7 +168,7 @@ def test_joint_conditions(pretrained: str, systems_npy: list[str]) -> None:
 def test_trainer_evaluate_streams_without_concatenation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Summary evaluation streams unequal chunks, deduplicates systems and preserves R2."""
+    """Stream summaries over unequal chunks, retaining every requested occurrence."""
     from deepmd.execution.bindings.factory import (
         get_model,
     )
@@ -254,106 +213,60 @@ def test_trainer_evaluate_streams_without_concatenation(
         batch_size=1,
         output_dir=str(tmp_path / "out"),
     )
-    ckpt = trainer.fit()
-    manifest = Path(ckpt).with_name("manifest_train.txt")
+    task = trainer.fit()
+    manifest = task.checkpoint.path.with_name("manifest_train.txt")
     assert manifest.read_text().splitlines() == [sys_a]
-    _check_checkpoint_reuse(trainer, ckpt)
-    reopened = DPATrainer(output_dir=trainer.output_dir)
-    assert reopened.evaluate(sys_b) == trainer.evaluate(sys_b)
-    for field, value in (("intensive", False), ("fparam_dim", 2)):
-        with pytest.raises(ValueError, match="requested property"):
-            DPATrainer(output_dir=trainer.output_dir, **{field: value}).evaluate(sys_b)
-
-    # The parent and the explicit child select sys_a only once.
-    order = [sys_b, str(training), sys_a, sys_b]
-    task = NeuralTask(ckpt)
+    order = [sys_b, str(training), sys_b]
     full = task.evaluate(order)
-    assert full.n_frames == 5
-    assert full.n_systems == 2
-    expected_labels = np.vstack((labels_b, labels_a))
+    assert full.n_frames == 7
+    assert full.n_systems == 3
+    expected_labels = np.vstack((labels_b, labels_a, labels_b))
     np.testing.assert_array_equal(full.labels, expected_labels)
     assert full.predictions.shape == expected_labels.shape
 
-    evaluate_chunk = _ReadoutTester.evaluate_chunk
+    evaluate_chunk = ReadoutTester.evaluate_chunk
     chunks = []
 
     def check_summary(
-        tester: _ReadoutTester, data: object, test_data: dict, context: object
+        tester: ReadoutTester, data: object, test_data: dict, context: object
     ) -> dict:
         chunks.append(len(test_data["levels"]))
         totals = evaluate_chunk(tester, data, test_data, context)
         assert not tester.predictions and not tester.labels
         return totals
 
-    monkeypatch.setattr(_ReadoutTester, "evaluate_chunk", check_summary)
-    trainer_metrics = trainer.evaluate(order)
-    assert chunks == [2, 2, 1]
-    chunks.clear()
+    monkeypatch.setattr(ReadoutTester, "evaluate_chunk", check_summary)
     streamed = task.evaluate(order, include_arrays=False)
-    assert chunks == [2, 2, 1]
+    assert chunks == [2, 2, 1, 2]
 
     diff = full.predictions - expected_labels
     expected_mae = float(np.mean(np.abs(diff)))
     expected_rmse = float(np.sqrt(np.mean(diff**2)))
     expected_r2 = 1 - np.mean(diff**2) / np.var(expected_labels - offset)
 
-    assert set(trainer_metrics) == {"mae", "rmse", "n_frames", "n_systems"}
-    assert trainer_metrics["mae"] == pytest.approx(expected_mae)
-    assert trainer_metrics["rmse"] == pytest.approx(expected_rmse)
-    assert trainer_metrics["n_frames"] == 5
-    assert trainer_metrics["n_systems"] == 2
-
-    assert set(streamed) == {"mae", "rmse", "r2", "n_frames", "n_systems"}
+    assert streamed.n_valid == streamed.n_frames == 7
+    assert "predictions" not in streamed and "labels" not in streamed
     assert streamed.mae == pytest.approx(expected_mae)
     assert streamed.rmse == pytest.approx(expected_rmse)
     assert streamed.r2 == pytest.approx(expected_r2, rel=1e-12, abs=1e-12)
 
-    write_system(training / "sys_c", nframes=2, levels=labels_b)
-    with pytest.raises(ValueError, match="fresh output_dir"):
-        trainer.fit()
 
-
-def _check_checkpoint_reuse(trainer: DPATrainer, ckpt: str) -> None:
-    original = Path(ckpt).read_bytes()
-    # Checkpoint identity is independent of the editable input script.
-    Path(ckpt).with_name("input.json").unlink()
-    trainer.type_map = None
-    trainer.init_branch = "first"
-    assert trainer.fit() == ckpt
-    assert trainer.type_map == ["O", "H"]
-    for field, value in (("learning_rate", 1e-6), ("loss_function", "smooth_mae")):
-        saved = getattr(trainer, field)
-        setattr(trainer, field, value)
-        with pytest.raises(ValueError, match="fresh output_dir"):
-            trainer.fit()
-        setattr(trainer, field, saved)
-    trainer.init_branch = "second"
-    with pytest.raises(ValueError, match="fresh output_dir"):
-        trainer.fit()
-    trainer.init_branch = "first"
-    trainer.property_name = "other"
-    with pytest.raises(ValueError, match="fresh output_dir"):
-        trainer.fit()
-    trainer.property_name = "levels"
-    valid = trainer.valid_systems
-    trainer.valid_systems = trainer.train_systems
-    with pytest.raises(ValueError, match="fresh output_dir"):
-        trainer.fit()
-    trainer.valid_systems = valid
-    assert Path(ckpt).read_bytes() == original
-
-
-def test_checkpoint_reuse_steps_weights_and_pinned_task(
-    pretrained: str, systems_npy: list[str], tmp_path: Path
+def test_training_result_identity(
+    pretrained: str,
+    systems_npy: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Bind checkpoint reuse to planned steps, completed steps, weights and fitted task."""
-    import torch
-
-    from deepmd.execution.checkpoint import (
-        read_checkpoint,
+    """Bind the actual returned file, even when planned paths and tasks differ."""
+    from dataclasses import (
+        replace,
     )
 
-    out = tmp_path / "run"
+    from deepmd import (
+        train,
+    )
+
+    directory = tmp_path / "run"
     trainer = DPATrainer(
         pretrained=pretrained,
         init_branch="source",
@@ -362,111 +275,46 @@ def test_checkpoint_reuse_steps_weights_and_pinned_task(
         train_systems=systems_npy[0],
         valid_systems=systems_npy[1],
         fitting_net_params={"neuron": [4], "precision": "float64"},
-        max_steps=2,
-        save_freq=1,
-        batch_size=1,
-        output_dir=str(out),
-    )
-    ckpt2 = trainer.fit()
-    assert ckpt2 == str(out / "model.ckpt-2.pt")
-    ckpt1 = out / "model.ckpt-1.pt"
-    assert ckpt1.is_file()
-    original2 = Path(ckpt2).read_bytes()
-
-    # Output cadence alone does not invalidate reuse of the completed step.
-    trainer.save_freq = 100
-    trainer.disp_freq = 100
-    assert trainer.fit() == ckpt2
-    assert Path(ckpt2).read_bytes() == original2
-
-    # Content-identical checkpoint copies share source identity; perturbed weights do not.
-    copied = tmp_path / "source_copy.pt"
-    copied.write_bytes(Path(pretrained).read_bytes())
-    trainer.pretrained = str(copied)
-    assert trainer.fit() == ckpt2
-
-    state, run = read_checkpoint(str(copied))
-    weight_key = next(
-        key
-        for key, value in state.items()
-        if key.startswith("model.selected.")
-        and torch.is_tensor(value)
-        and value.is_floating_point()
-    )
-    state[weight_key] = state[weight_key] + 1.0
-    torch.save({"model": state, **(run or {})}, copied)
-    with pytest.raises(ValueError, match="fresh output_dir"):
-        trainer.fit()
-    assert Path(ckpt2).read_bytes() == original2
-    trainer.pretrained = pretrained
-
-    # A shorter step request must not silently reuse a longer completed checkpoint.
-    trainer.max_steps = 1
-    with pytest.raises(ValueError, match="fresh output_dir"):
-        trainer.fit()
-    assert Path(ckpt2).read_bytes() == original2
-    trainer.max_steps = 2
-
-    # Evaluation stays pinned to the fitted checkpoint even if a higher number appears.
-    expected = trainer.evaluate(systems_npy)
-    decoy = out / "model.ckpt-99.pt"
-    decoy.touch()
-    assert trainer.evaluate(systems_npy) == expected
-
-    # Reopening a completed step needs only the trained file and test data.
-    def reopen(step: int, name: str = "gap", width: int = 1) -> DPAFineTuner:
-        return DPAFineTuner(
-            "absent-source.pt",
-            strategy="frozen_head",
-            property_name=name,
-            task_dim=width,
-            max_steps=step,
-            output_dir=str(out),
-        )
-
-    assert reopen(2).predict(systems_npy).mae == pytest.approx(expected["mae"])
-    with pytest.raises(ValueError, match="requested property"):
-        reopen(2, name="other").evaluate(systems_npy)
-    with pytest.raises(ValueError, match="requested property"):
-        reopen(2, width=2).predict(systems_npy)
-    with pytest.raises(RuntimeError, match="checkpoint"):
-        reopen(3).evaluate(systems_npy)
-    with pytest.raises(ValueError, match="completed step"):
-        reopen(1).evaluate(systems_npy)
-    decoy.write_bytes(original2)
-    with pytest.raises(ValueError, match="completed step"):
-        reopen(99).evaluate(systems_npy)
-    decoy.unlink()
-
-    # An intermediate checkpoint from a longer LR plan cannot satisfy a shorter plan.
-    original1 = ckpt1.read_bytes()
-    Path(ckpt2).unlink()
-    trainer.max_steps = 1
-    with pytest.raises(ValueError, match="fresh output_dir"):
-        trainer.fit()
-    assert ckpt1.read_bytes() == original1
-
-    # Requesting more steps than an existing completed run trains to the new step.
-    longer = tmp_path / "grow"
-    grow = DPATrainer(
-        pretrained=pretrained,
-        init_branch="source",
-        freeze_backbone=True,
-        property_name="gap",
-        train_systems=systems_npy[0],
-        valid_systems=systems_npy[1],
-        fitting_net_params={"neuron": [4], "precision": "float64"},
         max_steps=1,
+        save_freq=0,
         batch_size=1,
-        output_dir=str(longer),
+        output_dir=str(directory),
     )
-    first = grow.fit()
-    assert first == str(longer / "model.ckpt-1.pt")
-    grow.max_steps = 2
-    second = grow.fit()
-    assert second == str(longer / "model.ckpt-2.pt")
-    grown_state, _ = read_checkpoint(second)
-    assert grown_state["_extra_state"]["train_infos"]["step"] == 2
+    run = train.run
+
+    def publish_elsewhere(config: dict, **kwargs: object) -> train.TrainingResult:
+        config["training"]["save_ckpt"] = str(directory / "online")
+        return run(config, **kwargs)
+
+    monkeypatch.setattr(train, "run", publish_elsewhere)
+    task = trainer.fit()
+    assert task.checkpoint.path == directory / "online-1.pt"
+    assert task.task is None
+    record = directory / "result.json"
+    saved = record.read_bytes()
+    published = train.TrainingResult(1, 1, task.checkpoint, (None,))
+    for result, error, message in (
+        (replace(published, final_checkpoint=None), RuntimeError, "no new checkpoint"),
+        (replace(published, tasks=("Default",)), ValueError, "training tasks"),
+    ):
+        monkeypatch.setattr(train, "run", lambda *a, result=result, **k: result)
+        with pytest.raises(error, match=message):
+            trainer.fit()
+        assert record.read_bytes() == saved
+
+    # The same step and task in a second fit can carry different weights.
+    trainer.output_dir = str(tmp_path / "other")
+    trainer.seed += 1
+    monkeypatch.setattr(train, "run", run)
+    other = trainer.fit()
+    other.checkpoint.path.replace(task.checkpoint.path)
+    monkeypatch.setattr(train, "run", lambda *a, **k: published)
+    with pytest.raises(ValueError, match="contents changed"):
+        trainer.fit()
+    for bound in (task, NeuralTask.load(directory)):
+        with pytest.raises(ValueError, match="contents changed"):
+            bound.predict(systems_npy)
+    assert record.read_bytes() == saved
 
 
 @pytest.mark.cpu_ci
@@ -480,11 +328,10 @@ def test_summary_variance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     const = np.full(3, 0.1)
     system = write_system(tmp_path / "const", levels=const)
     assert np.isnan(regression_scores(np.zeros(3), const)[2])
-    tester = _ReadoutTester(
+    tester = ReadoutTester(
         predict=lambda coord, box, types, output: {output: np.zeros(len(coord))},
         label="levels",
         width=1,
-        include_r2=True,
     )
     tester.evaluate(str(system))
     assert tester.n_frames == 3
@@ -508,7 +355,7 @@ def test_masked_readout_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     ]
     meta = {"nframes": 3, "frame_idx_fmt": "012d", "type_map": ["O", "H"]}
     path = write_lmdb(tmp_path / "data.lmdb", meta, frames)
-    tester = _ReadoutTester(
+    tester = ReadoutTester(
         predict=lambda coord, box, types, output: {output: np.zeros(len(coord))},
         label="type",
         width=1,

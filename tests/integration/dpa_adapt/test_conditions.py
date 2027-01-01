@@ -11,8 +11,8 @@ import pytest
 from dpa_adapt import (
     ConditionManager,
     DPAConditionError,
-    DPAFineTuner,
     DPAPredictor,
+    DPARegressor,
 )
 
 pytestmark = pytest.mark.cpu_ci
@@ -45,16 +45,18 @@ def test_training_scale(tmp_path: Path) -> None:
 def test_prediction_conditions(systems_npy: list[str], tmp_path: Path) -> None:
     system = systems_npy[0]
     folder = Path(system) / "set.000"
-    unconditioned = DPAFineTuner("fake.pt", predictor="linear")
-    unconditioned.fit(system, target_key="energy")
+    unconditioned = DPARegressor("fake.pt", predictor="linear").fit(
+        system, target_key="energy"
+    )
     original = unconditioned.predict(system).predictions
     np.save(folder / "fparam.npy", [[0.0], [1.0]])
     np.testing.assert_array_equal(unconditioned.predict(system).predictions, original)
 
-    tuner = DPAFineTuner("fake.pt", predictor="linear", fparam_dim=1)
-    tuner.fit(system, target_key="energy")
+    tuner = DPARegressor("fake.pt", predictor="linear", fparam_dim=1).fit(
+        system, target_key="energy"
+    )
     assert tuner.predictor.n_features_in_ == unconditioned.predictor.n_features_in_ + 1
-    predictor = DPAPredictor(tuner.freeze(str(tmp_path / "predictor.pth")))
+    predictor = DPAPredictor(tuner.save(str(tmp_path / "predictor.pth")))
     reference = tuner.predict(system).predictions
     np.testing.assert_allclose(predictor.predict(system).predictions, reference)
     np.save(folder / "fparam.npy", [[1.0], [0.0]])
@@ -85,7 +87,7 @@ def test_condition_column_cannot_be_supervised_target(
         count = len(np.load(folder / "coord.npy"))
         np.save(folder / "fparam.npy", np.arange(count, dtype=float)[:, None])
 
-    tuner = DPAFineTuner("fake.pt", predictor="linear", fparam_dim=1)
+    tuner = DPARegressor("fake.pt", predictor="linear", fparam_dim=1)
     for target in ("fparam", ["energy", "fparam"]):
         with pytest.raises(ValueError, match="selected model condition"):
             tuner.fit(systems_npy, target_key=target)

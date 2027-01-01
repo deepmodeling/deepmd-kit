@@ -15,18 +15,20 @@ from unittest.mock import (
 import pytest
 import torch
 
+from deepmd.train import (
+    run,
+)
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
 )
 from deepmd.train.reporting.profiling import (
     TraceOutput,
 )
-from deepmd.train.run import (
-    Trainer,
-)
 from deepmd.train.workflow import (
     resolve_training,
-    train_from_config,
 )
 
 
@@ -240,7 +242,7 @@ def test_training_outputs_protect_external_checkpoint(
     training_config["training"].update(numb_steps=2, save_ckpt="new.ckpt")
     checkpoint = TrainingSource.load(restart_model="seed.pt")
     with pytest.raises(ValueError, match=r"seed\.pt.*conflicts"):
-        train_from_config(deepcopy(training_config), checkpoint, output="seed.pt")
+        run(deepcopy(training_config), restart=checkpoint, output="seed.pt")
     assert seed.read_bytes() == saved
     Path("trace").hardlink_to(seed)
     checkpoint = TrainingSource.load(restart_model=str(seed))

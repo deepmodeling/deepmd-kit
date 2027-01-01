@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 
 from dpa_adapt import (
-    DPAFineTuner,
     DPAPredictor,
+    DPARegressor,
     extract_descriptors,
 )
 
@@ -38,9 +38,10 @@ def molecules(tmp_path: Path) -> str:
 def test_scalar_regression(molecules: str, tmp_path: Path) -> None:
     import torch
 
-    tuner = DPAFineTuner("fake.pt", model_branch="source", predictor="linear")
-    tuner.fit(molecules, target_key="energy")
-    path = tuner.freeze(str(tmp_path / "ridge.pth"))
+    tuner = DPARegressor("fake.pt", model_branch="source", predictor="linear").fit(
+        molecules, target_key="energy"
+    )
+    path = tuner.save(str(tmp_path / "ridge.pth"))
     bundle = torch.load(path, map_location="cpu", weights_only=False)
     assert bundle["format_version"] == 1
     assert bundle["model_branch"] == "source"
@@ -62,10 +63,9 @@ def test_scalar_regression(molecules: str, tmp_path: Path) -> None:
 def test_named_targets(kind: str, molecules: str, tmp_path: Path) -> None:
     """A multi-output bundle must retain both column order and metric names."""
     keys = ["gap", "energy"]
-    tuner = DPAFineTuner("fake.pt", predictor=kind)
-    tuner.fit(molecules, target_key=keys)
+    tuner = DPARegressor("fake.pt", predictor=kind).fit(molecules, target_key=keys)
     fit = tuner.evaluate(molecules)
-    predictor = DPAPredictor(tuner.freeze(str(tmp_path / "model.pth")))
+    predictor = DPAPredictor(tuner.save(str(tmp_path / "model.pth")))
     result = predictor.evaluate(molecules)
     assert result.predictions.shape == (50, 2)
     np.testing.assert_allclose(result.predictions, fit.predictions)
@@ -105,9 +105,8 @@ def _check_trees(
 
 
 def test_tree_disagreement(molecules: str, tmp_path: Path) -> None:
-    tuner = DPAFineTuner("fake.pt", predictor="rf")
-    tuner.fit(molecules, target_key="energy")
-    predictor = DPAPredictor(tuner.freeze(str(tmp_path / "forest.pth")), n_committee=3)
+    tuner = DPARegressor("fake.pt", predictor="rf").fit(molecules, target_key="energy")
+    predictor = DPAPredictor(tuner.save(str(tmp_path / "forest.pth")), n_committee=3)
     predictor.fit(molecules, target_key="energy")
     means = np.stack(
         [member.predict(_features(molecules)) for member in predictor.estimators_]
@@ -167,9 +166,8 @@ def test_committee_disagreement(molecules: str, tmp_path: Path) -> None:
 
 def test_committee_target_layout(molecules: str, tmp_path: Path) -> None:
     keys = ["gap", "energy"]
-    tuner = DPAFineTuner("fake.pt", predictor="ridge")
-    tuner.fit(molecules, target_key=keys)
-    predictor = DPAPredictor(tuner.freeze(str(tmp_path / "ridge.pth")), n_committee=2)
+    tuner = DPARegressor("fake.pt", predictor="ridge").fit(molecules, target_key=keys)
+    predictor = DPAPredictor(tuner.save(str(tmp_path / "ridge.pth")), n_committee=2)
     predictor.fit(molecules, target_key=keys[::-1])
     result = predictor.evaluate(molecules)
     np.testing.assert_allclose(result.predictions, tuner.predict(molecules).predictions)

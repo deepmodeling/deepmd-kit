@@ -18,8 +18,8 @@ from deepmd.infer import (
     DeepEval,
 )
 from dpa_adapt import (
-    DPAFineTuner,
     DPAPredictor,
+    DPARegressor,
     extract_descriptors,
 )
 from dpa_adapt.data import (
@@ -40,7 +40,8 @@ def test_descriptor_pooling_and_predictor(
 ) -> None:
     """Check the alias, remapped species and sample standard deviation against NumPy."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    assert read_checkpoint_type_map(pretrained) == ["O", "H"]
+    with pytest.raises(ValueError, match="Select a task"):
+        read_checkpoint_type_map(pretrained)
     assert read_checkpoint_type_map(pretrained, "source") == ["H", "O"]
     with DeepEval(pretrained, head="selected") as model:
         reference = BaseModel.deserialize(model.serialize())
@@ -81,111 +82,33 @@ def test_descriptor_pooling_and_predictor(
         atol=1e-12,
     )
 
-    tuner = DPAFineTuner(
+    tuner = DPARegressor(
         pretrained, model_branch="source", predictor="ridge", pooling=pooling
-    )
-    tuner.fit(systems_npy, target_key="gap")
+    ).fit(systems_npy, target_key="gap")
     with pytest.raises(ValueError, match="predictor bundle"):
         DPAPredictor(pretrained)
-    for suffix in (".pt", ".pte", ".pt2", ".dp", ".yaml", ".yml"):
+    for suffix in (".pt", ".pt2", ".json"):
         with pytest.raises(ValueError, match="predictor bundle"):
-            tuner.freeze(str(tmp_path / f"predictor{suffix}"))
-    bundle = tuner.freeze(str(tmp_path / "predictor.pth"))
+            tuner.save(str(tmp_path / f"predictor{suffix}"))
+    bundle = tuner.save(str(tmp_path / "predictor.pth"))
     predicted = DPAPredictor(bundle).predict(systems_npy)
     np.testing.assert_allclose(
         predicted.predictions, tuner.predictor.predict(expected).reshape(-1, 1)
     )
 
 
-def test_training_source_resolution(
-    pretrained: str,
-    systems_npy: list[str],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Only the selected task contributes to deployment and training records."""
-    import json
-
-    from deepmd.dpmodel.serialization import (
-        save_dp_model,
-    )
-    from deepmd.execution.programs.archive import (
-        read_archive,
-        write_pt2_entries,
-    )
-    from deepmd.export.checkpoint import (
-        export_checkpoint,
-    )
-    from dpa_adapt.training import (
-        load_pretrained,
-        resolve_pretrained,
-    )
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    pooling = "mean+std+max+min"
-    expected = extract_descriptors(
-        systems_npy, pretrained, model_branch="source", pooling=pooling
-    )
-    pte_path = tmp_path / "exported.pte"
-    export_checkpoint(pretrained, output=str(pte_path), head="selected")
-    np.testing.assert_allclose(
-        extract_descriptors(systems_npy, str(pte_path), pooling=pooling),
-        expected,
-        rtol=1e-10,
-        atol=1e-12,
-    )
-    # Training source inspection reads metadata without an executable program.
-    records = read_archive(str(pte_path))
-    pt2_path = tmp_path / "record.pt2"
-    write_pt2_entries(
-        str(pt2_path),
-        {
-            "metadata.json": json.dumps(records.metadata),
-            "model_def_script.json": json.dumps(records.model_def_script or {}),
-            "model.json": records.model_json.decode(),
-        },
-        {},
-    )
-    dp_path = tmp_path / "portable.dp"
-    save_dp_model(str(dp_path), records.model_record())
-    coexisting_dp = Path(pretrained).with_suffix(".dp")
-    coexisting_dp.write_bytes(dp_path.read_bytes())
-
-    assert read_checkpoint_type_map(Path(pretrained).with_suffix("")) == ["O", "H"]
-    assert read_checkpoint_type_map(Path(pretrained).with_suffix(""), "source") == [
-        "H",
-        "O",
-    ]
-    for archive_path in (pte_path, pt2_path):
-        assert read_checkpoint_type_map(archive_path) == ["H", "O"]
-        assert read_checkpoint_type_map(archive_path.with_suffix("")) == ["H", "O"]
-        assert read_checkpoint_type_map(str(archive_path), "Default") == ["H", "O"]
-        with pytest.raises(ValueError, match="Unknown task"):
-            read_checkpoint_type_map(str(archive_path), "source")
+def test_training_source_resolution(pretrained: str, tmp_path: Path) -> None:
+    """Only source checkpoints supply descriptors and adaptation weights."""
+    prefix = Path(pretrained).with_suffix("")
+    deployment = prefix.with_suffix(".pt2")
+    deployment.touch()
+    assert read_checkpoint_type_map(prefix, "source") == ["H", "O"]
     with pytest.raises(ValueError, match="Unknown task"):
         read_checkpoint_type_map(pretrained, "missing")
-    for unsupported in (dp_path, tmp_path / "portable.yaml"):
-        with pytest.raises(ValueError, match=r"Unsupported model file.*\.pt"):
-            read_checkpoint_type_map(unsupported)
-    with pytest.raises(FileNotFoundError, match=r"No model found"):
-        read_checkpoint_type_map(dp_path.with_suffix(""))
-    ambiguous = Path(pretrained).with_suffix(".pte")
-    ambiguous.write_bytes(pte_path.read_bytes())
-    with pytest.raises(ValueError, match="Ambiguous model prefix"):
-        read_checkpoint_type_map(Path(pretrained).with_suffix(""))
-    ambiguous.unlink()
-
-    with pytest.raises(NotImplementedError, match="feature extraction"):
-        extract_descriptors(systems_npy, str(dp_path), cache=False)
-    for source_path, branch in (
-        (Path(pretrained).with_suffix(""), "source"),
-        (pte_path, None),
-        (pt2_path, None),
-    ):
-        _, params, _ = load_pretrained(resolve_pretrained(str(source_path)), branch)
-        assert params["type_map"] == ["H", "O"]
-    with pytest.raises(ValueError, match=r"\.pt, \.pt2 or \.pte"):
-        load_pretrained(resolve_pretrained(str(dp_path)), None)
+    with pytest.raises(ValueError, match=r"\.pt"):
+        read_checkpoint_type_map(deployment)
+    with pytest.raises(ValueError, match=r"\.pt"):
+        extract_descriptors(tmp_path, deployment, cache=False)
 
 
 def test_conditioned_descriptor_cache(
@@ -227,12 +150,11 @@ def test_conditioned_descriptor_cache(
     np.testing.assert_allclose(extract_descriptors(root, pretrained, "first"), changed)
 
     system.data["charge_spin"] = states
-    tuner = DPAFineTuner(
+    tuner = DPARegressor(
         pretrained, model_branch="first", predictor="ridge", fparam_dim=1
-    )
-    tuner.fit(system, target_key="energy")
+    ).fit(system, target_key="energy")
     assert tuner.predictor.n_features_in_ == changed.shape[1] + 1
-    unconditioned_head = DPAFineTuner(
+    unconditioned_head = DPARegressor(
         pretrained, model_branch="first", predictor="ridge", fparam_dim=0
     )
     for condition in ("charge_spin", "fparam", "aparam"):

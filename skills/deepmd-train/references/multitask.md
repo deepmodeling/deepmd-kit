@@ -131,16 +131,21 @@ paths and confirm the reported path. In this example `Default` selects
 `water_1` when the model task is omitted. For meaningful comparisons
 use the matching reference labels for each head.
 
-To replay steps 3 and 4, keep the original task order and shared
-references. The command rewrites `multitask.out.json` and the step 4
-checkpoint and appends rows to `multitask.out`. Save copies first if
-you need the original files.
+To replay steps 3 and 4, use a new directory under `water/`. Keep
+the original task order, source paths, data contents and shared
+references.
 
 ```bash
-dp train multitask.json -o multitask.out.json --restart multitask/model.ckpt-2.pt
+(
+    mkdir replay &&
+    cp -R multitask.json datasets replay/ &&
+    cd replay &&
+    dp train multitask.json -o multitask.out.json --restart ../multitask/model.ckpt-2.pt
+)
 ```
 
-Compare the appended rows with the originals, including which task was
-sampled. For multiple processes read `dp skills read deepmd-train references/distributed.md`.
+Compare `replay/multitask.out` with steps 3 and 4 of the uninterrupted
+run, including which task was sampled. For multiple processes read
+`dp skills read deepmd-train references/distributed.md`.
 For single-head transfer or export, read `dp skills read deepmd-finetune`
 or `dp skills read deepmd-freeze`.

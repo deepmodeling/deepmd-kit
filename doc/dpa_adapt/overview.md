@@ -24,9 +24,9 @@ dp show adapt-source-2.pt --json
 
 Use your own `.pt` file to adapt an existing model. Its type map must
 cover the elements of the [input systems](input_formats.md). For a
-multi-task checkpoint, choose a task name or alias with `--model-branch`
-(`model_branch` in Python). Joint training selects an energy task through
-`--aux-branch` (`aux_branch`).
+multi-task checkpoint, choose a task name or alias with `--model-branch`.
+Use `model_branch` in `DPARegressor` or `init_branch` in `DPATrainer`.
+Joint training selects an energy task through `--aux-branch` (`aux_branch`).
 
 ## Fit a regressor on fixed descriptors
 
@@ -104,76 +104,67 @@ this estimate.
 descriptor fixed. Choose `finetune` to update both. Supply separate
 validation systems and use a fresh `output_dir` for each experiment.
 
-Both strategies reuse the latest numbered checkpoint only at
-`max_steps`. A lower limit raises an error. A higher limit starts a
-fresh fit from the source. Reuse requires a record of the same source
-weights and task, training and validation system lists and training
-settings, including the model, batch size, seed, loss and learning
-schedule. Keep the data unchanged. The check compares system paths,
-so adding a system under a selected parent changes the list.
-
-```python
-from dpa_adapt import DPAFineTuner
-
-tuner = DPAFineTuner(
-    "adapt-source-2.pt",
-    strategy="frozen_head",
-    property_name="gap",
-    batch_size=1,
-    max_steps=2,
-    output_dir="adapt-head",
-)
-checkpoint = tuner.fit(
-    "datasets/qm9/gap/train/sys_000[23]",
-    valid_data="datasets/qm9/gap/train/sys_0004",
-)
-metrics = tuner.evaluate("datasets/qm9/gap/test/*")
-assert metrics.n_frames == 3
-tuner.freeze("adapt-gap.pte")
-```
-
-This writes `adapt-head/model.ckpt-2.pt` and exports the selected task to
-`adapt-gap.pte`. Use `dp test` for either artifact. Set `intensive=False` for
-an extensive property that sums atomic contributions. Set `task_dim` to the
-number of columns in a vector-valued label.
-
-After `fit`, evaluation uses the selected checkpoint. To reopen this run,
-construct `DPAFineTuner` as above and call `evaluate` without `fit`.
-Match the output directory, property settings and step. Reopening a run
-requires a checkpoint that records the planned and completed steps.
-Both must match the filename. For a checkpoint without this record,
-evaluate the file directly with `dp test`.
-
-For a single-task property run, `DPATrainer` can read the label
-and width from the latest numbered checkpoint.
+Each call to `fit` starts an experiment. The returned `NeuralTask`
+identifies the numbered online checkpoint published by this run. The
+output directory also holds `result.json` with the checkpoint path,
+SHA-256 digest, downstream task, output name and width, consumed batches
+and applied updates. A run without a newly published checkpoint cannot
+supply a fitted task.
 
 ```python
 from dpa_adapt import DPATrainer
 
-trainer = DPATrainer(output_dir="adapt-head")
-print(trainer.evaluate("datasets/qm9/gap/test/*"))
+trainer = DPATrainer(
+    pretrained="adapt-source-2.pt",
+    freeze_backbone=True,
+    property_name="gap",
+    train_systems="datasets/qm9/gap/train/sys_000[23]",
+    valid_systems="datasets/qm9/gap/train/sys_0004",
+    batch_size=1,
+    max_steps=2,
+    output_dir="adapt-head",
+)
+task = trainer.fit()
+print(task.checkpoint.path)
+metrics = task.evaluate("datasets/qm9/gap/test/*")
+assert metrics.n_frames == 3
 ```
 
-Pass `max_steps` and `property_name` to select a specific step and
-check the label. When training with `DPATrainer`, these options default
-to 100,000 steps and `homo`.
+Set `intensive=False` to sum atomic contributions. Set `task_dim` to
+the width of a vector-valued label. To train a DPA3 descriptor and
+property head from scratch, omit `pretrained` and `freeze_backbone`
+and supply `type_map` in the element order of the target model.
+
+Reopen the experiment with the record and its checkpoint. The source
+model, training data and regression dependencies are unnecessary.
+`predict` reads structures and conditions without labels. Each input
+occurrence contributes its frames in order. `evaluate` also reads labels.
+Use `metrics.comparable` to select the `metrics.n_valid` rows that
+contributed to the scores. This distinguishes a missing reference from
+a measured zero. Use `include_arrays=False` for a summary only.
+
+```python
+from dpa_adapt import NeuralTask
+
+task = NeuralTask.load("adapt-head")
+values = task.predict("datasets/qm9/gap/test/*")
+assert values.shape == (3, 1)
+print(task.evaluate("datasets/qm9/gap/test/*", include_arrays=False))
+```
+
+Each operation checks the recorded digest before using the weights.
+Adding a higher-numbered file leaves the selection unchanged. Replacing
+the bound checkpoint with different contents raises an error. For a
+supported deployment target, `task.freeze("adapt-gap.pt2")` exports
+the same downstream task. The gap is in eV in both files.
 
 ```sh
 dp test -m adapt-head/model.ckpt-2.pt -s datasets/qm9/gap/test
-dp test -m adapt-gap.pte -s datasets/qm9/gap/test
 ```
-
-For unlabeled molecules, open `adapt-gap.pte` with
-{py:class}`~deepmd.infer.DeepProperty` and call
-`(values,) = model.eval(coords, cells, atom_types)` using the
-[model's element order](../inference/python.md#prepare-your-own-frames).
-For the gap example, `values` has shape `(n_frames, 1)` in eV.
-The neural `DPAFineTuner.predict` also reads the property labels.
-Use `dpa-adapt predict` for the scikit-learn bundle.
 
 ## Train jointly with an auxiliary potential
 
-Use `strategy="mft"` to train a shared descriptor on two tasks
+Use `MFTFineTuner` or `--strategy mft` to train a shared descriptor on two tasks
 {cite:p}`Zhang_2026_multitaskfinetuning`. This requires an energy
 checkpoint and labeled auxiliary systems in addition to the downstream
 data. The QM9 property checkpoint alone cannot supply the auxiliary
@@ -201,9 +192,10 @@ The trainer normalizes the weights to choose a task at each step. At the
 default `aux_prob` of 0.5, the probability of drawing the auxiliary task
 is 1/2 for a property target and 1/3 for an energy target.
 
-Use `evaluate` for predictions and metrics on the downstream labels.
-Energy evaluation compares total energies in eV.
-`freeze` exports the downstream task.
+Read the normalized sampling weights under `probabilities` in `result.json`. A saved task may have received no direct supervision.
+Check its training metrics before comparing results. The `NeuralTask`
+returned by `fit` selects the downstream output for prediction, evaluation
+and deployment. Energy evaluation compares total energies in eV.
 
 ## Check generalization across systems
 

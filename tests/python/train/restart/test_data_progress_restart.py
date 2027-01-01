@@ -55,6 +55,10 @@ from deepmd.metrics.reduction import (
 from deepmd.train.input import (
     normalize,
 )
+from deepmd.train.loop import (
+    Trainer,
+    TrainStepResult,
+)
 from deepmd.train.progress import (
     EMA_CHECKPOINT_KEY,
 )
@@ -63,10 +67,6 @@ from deepmd.train.progress.checkpoint import (
 )
 from deepmd.train.progress.sampling import (
     restore_model_rng,
-)
-from deepmd.train.run import (
-    Trainer,
-    TrainStepResult,
 )
 from deepmd.train.tasks import (
     training_readers,
@@ -160,6 +160,7 @@ def test_restart_matches_uninterrupted_training(
     # Restart construction and fresh validation readers may consume different
     # random draws; none may leak into the resumed training stream.
     sampling_rng.seed(9876)
+    config["training"]["save_dir"] = "replay"
     restarted = _resume(config, checkpoint)
     assert restarted.start_step == 5
     actual = _record_training(restarted)
@@ -209,9 +210,10 @@ def test_restart_frozen_descriptor(
     for index in residuals:
         slots[index] = (slots[index][0], True)
     torch.save(first, "trainable_residuals.pt")
+    config["training"]["save_dir"] = "trainable"
     _resume(config, "trainable_residuals.pt").run()
     assert "trainable=False" in caplog.text
-    resumed = torch.load("model.ckpt-2.pt", weights_only=True)
+    resumed = torch.load("trainable/model.ckpt-2.pt", weights_only=True)
     assert resumed["optimizer_parameters"] == slots
     assert any(
         not torch.equal(first["model"][name], resumed["model"][name])
@@ -220,14 +222,15 @@ def test_restart_frozen_descriptor(
     )
 
     # A missing parameter table is ambiguous even when Adam has moments.
-    expected = torch.load("model.ckpt-3.pt", weights_only=True)
+    expected = torch.load("trainable/model.ckpt-3.pt", weights_only=True)
     assert any(index in resumed["optimizer"]["state"] for index in residuals)
     resumed.pop("optimizer_parameters")
     torch.save(resumed, "no_flags.pt")
     with pytest.raises(ValueError, match=r"optimizer_parameters.*--init-model"):
         _resume(config, "no_flags.pt")
-    _resume(config, "model.ckpt-2.pt").run()
-    actual = torch.load("model.ckpt-3.pt", weights_only=True)
+    config["training"]["save_dir"] = "replay"
+    _resume(config, "trainable/model.ckpt-2.pt").run()
+    actual = torch.load("replay/model.ckpt-3.pt", weights_only=True)
     assert actual["optimizer_parameters"] == slots
     torch.testing.assert_close(
         actual["optimizer"], expected["optimizer"], rtol=0, atol=0
@@ -239,6 +242,7 @@ def test_restart_frozen_descriptor(
     # A partial change does not match either valid optimizer layout.
     slots[residuals[0]] = (slots[residuals[0]][0], False)
     torch.save(first, "partial.pt")
+    config["training"]["save_dir"] = "partial"
     with pytest.raises(ValueError, match="trainability"):
         _resume(config, "partial.pt")
 
@@ -308,6 +312,7 @@ def test_hessian_precision_on_restart(
     assert "first" in notice and "second" not in notice
 
     caplog.clear()
+    config["training"]["save_dir"] = "replay"
     resumed = _resume(config, tmp_path / "model.ckpt-1.pt")
     try:
         assert resumed.start_step == resumed.training_amp.cutoff_step
@@ -366,6 +371,8 @@ def test_best_validation_checkpoint_resumes_training(
             Trainer(deepcopy(other)).close()
             assert all(p.read_bytes() == contents for p, contents in retained.items())
     (checkpoint,) = directory.glob("best.ckpt.*-3.t-*.pt")
+    config["training"]["save_dir"] = "replay"
+    config["validating"]["save_best_dir"] = str(directory)
     restarted = _resume(config, checkpoint)
     assert restarted.start_step == 3
     for validator in (restarted.full_validator, restarted.ema_full_validator):
@@ -514,6 +521,7 @@ def test_relocated_restart_can_reset_only_data_progress(
     expected = _record_training(without_progress)
     sampling_rng.seed(9876)
     config["training"]["reset_data_progress"] = True
+    config["training"]["save_dir"] = "reset"
     reset = _resume(config, checkpoint)
     assert "training.reset_data_progress is true" in caplog.text
     assert "batches may repeat" in caplog.text
@@ -575,6 +583,7 @@ def test_changed_world_size_preserves_optimizer_without_progress(
     expected_lr = without_progress.scheduler.get_last_lr()
     expected = _record_training(without_progress)
     sampling_rng.seed(9876)
+    config["training"]["save_dir"] = "changed"
     source = TrainingSource.load(restart_model=str(changed_path))
     initial_slots = deepcopy(source.progress.optimizer["state"])
     changed = Trainer(*resolve_training(deepcopy(config), source))
@@ -875,6 +884,7 @@ def test_restart_validates_padded_frames(
     )
     assert row[5] == "nan" and row[6] == "nan"
 
+    config["training"]["save_dir"] = "replay"
     selected_trainer = _resume(config, selected)
     try:
         assert selected_trainer.start_step == selected_step

@@ -15,8 +15,8 @@ import numpy as np
 import pytest
 
 from dpa_adapt import (
-    DPAFineTuner,
     DPAPredictor,
+    DPARegressor,
     extract_descriptors,
 )
 from dpa_adapt.cv import (
@@ -102,10 +102,10 @@ def test_shared_cache(
     np.testing.assert_array_equal(
         reordered, np.concatenate([expected[2:], expected[:2], expected[2:]])
     )
-    tuner = DPAFineTuner(source, predictor="ridge")
-    tuner.fit([first, second], labels=np.arange(len(expected)))
+    recipe = DPARegressor(source, predictor="ridge")
+    tuner = recipe.fit([first, second], labels=np.arange(len(expected)))
     fitted = tuner.predict([second, first, second]).predictions
-    bundle = tuner.freeze(str(tmp_path / "predictor.pth"))
+    bundle = tuner.save(str(tmp_path / "predictor.pth"))
     restored = DPAPredictor(bundle).predict([second, first, second]).predictions
     np.testing.assert_array_equal(fitted, restored)
     paths = cache_descriptors([first, second], source)
@@ -123,7 +123,7 @@ def test_shared_cache(
     # A truncated result must not propagate to a cross-validation fold.
     descriptor_session.reset_mock()
     updated[0].write_bytes(b"")
-    result = cross_validate(tuner, [first, second], group_by=None, cv=2)
+    result = cross_validate(recipe, [first, second], group_by=None, cv=2)
     assert len(result["test_mae"]) == 2
     np.testing.assert_array_equal(np.load(updated[0]), expected[:2])
     descriptor_session.return_value.eval_descriptor.assert_called_once()

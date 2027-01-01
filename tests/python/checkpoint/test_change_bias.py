@@ -37,6 +37,9 @@ from deepmd.execution.runtime.env import (
 from deepmd.infer import (
     DeepPot,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.loss.ener import (
     EnergyLoss,
 )
@@ -46,9 +49,6 @@ from deepmd.train.prepare.bias import (
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.tasks import (
     TrainingTask,

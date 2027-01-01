@@ -39,11 +39,13 @@ _LAZY = {
     "convert": ".data.conversion",
     "load_dataset": ".data",
     "smiles_to_npy": ".data",
-    "DPAFineTuner": ".finetuner",
+    "DPARegressor": ".regression",
+    "FittedRegressor": ".regression",
     "extract_descriptors": ".descriptors",
     "MFTFineTuner": ".mft",
-    "DPAPredictor": ".predictor",
+    "DPAPredictor": ".regression",
     "DPATrainer": ".trainer",
+    "NeuralTask": ".neural",
 }
 
 __all__ = list(_LAZY)

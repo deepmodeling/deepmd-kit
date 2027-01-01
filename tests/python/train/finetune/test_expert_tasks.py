@@ -23,11 +23,11 @@ from deepmd.dpmodel.model.expert_merge import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.tasks import (
     TrainingTask,
@@ -247,12 +247,11 @@ class TestExpertTasks(unittest.TestCase):
         torch.save(pretrained, checkpoint)
 
         # === Three tasks from the one: continued, started from it, and new ===
-        trainer = build_trainer(
-            multi_task_config(
-                {"water": {}, "ice": {"finetune_head": "water"}, "vapor": {}}
-            ),
-            finetune_model=checkpoint,
+        target = multi_task_config(
+            {"water": {}, "ice": {"finetune_head": "water"}, "vapor": {}}
         )
+        target["training"]["save_dir"] = "tuned"
+        trainer = build_trainer(target, finetune_model=checkpoint)
         state = trainer._unwrapped.state_dict()
         for name in task_names:
             value = pretrained["model"][name]

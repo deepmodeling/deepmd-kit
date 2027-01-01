@@ -53,17 +53,22 @@ def validate_fparam_dim(fparam_dim: int) -> None:
         raise ValueError(f"fparam_dim must be a non-negative int; got {fparam_dim!r}.")
 
 
-def validate_predictor_path(path: str) -> None:
-    """Keep the trusted estimator loader separate from DeePMD model readers."""
+def resolve_pretrained(path: str | Path) -> str:
+    """Resolve a local path or prefix to a source checkpoint."""
     from deepmd.pretrained import (
-        MODEL_SUFFIXES,
+        resolve_model_path,
     )
 
-    if Path(path).suffix.lower() in MODEL_SUFFIXES:
-        raise ValueError(
-            f"{path!r} uses a DeePMD model extension. "
-            "Use a .pth file for the scikit-learn predictor bundle."
-        )
+    source = resolve_model_path(path, suffixes=(".pt",))
+    if not source.endswith(".pt"):
+        raise ValueError(f"Expected a .pt checkpoint, got {source!r}.")
+    return source
+
+
+def validate_predictor_path(path: str) -> None:
+    """Keep trusted estimator bundles separate from DeePMD model readers."""
+    if Path(path).suffix != ".pth":
+        raise ValueError(f"Expected a .pth predictor bundle, got {path!r}.")
 
 
 def validate_property(property_name: str | None, task_dim: int) -> None:

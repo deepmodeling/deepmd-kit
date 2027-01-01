@@ -38,12 +38,9 @@ from deepmd.train.prepare.inheritance import (
     project_network,
 )
 from dpa_adapt._validation import (
+    resolve_pretrained,
     validate_fparam_dim,
     validate_property,
-)
-from dpa_adapt.evaluation import (
-    DotDict,
-    NeuralTask,
 )
 from dpa_adapt.training import (
     TrainingSchedule,
@@ -52,9 +49,7 @@ from dpa_adapt.training import (
     prepare_data_split,
     property_fitting_net,
     property_loss,
-    resolve_pretrained,
     train_model,
-    training_checkpoint,
 )
 
 if TYPE_CHECKING:
@@ -64,6 +59,14 @@ if TYPE_CHECKING:
     )
     from pathlib import (
         Path,
+    )
+
+    from torch.distributed import (
+        ProcessGroup,
+    )
+
+    from dpa_adapt.neural import (
+        NeuralTask,
     )
 
 _ENER_LOSS = {
@@ -264,7 +267,6 @@ class MFTFineTuner(TrainingSchedule):
         self.train_data = None
         self.aux_data = None
         self.valid_data = None
-        self._trained_task: NeuralTask | None = None
 
     @property
     def fitting_net_params(self) -> MutableMapping[str, Any]:
@@ -418,7 +420,9 @@ class MFTFineTuner(TrainingSchedule):
         train_data: str | list[str],
         aux_data: str | list[str],
         valid_data: str | list[str] | None = None,
-    ) -> None:
+        *,
+        process_group: ProcessGroup | None = None,
+    ) -> NeuralTask:
         """Fit on downstream and auxiliary systems with optional downstream validation."""
         aux_batch, downstream_batch = self._batch_sizes()
         train_cfg, train_systems = prepare_data_split(
@@ -451,52 +455,15 @@ class MFTFineTuner(TrainingSchedule):
         if not self.type_map:
             self.type_map = list(params["type_map"])
         config = self._build_config(params)
-        downstream = config["model"]["model_dict"][self.downstream_head]
-        downstream.setdefault("info", {})["adaptation_steps"] = self.max_steps
-        self._trained_task = None
-        checkpoint = train_model(config, source, selected)
-        self._trained_task = NeuralTask(
-            checkpoint, self.downstream_head, self.downstream_task_type
+        return train_model(
+            config,
+            source,
+            selected,
+            task=self.downstream_head,
+            process_group=process_group,
         )
 
     @property
     def downstream_head(self) -> str:
         """Return the task name used by the shared training configuration."""
         return "property" if self.downstream_task_type == "property" else "DOWNSTREAM"
-
-    def checkpoint(self) -> str:
-        """Locate the final checkpoint of this joint training run."""
-        if self._trained_task is not None:
-            return self._trained_task.checkpoint
-        expected = {
-            "type": self.downstream_task_type,
-            "property_name": self.property_name,
-            "task_dim": self.task_dim,
-            "intensive": self.intensive,
-            "numb_fparam": self.fparam_dim,
-        }
-        if self.downstream_task_type == "ener" and not self.fparam_dim:
-            # The auxiliary energy head supplies its own condition width.
-            del expected["numb_fparam"]
-        return training_checkpoint(
-            self.output_dir,
-            step=self.max_steps,
-            expected=expected,
-            head=self.downstream_head,
-        )
-
-    def downstream_task(self) -> NeuralTask:
-        """Identify the selected task in the final joint checkpoint."""
-        if self._trained_task is not None:
-            return self._trained_task
-        return NeuralTask(
-            self.checkpoint(), self.downstream_head, self.downstream_task_type
-        )
-
-    def evaluate(self, test_data: str | list[str]) -> DotDict:
-        """Evaluate the downstream property or total energy over all test frames."""
-        return self.downstream_task().evaluate(test_data, include_r2=False)
-
-    def predict(self, test_data: str | list[str]) -> DotDict:
-        """Predict the property of each frame. Neural prediction requires task labels."""
-        return self.downstream_task().predict(test_data)

@@ -5,9 +5,6 @@ from __future__ import (
     annotations,
 )
 
-from pathlib import (
-    Path,
-)
 from typing import (
     TYPE_CHECKING,
 )
@@ -46,28 +43,18 @@ def read_checkpoint_type_map(
     pretrained: str | os.PathLike[str],
     branch: str | None = None,
 ) -> list[str]:
-    """Read a supported model's element order, inspecting the first task by default.
-
-    Accepts ``.pt``, ``.pt2`` and ``.pte`` models, registered names and
-    unambiguous prefixes within those formats.
-    """
-    from deepmd.inspection import (
-        inspect_model,
+    """Read the element order of a selected checkpoint task."""
+    from deepmd.execution.checkpoint import (
+        load_model_state,
+        select_checkpoint_head,
     )
-    from deepmd.pretrained import (
-        TORCH_MODEL_SUFFIXES,
-        resolve_model_path,
+    from dpa_adapt._validation import (
+        resolve_pretrained,
     )
 
-    path = resolve_model_path(pretrained, suffixes=TORCH_MODEL_SUFFIXES)
-    if not path.endswith(TORCH_MODEL_SUFFIXES):
-        raise ValueError(
-            f"Unsupported model file {path!r}. Expected a .pt, .pt2 or .pte file."
-        )
-    tasks = inspect_model(Path(path), ("type-map",), head=branch or None)["tasks"]
-    if not tasks:
-        raise ValueError(f"No model task found in {path!r}.")
-    return list(next(iter(tasks.values()))["type-map"])
+    source = resolve_pretrained(pretrained)
+    selected = select_checkpoint_head(load_model_state(source), branch)
+    return list(selected.params["type_map"])
 
 
 def data_type_map(system: dpdata.System) -> list[str]:

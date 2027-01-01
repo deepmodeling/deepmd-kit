@@ -158,8 +158,17 @@ def test_water_restart_and_details(
     curve = np.loadtxt("lcurve.out")
     np.testing.assert_array_equal(curve[:, 0], [1, 2])
     assert np.isfinite(curve).all()
-    Path("model.ckpt-2.pt").rename("selected.pt")
-    dp(*train, "--restart", "model.ckpt-1.pt")
+    # Replay into a fresh example, keeping a curve with a later row to
+    # verify that the checkpoint alone determines where training resumes.
+    original_run = Path.cwd()
+    replay = tmp_path / "replay"
+    replay.mkdir()
+    monkeypatch.chdir(replay)
+    dp("skills", "example", "water")
+    monkeypatch.chdir("water")
+    shutil.copyfile(original_run / "model.ckpt-2.pt", "selected.pt")
+    shutil.copyfile(original_run / "lcurve.out", "lcurve.out")
+    dp(*train, "--restart", str(original_run / "model.ckpt-1.pt"))
     resumed_curve = np.loadtxt("lcurve.out")
     np.testing.assert_array_equal(resumed_curve[:, 0], [1, 2, 2])
     np.testing.assert_allclose(resumed_curve[-1], curve[-1])

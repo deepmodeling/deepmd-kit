@@ -189,9 +189,10 @@ If launching the same run from Python, use the following call from the
 run directory in place of the final command.
 
 ```python
-from deepmd.train.workflow import train
+from deepmd import train
 
-train("run.json", output="run.out.json")
+result = train.run("run.json", output="run.out.json")
+print(result.batches_consumed, result.updates_applied)
 ```
 
 Adjust the budget to the data, compute cost and observed error trends.

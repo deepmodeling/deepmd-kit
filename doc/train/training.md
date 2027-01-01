@@ -70,9 +70,10 @@ Work in a separate run directory. Copy `quickstart/dpa4c.json` to `input.json` t
 Use `dp train input.json` in your run directory or start training there from Python with the same input.
 
 ```python
-from deepmd.train.workflow import train
+from deepmd import train
 
-train("input.json")
+result = train.run("input.json", output="out.json")
+print(result.batches_consumed, result.updates_applied)
 ```
 
 See [resume training](training-advanced.md#resume-training) to repeat the second water step, [fine-tuning](finetuning.md) to adapt the weights, or [freezing](../freeze/freeze.md) to export `model.ckpt-2.pt` for deployment.

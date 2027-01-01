@@ -31,12 +31,12 @@ from deepmd.dpmodel.model.expert_merge import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.train.progress.checkpoint import (
-    TrainingSource,
-)
-from deepmd.train.run import (
+from deepmd.train.loop import (
     Trainer,
     TrainStepResult,
+)
+from deepmd.train.progress.checkpoint import (
+    TrainingSource,
 )
 from deepmd.train.tasks import (
     TrainingBindings,
@@ -734,6 +734,7 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     saved = source.progress.optimizer["state"]
     counters = [slot["step"] for slot in saved.values()]
     before = [step.clone() for step in counters]
+    config["training"]["save_dir"] = "replay"
     resumed = Trainer(config, TrainingBindings(source=source))
     assert resumed.start_step == 2
     assert resumed.scheduler.get_last_lr()[0] == learning_rate

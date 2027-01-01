@@ -10,11 +10,11 @@ import torch
 from deepmd.metrics.reduction import (
     MetricTotal,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.reporting.selection import (
     FullValidator,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.workflow import (
     resolve_training,

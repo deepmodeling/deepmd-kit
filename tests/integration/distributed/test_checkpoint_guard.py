@@ -21,11 +21,11 @@ import torch.distributed as dist
 from deepmd.data.progress import (
     DATA_PROGRESS_CHECKPOINT_KEY,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.reporting.selection import (
     TOPK_RECORDS_INFO_KEY,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 
 from ...cases.training.checkpoint_guard import (

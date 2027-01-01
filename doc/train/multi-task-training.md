@@ -69,10 +69,15 @@ For synchronized or independent task selection across processes, see [distribute
 
 ## Resume the run or take one head
 
-To repeat steps 3 and 4 of the example, run the following command in the same directory. It replaces the step 4 checkpoint.
+To repeat steps 3 and 4 of the example, copy the training input and data to a fresh directory. Compare the final two rows of `multitask.out` in both directories, including which task supplied each batch.
 
 ```bash
-dp train training/multitask/input.json -o multitask.out.json --restart multitask/model.ckpt-2.pt
+(
+    mkdir replay &&
+    cp -R training/multitask/input.json datasets replay/ &&
+    cd replay &&
+    dp train input.json -o multitask.out.json --restart ../multitask/model.ckpt-2.pt
+)
 ```
 
 [Restart all tasks](training-advanced.md#resume-training) in their original `model_dict` order. Preserve their sharing and sampling choices. For a single output, select the task by name or alias when [fine-tuning](finetuning.md#fine-tuning-from-a-multi-task-pre-trained-model) or [freezing](../freeze/freeze.md). A frozen single-head model already identifies the selected weights.

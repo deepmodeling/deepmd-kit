@@ -20,15 +20,15 @@ from .arguments import (
 
 
 def _train(args: argparse.Namespace) -> None:
-    from deepmd.train.workflow import (
-        train,
+    from deepmd.train import (
+        run,
     )
 
     # The training chief checks all ranks' logs against the complete output
     # and data layout before any process activates its file.
     with ExitStack() as startup:
         configure_logging(args, startup=startup)
-        train(
+        run(
             args.INPUT,
             init_model=args.init_model,
             restart=args.restart,
@@ -82,8 +82,8 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "Train a model and save checkpoints, or resume a run.",
         example=(
             "dp train quickstart/dpa4c.json\n"
-            "Optional restart replaces model.ckpt-2.pt and out.json and appends to lcurve.out.\n"
-            "dp train quickstart/dpa4c.json --restart model.ckpt-1.pt\n"
+            "To continue an interrupted run from the latest full checkpoint, use\n"
+            "dp train quickstart/dpa4c.json --restart model.ckpt.pt -o resumed.json\n"
             "For training and restart instructions, run 'dp skills read deepmd-train'."
         ),
     )

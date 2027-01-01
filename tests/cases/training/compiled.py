@@ -24,7 +24,7 @@ import torch
 from deepmd.execution.programs.graph import (
     forward_graph,
 )
-from deepmd.train.run import (
+from deepmd.train.loop import (
     Trainer,
 )
 from deepmd.train.workflow import (

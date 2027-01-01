@@ -8,6 +8,9 @@ from __future__ import (
 from contextlib import (
     nullcontext,
 )
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -71,9 +74,6 @@ from deepmd.train.reporting.selection import (
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
-    )
-    from pathlib import (
-        Path,
     )
 
     import numpy as np
@@ -269,6 +269,20 @@ class _ValidationBatches:
         )
 
 
+def full_validation_schedule(
+    validating_params: dict[str, Any], num_steps: int, *, enable_ema: bool
+) -> tuple[int, Path | None, Path | None]:
+    """Resolve the first validation step and both output paths before calibration."""
+    live, ema = full_validation_modes(validating_params, enable_ema=enable_ema)
+    start = resolve_full_validation_start_step(
+        validating_params.get("full_val_start", DEFAULT_FULL_VAL_START), num_steps
+    )
+    if start > num_steps:
+        return start, None, None
+    path = Path(validating_params.get("full_val_file", "val.log"))
+    return start, path if live else None, ema_path(path) if ema else None
+
+
 def build_full_validators(
     *,
     validating_params: dict[str, Any],
@@ -281,15 +295,10 @@ def build_full_validators(
     shard_optimizer: bool = False,
 ) -> tuple[FullValidator | None, FullValidator | None]:
     """Bind both validation flows to the same model and execution resources."""
-    live, ema = full_validation_modes(
-        validating_params, enable_ema=model_ema is not None
+    start_step, live, ema = full_validation_schedule(
+        validating_params, num_steps, enable_ema=model_ema is not None
     )
-    if not (live or ema):
-        return None, None
-    start_step = resolve_full_validation_start_step(
-        validating_params.get("full_val_start", DEFAULT_FULL_VAL_START), num_steps
-    )
-    if start_step > num_steps:
+    if live is None and ema is None:
         return None, None
     validate_full_validation_task(multi_task=wrapper.multi_task)
     (task,) = wrapper.tasks.values()
@@ -302,7 +311,6 @@ def build_full_validators(
             "Full validation requires `training.validation_data` to be configured."
         )
     distributed = dist.is_available() and dist.is_initialized()
-    log_file = validating_params.get("full_val_file", "val.log")
     sources = tuple(name for _, name in iter_test_systems(task.validation_data))
     included_types = task.model.atomic_model.contributing_types()
     report = task.loss.validation_profile.report(
@@ -318,7 +326,7 @@ def build_full_validators(
     save_best = bool(validating_params.get("save_best", True))
     max_best_ckpt = int(validating_params.get("max_best_ckpt", 1))
 
-    def make(*, averaged: bool) -> FullValidator:
+    def make(log_file: Path, *, averaged: bool) -> FullValidator:
         batches = _ValidationBatches(
             task,
             wrapper.matmul_precision,
@@ -338,7 +346,7 @@ def build_full_validators(
             rank=rank,
             restart_training=restart_training,
             checkpoint_dir=checkpoint_dir,
-            full_val_file=ema_path(log_file) if averaged else log_file,
+            full_val_file=log_file,
             best_checkpoint_prefix=(
                 EMA_BEST_CKPT_PREFIX if averaged else BEST_CKPT_PREFIX
             ),
@@ -348,6 +356,6 @@ def build_full_validators(
         )
 
     return (
-        make(averaged=False) if live else None,
-        make(averaged=True) if ema else None,
+        make(live, averaged=False) if live is not None else None,
+        make(ema, averaged=True) if ema is not None else None,
     )

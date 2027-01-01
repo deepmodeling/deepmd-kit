@@ -28,6 +28,9 @@ import torch
 from deepmd.execution.bindings.state import (
     ModelState,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.progress import (
     EMA_CHECKPOINT_KEY,
 )
@@ -37,9 +40,6 @@ from deepmd.train.progress.checkpoint import (
 )
 from deepmd.train.reporting.selection import (
     TOPK_RECORDS_INFO_KEY,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 
 from ....cases.training.checkpoint_guard import (
@@ -288,6 +288,31 @@ def test_regular_checkpoint_checks_once_for_live_and_ema(trainer: Trainer) -> No
     collect.assert_not_called()
     assert not trainer.ckpt_store.path_for(2).exists()
     assert not trainer.ema_ckpt_store.path_for(2).exists()
+
+
+def test_corrupt_staged_snapshot_keeps_previous_checkpoint(
+    training_config: dict, tmp_path: Path
+) -> None:
+    """A readable archive can still be missing the optimizer's entire group."""
+    from deepmd.train import (
+        run,
+    )
+
+    training_config["training"].update(numb_steps=2, save_freq=1, max_ckpt_keep=1)
+    save = torch.save
+
+    def corrupt(state: dict, path: Path) -> None:
+        if path.name == "model.ckpt-2.pt":
+            state = {**state, "optimizer": {}}
+        save(state, path)
+
+    with patch("torch.save", corrupt), pytest.raises(ValueError, match="batch 2"):
+        run(training_config)
+    first = tmp_path / "model.ckpt-1.pt"
+    assert first.is_file()
+    assert not (tmp_path / "model.ckpt-2.pt").exists()
+    result = run(training_config, restart="model.ckpt.pt")
+    assert result.batches_consumed == result.updates_applied == 2
 
 
 def test_checkpoint_rejects_nonfinite_update(trainer: Trainer) -> None:

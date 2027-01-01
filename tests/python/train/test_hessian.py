@@ -14,7 +14,7 @@ from deepmd.execution.programs.graph import (
 from deepmd.train.input import (
     normalize,
 )
-from deepmd.train.run import (
+from deepmd.train.loop import (
     Trainer,
 )
 

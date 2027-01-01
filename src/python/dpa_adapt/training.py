@@ -6,12 +6,8 @@ from __future__ import (
 )
 
 import copy
-import hashlib
 import json
 import tempfile
-from contextlib import (
-    ExitStack,
-)
 from dataclasses import (
     dataclass,
 )
@@ -26,6 +22,9 @@ from typing import (
     Any,
 )
 
+from deepmd import (
+    train,
+)
 from deepmd.config.bridging import (
     BRIDGING_OPTIONS,
     bridge_index,
@@ -37,7 +36,6 @@ from deepmd.config.model import (
     TASK_OPTIONS,
     canonical_fields,
     descriptor_leaves,
-    fitting_output_kind,
 )
 from deepmd.data.config import (
     BatchRule,
@@ -49,17 +47,9 @@ from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
     source_rows_for_target_types,
 )
-from deepmd.execution.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
-)
 from deepmd.files import (
     check_output_paths,
     publish_dataset,
-)
-from deepmd.pretrained import (
-    TORCH_MODEL_SUFFIXES,
-    resolve_model_path,
 )
 from deepmd.train.prepare.inheritance import (
     project_network,
@@ -77,10 +67,19 @@ from dpa_adapt._validation import (
 from dpa_adapt.data.loader import (
     training_selection,
 )
+from dpa_adapt.neural import (
+    RESULT_FILE,
+    NeuralTask,
+    is_writer,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
         Sequence,
+    )
+
+    from torch.distributed import (
+        ProcessGroup,
     )
 
     from deepmd.data.sources import (
@@ -104,93 +103,19 @@ _SYSTEM_MANIFESTS = {
 _LEARNING_CURVE = "lcurve.out"
 
 
-def checkpoint_store(output_dir: str) -> CheckpointStore:
+def _checkpoint_store(output_dir: str | Path) -> CheckpointStore:
     """Locate the checkpoint family shared by single-task and joint training."""
     return CheckpointStore(Path(output_dir) / "model.ckpt")
 
 
 def check_training_log(log_path: str, output_dir: str, *, joint: bool) -> None:
     """Reserve adaptation records and training outputs before opening a log."""
-    store = checkpoint_store(output_dir)
+    store = _checkpoint_store(output_dir)
     check_checkpoint_conflicts([Path(log_path)], [store])
     records = [_JOINT_INPUT] if joint else [TRAINING_INPUT, *_SYSTEM_MANIFESTS]
-    records.extend([_LEARNING_CURVE, "checkpoint"])
+    records.extend([RESULT_FILE, _LEARNING_CURVE, "checkpoint"])
     outputs = [store.directory / name for name in records]
     check_output_paths([log_path], [store.alias, *outputs])
-
-
-def checkpoint_digest(path: str) -> str:
-    """Return the SHA-256 content digest of a resolved checkpoint file."""
-    with open(path, "rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def completed_model(
-    path: Path,
-    step: int,
-    expected: dict,
-    *,
-    head: str | None = None,
-) -> dict:
-    """Check the recorded step and select the intended task of a numbered file."""
-    state = load_model_state(str(path))
-    selected = select_checkpoint_head(state, head, require_head=True)
-    recorded = (state["_extra_state"].get("train_infos") or {}).get("step")
-    model = selected.params
-    planned = (model.get("info") or {}).get("adaptation_steps")
-    if (
-        not any(key.startswith("model.") for key in selected.state)
-        or type(recorded) is not int
-        or recorded != step
-        or type(planned) is not int
-        or planned != step
-    ):
-        raise ValueError(
-            f"Checkpoint {path} does not match completed step {step}. "
-            f"Recorded step {recorded}, planned steps {planned}. Choose a fresh output_dir."
-        )
-    fitting = _adaptation_model(model)["fitting_net"]
-    kind = expected["type"]
-    fields = ("numb_fparam",)
-    if kind == "property":
-        fields += ("property_name", "task_dim", "intensive")
-    if fitting_output_kind(fitting.get("type")) != kind or any(
-        expected.get(key) is not None and fitting.get(key, 0) != expected[key]
-        for key in fields
-    ):
-        raise ValueError(
-            f"Checkpoint {path} does not match the requested {kind} head. "
-            "Choose a fresh output_dir."
-        )
-    if kind == "property":
-        validate_property(fitting.get("property_name"), fitting.get("task_dim"))
-    return model
-
-
-def training_checkpoint(
-    output_dir: str,
-    *,
-    step: int | None,
-    expected: dict,
-    head: str | None = None,
-) -> str:
-    """Open a completed task without requiring its training data or source model."""
-    store = checkpoint_store(output_dir)
-    if step is None:
-        path, step = store.latest()
-        if path is None:
-            raise RuntimeError(
-                f"No checkpoint found in {output_dir}. Call fit() first."
-            )
-    else:
-        path = store.path_for(step)
-        if not path.is_file():
-            raise RuntimeError(
-                f"Expected checkpoint {path} not found. Call fit() first."
-            )
-
-    completed_model(path, step, expected, head=head)
-    return str(path)
 
 
 def prepare_data_split(
@@ -249,11 +174,6 @@ def _adaptation_model(params: dict) -> dict:
     options = resolve_bridging_options(inner)
     model.update({f"bridging_{key}": value for key, value in options.items()})
     return model
-
-
-def resolve_pretrained(path: str | Path) -> str:
-    """Resolve registered names and prefixes within the training input formats."""
-    return resolve_model_path(path, suffixes=TORCH_MODEL_SUFFIXES)
 
 
 def load_pretrained(path: str, branch: str | None) -> tuple[TrainingSource, dict, str]:
@@ -326,7 +246,7 @@ class TrainingSchedule:
     stop_lr: float
     decay_steps: int | None
     warmup_steps: int
-    max_steps: int | None
+    max_steps: int
     seed: int
     output_dir: str
     save_freq: int
@@ -346,11 +266,11 @@ class TrainingSchedule:
         if self.warmup_steps > 0:
             schedule["warmup_steps"] = self.warmup_steps
         training = {
-            "numb_steps": 100_000 if self.max_steps is None else self.max_steps,
+            "numb_steps": self.max_steps,
             "seed": self.seed,
             "disp_freq": self.disp_freq,
             "save_freq": self.save_freq,
-            "save_ckpt": str(checkpoint_store(self.output_dir).prefix),
+            "save_ckpt": str(_checkpoint_store(self.output_dir).prefix),
             "disp_file": str(Path(self.output_dir) / _LEARNING_CURVE),
         }
         if property_task:
@@ -358,87 +278,120 @@ class TrainingSchedule:
         return {"learning_rate": schedule, "training": training}
 
 
+def _input_records(
+    input_path: Path,
+    config: dict,
+    source: TrainingSource | None,
+    systems: dict[str, list[str]],
+) -> dict[Path, str]:
+    """Protect all experiment inputs before training creates any output."""
+    directory = input_path.parent
+    records = {input_path: json.dumps(config, indent=2)}
+    if "data_dict" not in config["training"]:
+        for name, group in _SYSTEM_MANIFESTS.items():
+            records[directory / name] = "\n".join(systems[group]) + "\n"
+    result_path = directory / RESULT_FILE
+    outputs = [*records, result_path]
+    store = _checkpoint_store(directory)
+    check_checkpoint_conflicts(outputs, [store])
+    protected = [
+        store.alias,
+        directory / "checkpoint",
+        Path(config["training"]["disp_file"]),
+    ]
+    if source is not None:
+        protected.append(Path(source.path))
+    inputs = system_files(chain.from_iterable(systems.values()), outputs=outputs)
+    check_output_paths(outputs, chain(protected, inputs))
+    for path in outputs:
+        if path.exists() and not path.is_file():
+            raise ValueError(f"Expected a file destination for {path}.")
+    return records
+
+
+def _publish_records(
+    records: dict[Path, str],
+    directory: Path,
+    result: NeuralTask,
+    run: train.TrainingResult,
+    weights: dict[str, float] | None,
+) -> None:
+    """Publish the input and the verified result in one transaction."""
+    checkpoint = result.checkpoint
+    record = {
+        "checkpoint": str(
+            checkpoint.path.name
+            if checkpoint.path.parent == directory
+            else checkpoint.path
+        ),
+        "sha256": checkpoint.sha256,
+        "task": result.task,
+        "output": result.output,
+        "width": result.width,
+        "batches_consumed": run.batches_consumed,
+        "updates_applied": run.updates_applied,
+    }
+    if weights is not None:
+        total = sum(weights.values())
+        record["probabilities"] = {
+            name: weight / total for name, weight in weights.items()
+        }
+    records[directory / RESULT_FILE] = json.dumps(record, indent=2)
+    try:
+        with tempfile.TemporaryDirectory(dir=directory) as workspace:
+            staged = {path: Path(workspace) / path.name for path in records}
+            for path, text in records.items():
+                staged[path].write_text(text)
+            with checkpoint.open():
+                publish_dataset(staged, directory)
+    except OSError as exc:
+        raise OSError(
+            f"Training published {checkpoint.path}, but failed to publish "
+            f"experiment records in {directory}: {exc}"
+        ) from exc
+
+
 def train_model(
     config: dict,
     source: TrainingSource | None,
     systems: dict[str, list[str]],
     *,
+    task: str | None = None,
     preserve_descriptor_task: bool = False,
-) -> str:
-    """Record the input, train on the selected source and return the final checkpoint."""
-    import torch.distributed as dist
-
-    from deepmd.execution.runtime import (
-        env,
-    )
-    from deepmd.train.update.distributed import (
-        run_on_chief,
-    )
-    from deepmd.train.workflow import (
-        _training_process_group,
-        train_from_config,
-    )
-
+    process_group: ProcessGroup | None = None,
+) -> NeuralTask:
+    """Train and publish the downstream identity supplied by this invocation."""
     training = config["training"]
-    directory = Path(training["save_ckpt"]).parent
-    steps = training["numb_steps"]
-    checkpoint = checkpoint_store(str(directory)).path_for(steps)
-    joint = "data_dict" in training
-    input_path = directory / (_JOINT_INPUT if joint else TRAINING_INPUT)
-    staged = {}
-
-    def prepare_records() -> None:
-        records = {input_path: json.dumps(config, indent=2)}
-        if not joint:
-            for name, group in _SYSTEM_MANIFESTS.items():
-                records[directory / name] = "\n".join(systems[group]) + "\n"
-
-        store = checkpoint_store(str(directory))
-        check_checkpoint_conflicts(list(records), [store])
-        protected = [store.alias, directory / "checkpoint", Path(training["disp_file"])]
-        if source is not None:
-            protected.append(Path(source.path))
-        inputs = system_files(chain.from_iterable(systems.values()), outputs=records)
-        check_output_paths(records, chain(protected, inputs))
-        directory.mkdir(parents=True, exist_ok=True)
-        workspace = stack.enter_context(tempfile.TemporaryDirectory(dir=directory))
-        for path, text in records.items():
-            if path.exists() and not path.is_file():
-                raise ValueError(f"Expected a file destination for {path}.")
-            target = Path(workspace) / path.name
-            target.write_text(text)
-            staged[path] = target
-
-    def publish_records() -> None:
-        if not checkpoint.is_file():
-            raise RuntimeError(f"Expected training checkpoint {checkpoint} not found.")
-        publish_dataset(staged, directory)
-
-    def broadcast_failure(failed: bool) -> bool:
-        status = [failed]
-        dist.broadcast_object_list(status, src=0, device=env.DEVICE)
-        return status[0]
-
-    with _training_process_group(), ExitStack() as stack:
-        distributed = dist.is_available() and dist.is_initialized()
-        chief = not distributed or dist.get_rank() == 0
-        synchronize = broadcast_failure if distributed else None
-        run_on_chief(
-            prepare_records,
-            is_chief=chief,
-            synchronize_failure=synchronize,
-            operation="staging adaptation records",
-        )
-        train_from_config(
-            config,
-            source,
-            preserve_descriptor_task=preserve_descriptor_task,
-            input_file=str(input_path),
-        )
-        run_on_chief(
-            publish_records,
-            is_chief=chief,
-            synchronize_failure=synchronize,
-            operation="publishing adaptation records",
-        )
-    return str(checkpoint)
+    directory = Path(training["save_ckpt"]).parent.resolve()
+    model = config["model"]
+    if task is None:
+        tasks = (None,)
+        input_path = directory / TRAINING_INPUT
+    else:
+        tasks = tuple(model["model_dict"])
+        model = model["model_dict"][task]
+        input_path = directory / _JOINT_INPUT
+    fitting = model["fitting_net"]
+    records = _input_records(input_path, config, source, systems)
+    run = train.run(
+        config,
+        launch_dir=Path.cwd(),
+        finetune=source,
+        preserve_descriptor_task=preserve_descriptor_task,
+        process_group=process_group,
+        input_file=str(input_path),
+    )
+    if run.final_checkpoint is None:
+        raise RuntimeError("Training published no new checkpoint for this experiment.")
+    if run.tasks != tasks:
+        raise ValueError(f"Expected training tasks {tasks}, got {run.tasks}.")
+    checkpoint = run.final_checkpoint
+    result = NeuralTask(
+        checkpoint,
+        task,
+        fitting.get("property_name", "energy"),
+        fitting.get("task_dim", 1),
+    )
+    if is_writer():
+        _publish_records(records, directory, result, run, training.get("model_prob"))
+    return result

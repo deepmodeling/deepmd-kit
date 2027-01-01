@@ -37,6 +37,7 @@ from dpa_adapt._validation import (
     REGRESSORS,
     STRATEGIES,
     label_key,
+    resolve_pretrained,
 )
 from dpa_adapt.data.errors import (
     DPADataError,
@@ -48,6 +49,10 @@ if TYPE_CHECKING:
     )
 
     import numpy as np
+
+    from dpa_adapt.regression import (
+        DPARegressor,
+    )
 
 _LOG = logging.getLogger("dpa_adapt")
 
@@ -75,12 +80,12 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
     """Resolve inputs once and protect them before opening any command output."""
     sources = []
     if hasattr(args, "model"):
-        from dpa_adapt.predictor import (
+        from dpa_adapt.regression import (
             FittedRegressor,
         )
 
         args.bundle = FittedRegressor.load(args.model)
-        resources.callback(args.bundle.extractor.close)
+        resources.callback(args.bundle.close)
         sources.extend([args.model, args.bundle.extractor.pretrained])
 
     outputs = [args.log_path] if args.log_path else []
@@ -123,9 +128,6 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
     from deepmd.data.paths import (
         system_files,
     )
-    from deepmd.pretrained import (
-        resolve_model_path,
-    )
     from dpa_adapt.data.loader import (
         resolve_system_paths,
         training_selection,
@@ -135,15 +137,12 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
         if args.command == "fit" and args.strategy != "frozen_sklearn":
             from dpa_adapt.training import (
                 check_training_log,
-                resolve_pretrained,
             )
 
             check_training_log(
                 args.log_path, args.output_dir, joint=args.strategy == "mft"
             )
-            args.pretrained = Path(resolve_pretrained(args.pretrained))
-        else:
-            args.pretrained = Path(resolve_model_path(args.pretrained))
+        args.pretrained = Path(resolve_pretrained(args.pretrained))
         sources.append(args.pretrained)
     if args.command == "data" and args.data_command == "attach-labels":
         sources.extend([args.values, *args.targets])
@@ -210,76 +209,12 @@ def _parse_cv(value: str) -> int | str:
     return folds
 
 
-def _cmd_fit(args: argparse.Namespace) -> int:
+def _regressor(args: argparse.Namespace) -> DPARegressor:
     from dpa_adapt import (
-        DPAFineTuner,
+        DPARegressor,
     )
 
-    type_map = _maybe_split_list(
-        args.type_map if args.type_map is not None else args.mft_type_map
-    )
-
-    keys = _maybe_split_list(args.target_key)
-    if not keys:
-        raise DPADataError("Specify a nonempty --target-key.")
-    if len(keys) > 1 and args.strategy != "frozen_sklearn":
-        raise DPADataError(
-            "Only frozen_sklearn supports comma-separated target names. "
-            "Use --task-dim for a vector-valued neural target."
-        )
-
-    model = DPAFineTuner(
-        pretrained=args.pretrained,
-        model_branch=args.model_branch,
-        predictor=args.predictor,
-        pooling=args.pooling,
-        seed=args.seed,
-        strategy=args.strategy,
-        property_name=keys[0],
-        task_dim=args.task_dim,
-        intensive=args.intensive,
-        learning_rate=args.learning_rate,
-        stop_lr=args.stop_lr,
-        max_steps=args.max_steps,
-        batch_size=args.batch_size,
-        output_dir=args.output_dir,
-        save_freq=args.save_freq,
-        disp_freq=args.disp_freq,
-        aux_branch=args.aux_branch,
-        aux_prob=args.aux_prob,
-        type_map=type_map,
-        downstream_task_type=args.downstream_task_type,
-        aux_batch_size=args.aux_batch_size,
-        downstream_batch_size=args.downstream_batch_size,
-        fparam_dim=args.fparam_dim,
-    )
-    with model:
-        artifact = model.fit(
-            train_data=args.train_data,
-            valid_data=args.valid_data,
-            target_key=keys[0] if len(keys) == 1 else keys,
-            aux_data=args.aux_data,
-        )
-        if args.strategy == "frozen_sklearn":
-            model.freeze(args.output)
-        elif args.strategy == "mft":
-            _LOG.info("Training directory: %s", artifact)
-        else:
-            _LOG.info("Checkpoint: %s", artifact)
-    return 0
-
-
-def _cmd_cv(args: argparse.Namespace) -> int:
-    from dpa_adapt import (
-        DPAFineTuner,
-        cross_validate,
-        load_dataset,
-    )
-
-    systems = load_dataset(args.data, label_key=args.label_key)
-    _LOG.info("%s systems", len(systems))
-
-    model = DPAFineTuner(
+    return DPARegressor(
         pretrained=args.pretrained,
         model_branch=args.model_branch,
         predictor=args.predictor,
@@ -288,8 +223,79 @@ def _cmd_cv(args: argparse.Namespace) -> int:
         type_map=_maybe_split_list(args.type_map),
         fparam_dim=args.fparam_dim,
     )
+
+
+def _cmd_fit(args: argparse.Namespace) -> int:
+    keys = _maybe_split_list(args.target_key)
+    if not keys:
+        raise DPADataError("Specify a nonempty --target-key.")
+    if (args.strategy == "mft") != (args.aux_data is not None):
+        raise DPADataError("--aux-data is required only for --strategy mft.")
+    if args.strategy == "frozen_sklearn":
+        targets = keys[0] if len(keys) == 1 else keys
+        with _regressor(args).fit(args.train_data, target_key=targets) as model:
+            model.save(args.output)
+        return 0
+    if len(keys) > 1:
+        raise DPADataError("Specify one neural target and its width with --task-dim.")
+
+    settings = {
+        "pretrained": args.pretrained,
+        "seed": args.seed,
+        "property_name": keys[0],
+        "task_dim": args.task_dim,
+        "intensive": args.intensive,
+        "learning_rate": args.learning_rate,
+        "stop_lr": args.stop_lr,
+        "max_steps": args.max_steps,
+        "batch_size": args.batch_size,
+        "output_dir": args.output_dir,
+        "save_freq": args.save_freq,
+        "disp_freq": args.disp_freq,
+        "type_map": _maybe_split_list(args.type_map),
+        "fparam_dim": args.fparam_dim,
+    }
+    if args.strategy == "mft":
+        from dpa_adapt import (
+            MFTFineTuner,
+        )
+
+        joint = MFTFineTuner(
+            **settings,
+            aux_branch=args.aux_branch,
+            aux_prob=args.aux_prob,
+            downstream_task_type=args.downstream_task_type,
+            aux_batch_size=args.aux_batch_size,
+            downstream_batch_size=args.downstream_batch_size,
+        )
+        result = joint.fit(args.train_data, args.aux_data, valid_data=args.valid_data)
+    else:
+        from dpa_adapt import (
+            DPATrainer,
+        )
+
+        result = DPATrainer(
+            **settings,
+            init_branch=args.model_branch,
+            freeze_backbone=args.strategy == "frozen_head",
+            train_systems=args.train_data,
+            valid_systems=args.valid_data,
+        ).fit()
+    _LOG.info("Checkpoint: %s, task: %s", result.checkpoint.path, result.task)
+    return 0
+
+
+def _cmd_cv(args: argparse.Namespace) -> int:
+    from dpa_adapt import (
+        cross_validate,
+        load_dataset,
+    )
+
+    systems = load_dataset(args.data, label_key=args.label_key)
+    _LOG.info("%s systems", len(systems))
+
     result = cross_validate(
-        model,
+        _regressor(args),
         systems,
         label_key=args.label_key,
         cv=args.cv,
@@ -343,22 +349,14 @@ def _cmd_extract_descriptors(args: argparse.Namespace) -> int:
 
 
 def _cmd_predict(args: argparse.Namespace) -> int:
-    from dpa_adapt.data.loader import (
-        load_data,
-    )
-
-    result = args.bundle.predict(load_data(args.data))
+    result = args.bundle.predict(args.data)
     _write_array(args.output, result.predictions)
     _LOG.info("Predictions shape=%s → %s", result.predictions.shape, args.output)
     return 0
 
 
 def _cmd_evaluate(args: argparse.Namespace) -> int:
-    from dpa_adapt.data.loader import (
-        load_data,
-    )
-
-    metrics = args.bundle.evaluate(load_data(args.data))
+    metrics = args.bundle.evaluate(args.data)
     for name, values in (
         ("MAE", metrics.mae),
         ("RMSE", metrics.rmse),
@@ -575,11 +573,6 @@ def get_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.5,
         help="Sampling weight for the energy task.",
-    )
-    joint.add_argument(
-        "--mft-type-map",
-        help="Shared element order covering both datasets, separated by commas. "
-        "Defaults to the selected energy task's type map.",
     )
     joint.add_argument(
         "--downstream-task-type",

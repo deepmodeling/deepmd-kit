@@ -36,8 +36,8 @@ finite energy and force errors in `lcurve.out`. Keep the original input,
 `out.json` and both numbered checkpoints.
 
 To verify restart, follow **Resume from step 1** in the same guide.
-Replaying step 2 replaces `model.ckpt-2.pt` and `out.json` and appends
-to `lcurve.out`. Save the originals first if needed.
+Replay step 2 in a separate copy and compare the losses with the
+uninterrupted run.
 
 ### Check the checkpoint
 

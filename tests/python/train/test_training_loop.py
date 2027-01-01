@@ -27,7 +27,7 @@ from deepmd.execution.programs.graph import (
 from deepmd.train.batches import (
     Batch,
 )
-from deepmd.train.run import (
+from deepmd.train.loop import (
     Trainer,
     TrainStepResult,
 )

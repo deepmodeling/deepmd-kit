@@ -6,38 +6,24 @@ from __future__ import (
 )
 
 import copy
-import hashlib
-import json
-import logging
 import os
 from typing import (
     TYPE_CHECKING,
 )
 
-from deepmd.config.model import (
-    FITTING_FIELD_ALIASES,
-    canonical_fields,
-)
 from dpa_adapt._validation import (
+    resolve_pretrained,
     validate_fparam_dim,
     validate_property,
-)
-from dpa_adapt.evaluation import (
-    NeuralTask,
 )
 from dpa_adapt.training import (
     TrainingSchedule,
     adaptation_inputs,
-    checkpoint_digest,
-    checkpoint_store,
-    completed_model,
     load_pretrained,
     prepare_data_split,
     property_fitting_net,
     property_loss,
-    resolve_pretrained,
     train_model,
-    training_checkpoint,
 )
 
 if TYPE_CHECKING:
@@ -45,7 +31,13 @@ if TYPE_CHECKING:
         Path,
     )
 
-_LOG = logging.getLogger("dpa_adapt.trainer")
+    from torch.distributed import (
+        ProcessGroup,
+    )
+
+    from dpa_adapt.neural import (
+        NeuralTask,
+    )
 
 
 DPA3_DESCRIPTOR_DEFAULT = {
@@ -90,55 +82,6 @@ DPA3_DESCRIPTOR_DEFAULT = {
 _VALID_LOSSES = ("mse", "smooth_mae")
 
 
-def _check_checkpoint(
-    path: Path, filename_step: int, expected_step: int, config: dict
-) -> None:
-    """Confirm that a numbered checkpoint belongs to the requested property run."""
-    expected = config["model"]
-    model = completed_model(path, filename_step, expected["fitting_net"])
-    info = model.get("info") or {}
-    recorded = info.get("adaptation_source")
-    if recorded != expected.get("info", {}).get("adaptation_source"):
-        raise ValueError(
-            f"Checkpoint {path} does not identify the requested pretrained "
-            "model and task. Choose a fresh output_dir."
-        )
-    if filename_step != expected_step or model.get("type_map") != expected["type_map"]:
-        raise ValueError(
-            f"Checkpoint {path} does not match step {expected_step}, the requested "
-            "property head or the element order. Choose a fresh output_dir."
-        )
-    if info.get("adaptation_run") != expected["info"]["adaptation_run"]:
-        raise ValueError(
-            f"Checkpoint {path} does not identify the same model, data, loss and "
-            "learning schedule. Choose a fresh output_dir."
-        )
-
-
-def _canonical_system(path: str) -> str:
-    """Resolve filesystem links while preserving an HDF5 group suffix."""
-    container, sep, group = path.partition("#")
-    if sep and os.path.isfile(container):
-        return f"{os.path.realpath(container)}#{group}"
-    return os.path.realpath(path)
-
-
-def _run_identity(config: dict, systems: dict[str, list[str]]) -> str:
-    """Bind checkpoint reuse to the training inputs and total step plan."""
-    training = {
-        key: value
-        for key, value in config["training"].items()
-        if key not in {"disp_freq", "save_freq", "disp_file", "save_ckpt"}
-    }
-    for group in ("training_data", "validation_data"):
-        training[group] = {
-            **training[group],
-            "systems": [_canonical_system(path) for path in systems[group]],
-        }
-    request = {**config, "training": training}
-    return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
-
-
 class DPATrainer(TrainingSchedule):
     """
     Train a downstream property head with a frozen or trainable descriptor.
@@ -154,7 +97,7 @@ class DPATrainer(TrainingSchedule):
         Freeze the descriptor when True. Requires ``pretrained``.
     property_name : str, optional
         Property file stem under each ``set.*/`` directory. Training defaults
-        to ``"homo"``. Evaluation before fitting uses the checkpoint's label.
+        to ``"homo"``.
     task_dim : int, optional
         Number of property components. Training defaults to one.
     intensive : bool, optional
@@ -178,8 +121,7 @@ class DPATrainer(TrainingSchedule):
     warmup_steps : int
         Linear LR warmup steps (DeePMD-kit native).  0 = disabled.
     max_steps : int, optional
-        Total training steps, default 100000. Evaluation before fitting opens
-        the requested step, or the latest numbered checkpoint when omitted.
+        Total training steps, default 100000.
     batch_size : str or int
         DeePMD-kit batch_size spec (e.g. ``"auto:512"``).
     loss_function : str
@@ -197,19 +139,19 @@ class DPATrainer(TrainingSchedule):
         pretrained: str | Path | None = None,
         init_branch: str | None = None,
         freeze_backbone: bool = False,
-        property_name: str | None = None,
-        task_dim: int | None = None,
-        intensive: bool | None = None,
+        property_name: str = "homo",
+        task_dim: int = 1,
+        intensive: bool = True,
         train_systems: str | list | None = None,
         valid_systems: str | list | None = None,
         type_map: list | None = None,
         fitting_net_params: dict | None = None,
-        fparam_dim: int | None = None,
+        fparam_dim: int = 0,
         learning_rate: float = 1e-3,
         stop_lr: float = 1e-5,
         decay_steps: int | None = 1000,
         warmup_steps: int = 0,
-        max_steps: int | None = None,
+        max_steps: int = 100_000,
         batch_size: str | int = "auto:512",
         loss_function: str = "mse",
         seed: int = 42,
@@ -224,13 +166,12 @@ class DPATrainer(TrainingSchedule):
             raise ValueError("type_map must be a list of element symbol strings.")
         self.property_name = property_name
         self.task_dim = task_dim
-        validate_property(*self._training_target())
+        validate_property(property_name, task_dim)
         if loss_function not in _VALID_LOSSES:
             raise ValueError(
                 f"loss_function must be one of {_VALID_LOSSES}; got {loss_function!r}."
             )
-        if fparam_dim is not None:
-            validate_fparam_dim(fparam_dim)
+        validate_fparam_dim(fparam_dim)
 
         super().__init__(
             learning_rate=learning_rate,
@@ -254,28 +195,17 @@ class DPATrainer(TrainingSchedule):
         self.fparam_dim = fparam_dim
         self.batch_size = batch_size
         self.loss_function = loss_function
-        self._trained_task: NeuralTask | None = None
-
-    @property
-    def mode(self) -> str:
-        """Return LP for a frozen descriptor or FT for a trainable one, including scratch."""
-        return "LP" if self.freeze_backbone else "FT"
-
-    def _training_target(self) -> tuple[str, int]:
-        return (
-            "homo" if self.property_name is None else self.property_name,
-            1 if self.task_dim is None else self.task_dim,
-        )
 
     def _build_config(
         self, params: dict | None = None
     ) -> tuple[dict, dict[str, list[str]]]:
         config = self.training_options(property_task=True)
         fitting = property_fitting_net(
-            *self._training_target(),
-            intensive=True if self.intensive is None else self.intensive,
+            self.property_name,
+            self.task_dim,
+            intensive=self.intensive,
             seed=self.seed,
-            fparam_dim=self.fparam_dim or 0,
+            fparam_dim=self.fparam_dim,
             overrides=self.fitting_net_params,
         )
         selected = {}
@@ -306,21 +236,8 @@ class DPATrainer(TrainingSchedule):
         config["loss"] = property_loss(self.loss_function)
         return config, selected
 
-    def fit(self) -> str:
-        """
-        Train a downstream property model.
-
-        Returns
-        -------
-        str
-            Path to the final ``model.ckpt-<step>.pt``.
-
-        Notes
-        -----
-        Training reuses a matching checkpoint at ``max_steps``.
-        A higher step limit starts a fresh run from the initial model.
-        Use a separate directory when changing the experiment.
-        """
+    def fit(self, *, process_group: ProcessGroup | None = None) -> NeuralTask:
+        """Train a property model and return its published downstream task."""
         if self.train_systems is None or self.valid_systems is None:
             raise ValueError(
                 "Both train_systems and valid_systems are required for fit()."
@@ -332,67 +249,19 @@ class DPATrainer(TrainingSchedule):
             )
         if self.type_map is None and self.pretrained is None:
             raise ValueError("type_map is required when training from scratch.")
-        source = params = head = None
+        source = params = None
         if self.pretrained is not None:
             path = resolve_pretrained(self.pretrained)
             if not os.path.isfile(path):
                 raise ValueError(f"pretrained checkpoint not found: {path!r}.")
-            source, params, head = load_pretrained(path, self.init_branch)
+            source, params, _ = load_pretrained(path, self.init_branch)
             if self.type_map is None:
                 self.type_map = list(params["type_map"])
         config, systems = self._build_config(params)
-        if source is not None:
-            # A fresh fitting head does not identify the descriptor's source task.
-            # Keep the local checkpoint path out of exported model metadata.
-            config["model"]["info"] = {
-                "adaptation_source": {
-                    "head": head,
-                    "revision": checkpoint_digest(source.path),
-                }
-            }
-        run = _run_identity(config, systems)
-        steps = config["training"]["numb_steps"]
-        config["model"].setdefault("info", {}).update(
-            adaptation_run=run, adaptation_steps=steps
-        )
-        latest, step = checkpoint_store(self.output_dir).latest()
-        if latest is not None and step >= steps:
-            _check_checkpoint(latest, step, steps, config)
-            _LOG.info("Using existing training checkpoint %s", latest)
-            checkpoint = str(latest)
-            self._trained_task = NeuralTask(checkpoint)
-            return checkpoint
-
-        self._trained_task = None
-        checkpoint = train_model(
-            config, source, systems, preserve_descriptor_task=self.freeze_backbone
-        )
-        self._trained_task = NeuralTask(checkpoint)
-        return checkpoint
-
-    def property_task(self) -> NeuralTask:
-        """Open the fitted task or a completed property model in the output directory."""
-        if self._trained_task is not None:
-            return self._trained_task
-        expected = {
-            "property_name": self.property_name,
-            "task_dim": self.task_dim,
-            "intensive": self.intensive,
-            "numb_fparam": self.fparam_dim,
-            **canonical_fields(
-                self.fitting_net_params or {}, FITTING_FIELD_ALIASES["property"]
-            ),
-            "type": "property",
-        }
-        checkpoint = training_checkpoint(
-            self.output_dir, step=self.max_steps, expected=expected
-        )
-        return NeuralTask(checkpoint)
-
-    def evaluate(self, test_systems: str | list[str]) -> dict:
-        """Score a fitted task or read unspecified target settings from a completed run."""
-        return dict(
-            self.property_task().evaluate(
-                test_systems, include_r2=False, include_arrays=False
-            )
+        return train_model(
+            config,
+            source,
+            systems,
+            preserve_descriptor_task=self.freeze_backbone,
+            process_group=process_group,
         )

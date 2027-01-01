@@ -40,10 +40,10 @@ dp train input.json --restart model.ckpt.pt -o resumed.json
 ```
 
 The default link points to the latest saved step. Use a numbered file
-to choose a specific step. Before repeating earlier steps, preserve
-later checkpoints and logs outside the run directory. Saving can
-replace files and prune later steps. The learning curve appends rows
-and can contain duplicate step numbers after replay.
+to choose a specific step. To repeat earlier steps, use a separate
+copy of the input and data. Training stops if a numbered checkpoint
+it needs to write already exists. Keep each checkpoint together with
+its link and pointer in the original directory.
 
 Confirm that the log names the intended checkpoint. If it completed
 step 600 and `training.numb_steps` is 1,000, the next batch is 601 and
@@ -91,7 +91,8 @@ the last step when it falls between intervals. With a separate
 `checkpoint` pointer stay beside the prefix. Archive the actual
 numbered checkpoint with the input and data record.
 
-`max_ckpt_keep` retains recent checkpoints, five by default.
+`max_ckpt_keep` retains recent checkpoints from the current invocation,
+five by default. A restart leaves earlier numbered files in place.
 `ckpt_keep_ratio` sets the retention window to a fraction of scheduled
 saves, rounded up, overriding `max_ckpt_keep` and `ema_ckpt_keep`.
 Keep independent copies of milestones you want to retain indefinitely.

@@ -30,14 +30,14 @@ from deepmd.data.samples import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.loss import (
     EnergyLoss,
 )
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.tasks import (
     TrainingBindings,
@@ -404,7 +404,7 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
         )
         trainer.run()
 
-        config["training"]["stat_file_mode"] = "read"
+        config["training"].update(stat_file_mode="read", save_dir="incomplete")
         del config["model"]["preset_out_bias"]["energy"]["H"]
         trainer = self._trainer(*resolve_training(config))
         with self.assertRaisesRegex(ValueError, r"preset_out_bias.*elements \['H'\]"):
@@ -697,6 +697,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
         bounded.run()
 
         source = TrainingSource.load(restart_model="model.ckpt-1.pt")
+        training["save_dir"] = "replay"
         resumed = self._trainer(config, TrainingBindings(source=source))
         self.assertEqual((resumed.start_step, resumed.num_steps), (1, 2))
         batch = resumed.tasks["Default"].training_data.get_batch()

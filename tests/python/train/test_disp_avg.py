@@ -116,7 +116,7 @@ def test_display_matches_optimization_metrics(
     validation: bool,
 ) -> None:
     """Unequal task counts, unseen tasks and window resets preserve batch order."""
-    from deepmd.train.run import (
+    from deepmd.train.loop import (
         Trainer,
     )
 
@@ -196,11 +196,11 @@ def test_restart_between_displays(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Resume the interval and the independent sampled validation readers."""
+    from deepmd.train.loop import (
+        Trainer,
+    )
     from deepmd.train.progress.checkpoint import (
         TrainingSource,
-    )
-    from deepmd.train.run import (
-        Trainer,
     )
     from deepmd.train.workflow import (
         resolve_training,
@@ -225,6 +225,7 @@ def test_restart_between_displays(
     torch.save(saved, "without_pending_metrics.pt")
     for checkpoint in ("model.ckpt-2.pt", "without_pending_metrics.pt"):
         curve.write_text("".join(lines[:-1]))
+        config["training"]["save_dir"] = f"replay-{checkpoint}"
         source = TrainingSource.load(restart_model=checkpoint)
         resumed = Trainer(*resolve_training(deepcopy(config), source))
         assert resumed.start_step == 2

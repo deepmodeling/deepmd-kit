@@ -25,11 +25,11 @@ from deepmd.data.progress import (
 from deepmd.train.batches import (
     Batch,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.tasks import (
     TrainingBindings,
@@ -113,9 +113,8 @@ def _ddp_restart_worker(
         )
     assert len(expected) == config["training"]["numb_steps"]
     if mode == "directory":
-        # Both ranks contribute a cursor to the periodic and final saves,
-        # then again after the chief calibrates and broadcasts the bias.
-        assert [call.args[0] for call in save.call_args_list] == [5, 8, 8]
+        # Calibration and broadcast precede the single final save.
+        assert [call.args[0] for call in save.call_args_list] == [5, 8]
     expected_draw = torch.rand(8)
     dist.all_gather_object(ranks, [record[0] for record in expected])
     if sampling == "synchronized":
@@ -129,6 +128,7 @@ def _ddp_restart_worker(
             assert sequence == expected_keys.tolist()
     dist.barrier()
     sampling_rng.seed([rank, 9876])
+    config["training"]["save_dir"] = "replay"
     restarted = Trainer(
         deepcopy(config),
         TrainingBindings(source=TrainingSource.load(restart_model="model.ckpt-5.pt")),
@@ -147,6 +147,7 @@ def _ddp_restart_worker(
             Trainer(deepcopy(config), TrainingBindings(source=source))
 
         single = _config(path, mode=mode, multitask=False)
+        single["training"]["save_dir"] = "single"
         trainer = Trainer(single)
         message = (
             "NaN detected at batch 1"

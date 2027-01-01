@@ -19,12 +19,10 @@ from typing import (
 
 import numpy as np
 
-from deepmd.pretrained import (
-    resolve_model_path,
-)
 from dpa_adapt._validation import (
     _CONDITION_FIELDS,
     check_target_conditions,
+    resolve_pretrained,
     validate_pooling,
 )
 from dpa_adapt.data.desc_cache import (
@@ -71,7 +69,7 @@ class DescriptorExtractor:
         type_map: list[str] | None = None,
     ) -> None:
         validate_pooling(pooling)
-        self.pretrained = resolve_model_path(pretrained)
+        self.pretrained = resolve_pretrained(pretrained)
         self.model_branch = model_branch
         self.pooling = pooling
         self.type_map = list(type_map) if type_map is not None else None

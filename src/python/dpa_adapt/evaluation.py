@@ -9,9 +9,6 @@ from dataclasses import (
     dataclass,
     field,
 )
-from pathlib import (
-    Path,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,18 +23,15 @@ from deepmd.evaluation.dataset import (
     ChunkContext,
     ModelTester,
 )
-from deepmd.evaluation.inputs import (
-    model_conditions,
-)
 from deepmd.metrics.errors import (
     compute_error_stat,
+    observed_frames,
 )
 from dpa_adapt.data.errors import (
     DPADataError,
 )
 from dpa_adapt.data.loader import (
     _get_source,
-    data_selection,
 )
 
 if TYPE_CHECKING:
@@ -107,25 +101,26 @@ class _R2:
 
 
 @dataclass(kw_only=True)
-class _ReadoutTester(ModelTester):
+class ReadoutTester(ModelTester):
     """Stream frame-level predictions, error sums and optional frame arrays."""
 
     label: str
     width: int
     collect_arrays: bool = False
-    include_r2: bool = False
+    references: bool = True
     report = ()
 
     n_frames: int = field(default=0, init=False)
     predictions: list[np.ndarray] = field(default_factory=list, init=False)
     labels: list[np.ndarray] = field(default_factory=list, init=False)
+    comparable: list[np.ndarray] = field(default_factory=list, init=False)
     variance: _R2 = field(default_factory=_R2, init=False)
 
     def __post_init__(self) -> None:
-        self._target = frame_label(self.label, self.width)
+        self._target = frame_label(self.label, self.width, must=False)
 
     def label_requirements(self) -> list[DataRequirementItem]:
-        return [self._target]
+        return [self._target] if self.references else []
 
     def evaluate_chunk(
         self,
@@ -134,9 +129,11 @@ class _ReadoutTester(ModelTester):
         context: ChunkContext,
     ) -> dict[str, MetricTotal]:
         count = len(test_data["type"])
-        mask = test_data.get("frame_mask")
-        ref = test_data[self._target.key].reshape(count, self.width)
-        check_regression_values(ref, self.label, context, frame_mask=mask)
+        mask = (
+            observed_frames(test_data, self._target.key)
+            if self.references
+            else observed_frames(test_data)
+        )
         output = self.predict_batch(data, test_data, output=self.label)
         pred = output[self.label].reshape(count, self.width)
         check_regression_values(
@@ -147,96 +144,18 @@ class _ReadoutTester(ModelTester):
         self.n_frames += count
         if self.collect_arrays:
             self.predictions.append(pred)
+        if not self.references:
+            return {}
+        ref = test_data[self._target.key].reshape(count, self.width)
+        check_regression_values(ref, self.label, context, frame_mask=mask)
+        if self.collect_arrays:
             self.labels.append(ref)
-        if mask is not None:
+            self.comparable.append(mask)
+        if not mask.all():
             pred, ref = pred[mask], ref[mask]
         stat = compute_error_stat(pred, ref)
-        if self.include_r2:
-            self.variance.add(ref, stat.squared)
+        self.variance.add(ref, stat.squared)
         return stat.totals("mae", "rmse")
-
-
-@dataclass(frozen=True)
-class NeuralTask:
-    """Checkpoint and selected readout of a trained neural model."""
-
-    checkpoint: str
-    head: str | None = None
-    kind: str = "property"
-
-    def predict(self, data: str | list[str]) -> DotDict:
-        """Return labeled property predictions and the associated MAE and RMSE."""
-        if self.kind != "property":
-            raise RuntimeError(
-                "MFT predict() is only supported for downstream_task_type='property'. "
-                "Use evaluate() for energy-mode MFT."
-            )
-        return self._evaluate(data, include_arrays=True)
-
-    def evaluate(
-        self,
-        data: str | list[str],
-        *,
-        include_r2: bool = True,
-        include_arrays: bool = True,
-    ) -> DotDict:
-        """Score the property or energy selected for the downstream task."""
-        return self._evaluate(
-            data, include_r2=include_r2, include_arrays=include_arrays
-        )
-
-    def _evaluate(
-        self,
-        data: str | list[str],
-        *,
-        include_r2: bool = False,
-        include_arrays: bool = False,
-    ) -> DotDict:
-        from deepmd.infer import (
-            DeepEval,
-        )
-
-        selection = data_selection(data, "test_data")
-        systems = list(dict.fromkeys(selection.systems))
-        with DeepEval(Path(self.checkpoint), head=self.head) as model:
-            if self.kind not in ("property", "ener") or model.output_kind != self.kind:
-                raise ValueError(
-                    f"Expected a {self.kind!r} task in {self.checkpoint!r}, "
-                    f"got {model.output_kind!r}."
-                )
-            readout = model.output_def.readout(model.output_kind)
-            if readout is None:
-                raise ValueError("Adaptation requires a frame-level prediction.")
-            tester = _ReadoutTester(
-                predict=model.predict,
-                conditions=model_conditions(model),
-                label=readout.frame,
-                width=readout.field.size,
-                collect_arrays=include_arrays,
-                include_r2=include_r2,
-            )
-            errors = tester.evaluate(
-                systems,
-                type_map=model.get_type_map(),
-                uniform_charge_spin=model.requires_uniform_charge_spin,
-            ).metrics
-
-        if not errors:
-            raise ValueError(f"No unmasked frames to evaluate {tester.label!r}.")
-        if not np.isfinite((errors["mae"].value, errors["rmse"].value)).all():
-            raise ValueError(f"Non-finite MAE or RMSE for {tester.label!r}.")
-        result = DotDict(
-            mae=errors["mae"].value,
-            rmse=errors["rmse"].value,
-            n_frames=tester.n_frames,
-            n_systems=len(systems),
-        )
-        if include_r2:
-            result.r2 = tester.variance.score()
-        if include_arrays:
-            result.predictions = np.concatenate(tester.predictions)
-            result.labels = np.concatenate(tester.labels)
-        return result
 
 
 def check_regression_values(

@@ -248,22 +248,14 @@ def _saved_observed_type(params: Mapping[str, Any] | None) -> list[str] | None:
     return (params.get("info") or {}).get("observed_type")
 
 
-def initialize_statistics(
+def bind_task_layout(
     wrapper: TrainingObjective,
     configs: Mapping[str, TrainingTaskConfig],
     source: TrainingSource | None,
     rules: Mapping[str, FinetuneRuleItem] | None,
     shared_links: Mapping[str, SharedGroup] | None,
-    *,
-    amp: bool,
-    run_on_chief: Callable[..., None],
-    broadcast: Callable[[Any], Any],
-) -> bool:
-    """Restore the model layout before sampling and return whether buffers changed."""
-    specs = stat_file_specs_by_task(
-        {key: config.stat_file_spec for key, config in configs.items()},
-        list(configs),
-    )
+) -> dict[str, list[str] | None]:
+    """Bind readers to the effective model layout and retain known element coverage."""
     observed: dict[str, list[str] | None] = {}
     if source is not None:
         log.info("Loading %s weights from %s.", source.mode, source.path)
@@ -288,6 +280,26 @@ def initialize_statistics(
         wrapper.prepare_shared_parameters(shared_links, calibrate=source is None)
     for key, task in wrapper.tasks.items():
         bind_task_data(task, configs[key])
+    return observed
+
+
+def initialize_statistics(
+    wrapper: TrainingObjective,
+    configs: Mapping[str, TrainingTaskConfig],
+    source: TrainingSource | None,
+    rules: Mapping[str, FinetuneRuleItem] | None,
+    shared_links: Mapping[str, SharedGroup] | None,
+    observed: dict[str, list[str] | None],
+    *,
+    amp: bool,
+    run_on_chief: Callable[..., None],
+    broadcast: Callable[[Any], Any],
+) -> bool:
+    """Calibrate tasks after resolving the output layout and return whether buffers changed."""
+    specs = stat_file_specs_by_task(
+        {key: config.stat_file_spec for key, config in configs.items()},
+        list(configs),
+    )
 
     def calibrate(task: TrainingTask) -> None:
         # Calibrate at model precision before the training AMP schedule starts.

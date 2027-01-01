@@ -15,6 +15,9 @@ import torch
 from deepmd.config.training import (
     task_sampling_mode,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.loss import (
     EnergyLoss,
 )
@@ -25,9 +28,6 @@ from deepmd.train.progress.sampling import (
     task_rng_checkpoint,
     task_rng_rank_state,
     validate_task_rng_checkpoint,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.tasks import (
     TrainingTask,

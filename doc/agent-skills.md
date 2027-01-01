@@ -55,8 +55,8 @@ the example yourself, or give an agent this task.
 
 > Read the installed `deepmd-train` guide. In the fresh `water/` directory
 > I just copied, train DPA4C Nano for two steps on the CPU. Resume from
-> step 1 to replay step 2, replacing `model.ckpt-2.pt` and `out.json` in
-> that directory and appending to `lcurve.out`. Check for a C++ compiler
+> step 1 in a separate copy and compare the losses at step 2 with those
+> from the uninterrupted run. Check for a C++ compiler
 > and follow `deepmd-freeze` to export `model.pt2` for the CPU. Compare
 > the energy and every force and virial component on the same first frame
 > before and after export. Report the files, completed steps and largest

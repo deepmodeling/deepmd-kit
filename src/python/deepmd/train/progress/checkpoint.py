@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import hashlib
 import logging
 import os
 from collections.abc import (
@@ -70,6 +71,7 @@ from deepmd.pretrained import (
 )
 from deepmd.train.progress import (
     EMA_CHECKPOINT_KEY,
+    PublishedCheckpoint,
 )
 from deepmd.train.progress.storage import (
     checkpoint_files,
@@ -337,12 +339,12 @@ class TrainingSource:
     def load(
         cls,
         *,
-        init_model: str | Path | None = None,
-        restart_model: str | Path | None = None,
-        finetune_model: str | Path | None = None,
+        init_model: str | Path | TrainingSource | None = None,
+        restart_model: str | Path | TrainingSource | None = None,
+        finetune_model: str | Path | TrainingSource | None = None,
     ) -> TrainingSource | None:
         """Open the requested source once, retaining optimizer state only for restart."""
-        requests: list[tuple[TrainingMode, str | Path]] = [
+        requests: list[tuple[TrainingMode, str | Path | TrainingSource]] = [
             (mode, path)
             for mode, path in (
                 ("init", init_model),
@@ -360,6 +362,10 @@ class TrainingSource:
         import torch.distributed as dist
 
         mode, path = requests[0]
+        if isinstance(path, cls):
+            if path.mode != mode:
+                raise ValueError(f"Expected a {mode} source, got {path.mode}.")
+            return path
         source = resolve_model_path(path, suffixes=(".pt",))
         # The chief checks pending rank logs together, including when the
         # caller supplied the process group without using torchrun.
@@ -676,6 +682,25 @@ class TrainingSource:
                 )
 
 
+def _matches_snapshot(saved: Any, expected: Any) -> bool:
+    """Check the entire staged snapshot against the state supplied to the writer."""
+    import torch
+
+    if type(saved) is not type(expected):
+        return False
+    if isinstance(saved, torch.Tensor):
+        return saved.dtype == expected.dtype and torch.equal(saved, expected.cpu())
+    if isinstance(saved, dict):
+        return tuple(saved) == tuple(expected) and all(
+            _matches_snapshot(value, expected[key]) for key, value in saved.items()
+        )
+    if isinstance(saved, (list, tuple)):
+        return len(saved) == len(expected) and all(
+            _matches_snapshot(a, b) for a, b in zip(saved, expected, strict=True)
+        )
+    return saved == expected
+
+
 @dataclass
 class CheckpointWriter:
     """Publish the training state of one update or its EMA weights alone.
@@ -740,6 +765,13 @@ class CheckpointWriter:
         }
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save({"model": model, **progress}, path)
+        # Map the staged file without allocating a second copy of the model
+        # and optimizer. A truncated archive must never reach a public name.
+        stored = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+        if not _matches_snapshot(stored, {"model": model, **progress}):
+            raise ValueError(
+                f"Checkpoint at {path} differs from the snapshot at batch {step}."
+            )
 
     def write_restart_checkpoint(
         self,
@@ -798,13 +830,18 @@ class CheckpointWriter:
         store: CheckpointStore,
         ema_store: CheckpointStore,
         run_on_chief: Callable[..., None],
-    ) -> None:
-        """Publish a periodic live checkpoint and its optional EMA snapshot."""
+        *,
+        final: bool,
+    ) -> PublishedCheckpoint | None:
+        """Publish the live and EMA weights and identify the final online file."""
         # Sharded collection is collective. Replicated models require a
         # snapshot only on the writer, inside the publication transaction.
         states = self.collect() if self.shard_optimizer else None
 
+        published = None
+
         def save() -> None:
+            nonlocal published
             stores = [store] if self.ema is None else [store, ema_store]
             with checkpoint_files(stores, step) as files:
                 self.write_restart_checkpoint(
@@ -814,6 +851,13 @@ class CheckpointWriter:
                     snapshot=states,
                     ema_path=files[1] if self.ema is not None else None,
                 )
+                if final:
+                    with files[0].open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    published = PublishedCheckpoint(
+                        store.path_for(step).absolute(), digest
+                    )
             log.info("Saved model to %s", store.path_for(step))
 
         run_on_chief(save, operation="checkpoint publication")
+        return published

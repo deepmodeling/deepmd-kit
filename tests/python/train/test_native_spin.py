@@ -22,12 +22,14 @@ from deepmd.execution.bindings.models import (
 from deepmd.options import (
     DEFAULT_TASK_KEY,
 )
-from deepmd.train.run import (
+from deepmd.train import (
+    run,
+)
+from deepmd.train.loop import (
     Trainer,
 )
 from deepmd.train.workflow import (
     resolve_training,
-    train_from_config,
 )
 
 from ...cases.models.native_spin import (
@@ -114,7 +116,7 @@ def test_nonmagnetic_batch_reports_no_magnetic_error(
     monkeypatch.chdir(tmp_path)
     config = native_spin_training_config(1)
     config["model"]["spin"]["use_spin"] = [False, False]
-    train_from_config(config)
+    run(config)
     lines = (tmp_path / "lcurve.out").read_text().splitlines()
     row = dict(zip(lines[0].split()[1:], map(float, lines[-1].split()), strict=True))
     for phase in ("trn", "val"):

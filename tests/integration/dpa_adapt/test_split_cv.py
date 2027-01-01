@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from dpa_adapt import (
-    DPAFineTuner,
+    DPARegressor,
 )
 from dpa_adapt.cv import (
     _fold_reader,
@@ -72,7 +72,7 @@ def test_manifest_requires_present_groups(tmp_path: Path, missing: bool) -> None
     with pytest.raises(ValueError, match="training and validation"):
         train_test_split(systems, manifest=manifest)
     with pytest.raises(ValueError, match="training and validation"):
-        cross_validate(DPAFineTuner("model.pt"), systems, manifest=manifest)
+        cross_validate(DPARegressor("model.pt"), systems, manifest=manifest)
 
 
 def test_manifest_split(tmp_path: Path, oer_paths: list[Path]) -> None:
@@ -125,19 +125,23 @@ def test_invalid_size(key: str) -> None:
 
 
 def test_neural_strategy_unsupported() -> None:
-    model = DPAFineTuner("model.pt", strategy="finetune")
-    with pytest.raises(ValueError, match="supports only frozen_sklearn"):
+    from dpa_adapt import (
+        DPATrainer,
+    )
+
+    model = DPATrainer("model.pt")
+    with pytest.raises(TypeError, match="DPARegressor"):
         cross_validate(model, [1, 2], group_by=None, cv=2)
 
 
 @pytest.mark.parametrize(("cv", "groups"), [(3, ["a", "b"]), ("holdout", ["a"])])
 def test_too_few_groups(cv: str | int, groups: list[str]) -> None:
     with pytest.raises(ValueError, match="at least"):
-        cross_validate(DPAFineTuner("model.pt"), groups, group_by=groups, cv=cv)
+        cross_validate(DPARegressor("model.pt"), groups, group_by=groups, cv=cv)
 
 
 def test_invalid_cv_options() -> None:
-    model = DPAFineTuner("model.pt")
+    model = DPARegressor("model.pt")
     with pytest.raises(ValueError, match="granularity"):
         cross_validate(model, [1, 2], group_by=None, cv=2, granularity="invalid")
     with pytest.raises(ValueError, match="cv must be"):
@@ -156,7 +160,7 @@ class _FeatureSystem:
 
 
 @pytest.fixture
-def fold_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> DPAFineTuner:
+def fold_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> DPARegressor:
     """Supply known features while exercising the tuner's actual regression pipeline."""
 
     def cache(systems: list, **kwargs: object) -> list[Path]:
@@ -168,10 +172,10 @@ def fold_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> DPAFineTuner:
         return paths
 
     monkeypatch.setattr("dpa_adapt.descriptors.cache_descriptors", cache)
-    return DPAFineTuner("model.pt", predictor="ridge")
+    return DPARegressor("model.pt", predictor="ridge")
 
 
-def test_repeated_systems(fold_model: DPAFineTuner, tmp_path: Path) -> None:
+def test_repeated_systems(fold_model: DPARegressor, tmp_path: Path) -> None:
     roots = [
         write_system(tmp_path / name, energy=np.full(3, value))
         for name, value in (("a", 0.0), ("b", 2.0))
@@ -186,7 +190,7 @@ def test_repeated_systems(fold_model: DPAFineTuner, tmp_path: Path) -> None:
         train_test_split(systems, group_by=list("abcd"))
 
 
-def test_scaling_uses_only_training_groups(fold_model: DPAFineTuner) -> None:
+def test_scaling_uses_only_training_groups(fold_model: DPARegressor) -> None:
     from sklearn.linear_model import (
         Ridge,
     )
@@ -228,7 +232,7 @@ def test_manifest_folds(
     tmp_path: Path,
     granularity: str,
     expected: list[int],
-    fold_model: DPAFineTuner,
+    fold_model: DPARegressor,
     label_key: str,
     scale: int,
 ) -> None:
@@ -267,7 +271,7 @@ def test_manifest_folds(
 
 
 @pytest.mark.parametrize("granularity", ["frame", "composition"])
-def test_non_scalar_labels(fold_model: DPAFineTuner, granularity: str) -> None:
+def test_non_scalar_labels(fold_model: DPARegressor, granularity: str) -> None:
     systems = [
         _FeatureSystem(features=np.ones((3, 2)), data={"forces": np.zeros((3, 2, 3))})
         for _ in range(2)
@@ -285,7 +289,7 @@ def test_non_scalar_labels(fold_model: DPAFineTuner, granularity: str) -> None:
 
 @pytest.mark.parametrize("sizes", [(4,), (3, 1)])
 def test_composition_pooling_weights_frames(
-    fold_model: DPAFineTuner, sizes: tuple[int, ...]
+    fold_model: DPARegressor, sizes: tuple[int, ...]
 ) -> None:
     labels = np.array([0, 0, 0, 12])
     descriptors = np.array([[1, 2], [2, 3], [3, 4], [10, 15]])
@@ -305,7 +309,7 @@ def test_composition_pooling_weights_frames(
     np.testing.assert_allclose(targets, [3])
 
 
-def test_half_precision_labels(fold_model: DPAFineTuner) -> None:
+def test_half_precision_labels(fold_model: DPARegressor) -> None:
     systems = [
         _FeatureSystem(
             features=np.ones((128, 2)),
@@ -321,7 +325,7 @@ def test_half_precision_labels(fold_model: DPAFineTuner) -> None:
     np.testing.assert_array_equal(targets, [-1064])
 
 
-def test_holdout_labels(fold_model: DPAFineTuner) -> None:
+def test_holdout_labels(fold_model: DPARegressor) -> None:
     systems = [
         _FeatureSystem(features=np.ones((4, 2)), data={"energies": np.full(4, 5.0)})
         for _ in range(2)

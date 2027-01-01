@@ -149,23 +149,15 @@ def resolve_system_paths(patterns: Sequence[str | Path], label: str) -> list[Pat
 
 def data_selection(spec: str | Sequence[str | Path], label: str) -> DataSelection:
     """Discover systems under the same ordered input roots for all neural tasks."""
-    # A group inside an existing HDF5 file is a literal dataset path.
-    # Filesystem globbing cannot see groups and can reinterpret their names.
-    patterns = [spec] if isinstance(spec, str) else spec
-    roots = [
-        Path(p)
-        if isinstance(p, str) and "#" in p and Path(p.partition("#")[0]).is_file()
-        else p
-        for p in patterns
-    ]
-    paths = resolve_system_paths(roots, label)
-    return DataSelection({"systems": list(dict.fromkeys(map(str, paths)))})
+    patterns = [spec] if isinstance(spec, (str, Path)) else spec
+    paths = resolve_system_paths(patterns, label)
+    return DataSelection({"systems": [str(path) for path in paths]})
 
 
 def training_selection(
     spec: str | Sequence[str | Path] | DataSelection, label: str, fparam_dim: int = 0
 ) -> DataSelection:
-    """Use training discovery for log protection, conditions and run identity."""
+    """Use training discovery for log protection and condition checks."""
     selection = spec if isinstance(spec, DataSelection) else data_selection(spec, label)
     if not fparam_dim:
         return selection

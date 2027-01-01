@@ -30,12 +30,12 @@ from deepmd.execution.bindings.factory import (
 from deepmd.train.batches import (
     to_device,
 )
+from deepmd.train.loop import (
+    Trainer,
+)
 from deepmd.train.loss import (
     EnergyLoss,
     PropertyLoss,
-)
-from deepmd.train.run import (
-    Trainer,
 )
 from deepmd.train.tasks import (
     get_additional_data_requirement,
@@ -66,6 +66,24 @@ def test_training_outputs_protect_statistics(training_config: dict) -> None:
     with pytest.raises(ValueError, match="conflicts with input"):
         Trainer(training_config)
     assert path.read_bytes() == stored
+
+
+def test_statistics_cache_member_cannot_be_a_log(training_config: dict) -> None:
+    cache = Path("cache")
+    training = training_config["training"]
+    training.update(stat_file=str(cache), disp_file="cache/O H/bias_atom_energy")
+    with pytest.raises(ValueError, match="conflicts with input"):
+        Trainer(training_config)
+    assert not cache.exists()
+    cache.mkdir()
+    member = cache / "stats.npy"
+    member.write_bytes(b"statistics")
+    curve = Path("lcurve.out")
+    curve.hardlink_to(member)
+    training.update(disp_file=str(curve), stat_file_mode="read")
+    with pytest.raises(ValueError, match="conflicts with input"):
+        Trainer(training_config)
+    assert member.read_bytes() == b"statistics"
 
 
 @pytest.mark.parametrize("name", ["type", "pair_margin", "hessian", "label:type"])

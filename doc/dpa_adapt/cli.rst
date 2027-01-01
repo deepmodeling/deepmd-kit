@@ -1,7 +1,7 @@
 DPA-ADAPT command reference
 ===========================
 
-``dpa-adapt`` and ``dpaad`` accept the same arguments. Specify the subcommand
+Specify the ``dpa-adapt`` subcommand
 before its options. Quote patterns such as ``'datasets/qm9/gap/test/*'`` to expand
 system directories in sorted order.
 

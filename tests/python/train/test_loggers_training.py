@@ -154,7 +154,7 @@ def test_rank_files_retain_records_filtered_from_the_console(
 
 @pytest.mark.usefixtures("isolated_logging")
 def test_log_conflict_precedes_statistics(training_config: dict) -> None:
-    from deepmd.train.run import (
+    from deepmd.train.loop import (
         Trainer,
     )
 
@@ -304,7 +304,7 @@ def test_explicit_mpi_logging_keeps_its_console_policy(
 def test_mpi_training_requires_matching_processes(
     monkeypatch: pytest.MonkeyPatch, training_config: dict
 ) -> None:
-    from deepmd.train.run import (
+    from deepmd.train.loop import (
         Trainer,
     )
 
