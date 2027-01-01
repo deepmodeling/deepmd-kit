@@ -308,6 +308,15 @@ class AtomicModelBinding:
         """Get the default frame parameters."""
         return self.atomic_model.get_default_fparam()
 
+    @property
+    def fixed_charge_spin(self) -> tuple[float, float] | None:
+        """Frame condition shared by all consumers, including untabulated terms."""
+        return self.atomic_model.fixed_charge_spin
+
+    @fixed_charge_spin.setter
+    def fixed_charge_spin(self, value: tuple[float, float] | None) -> None:
+        self.atomic_model.fixed_charge_spin = value
+
     def has_chg_spin_ebd(self) -> bool:
         """Check if the model has charge spin embedding."""
         return self.atomic_model.has_chg_spin_ebd()

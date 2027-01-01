@@ -216,13 +216,17 @@ def check_folded_charge_spin(
     # index. All valid embedding indices are exactly representable.
     xp_check_all(
         (states[:, 0] == float(folded[0])) & (states[:, 1] == float(folded[1])),
-        f"A compressed component has its charge state folded to "
-        f"{list(folded)}; `charge_spin` must match that state.",
+        f"The model is folded to charge_spin {list(folded)}. "
+        "All supplied frames must match that state.",
     )
 
 
 def bind_charge_spin(
-    charge_spin: Array | None, nframes: int, width: int
+    charge_spin: Array | None,
+    nframes: int,
+    width: int,
+    *,
+    fixed: tuple[float, float] | None = None,
 ) -> Array | None:
     """Check explicit table indices before casting and align them with frames.
 
@@ -232,7 +236,10 @@ def bind_charge_spin(
     if charge_spin is None or not width:
         return None
     states = _charge_rows(charge_spin, nframes, width)
-    if not array_api_compat.is_numpy_array(states):
+    if fixed is not None:
+        # Equality to an already validated state also proves index validity.
+        check_folded_charge_spin(states, nframes, fixed)
+    elif not array_api_compat.is_numpy_array(states):
         xp = array_api_compat.array_namespace(states)
         # A signed comparison must preserve fractional input values and
         # represent the negative lower bound for unsigned indices.

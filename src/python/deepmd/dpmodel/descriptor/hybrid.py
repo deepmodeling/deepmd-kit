@@ -641,10 +641,14 @@ class DescrptHybrid(BaseDescriptor):
             child.compression_needs_min_nbor_dist() for child in self.descrpt_list
         )
 
-    def validate_compression(self) -> None:
-        """Check every child before any child binds its tables."""
+    def compression_components(self) -> Iterator[BaseDescriptor]:
+        """Check the composition and each child before binding any table."""
+        yield self
         for child in self.descrpt_list:
-            child.validate_compression()
+            yield from child.compression_components()
+
+    def validate_compression(self) -> None:
+        """Concatenation permits exact and tabulated child features together."""
 
     def call(
         self,

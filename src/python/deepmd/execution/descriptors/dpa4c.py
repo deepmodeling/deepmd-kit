@@ -38,6 +38,7 @@ from deepmd.dpmodel.conditions import (
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     CompressionSettings,
+    CompressionUnavailable,
 )
 from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DescrptDPA4CDP
 from deepmd.dpmodel.descriptor.features import (
@@ -45,13 +46,9 @@ from deepmd.dpmodel.descriptor.features import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
-    attach_edge_csr,
 )
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
-)
-from deepmd.execution.kernels.dispatch import (
-    fused_operators_enabled,
 )
 from deepmd.execution.layers.module import (
     share_parameters,
@@ -178,43 +175,6 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
                 if prefix + name in state_dict and value is not None:
                     set_buffer(self, name, value.clone())
 
-    def _try_call_compressed_graph(
-        self,
-        graph: NeighborGraph,
-        atype: torch.Tensor,
-        spin: torch.Tensor | None,
-    ) -> torch.Tensor | None:
-        """Evaluate a compressed graph with fused operators or folded charge tables."""
-        if not self.compress or self.training or self.exclude_types:
-            return None
-        from deepmd.execution.kernels.dpa4c.graph_compress import (
-            dpa4c_graph_compress,
-            graph_layout_supported,
-            op_available,
-        )
-        from deepmd.execution.kernels.dpa4c.profile import (
-            cuda_shape_available,
-        )
-
-        if not graph_layout_supported(self):
-            return None
-        fused = (
-            fused_operators_enabled()
-            and op_available(self.spin is not None)
-            and cuda_shape_available(self)
-        )
-        # A charge-conditioned archive must read the folded tables even when
-        # the target lacks a compiled kernel for this shape.
-        if not fused and self.charge_spin_embedding is None:
-            return None
-        # Compressed reductions group the active edges of this descriptor,
-        # after the composition's pair exclusions and cutoff selection.
-        if graph.destination_row_ptr is None or graph.destination_order is None:
-            graph = attach_edge_csr(graph, atype.shape[0])
-        # The operator conditions raw moments with its frozen type table.
-        raw_spin = None if self.spin is None else self.require_spin(spin)
-        return dpa4c_graph_compress(self, graph, atype, raw_spin, portable=not fused)
-
     def call_graph(
         self,
         graph: NeighborGraph,
@@ -226,14 +186,21 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         return_l1: bool = False,
     ) -> GraphFeatures:
         """Dispatch scalar compression when it supplies all requested features."""
-        if self.compress and charge_spin is not None:
-            charge_spin = bind_model_charge_spin(
-                self, graph.n_node.shape[0], charge_spin
+        if self.compress and not return_l1 and type_embedding is None:
+            from deepmd.execution.kernels.dpa4c.graph_compress import (
+                dpa4c_graph_compress,
             )
-        if not return_l1 and type_embedding is None:
-            compressed = self._try_call_compressed_graph(graph, atype, spin)
-            if compressed is not None:
-                return GraphFeatures(compressed)
+
+            bind_model_charge_spin(self, graph.n_node.shape[0], charge_spin)
+            raw_spin = None if self.spin is None else self.require_spin(spin)
+            exchange = (
+                None
+                if comm_dict is None
+                else partial(self.exchange_ghost_rows, comm_dict=comm_dict)
+            )
+            return GraphFeatures(
+                dpa4c_graph_compress(self, graph, atype, raw_spin, exchange=exchange)
+            )
         return super().call_graph(
             graph,
             atype,
@@ -525,6 +492,16 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         """The radial table spans the full interval from zero to the cutoff."""
         return False
 
+    def tabulated_functions(self) -> Iterator[dict]:
+        """Identify the uniform radial spline and the physical cutoff in Å."""
+        stride, end, cutoff, _, _ = self._compression_scalars[:5]
+        yield {
+            "buffer": "compress_data",
+            "function": "radial_basis",
+            "grid": {"start": 0.0, "end": end, "stride": stride, "unit": "Å"},
+            "cutoff": cutoff,
+        }
+
     def auto_compression_ineligibility_reason(self) -> str | None:
         """Return the configuration constraint preventing a compressed snapshot."""
         from deepmd.execution.kernels.dpa4c.canonical import (
@@ -555,7 +532,7 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
 
         reason = compression_ineligibility_reason(self)
         if reason is not None:
-            raise ValueError(reason)
+            raise CompressionUnavailable(reason)
 
     def enable_compression(
         self,

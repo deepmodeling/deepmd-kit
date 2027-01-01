@@ -29,8 +29,12 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.neighbor.graph import (
+    attach_edge_csr,
+)
 from deepmd.execution.kernels.dispatch import (
     bind_operator,
+    fused_operators_enabled,
     native_atom_types,
     operator_available,
 )
@@ -45,7 +49,7 @@ from . import (
     profile,
 )
 from .reference import (
-    from_graph,
+    ReferenceInputs,
 )
 from .shapes import (
     SCALAR_COUNT,
@@ -60,6 +64,10 @@ from .tables import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
     from deepmd.execution.kernels.fitting.graph import (
         FittingArguments,
     )
@@ -364,7 +372,7 @@ def dpa4c_graph_compress(
     atype: torch.Tensor,
     spin: torch.Tensor | None = None,
     *,
-    portable: bool = False,
+    exchange: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Evaluate the compressed DPA4C graph descriptor.
 
@@ -373,13 +381,13 @@ def dpa4c_graph_compress(
     descriptor
         Compressed DPA4C descriptor.
     graph
-        NeighborGraph with destination CSR topology.
+        NeighborGraph with optional destination and source permutations.
     atype
         Flat node types with shape ``(N,)``.
     spin
         Per-node magnetic moments with shape ``(N, 3)``, or ``None``.
-    portable
-        Use the reference implementation without registered custom operators.
+    exchange
+        Refresh halo rows between consecutive message-passing blocks.
 
     Returns
     -------
@@ -387,22 +395,46 @@ def dpa4c_graph_compress(
         Invariant features with shape ``(N, descriptor.get_dim_out())``
         and the dtype of ``graph.edge_vec``.
 
-    Raises
-    ------
-    ValueError
-        If the graph lacks destination CSR or magnetic forces require a
-        source CSR that the graph does not supply.
+    Notes
+    -----
+    The native descriptor uses destination CSR for the edge scan. Backward
+    through magnetic moments also needs source CSR. When the native operator
+    cannot evaluate a model, differentiable tensor operations use the same
+    frozen radial and type tables.
     """
     atype = native_atom_types(atype)
+    magnetic_gradient = spin is not None and spin.requires_grad
+    fused = (
+        fused_operators_enabled()
+        and graph_operator_eligible(descriptor)
+        and op_available(spin is not None)
+    )
+    if not fused:
+        inputs = ReferenceInputs.from_tables(
+            graph.edge_vec,
+            graph.edge_index,
+            graph.edge_mask,
+            atype,
+            *compressed_operator_arguments(descriptor, spin),
+            int(descriptor.lmax),
+            *descriptor._compression_scalars,
+            blocks_record=descriptor.compress_blocks,
+            exchange=exchange,
+        )
+        return inputs.descriptor().to(graph.edge_vec.dtype)
+
+    # Group active edges after pair exclusions and cutoff selection.
+    if (
+        graph.destination_order is None
+        or graph.destination_row_ptr is None
+        or (
+            magnetic_gradient
+            and (graph.source_order is None or graph.source_row_ptr is None)
+        )
+    ):
+        graph = attach_edge_csr(graph, atype.shape[0])
     operator_args = _graph_arguments(descriptor, graph, atype, spin)
-    if portable:
-        result = from_graph(graph.edge_vec, *operator_args).descriptor()
-        return result.to(graph.edge_vec.dtype)
-    if spin is not None and spin.requires_grad:
-        if graph.source_order is None or graph.source_row_ptr is None:
-            raise ValueError(
-                "Compressed DPA4C requires source CSR topology for magnetic forces."
-            )
+    if magnetic_gradient:
         descriptor_output = _CompressedDescriptor.apply(
             graph.edge_vec.contiguous(),
             spin,

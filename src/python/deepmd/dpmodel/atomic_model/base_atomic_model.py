@@ -106,6 +106,7 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
     fitted bias and standard deviation in fitting-output order.
     """
 
+    fixed_charge_spin: tuple[float, float] | None = None
     uses_output_scale = False
     _atom_exclusions_cls = AtomExclusions
     _pair_exclusions_cls = PairExclusions

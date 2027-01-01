@@ -112,7 +112,9 @@ def bind_model_charge_spin(
         return None
     width = owner.get_dim_chg_spin()
     if width:
-        return bind_charge_spin(charge_spin, nframes, width)
+        return bind_charge_spin(
+            charge_spin, nframes, width, fixed=getattr(owner, "fixed_charge_spin", None)
+        )
     if owner.has_chg_spin_ebd():
         folded = _unique_folded_charge_state(owner)
         assert folded is not None

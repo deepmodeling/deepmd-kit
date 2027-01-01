@@ -106,10 +106,15 @@ from .vacuum import (
 
 
 def compress_learned_models(
-    models: list["DPAtomicModel"], settings: CompressionSettings
+    models: list["DPAtomicModel"],
+    settings: CompressionSettings,
+    *,
+    descriptors: list[BaseDescriptor] | None = None,
 ) -> None:
     """Specialize the learned terms of one model to their deployment state."""
-    bindings = prepare_descriptor_tables((m.descriptor for m in models), settings)
+    if descriptors is None:
+        descriptors = [model.descriptor for model in models]
+    bindings = prepare_descriptor_tables(descriptors, settings)
     # Isolated atoms can have electronic states different from the frame.
     # Evaluate them with the live networks before any shared table is bound.
     for model in models:

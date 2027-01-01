@@ -67,14 +67,18 @@ if TYPE_CHECKING:
     )
 
 
+class CompressionUnavailable(ValueError):
+    """The requested descriptor has no table implementation for its configuration."""
+
+
 class CompressionSettings(NamedTuple):
     """Tabulation arguments in the order used by the embedding networks."""
 
     min_nbor_dist: float
-    extrapolate: float
-    stride_1: float
-    stride_2: float
-    check_frequency: int
+    extrapolate: float = 5.0
+    stride_1: float = 0.01
+    stride_2: float = 0.1
+    check_frequency: int = -1
 
 
 def prepare_descriptor_tables(
@@ -83,7 +87,8 @@ def prepare_descriptor_tables(
     """Prepare one binding per distinct descriptor without changing live weights."""
     leaves = {}
     for descriptor in descriptors:
-        descriptor.validate_compression()
+        for component in descriptor.compression_components():
+            component.validate_compression()
         for leaf in descriptor.iter_leaf_descriptors():
             leaves[id(leaf)] = leaf
     # A shared frame cannot satisfy two different conditions baked into tables.
@@ -495,8 +500,12 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """
         pass
 
+    def compression_components(self) -> Iterator["BaseDescriptor"]:
+        """Yield each component that can constrain embedding tabulation."""
+        yield self
+
     def validate_compression(self) -> None:
-        """Check tabulation support before building any tables in a composition."""
+        """Check the component's own restrictions before tabulating its leaves."""
         raise NotImplementedError(
             f"{type(self).__name__} does not support compression."
         )

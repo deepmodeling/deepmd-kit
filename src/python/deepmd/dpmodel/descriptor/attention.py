@@ -913,9 +913,11 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         and can tabulate even when all real pairs are masked.
         """
         if self.tebd_input_mode != "strip":
-            raise RuntimeError("Type embedding compression only works in strip mode")
+            raise NotImplementedError(
+                "Type embedding compression only works in strip mode"
+            )
         if self.resnet_dt:
-            raise RuntimeError("Model compression requires resnet_dt=False.")
+            raise NotImplementedError("Model compression requires resnet_dt=False.")
 
         if not check_exclusions:
             return
@@ -926,7 +928,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
                     f"Excluded pair {pair} must use type indices in [0, {self.ntypes})."
                 )
         if self.emask.excluded_pair_count == self.ntypes**2:
-            raise RuntimeError(
+            raise NotImplementedError(
                 "Model compression requires a nonempty set of type pairs."
             )
 

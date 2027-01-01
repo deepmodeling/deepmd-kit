@@ -3,6 +3,7 @@
 
 from collections.abc import (
     Callable,
+    Iterator,
 )
 
 import torch
@@ -40,11 +41,34 @@ class TabulatedSE(EnvironmentDescriptor):
     """Evaluate SE embeddings using frozen tables on graph edges or edge pairs."""
 
     _tabulate_points = staticmethod(tabulate_points)
+    _angular = False
 
     def validate_compression(self) -> None:
         """Check that the model still holds uncompressed embeddings."""
         if self.compress:
             raise ValueError("Compression is already enabled.")
+
+    def tabulated_functions(self) -> Iterator[dict]:
+        """Identify stripped type gates and nonempty scalar spline networks."""
+        if getattr(self, "type_embd_data", None) is not None:
+            yield {"buffer": "type_embd_data", "function": "type_embedding"}
+        for index, bounds in enumerate(getattr(self, "compress_info", ())):
+            if not self.compress_data[index].numel():
+                continue
+            lower, upper, end, fine, coarse = bounds[:5].tolist()
+            yield {
+                "buffer": f"compress_data.{index}",
+                "function": "angular_embedding"
+                if self._angular
+                else "radial_embedding",
+                "grid": {
+                    "start": -end if self._angular else lower,
+                    "end": end,
+                    "fine_bounds": [lower, upper],
+                    "fine_stride": fine,
+                    "coarse_stride": coarse,
+                },
+            }
 
     def _bind_splines(self, data: list, info: list) -> None:
         """Keep coefficients with the model and grid metadata on the host."""
@@ -61,7 +85,6 @@ class SECommon(TabulatedSE):
     """Type-indexed embeddings and statistics shared by SE-A, SE-R and SE-T."""
 
     _pair_exclusions_cls = PairExclusions
-    _angular = False
 
     @torch.no_grad()
     def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
