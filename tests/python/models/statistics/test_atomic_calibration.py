@@ -130,7 +130,7 @@ def _predict(model: DPAtomicModel) -> dict[str, np.ndarray]:
 
 
 def _unexpected_sample() -> NoReturn:
-    raise AssertionError("A complete statistics cache must not resample the dataset.")
+    raise AssertionError("Fixed or cached outputs must not sample the dataset.")
 
 
 @pytest.mark.parametrize("source", ["frame", "atomic", "partial"])
@@ -249,6 +249,24 @@ def test_property_calibration_follows_remapped_atoms(distinguish_types: bool) ->
         remapped = types.new_tensor([[elements.index("O"), elements.index("H")]])
         actual = forward_graph(model, coord, remapped)["atom_property"]
         torch.testing.assert_close(actual, reference, rtol=1e-12, atol=1e-12)
+
+
+def test_preset_outputs_do_not_sample_for_coverage() -> None:
+    """Partial assignments disable the fit and the search for labels."""
+    model = _model({"foo": {"A": 0.0}, "pix": {}, "bar": {"A": [[3.0, 2.0]]}})
+    model.compute_or_load_out_stat(_unexpected_sample)
+    np.testing.assert_array_equal(to_numpy_array(model.out_bias)[2, 0], [3.0, 2.0])
+    np.testing.assert_array_equal(to_numpy_array(model.out_std), 1.0)
+
+
+def test_residual_prediction_checks_pinned_outputs() -> None:
+    """Predicting a fitted output also evaluates the head's fixed outputs."""
+    model = _model({"foo": {"A": 3.0}})
+    data = _labels()
+    sampled = StatSampler(lambda: [data], label_keys=frozenset({"bar"}))
+    model.compute_or_load_out_stat(sampled)
+    with pytest.raises(ValueError, match=r"sample frame 0.*foo.*'B'"):
+        model.change_out_bias(sampled, bias_adjust_mode="change-by-statistic")
 
 
 def test_mixed_labels_and_preset_override() -> None:

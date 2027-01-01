@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """ASE source selection, physical state and deployment lifetime."""
 
+import logging
 import shutil
 from pathlib import (
     Path,
@@ -17,12 +18,20 @@ from ase import (
 )
 
 from deepmd import (
+    deploy,
+    execution,
     infer,
+)
+from deepmd.atomistic.frames import (
+    AtomicFrames,
 )
 from deepmd.atomistic.quantities import (
     ENERGY,
     FORCE,
     ModelOutputs,
+)
+from deepmd.deploy.package import (
+    inspect,
 )
 from deepmd.dpmodel import (
     build,
@@ -248,6 +257,51 @@ def test_automatic_freeze(tmp_path: Path) -> None:
         for name in ("energy", "forces", "stress"):
             np.testing.assert_allclose(
                 actual[name], expected[name], rtol=1e-10, atol=1e-11
+            )
+
+
+@pytest.mark.cpu_ci
+def test_float64_automatic_freeze_preserves_precision(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DPA4C tables require float32, but ASE can deploy the float64 equations."""
+    monkeypatch.setenv("DP_INTERFACE_PREC", "high")
+    source = _write_checkpoint(tmp_path / "water.pt", water_model(precision="float64"))
+    outputs = ("energy", "force", "virial")
+    entry = execution.Request(outputs), execution.Target(torch.device("cpu"))
+    explicit = tmp_path / "compressed.pt2"
+    reason = "requires descriptor precision `float32`"
+    with pytest.raises(ValueError, match=reason):
+        deploy.freeze(source, explicit, entries=(entry,), compression="required")
+    assert not explicit.exists()
+
+    atoms = Atoms(
+        "OH2",
+        positions=[[0, 0, 0], [0.93, 0.12, -0.17], [-0.28, 0.84, 0.31]],
+        cell=[7, 8, 9],
+        pbc=True,
+    )
+    frames = AtomicFrames(atoms.positions, [0, 1, 1], pbc=True, cell=atoms.cell.array)
+    with infer.open_session(source, device="cpu") as session:
+        reference = session.predict(frames, outputs=outputs)
+    virial = reference["virial"][0]
+    stress = -(virial + virial.T) / (2 * atoms.get_volume())
+    expected = {
+        "energy": reference["energy"][0],
+        "forces": reference["force"][0],
+        "stress": stress.flat[[0, 4, 8, 5, 2, 1]],
+    }
+    with caplog.at_level(logging.INFO, logger="deepmd.deploy.compression"):
+        calculator = DP(source, device="cpu", freeze=True)
+    assert any(reason in message for message in caplog.messages)
+    path = calculator.artifact.path
+    assert inspect(path).compression is None
+    for deployed in (calculator, DP(path, device="cpu")):
+        atoms.calc = deployed
+        actual = atoms.get_properties(list(expected))
+        for name, value in expected.items():
+            np.testing.assert_allclose(
+                actual[name], value, rtol=1e-10, atol=1e-11, equal_nan=False
             )
 
 

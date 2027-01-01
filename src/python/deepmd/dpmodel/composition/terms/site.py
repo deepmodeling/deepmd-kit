@@ -311,42 +311,25 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         sampled_func: Callable[[], list[dict]],
         stat_file_path: StatCache | None,
         preset_observed_type: list[str] | None,
-        compute_or_load_out_stat: bool,
-    ) -> list[str] | None:
-        """Set the displayed elements and return the current sample's bias coverage."""
+        measure: bool,
+    ) -> None:
+        """Record input elements independently of the outputs used for prediction."""
         from deepmd.dpmodel.stats.bias import (
             collect_observed_types,
         )
 
-        # A composition passes its metadata to input-only children. Only the
-        # model assigning the bias needs independent evidence of its coverage.
         self._observed_type = preset_observed_type
-        if preset_observed_type is not None and not (
-            compute_or_load_out_stat and self.preset_out_bias
-        ):
-            return None
+        if preset_observed_type is not None and (not measure or stat_file_path is None):
+            return
         observed = (
             None if stat_file_path is None else stat_file_path.load_observed_types()
         )
-        if observed is not None:
-            # Cached metadata describes a previous sample. A later batch
-            # supplies its own elements and original frame identities.
-            if preset_observed_type is None:
-                self._observed_type = observed
-            return []
-        preset = self.preset_out_bias if compute_or_load_out_stat else None
-        observed = collect_observed_types(
-            sampled_func(),
-            self.type_map,
-            check_preset=preset_type_check(
-                self.missing_preset_types(preset), self.type_map
-            ),
-        )
-        if stat_file_path is not None:
-            stat_file_path.save_observed_types(observed)
+        if observed is None:
+            observed = collect_observed_types(sampled_func(), self.type_map)
+            if stat_file_path is not None:
+                stat_file_path.save_observed_types(observed)
         if preset_observed_type is None:
             self._observed_type = observed
-        return observed
 
     def missing_preset_types(self, preset: dict | None) -> dict[str, list[int]]:
         """Return unresolved assignments in the component's element order."""
@@ -1133,12 +1116,12 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         path = (
             None if stat_file_path is None else stat_file_path / " ".join(self.type_map)
         )
-        observed = self._collect_and_set_observed_type(
-            sampler, path, preset_observed_type, compute_or_load_out_stat
+        self._collect_and_set_observed_type(
+            sampler, path, preset_observed_type, measure=compute_or_load_out_stat
         )
         self._compute_input_stats(sampler, root=stat_file_path, path=path)
         if compute_or_load_out_stat:
-            self.compute_or_load_out_stat(sampler, path, data_types=observed)
+            self.compute_or_load_out_stat(sampler, path)
 
     def _compute_input_stats(
         self, sampler: StatSampler, *, root: StatCache | None, path: StatCache | None
@@ -1234,11 +1217,9 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
             bias. For models whose output calibration scales predictions by
             ``out_std``, constant targets receive a unit scale on initial
             calibration. Residual fitting preserves the learned scale.
-            An assigned output
-            must specify all observed elements and skips regression and
-            caching. Unassigned elements of that output start at zero in the
-            first mode and retain their values in the second. Its stored
-            standard deviation is unchanged.
+            An assigned output skips regression and caching. Unassigned
+            elements start at zero in the first mode and retain their values
+            in the second. Its stored standard deviation is unchanged.
         preset_out_bias : dict, optional
             An explicit downstream preset. Assigned outputs use this bias and
             skip fitting; other outputs fit residuals against the stored bias.
@@ -1250,8 +1231,9 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         stat_file_path : Optional[StatCache]
             The path to the stat file.
         observed_type : list[str], optional
-            The elements that occur in the data; derived from the sample when
-            not given.
+            Elements requiring an assignment. An explicit batch list supplies
+            these elements for a label fit. Residual fits validate the batches
+            used for prediction, independently of input statistics.
         atomic_forward
             The enclosing model's predictor on the label axis. A standalone
             atomic model uses its own neighborhood by default.
@@ -1297,13 +1279,9 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
         # === Step 1. Outputs fixed by the preset ===
         fitted_keys = self.bias_keys
         if preset:
-            if observed_type is None:
-                # Preserve label declarations when fitting the remaining outputs.
-                if callable(sampled) and not isinstance(sampled, StatSampler):
-                    sampled = StatSampler(sampled)
-                rows = sampled() if callable(sampled) else sampled
+            if not change and observed_type is None and not callable(sampled):
                 observed_type = collect_observed_types(
-                    rows,
+                    sampled,
                     self.type_map,
                     check_preset=preset_type_check(
                         self.missing_preset_types(preset), self.type_map
@@ -1312,7 +1290,7 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
             rows = preset_out_bias_rows(
                 preset,
                 self.type_map,
-                observed_type,
+                observed_type or [],
                 to_numpy_array(self.out_bias),
                 self.bias_keys,
                 sizes,
@@ -1335,12 +1313,18 @@ class BaseAtomicModel(Module, PluginVariant, PluginRegistry, registry="atomic mo
             forward = batch_forward(forward)
         if change and self.has_chg_spin_ebd():
             sampled = require_calibration_charge_spin(self, sampled)
+        check_preset = None
+        if change and preset_out_bias != {}:
+            check_preset = preset_type_check(
+                self.missing_preset_types(preset), self.type_map
+            )
         out_bias, out_std = compute_output_stats(
             sampled,
             self.get_ntypes(),
             keys=fitted_keys,
             stat_file_path=stat_file_path,
             model_forward=forward,
+            check_preset=check_preset,
             rcond=self.rcond,
             stats_distinguish_types=distinguish_types,
             intensive=self.get_intensive(),

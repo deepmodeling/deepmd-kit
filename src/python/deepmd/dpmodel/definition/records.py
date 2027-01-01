@@ -90,11 +90,18 @@ def _resolve_tables(
 
 
 def _restart_table(
-    reference: dict[str, Any],
+    reference: dict[str, Any] | None,
     preset: dict[str, Any] | None,
     types: list[str] | None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Retain recorded values and check inline overrides in model order."""
+    if not reference:
+        if preset:
+            raise ValueError(
+                "Restart preset_out_bias differs from the checkpoint, which "
+                "has no preset outputs."
+            )
+        return deepcopy(reference)
     if preset and types:
         # A canonical table stores charge and spin conditions separately
         # from its energy column. A path refers to the entire saved table.
@@ -145,9 +152,7 @@ def resolve_preset_out_bias_tables(
         types = model.get("type_map", saved.get("type_map", types))
         preset = model.get("preset_out_bias")
         reference = saved.get("preset_out_bias")
-        if isinstance(reference, dict) and not any(
-            isinstance(value, str) for value in reference.values()
-        ):
+        if recorded is not None and (reference is not None or preset is not None):
             model = {
                 **model,
                 "preset_out_bias": _restart_table(reference, preset, types),

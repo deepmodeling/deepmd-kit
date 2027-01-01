@@ -165,7 +165,7 @@ class TrainingTask:
     validation_policy: ValidationPolicy = field(default_factory=_validation_defaults)
     sample: StatSampler = field(init=False, repr=False)
     conditions: tuple[DataRequirementItem, ...] = field(init=False, default=())
-    calibration_preset: dict = field(init=False, default_factory=dict)
+    calibration_preset: dict | None = field(init=False, default_factory=dict)
     check_preset: PresetTypeCheck | None = field(init=False, default=None)
 
     @property

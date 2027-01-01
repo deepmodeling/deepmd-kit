@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """ASE stress conventions and independent magnetic degrees of freedom."""
 
+from pathlib import (
+    Path,
+)
 from unittest.mock import (
     Mock,
 )
 
 import numpy as np
 import pytest
+import torch
 from ase import (
     Atoms,
 )
@@ -20,6 +24,10 @@ from ase.optimize import (
     BFGS,
 )
 
+from deepmd import (
+    deploy,
+    execution,
+)
 from deepmd.atomistic.frames import (
     AtomicFrames,
 )
@@ -37,6 +45,15 @@ from deepmd.infer import (
 from deepmd.integrations.ase import (
     DP,
     SpinFilter,
+)
+from tests.cases.data import (
+    nio,
+)
+from tests.cases.model_inputs.dpa4c import (
+    native_spin_config,
+)
+from tests.support.checkpoint.writing import (
+    _write_checkpoint,
 )
 
 
@@ -144,6 +161,51 @@ def test_relax_magnetic_atoms(relax_positions: bool, fix_fe: bool) -> None:
     with pytest.raises(ValueError, match="atomic order changed"):
         system.set_positions(packed)
     np.testing.assert_array_equal(atoms.get_initial_magnetic_moments(), moments)
+
+
+@pytest.mark.cpu_ci
+def test_spin_energy_without_derivatives(tmp_path: Path) -> None:
+    """An energy-only program retains spin dependence but cannot drive relaxation."""
+    source = _write_checkpoint(tmp_path / "nio.pt", native_spin_config())
+    atoms = Atoms(
+        "Ni3O3",
+        positions=nio.COORDS[0],
+        magmoms=nio.SPINS[0],
+        calculator=DP(source, device="cpu"),
+    )
+    energy = atoms.get_potential_energy()
+    unpolarized = atoms.copy()
+    unpolarized.set_initial_magnetic_moments(np.zeros_like(nio.SPINS[0]))
+    unpolarized.calc = atoms.calc
+    baseline = unpolarized.get_potential_energy()
+    assert abs(energy - baseline) > 1e-9
+    oxygen = atoms[3:]
+    oxygen.calc = atoms.calc
+    assert np.isfinite(oxygen.get_potential_energy())
+    mask = oxygen.calc.get_property("magnetic_mask", oxygen)
+    np.testing.assert_array_equal(mask, [False, False, False])
+    with pytest.raises(ValueError, match="no atoms"):
+        SpinFilter(oxygen)
+
+    request = execution.Request(("energy",))
+    target = execution.Target(torch.device("cpu"))
+    artifact = deploy.freeze(
+        source, tmp_path / "energy.pt2", entries=((request, target),)
+    )
+    atoms.calc = DP(artifact.path, device="cpu")
+    assert set(atoms.calc.implemented_properties) == {"energy", "free_energy"}
+    for name in ("forces", "stress", "virial", "magnetic_forces", "magnetic_mask"):
+        with pytest.raises(PropertyNotImplementedError):
+            atoms.calc.get_property(name, atoms)
+    with pytest.raises(PropertyNotImplementedError):
+        atoms.calc.calculate(atoms, properties=["energy", "forces"])
+    unpolarized.calc = atoms.calc
+    for structure, expected in ((atoms, energy), (unpolarized, baseline)):
+        actual = structure.get_potential_energy()
+        assert actual == pytest.approx(expected, rel=1e-10, abs=1e-11)
+        assert structure.get_potential_energy(force_consistent=True) == actual
+    with pytest.raises(ValueError, match="derivative support"):
+        SpinFilter(atoms)
 
 
 def test_spin_requires_vectors_and_applicable_rows() -> None:

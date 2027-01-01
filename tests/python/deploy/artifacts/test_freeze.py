@@ -332,6 +332,53 @@ def test_session_requests(artifact: Artifact) -> None:
             session.prepare(outputs=("hessian",))
 
 
+@pytest.mark.cpu_ci
+@pytest.mark.parametrize("periodic", [False, True])
+def test_atomic_virial_sum(artifact: Artifact, periodic: bool) -> None:
+    """Independent atomic and total requests agree across batch boundaries."""
+    positions = np.array(
+        [
+            [[0.1, 0.2, 0.3], [1.4, 0.9, 0.5], [0.6, 1.8, 1.5]],
+            [[0.2, 0.1, 0.4], [1.7, 0.6, 1.2], [0.5, 1.9, 0.8]],
+            [[0.0, 0.3, 0.1], [1.1, 1.5, 0.7], [2.1, 0.4, 1.6]],
+        ],
+        dtype=np.float64,
+    )
+    types = np.array([0, 1, 0], dtype=np.int64)
+    cells = np.array(
+        [
+            [[7.0, 0.4, 0.2], [0.3, 6.5, 0.5], [0.1, 0.2, 7.5]],
+            [[6.8, 0.2, 0.3], [0.5, 7.2, 0.1], [0.2, 0.4, 6.9]],
+            [[7.2, 0.1, 0.4], [0.2, 6.7, 0.3], [0.3, 0.1, 7.1]],
+        ],
+        dtype=np.float64,
+    )
+    frames = AtomicFrames(
+        positions, types, pbc=periodic, cell=cells if periodic else None
+    )
+    with (
+        infer.open_session(SOURCE, device="cpu") as source,
+        infer.open_session(artifact.path, device="cpu") as session,
+    ):
+        predictions = {}
+        for name in ("atom_virial", "virial"):
+            expected = source.predict(frames, outputs=(name,))
+            actual = session.predict(frames, outputs=(name,), batch_size=2)
+            assert tuple(actual) == (name,)
+            np.testing.assert_allclose(
+                actual[name], expected[name], atol=1e-11, rtol=1e-11
+            )
+            np.testing.assert_array_equal(actual.valid(name), expected.valid(name))
+            predictions[name] = actual[name]
+        atomic = predictions["atom_virial"]
+        assert atomic.shape == (*positions.shape, 3)
+        assert np.all(np.abs(atomic) > 1e-3)
+        assert not np.allclose(atomic, atomic.swapaxes(-1, -2))
+        np.testing.assert_allclose(
+            atomic.sum(axis=1), predictions["virial"], atol=1e-11, rtol=1e-11
+        )
+
+
 @pytest.mark.parametrize(
     ("device_name", "dtype"),
     [

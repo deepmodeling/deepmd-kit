@@ -447,9 +447,11 @@ def preset_type_check(
             indices = np.unique(atoms[mask[atoms]])
             if indices.size:
                 names = [type_map[i] for i in indices]
+                path, separator, output = key.rpartition(".")
                 raise InvalidFrameError(
                     frame,
-                    f"preset_out_bias[{key!r}] is missing values for observed, "
+                    f"model.{path}{separator}preset_out_bias[{output!r}] "
+                    "is missing values for observed, "
                     f"non-excluded elements {names}.",
                 )
 

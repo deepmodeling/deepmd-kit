@@ -81,22 +81,25 @@ def collect_observed_types(
         if check_preset is not None:
             # Keep frame boundaries while excluding virtual and unmapped sites.
             physical = (types >= 0) & (types < len(type_map))
-            try:
-                check_preset(
-                    np.where(physical, types.astype(np.intp, copy=False), -1), None
-                )
-            except InvalidFrameError as error:
-                location = (
-                    system.describe_frame(error.frame)
-                    if isinstance(system, StatBatch)
-                    else f"sample frame {error.frame}"
-                )
-                raise ValueError(f"{location}. {error}") from error
+            indices = np.where(physical, types.astype(np.intp, copy=False), -1)
+            _check_sample(system, indices, check_preset)
         observed_indices.update(np.unique(types).tolist())
     observed_types = [
         type_map[i] for i in sorted(observed_indices) if 0 <= i < len(type_map)
     ]
     return sort_element_type(observed_types)
+
+
+def _check_sample(system: dict, types: np.ndarray, check: PresetTypeCheck) -> None:
+    try:
+        check(types, None)
+    except InvalidFrameError as error:
+        location = (
+            system.describe_frame(error.frame)
+            if isinstance(system, StatBatch)
+            else f"sample frame {error.frame}"
+        )
+        raise ValueError(f"{location}. {error}") from error
 
 
 def _condition(system: dict, name: str) -> np.ndarray | None:
@@ -110,6 +113,7 @@ def _predict_samples(
     sampled: list[dict],
     keys: list[str],
     model_forward: Callable,
+    check_preset: PresetTypeCheck | None,
 ) -> list[dict[str, np.ndarray]]:
     """Keep each system's atomic predictions with its site mask."""
     predictions = []
@@ -124,6 +128,8 @@ def _predict_samples(
         # In both cases it belongs to the physical atom carrying the label.
         spin = _condition(system, "spin")
 
+        if check_preset is not None:
+            _check_sample(system, atype[..., : system.get("n_sources")], check_preset)
         sample_predict = model_forward(
             coord,
             atype,
@@ -242,6 +248,7 @@ def compute_output_stats(
     stats_distinguish_types: bool = True,
     intensive: bool = False,
     atom_exclude_types: list[int] | None = None,
+    check_preset: PresetTypeCheck | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Estimate output offsets and scales from frame and atomic labels.
 
@@ -283,6 +290,8 @@ def compute_output_stats(
     atom_exclude_types
         Types excluded from the frame fit. If omitted, use the exclusions
         recorded in the first sample.
+    check_preset
+        Validate active assignments on each batch before predicting residuals.
 
     Returns
     -------
@@ -341,7 +350,7 @@ def compute_output_stats(
         ]
     sampled, atomic_rows, frame_rows = _output_samples(sampled, keys, labels, retained)
     model_pred = (
-        _predict_samples(sampled, keys, model_forward)
+        _predict_samples(sampled, keys, model_forward, check_preset)
         if model_forward is not None
         else None
     )

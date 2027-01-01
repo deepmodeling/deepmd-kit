@@ -33,6 +33,9 @@ from deepmd.train.session.loop import (
 from deepmd.train.session.workflow import (
     resolve_training,
 )
+from tests.cases.model_inputs.dpa4 import (
+    single_block_config,
+)
 from tests.cases.sources.npy import (
     write_system,
 )
@@ -66,18 +69,25 @@ _DESCRIPTOR = {
 }
 
 
-def _system(path: Path, atypes: list[int], type_map: Sequence[str] = _ELEMENTS) -> str:
+def _system(
+    path: Path,
+    atypes: list[int],
+    type_map: Sequence[str] = _ELEMENTS,
+    *,
+    nframes: int = 2,
+) -> str:
     coords = np.array(
         [
             [[a * 1.1 + 0.05 * f, (a % 2) * 0.8, 0.0] for a in range(len(atypes))]
-            for f in range(2)
+            for f in range(nframes)
         ],
         dtype=np.float64,
     )
+    energies = -1.0 - 0.1 * np.arange(nframes)
     system = write_system(
         path,
         np.asarray(atypes, dtype=np.int32),
-        [{"coord": coords.reshape(2, -1), "energy": np.array([-1.0, -1.1])}],
+        [{"coord": coords.reshape(nframes, -1), "energy": energies}],
         type_map=list(type_map),
     )
     (Path(system) / "nopbc").touch()
@@ -163,6 +173,73 @@ def test_transferred_elements(
     assert override["info"]["observed_type"] == ["O", "Au"]
 
 
+def test_restart_cannot_introduce_a_preset(tmp_path: Path) -> None:
+    """An empty output table disables a fit, while an empty outer mapping does not."""
+    water = _system(tmp_path / "water", [0, 1, 1])
+    cfg = _config(water)
+    original = run(cfg, launch_dir=tmp_path, skip_neighbor_stat=True)
+    cfg["training"].update(numb_steps=2, save_dir="resumed")
+
+    def resume() -> int:
+        return run(
+            cfg,
+            launch_dir=tmp_path,
+            restart=original.final_checkpoint.path,
+            skip_neighbor_stat=True,
+        ).updates_applied
+
+    for table in ({}, "unavailable.json"):
+        cfg["model"]["preset_out_bias"] = {"energy": table}
+        with pytest.raises(ValueError, match="preset_out_bias differs"):
+            resume()
+    cfg["model"]["preset_out_bias"] = {}
+    assert resume() == 2
+
+
+def test_input_statistics_do_not_consume_energy_bias(tmp_path: Path) -> None:
+    """Input moments include silicon even when only water contributes updates."""
+    types = ["O", "H", "Si"]
+    water = _system(tmp_path / "water", [0, 1, 1], types)
+    silicon = _system(tmp_path / "silicon", [0, 2, 2], types)
+    cfg = _config(water, types, preset=_WATER_BIAS)
+    data = cfg["training"]["training_data"]
+    data.update(systems=[water, silicon], sys_probs=[1.0, 0.0])
+    cfg["training"]["stat_file"] = str(tmp_path / "cache")
+    for mode in ("update", "read"):
+        cfg["training"]["stat_file_mode"] = mode
+        _, params = _train(tmp_path / mode, cfg)
+        assert params["info"]["observed_type"] == ["H", "O", "Si"]
+
+    data["sys_probs"] = [0.0, 1.0]
+    with pytest.raises(ValueError, match=r"silicon.*frame [01].*energy.*'Si'"):
+        _train(tmp_path / "selected", cfg)
+
+
+def test_child_preset_uses_the_child_element_order(tmp_path: Path) -> None:
+    """A term owns its isolated reference and exclusions in its element order."""
+    types = ["O", "H"]
+    water = _system(tmp_path / "water", [0, 1, 1], types)
+    child = single_block_config(
+        type_map=types[::-1], preset_out_bias={"energy": {"H": 0.0}}
+    )
+    child["fitting_net"]["vacuum_ref"] = True
+    cfg = _config(water, types)
+    cfg["model"] = {
+        "type": "linear_ener",
+        "weights": [1.0, 1.0],
+        "type_map": types,
+        "models": [child, single_block_config(type_map=types)],
+        "preset_out_bias": _WATER_BIAS,
+    }
+    with pytest.raises(ValueError, match=r"models\[0\].*energy.*'O'"):
+        _train(tmp_path / "missing", cfg)
+    cfg["model"]["weights"][0] = 0.0
+    _train(tmp_path / "zero_weight", cfg)
+    cfg["model"]["weights"][0] = 1.0
+    child["atom_exclude_types"] = [1]
+    _train(tmp_path / "excluded", cfg)
+
+
 def test_preset_coverage_follows_the_training_run(
     tmp_path: Path, water_checkpoint: Path
 ) -> None:
@@ -193,7 +270,7 @@ def test_preset_coverage_follows_the_training_run(
 def test_declared_output_needs_contributing_elements(
     tmp_path: Path, table: dict | list
 ) -> None:
-    water = _system(tmp_path / "water", [0, 1, 1])
+    water = _system(tmp_path / "water", [0, 1, 1], nframes=1)
     cfg = _config(water, preset={"energy": table})
     with pytest.raises(ValueError, match=r"frame 0.*preset_out_bias.*\['O', 'H'\]"):
         run(cfg, launch_dir=tmp_path, skip_neighbor_stat=True)
@@ -251,7 +328,7 @@ def test_new_type_requires_its_own_bias(tmp_path: Path) -> None:
     source, _ = _train(
         tmp_path / "source", _config(water, ["O", "H"], preset=_WATER_BIAS)
     )
-    gold = _system(tmp_path / "gold", [0, 2])
+    gold = _system(tmp_path / "gold", [0, 2], nframes=1)
     _, params = _train(
         tmp_path / "transfer",
         _config(gold, preset=_GOLD_BIAS),

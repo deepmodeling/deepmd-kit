@@ -302,10 +302,11 @@ def bind_task_layout(
     for key, task in wrapper.tasks.items():
         atomic = task.model.atomic_model
         if not inherit_model and (source is None or source.mode != "restart"):
-            if atomic.preset_out_bias:
-                coverage[key] = atomic.missing_preset_types(atomic.preset_out_bias)
+            missing = atomic.missing_preset_types(atomic.preset_out_bias)
+            if atomic.preset_out_bias or missing:
+                coverage[key] = missing
         if key in coverage:
-            task.calibration_preset = atomic.preset_out_bias
+            task.calibration_preset = atomic.preset_out_bias or None
             task.check_preset = preset_type_check(coverage[key], atomic.type_map)
         bind_task_data(task, configs[key])
     if coverage:

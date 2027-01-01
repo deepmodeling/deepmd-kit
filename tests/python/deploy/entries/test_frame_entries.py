@@ -21,6 +21,9 @@ from deepmd import (
 from deepmd.atomistic.frames import (
     AtomicFrames,
 )
+from deepmd.atomistic.quantities import (
+    ModelOutputs,
+)
 from deepmd.deploy.package import (
     open_package,
 )
@@ -219,12 +222,18 @@ def test_magnetic_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     )
     cell = positions.new_tensor([5.5, 6.0, 7.0]).diag()[None]
 
-    def check() -> torch.Tensor:
+    def submit(radius: float) -> tuple[AtomicFrames, ModelOutputs, int]:
         frames = AtomicFrames(
             positions, types, cell=cell, pbc=True, conditions={"spin": spin}
         )
-        offsets, source, shifts = build_candidates(frames, model.get_rcut())
+        offsets, source, shifts = build_candidates(frames, radius)
         actual = evaluate(frames, offsets=offsets, source=source, image_shifts=shifts)
+        return frames, actual, source.numel()
+
+    cutoff = model.get_rcut()
+
+    def check(radius: float = cutoff) -> tuple[ModelOutputs, int]:
+        frames, actual, edges = submit(radius)
         with torch_operators_only():
             expected = reference(frames)
         for name in request.outputs:
@@ -232,25 +241,83 @@ def test_magnetic_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
             torch.testing.assert_close(
                 actual[name], expected[name], rtol=1e-5, atol=1e-5
             )
-        return actual["force_mag"]
+        return actual, edges
 
-    # Stable extents allow capture. The last change removes a magnetic row
-    # and shortens the edge arrays while keeping the same slot capacity.
+    native = torch.cuda.get_allocator_backend() == "native"
+
+    def live_pools() -> set[tuple[int, int]]:
+        if not native:
+            return set()
+        # Retired pools may still reserve inactive segments in the allocator.
+        return {
+            segment["segment_pool_id"]
+            for segment in torch.cuda.memory_snapshot(include_traces=False)
+            if segment["device"] == device.index
+            and segment["segment_pool_id"] != (0, 0)
+            and segment["allocated_size"]
+        }
+
+    original = live_pools()
     stream = torch.cuda.Stream(device=device)
+    other = torch.cuda.Stream(device=device)
+    reader = torch.cuda.Stream(device=device)
     stream.wait_stream(torch.cuda.current_stream(device))
-    with torch.cuda.stream(stream):
-        check()
-        first = check()
-        spin.mul_(-0.5)
-        changed = check()
-        assert not torch.allclose(first, changed)
+    with evaluate, torch.cuda.stream(stream):
+        warm, edges = check()
+        force = warm["force_mag"].clone()
+        validity = warm.valid("force_mag").clone()
+        # Share the inputs. The session orders the next producer after capture.
+        other.wait_stream(stream)
+        _, first, _ = submit(cutoff)
+        reader.wait_stream(stream)
+        captured = live_pools() - original
+        with torch.cuda.stream(other):
+            spin.record_stream(other)
+            spin = spin * -0.5
+            changed, _ = check()
+            assert not torch.allclose(force, changed["force_mag"])
+            if native:
+                assert captured and live_pools() - original == captured
+        stream.wait_stream(other)
+
+        # A wider search changes only edge capacity. Smaller prefixes reuse it.
+        radius = cutoff + 2.0
+        _, wider = check(radius)
+        assert wider > edges
+        assert not live_pools() - original
+        check(radius)
+        expanded = live_pools() - original
+        if native:
+            assert expanded and expanded.isdisjoint(captured)
         cell[:, 0, 0] += 0.4
-        assert not torch.allclose(changed, check())
+        moved, _ = check()
+        assert not torch.allclose(changed["force_mag"], moved["force_mag"])
         types[0, 1] = 0
         check()
         types[0, 0] = -1
         positions[0, 0] = spin[0, 0] = torch.nan
-        check()
+        masked, shorter = check()
+        assert shorter < wider
+        assert not torch.equal(validity, masked.valid("force_mag"))
+        assert live_pools() - original == expanded
+
+        # Removing the vacant slot changes the atom extent at fixed edge count.
+        positions, types, spin = positions[:, 1:], types[:, 1:], spin[:, 1:]
+        _, compact = check()
+        assert compact == shorter
+        assert not live_pools() - original
+        final, _ = check()
+        torch.testing.assert_close(
+            final["force_mag"], masked["force_mag"][:, 1:], rtol=1e-5, atol=1e-5
+        )
+        if native:
+            last = live_pools() - original
+            assert last and last.isdisjoint(expanded | captured)
+
+    assert not live_pools() - original
+    with torch.cuda.stream(reader):
+        torch.testing.assert_close(first.valid("force_mag"), validity)
+        torch.testing.assert_close(first["force_mag"], force, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.cuda_default_ci

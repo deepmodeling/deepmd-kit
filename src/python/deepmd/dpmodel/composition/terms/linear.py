@@ -625,6 +625,32 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """Return constant per-child weights, or ``None`` when weights vary with geometry."""
         return None if self._coefficients is None else list(self._coefficients)
 
+    def missing_preset_types(self, preset: dict | None) -> dict[str, list[int]]:
+        """Include active isolated references in the composition's element order."""
+        missing = super().missing_preset_types(preset)
+        active = self.contributing_types()
+        weights = self.constant_weights()
+        for index, child in enumerate(self.models):
+            if weights is not None and weights[index] == 0:
+                continue
+            # Only the parent fits the additive offset. A learned term can
+            # independently subtract its own isolated-atom prediction.
+            if isinstance(child, DPAtomicModel) and not child.fitting_net.vacuum_ref:
+                continue
+            gaps = child.missing_preset_types(child.preset_out_bias)
+            if not gaps:
+                continue
+            mapping = self._child_type_indices(child.type_map)
+            for key, rows in gaps.items():
+                indices = [
+                    i
+                    for i, row in enumerate(mapping)
+                    if row in rows and (active is None or i in active)
+                ]
+                if indices:
+                    missing[f"models[{index}].{key}"] = indices
+        return missing
+
     def _child_types(self, index: int, atype: Array) -> Array:
         """Express the supplied sites in a child's species order."""
         if self._identity_mappings[index]:

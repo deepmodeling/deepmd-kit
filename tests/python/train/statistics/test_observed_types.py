@@ -65,8 +65,11 @@ def test_observed_types(
         incomplete["training"]["stat_file"] = None
         incomplete["model"]["info"]["observed_type"] = ["O"]
         incomplete["model"]["preset_out_bias"] = {"energy": {"O": -1.0}}
-        with pytest.raises(ValueError, match=r"preset_out_bias.*elements \['H'\]"):
-            Trainer(incomplete, bindings)
+        with (
+            closing(Trainer(incomplete, bindings)) as trainer,
+            pytest.raises(ValueError, match=r"preset_out_bias.*elements \['H'\]"),
+        ):
+            trainer.next_batch()
 
     data_types = ["H", "O"]
     observed = data_types if preset is None else preset
