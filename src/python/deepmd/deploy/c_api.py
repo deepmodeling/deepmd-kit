@@ -139,6 +139,8 @@ class _EntryInfo(ct.Structure):
         ("outputs", ct.c_void_p),
         ("output_count", ct.c_uint64),
         ("exchange", ct.c_void_p),
+        ("neighbor_slot_count", ct.c_uint64),
+        ("neighbor_slots", ct.POINTER(ct.c_int64)),
     ]
 
 

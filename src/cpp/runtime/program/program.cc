@@ -185,6 +185,8 @@ void check_inputs(const DP_EntryInfo& entry, bool magnetic, bool reciprocal) {
     expect("image_shifts", DP_INT64, "1", {"edge", "xyz"});
     if (index < entry.input_count &&
         std::string_view(entry.inputs[index].name) == "stable_ids") {
+      verify(entry.layout != DP_SELECTED,
+             "Selected neighbor slots do not use stable atom IDs.");
       expect("stable_ids", DP_INT64, "1", {"atom"});
       ranked = true;
     }
@@ -267,6 +269,7 @@ struct Archive {
   std::vector<FrameLimits> limits;
   std::vector<EntrySource> sources;
   std::vector<std::vector<int32_t>> exchanges;
+  std::vector<std::vector<int64_t>> neighbor_slots;
 
   const char* const* names(const Json& fields) {
     verify(fields.is_array(), "Expected an array of names.");
@@ -516,19 +519,41 @@ struct Archive {
     return tensors;
   }
 
-  DP_EntryInfo describe(const Json& field, bool magnetic) {
+  void selected_slots(DP_EntryInfo& entry,
+                      const Json& widths,
+                      const DP_ProgramInfo& info) {
+    verify(manifest.value("bounded_neighbors", false) && !info.virtual_scale &&
+               !entry.edge_count && widths.is_array() &&
+               (widths.size() == 1 || widths.size() == info.type_count),
+           "Expected a bounded selected entry with mixed or per-type slots.");
+    auto& slots = neighbor_slots.emplace_back();
+    int64_t total = 0;
+    for (const auto& value : widths) {
+      const auto width = extent(value);
+      verify(width <= INT64_MAX - total, "Neighbor slot width overflows.");
+      slots.push_back(width);
+      total += width;
+    }
+    verify(total > 0, "Expected a positive neighbor slot width.");
+    entry.neighbor_slot_count = slots.size();
+    entry.neighbor_slots = slots.data();
+  }
+
+  DP_EntryInfo describe(const Json& field, const DP_ProgramInfo& info) {
     DP_EntryInfo entry{};
     entry.entry_id = text(field.at("entry_id"));
     const std::string id = entry.entry_id;
     const bool domain = field.at("layout") == "domain";
+    const bool selected = field.at("layout") == "selected";
     verify(field.size() == 11u + field.contains("min_frame_size") +
                                field.contains("max_frame_size") +
                                field.contains("edge_count") + domain +
-                               field.contains("operator") +
+                               selected + field.contains("operator") +
                                field.contains("operators") +
                                field.contains("remote_sources") +
                                field.contains("constants") &&
-               field.contains("exchange") == domain,
+               field.contains("exchange") == domain &&
+               field.contains("neighbor_slots") == selected,
            "Unexpected fields for entry " + id);
     verify(id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST"
                                 "UVWXYZ0123456789_-") == std::string::npos,
@@ -574,9 +599,14 @@ struct Archive {
     verify(field.at("device") == "cpu" || field.at("device") == "cuda",
            "Unknown target device for " + id);
     entry.device_kind = field.at("device") == "cpu" ? DP_CPU : DP_CUDA;
-    if (domain || field.at("layout") == "candidates") {
-      entry.layout = domain ? DP_DOMAIN : DP_CANDIDATES;
+    if (selected || domain || field.at("layout") == "candidates") {
       entry.edge_count = extent(field.at("edge_count"));
+      if (selected) {
+        entry.layout = DP_SELECTED;
+        selected_slots(entry, field.at("neighbor_slots"), info);
+      } else {
+        entry.layout = domain ? DP_DOMAIN : DP_CANDIDATES;
+      }
     } else {
       verify(
           field.at("layout") == "padded" && (!field.contains("edge_count") ||
@@ -611,6 +641,7 @@ struct Archive {
     entry.slot_min = entry.slot_count ? entry.slot_count : (domain ? 0 : 1);
     entry.inputs = definitions(field.at("inputs"), true).data();
     entry.input_count = field.at("inputs").size();
+    const bool magnetic = info.spin_scheme != nullptr;
     check_inputs(entry, magnetic, range.reciprocal());
     if (field.contains("operator")) {
       const auto arguments = 2u + (entry.boundary == DP_PERIODIC) +
@@ -715,7 +746,7 @@ struct Archive {
     std::map<std::string, Json> outputs;
     size_t fixed_states = 0;
     for (const auto& field : records) {
-      auto entry = describe(field, info.spin_scheme != nullptr);
+      auto entry = describe(field, info);
       verify(ids.insert(entry.entry_id).second, "Duplicate deployment entry.");
       verify(
           entries.empty() || entry.device_kind == entries.front().device_kind,

@@ -209,6 +209,78 @@ def test_point_declarations(tmp_path: Path) -> None:
             package.inspect(path)
 
 
+@pytest.mark.parametrize("widths", [(3,), (0, 3)])
+def test_selected_joint_request(tmp_path: Path, widths: tuple[int, ...]) -> None:
+    """Identical row signatures do not make candidate and selected calls equivalent."""
+    info = _manifest("rows")
+    first, second = info.entries
+    rows = declaration.frame_inputs("float64", periodic=False, candidates=True)
+    force = declaration.TensorSpec("force", "float64", ("atom", "xyz"), "eV/Å")
+    candidates = replace(
+        first,
+        layout="candidates",
+        inputs=rows,
+        edge_count=0,
+        outputs=(*first.outputs, force),
+    )
+    selected = replace(
+        second, layout="selected", inputs=rows, edge_count=0, neighbor_slots=widths
+    )
+    path = tmp_path / "rows.pt2"
+    info = replace(info, entries=(candidates, selected), bounded_neighbors=True)
+    package.write(path, info, (b"A", b"B"))
+    target = Target(torch.device("cpu"), "selected")
+    energy = Request(("energy",))
+    joint = Request(("energy", "force"))
+    with load(path, request=energy, target=target) as evaluate:
+        assert evaluate.entry(False) == selected
+        assert set(evaluate.input_specs) == {
+            "frames",
+            "offsets",
+            "source",
+            "image_shifts",
+        }
+        with pytest.raises(ValueError, match=r"joint.*selected"):
+            load(evaluate.package, request=joint, target=target)
+        external = replace(target, layout="candidates")
+        assert select_entries(evaluate.package.info, joint, external) == (candidates,)
+
+
+def test_invalid_selected_declarations(tmp_path: Path) -> None:
+    info = replace(_manifest("slots"), bounded_neighbors=True)
+    path = tmp_path / "slots.pt2"
+    rows = declaration.frame_inputs("float64", periodic=False, candidates=True)
+    entry = replace(
+        info.entries[0],
+        layout="selected",
+        inputs=rows,
+        edge_count=0,
+        neighbor_slots=(1, 2),
+    )
+    ranked = declaration.frame_inputs(
+        "float64", periodic=False, candidates=True, stable_ids=True
+    )
+    for invalid, error in (
+        (replace(entry, layout="candidates"), "neighbor_slots"),
+        (replace(entry, inputs=ranked), "frame signature"),
+        (replace(entry, inputs=rows[:-1]), "frame signature"),
+        (replace(entry, edge_count=3), "dimensions"),
+        (replace(entry, neighbor_slots=None), "neighbor_slots"),
+        (replace(entry, neighbor_slots=(0, 0)), "neighbor_slots"),
+        (replace(entry, neighbor_slots=(1, 2, 3)), "neighbor_slots"),
+        (replace(entry, neighbor_slots=(-1, 2)), "neighbor_slots"),
+        (replace(entry, neighbor_slots=(True, 1)), "neighbor_slots"),
+        (replace(entry, neighbor_slots=(2**63 - 1, 1)), "neighbor_slots"),
+    ):
+        package.write(path, replace(info, entries=(invalid,)), (b"A",))
+        with pytest.raises(ValueError, match=error):
+            package.inspect(path)
+    unbounded = replace(info, entries=(entry,), bounded_neighbors=False)
+    package.write(path, unbounded, (b"A",))
+    with pytest.raises(ValueError, match="bounded physical neighbors"):
+        package.inspect(path)
+
+
 def test_fixed_state_is_not_an_installed_argument(tmp_path: Path) -> None:
     """Keep the fixed charge constraint when the installed kernel omits it."""
     info = _manifest("fixed")

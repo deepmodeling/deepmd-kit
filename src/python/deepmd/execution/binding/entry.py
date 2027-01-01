@@ -54,6 +54,9 @@ class Program:
     type_map: tuple[str, ...] | None
     cutoff: float | None
     bounded_neighbors: bool
+    layout: str
+    neighbor_slots: tuple[int, ...] | None
+    neighbor_names: tuple[str, ...]
     neighbors: tuple[torch.Tensor, ...] = ()
     operator: str | None = None
     operators: tuple[str, ...] = ()
@@ -97,6 +100,10 @@ def sample_frames(
         device=target,
     )
     types = torch.arange(8, device=target, dtype=torch.int64).reshape(2, 4) % type_count
+    slots = evaluate.neighbor_slots
+    if slots is not None and len(slots) > 1:
+        # Include a source type with a physical column even for sparse quotas.
+        types[:, 1] = max(range(len(slots)), key=slots.__getitem__)
     cell = None
     if periodic:
         precision = evaluate.frame_requirements.precision.get("cell")
@@ -167,6 +174,48 @@ def verification_frames(evaluate: Evaluator, *, periodic: bool) -> AtomicFrames:
     )
 
 
+def _selected_args(
+    frames: AtomicFrames, slots: tuple[int, ...]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Leave holes before a directed image in the last column of its segment."""
+    types = frames.atom_types
+    nf, width = types.shape
+    count = sum(slots)
+    offsets = (
+        torch.arange(nf * width + 1, dtype=torch.int64, device=types.device) * count
+    )
+    source = types.new_full((nf * width * count,), -1)
+    shifts = types.new_zeros((source.numel(), 3))
+    # Connect successive atoms in each sample, leaving the last center empty.
+    dst = torch.arange(nf * width, dtype=torch.int64, device=types.device).view(
+        nf, width
+    )[:, :-1]
+    capacities = types.new_tensor(slots)
+    kinds = types[:, 1:] if len(slots) > 1 else torch.zeros_like(dst)
+    column = capacities.cumsum(0)[kinds] - 1
+    present = capacities[kinds] > 0
+    index = (dst * count + column)[present]
+    source[index] = (dst + 1)[present]
+    if frames.pbc:
+        delta = frames.positions[:, :-1] - frames.positions[:, 1:]
+        sides = frames.cell.diagonal(dim1=1, dim2=2)[:, None]
+        shifts[index] = (delta / sides).round()[present].long()
+    return offsets, source, shifts
+
+
+def verification_neighbors(
+    evaluate: Evaluator, frames: AtomicFrames
+) -> dict[str, torch.Tensor]:
+    """Supply the ordered neighborhood inputs for a complete sample batch."""
+    if evaluate.target.layout == "padded":
+        return {}
+    if evaluate.neighbor_slots is not None:
+        args = _selected_args(frames, evaluate.neighbor_slots)
+    else:
+        args = _candidate_args(frames, evaluate)
+    return dict(zip(evaluate.neighbor_specs, args, strict=True))
+
+
 def _candidate_args(
     frames: AtomicFrames, evaluate: Evaluator
 ) -> tuple[torch.Tensor, ...]:
@@ -187,15 +236,16 @@ def _candidate_args(
 def _verification(
     evaluate: Evaluator, periodic: bool
 ) -> tuple[AtomicFrames, ModelOutputs, tuple[torch.Tensor, ...]]:
-    """Compare each layout with the independently searched whole frame."""
+    """Check complete coverage by search and physical slots by direct replay."""
     check = verification_frames(evaluate, periodic=periodic)
-    whole_frame = replace(evaluate.target, layout="padded")
+    neighbors = verification_neighbors(evaluate, check)
     with torch_operators_only():
-        reference = replace(evaluate, target=whole_frame)(check)
-    neighbors = (
-        _candidate_args(check, evaluate) if evaluate.target.layout != "padded" else ()
-    )
-    return check, reference, neighbors
+        if evaluate.target.layout == "selected":
+            reference = evaluate(check, **neighbors)
+        else:
+            whole_frame = replace(evaluate.target, layout="padded")
+            reference = replace(evaluate, target=whole_frame)(check)
+    return check, reference, tuple(neighbors.values())
 
 
 def _compile(
@@ -208,8 +258,9 @@ def _compile(
     )
 
     domain = evaluate.target.layout == "domain"
-    candidates = evaluate.target.layout != "padded"
-    neighbors = _candidate_args(frames, evaluate) if candidates else ()
+    rows = verification_neighbors(evaluate, frames)
+    neighbor_names = tuple(rows)
+    neighbors = tuple(rows.values())
     if domain:
         from deepmd.execution.exchange.domain import (
             DomainProgram,
@@ -219,9 +270,6 @@ def _compile(
         offsets, source, shifts, *ids = neighbors
         end = int(offsets[-2])
         neighbors = (offsets[:-1], source[:end], shifts[:end], *ids)
-    neighbor_names = tuple(
-        name for name in evaluate.input_specs if name not in ("frames", "partition")
-    )
     start = int(frames.pbc)
     stop = start + len(neighbors)
     names = tuple(
@@ -292,7 +340,7 @@ def _compile(
             "offsets", min=1 if domain else 2, max=limit + 1 if domain else None
         )
         shapes.extend([{0: boundaries}, {0: edges}, {0: edges}])
-        if len(neighbors) == 4:
+        if "stable_ids" in neighbor_names:
             shapes.append({0: nframes, 1: natoms})
     for name in names:
         args.append(frames.conditions[name].values)
@@ -364,6 +412,9 @@ def deployment_programs(evaluate: Evaluator) -> tuple[Program, ...]:
                     evaluate.computation.type_map,
                     evaluate.computation.cutoff,
                     evaluate.computation.bounded_neighbors,
+                    layout=evaluate.target.layout,
+                    neighbor_slots=evaluate.neighbor_slots,
+                    neighbor_names=tuple(evaluate.neighbor_specs),
                     neighbors=neighbors,
                     operator=kernel.operator,
                     constants=constants,

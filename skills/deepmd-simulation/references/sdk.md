@@ -13,7 +13,7 @@ Open `deployment/native/README.md` in the example for the build commands
 and a Python comparison. The clients need CMake 3.25.2 or newer and a
 C99 compiler. A C++17 compiler enables the two C++ clients. All three
 link to `DeePMD::c` from `find_package(DeePMD CONFIG REQUIRED)`. Build
-in a new directory after changing SDKs. ABI 10 extends `DP_OutputView`.
+in a new directory after changing SDKs. ABI 11 adds neighbor widths to `DP_EntryInfo`.
 Recompile all clients and plugins against the matching headers.
 
 | Client              | Header              | Input layout                                             |
@@ -114,7 +114,8 @@ Leave unused offset pointers null.
 For example, `slot_offsets = [0, 2, 5]` and `point_offsets = [0, 1, 5]`
 describe two frames. The second has three slots and four points. Read
 its density and validity at indices 1 through 4 of the five packed rows.
-CPU `DP_CANDIDATES` entries accept only strictly increasing slot offsets.
+CPU `DP_CANDIDATES` and `DP_SELECTED` entries accept only strictly increasing
+slot offsets and require null point offsets.
 CUDA and single-frame `DP_DOMAIN` entries require both pointers to be null.
 
 Each `DP_OutputView` borrows the result's immutable copies of both supplied
@@ -125,16 +126,19 @@ for rows in caller order.
 
 ## Supply an external neighbor list
 
+Use `DP_CANDIDATES` when the model should select neighbors.
 Provide every candidate required by the entry, including periodic
-images. The model selects which contribute. The example supplies two
+images. Candidate rows cannot contain holes. The example supplies two
 neighbors per center with offsets `[0, 2, 4, 6]`, six source indices
 and six zero image shifts. This list covers the example geometry for
 cutoffs up to 6 Å. A different cell, atom order, position or cutoff
 requires checking coverage again.
 
 For `DP_Neighbors`, provide `DP_INT64` arrays. For C slots and E
-candidates, `offsets` has length C + 1, starts at zero and ends at E.
-Each `source` is an absolute slot in the center's frame. The
+records, `offsets` has length C + 1, starts at zero and ends at E.
+Each occupied `source` is an absolute index into the flattened slot
+array and must belong to the center's frame. For two frames of three slots each,
+the second frame can reference only indices 3 through 5. The
 `image_shifts` array has shape `(E, 3)`. Each row gives integer
 multipliers for the three cell vectors, added to the source position.
 Open frames use zero shifts. For packed inputs, `slot_offsets` gives
@@ -147,6 +151,75 @@ partitioning. Use zero for a vacant first slot. Pass `DP_INT64` values
 with shape `(F, 1)` and no presence masks to every domain, including
 empty domains. For one frame `(1,)` is also valid. An intact frame
 in original order may omit the input together with `stable_ids`.
+
+### Preserve selected columns
+
+Choose `DP_SELECTED` only if the host has already assigned every column
+for a complete frame using the model's selection rules. Read
+`neighbor_slot_count` widths from `DP_EntryInfo.neighbor_slots`. One
+width covers all types together. Multiple widths specify consecutive
+segments in model type order. For widths `[2, 1]`, only type 0 can occupy
+columns 0 and 1 and only type 1 can occupy column 2.
+
+Let W be the sum of the widths. Supply `offsets[i] = i * W` for
+i from 0 through C, including rows for vacant centers. Each empty column
+takes one record with source `-1` and shift `[0, 0, 0]`. A vacant center
+requires an all-empty row. Occupied columns must reference real atoms.
+Omit `stable_ids`. On CUDA the producer must ensure these conditions,
+frame membership and valid shifts before submission.
+
+The model reconstructs each image from positions and cell and applies
+cutoffs and exclusions in place. It never sorts the supplied row or
+refills empty columns. Moving a source from `[-1, j]` to `[j, -1]` can
+change the result when column statistics differ. For a bounded
+hybrid with a shared mixed row, supply the whole parent row. Components
+still apply their own prefixes or type quotas to that row.
+Use the Python example below to check the same columns against a package.
+
+### Freeze and call selected rows from Python
+
+Use a fresh destination and a single-species SE-A energy
+checkpoint `se-a.pt` with no named tasks, `sel = [2]`, a cutoff above
+1 Å and open boundary support. This example deliberately leaves column
+zero empty to check the handoff. For production, supply the actual
+model selection.
+
+```python
+import torch
+from deepmd import deploy, execution, infer
+from deepmd.atomistic.frames import AtomicFrames
+
+target = execution.Target(torch.device("cpu"), layout="selected")
+request = execution.Request(outputs=("energy", "force"))
+artifact = deploy.freeze("se-a.pt", "slots.pt2", entries=((request, target),))
+
+rows = {
+    "offsets": torch.tensor([0, 2, 4]),
+    "source": torch.tensor([-1, 1, -1, 0]),
+    "image_shifts": torch.zeros((4, 3), dtype=torch.int64),
+}
+with infer.open_session(artifact.path, device="cpu") as session:
+    prepared = session.prepare(outputs=request.outputs, target=target)
+    dtype, _ = prepared.geometry_dtypes(False)
+    positions = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=dtype)
+    frames = AtomicFrames(positions, torch.tensor([0, 0]))
+    with deploy.load(artifact.path, request=request, target=target) as evaluate:
+        assert evaluate.entry(False).neighbor_slots == (2,)
+        direct = evaluate(frames, **rows)
+    result = prepared(frames, **rows)
+    for name in request.outputs:
+        torch.testing.assert_close(result[name], direct[name])
+```
+
+This compares two clients of the same entry. For a physical check,
+compare against the source model with identical columns and shifts.
+A fresh search can place the neighbor in a different column.
+
+Default freezing omits `selected`. Include each additional layout
+explicitly in `entries` when clients need multiple layouts in one file.
+A selected entry requires a bounded physical row with a declared width.
+Full neighborhoods, virtual sites, query grids and domain partitions
+cannot use it. Python tensor calls take equal-width complete frames.
 
 ## Reuse buffers
 

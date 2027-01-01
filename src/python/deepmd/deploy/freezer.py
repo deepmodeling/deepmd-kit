@@ -263,16 +263,16 @@ def _entry(
         for name, value in reference.items()
     )
     key = f"entry_{index}"
-    domain = program.exchange is not None
-    return Entry(
+    entry = Entry(
         entry_id=key,
         device=frames.positions.device.type,
         boundary="periodic" if frames.pbc else "open",
-        layout="domain" if domain else "candidates" if program.neighbors else "padded",
+        layout=program.layout,
+        neighbor_slots=program.neighbor_slots,
         exchange=program.exchange,
         remote_sources=program.remote_sources or None,
-        edge_count=0 if program.neighbors else None,
-        frame_count=1 if domain else 0,
+        edge_count=None if program.layout == "padded" else 0,
+        frame_count=1 if program.layout == "domain" else 0,
         slot_count=0,
         inputs=frame_inputs(
             str(frames.positions.dtype).removeprefix("torch."),
@@ -280,8 +280,8 @@ def _entry(
             cell_dtype=str(frames.cell.dtype).removeprefix("torch.")
             if frames.pbc
             else None,
-            candidates=bool(program.neighbors),
-            stable_ids=len(program.neighbors) == 4,
+            candidates=program.layout != "padded",
+            stable_ids="stable_ids" in program.neighbor_names,
         )
         + _conditions(model, program),
         outputs=outputs,
@@ -294,6 +294,9 @@ def _entry(
         min_frame_size=program.min_frame_size,
         max_frame_size=program.max_frame_size,
     )
+    if tuple(slot.name for slot in entry.neighbor_inputs) != program.neighbor_names:
+        raise ValueError(f"Invalid {program.layout} signature {program.neighbor_names}")
+    return entry
 
 
 def _tolerance(value: torch.Tensor, tolerance: float, single: bool) -> float:
@@ -413,21 +416,36 @@ def _verify(artifact: Artifact, programs: list[Program], tolerance: float) -> No
             )
 
 
+def _reference_target(target: execution.Target) -> execution.Target:
+    """A complete search cannot recover holes in externally selected slots."""
+    return target if target.layout == "selected" else replace(target, layout="padded")
+
+
 def _examples(
     model: torch.nn.Module,
     entries: tuple[tuple[execution.Request, execution.Target], ...],
-) -> list[tuple[execution.Request, execution.Target, AtomicFrames, ModelOutputs]]:
+) -> list[
+    tuple[
+        execution.Request,
+        execution.Target,
+        AtomicFrames,
+        dict[str, torch.Tensor],
+        ModelOutputs,
+    ]
+]:
     from deepmd.execution.binding.entry import (
         verification_frames,
+        verification_neighbors,
     )
 
     checks = []
     for request, target in entries:
-        whole = replace(target, layout="padded")
-        evaluate = execution.bind(model.to(whole.device), request, whole)
+        target = _reference_target(target)
+        evaluate = execution.bind(model.to(target.device), request, target)
         for periodic in evaluate.computation.boundaries:
             frames = verification_frames(evaluate, periodic=periodic)
-            checks.append((request, whole, frames, evaluate(frames)))
+            rows = verification_neighbors(evaluate, frames)
+            checks.append((request, target, frames, rows, evaluate(frames, **rows)))
     return checks
 
 
@@ -481,13 +499,16 @@ def _prepare(
     ):
         checks = _examples(model, entries)
         model.fold_vacuum_reference()
-        for request, target, frames, reference in checks:
+        for request, target, frames, rows, reference in checks:
             evaluate = execution.bind(model.to(target.device), request, target)
-            _check_outputs(evaluate(frames), reference, "isolated reference", tolerance)
+            _check_outputs(
+                evaluate(frames, **rows), reference, "isolated reference", tolerance
+            )
     checks = _examples(model, entries) if periodic == "pme" else ()
     methods = _periodic_methods(model, periodic)
-    for request, target, frames, reference in checks:
-        result = execution.bind(model.to(target.device), request, target)(frames)
+    for request, target, frames, rows, reference in checks:
+        evaluate = execution.bind(model.to(target.device), request, target)
+        result = evaluate(frames, **rows)
         if not frames.pbc or all(item["source"] == "pme" for item in methods):
             _check_outputs(result, reference, "periodic preparation", tolerance)
             continue
@@ -514,7 +535,7 @@ def _verify_compression(
 ) -> list[ModelOutputs]:
     """Check that the generated computation depends on every claimed table."""
     evaluate = execution.bind(
-        original.to(target.device), request, replace(target, layout="padded")
+        original.to(target.device), request, _reference_target(target)
     )
     references = []
     buffers = {table["buffer"] for table in description["tables"]}
@@ -524,7 +545,10 @@ def _verify_compression(
             raise ValueError(
                 f"Generated outputs do not depend on tables {sorted(missing)}"
             )
-        reference = evaluate(program.frames)
+        rows = {}
+        if program.layout == "selected":
+            rows = dict(zip(program.neighbor_names, program.neighbors, strict=True))
+        reference = evaluate(program.frames, **rows)
         _check_outputs(
             program.reference, reference, "compression", max(tolerance, 1e-8)
         )

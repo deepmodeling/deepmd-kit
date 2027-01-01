@@ -16,6 +16,7 @@ from deepmd.dpmodel import (
 from deepmd.execution.binding.entry import (
     sample_frames,
     verification_frames,
+    verification_neighbors,
 )
 from deepmd.execution.geometry.candidates import (
     build_candidates,
@@ -32,6 +33,9 @@ from tests.cases.compositions.long_range import (
 )
 from tests.cases.model_inputs.dpa4c import (
     _config,
+)
+from tests.cases.model_inputs.se_a import (
+    model_params,
 )
 from tests.cases.reference.pt_expt.trained_dimer import (
     SOURCE,
@@ -223,3 +227,96 @@ def test_bound_neighbor_precision(
             reused = evaluate(frames, prepared_batch=prepared)
             torch.testing.assert_close(reused["force"], reference)
             torch.testing.assert_close(reused["energy"], result["energy"])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_selected_periodic_slots(dtype: torch.dtype) -> None:
+    """A hole changes per-column normalization without changing the endpoints."""
+    config = model_params(rcut=1.8)
+    config["descriptor"].update(sel=[1, 2], precision="float64")
+    config["fitting_net"]["precision"] = "float64"
+    model = build(config).to(DEVICE).eval()
+    _, scales = model.get_descriptor().get_stat_mean_and_stddev()
+    scales[:, 2] = 2
+    request = execution.Request(("energy", "force", "virial"))
+    target = execution.Target(DEVICE, layout="selected", geometry_dtype=dtype)
+    evaluate = execution.bind(model, request, target)
+    assert evaluate.neighbor_slots == (1, 2)
+    assert not evaluate.domain_outputs
+    assert tuple(evaluate.input_specs) == (
+        "frames",
+        "offsets",
+        "source",
+        "image_shifts",
+    )
+
+    positions = torch.tensor(
+        [[[0.25, 0, 0], [3.25, 0, 0]]], dtype=torch.float64, device=DEVICE
+    )
+    types = torch.tensor([[0, 1]], device=DEVICE)
+    cell = torch.eye(3, dtype=positions.dtype, device=DEVICE)[None] * 4
+    frames = AtomicFrames(positions, types, cell=cell, pbc=True)
+    source = types.new_tensor([-1, -1, 1, 0, -1, -1])
+    shifts = types.new_zeros((6, 3))
+    shifts[2, 0], shifts[3, 0] = -1, 1
+    rows = {
+        "offsets": types.new_tensor([0, 3, 6]),
+        "source": source,
+        "image_shifts": shifts,
+    }
+    with pytest.raises(ValueError, match="stable_ids"):
+        evaluate(frames, **rows, stable_ids=types)
+    source[2] = 0
+    with pytest.raises(ValueError, match="type"):
+        evaluate(frames, **rows)
+    source[2] = 1
+    result = evaluate(frames, **rows)
+    assert result["force"].dtype == dtype
+    # The image lies one angstrom to the left. The strain derivative
+    # includes the image shift even though the source is three units away.
+    torch.testing.assert_close(
+        result["virial"][0, 0, 0].to(dtype), -result["force"][0, 1, 0]
+    )
+    source[1:3] = source[1:3].flip(0)
+    shifts[1:3] = shifts[1:3].flip(0)
+    compact = evaluate(frames, **rows)
+    padded = execution.bind(
+        model, request, execution.Target(DEVICE, geometry_dtype=dtype)
+    )(frames)
+    for name in request.outputs:
+        assert not torch.allclose(result[name], compact[name])
+        torch.testing.assert_close(compact[name], padded[name])
+
+
+def test_selected_binding_contract() -> None:
+    """The same bound model defines trace and verification rows."""
+    target = execution.Target(DEVICE, layout="selected")
+    request = execution.Request(("energy",))
+    with pytest.raises(ValueError, match="selected neighbor slots"):
+        execution.bind(build(_config()).to(DEVICE).eval(), request, target)
+    model = build(model_params()).to(DEVICE).eval()
+    with pytest.raises(ValueError, match="force differences"):
+        execution.bind(
+            model,
+            execution.Request(("hvp",), hvp_method="finite_difference", step=0.01),
+            target,
+        )
+    with pytest.raises(ValueError, match="internal graph plan"):
+        execution.bind(model, request, target, graph_method="dense")
+    with pytest.raises(ValueError, match="internal graph plan"):
+        execution.bind(model, request, target, compile=True)
+    evaluate = execution.bind(model, request, target)
+    for sample in (sample_frames, verification_frames):
+        frames = sample(evaluate, periodic=True)
+        rows = verification_neighbors(evaluate, frames)
+        assert tuple(rows) == tuple(evaluate.neighbor_specs)
+        assert (rows["offsets"].diff() == sum(model.get_sel())).all()
+        source = rows["source"]
+        assert (source == -1).any() and (source >= 0).any()
+        width = frames.positions.shape[1]
+        occupied = (source >= 0) & (source < width)
+        source[occupied] += width
+        with pytest.raises(ValueError, match="frame"):
+            evaluate(frames, **rows)
+        source[occupied] -= width
+        assert torch.isfinite(evaluate(frames, **rows)["energy"]).all()

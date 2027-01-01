@@ -157,6 +157,111 @@ void packed(const deepmd::Program& program) {
   }
 }
 
+void selected_slots(const deepmd::Program& program) {
+  const auto& selected = entry(program, DP_OPEN, DP_SELECTED);
+  const auto& padded = entry(program, DP_OPEN);
+  check(selected.neighbor_slot_count == 2 && selected.neighbor_slots &&
+            selected.neighbor_slots[0] == 46 &&
+            selected.neighbor_slots[1] == 92 && padded.neighbor_slot_count == 0,
+        "Incorrect SE-A slot declaration");
+  deepmd::Session external(program, selected.entry_id, cpu);
+  deepmd::Session full(program, padded.entry_id, cpu);
+  constexpr int64_t width = 46 + 92;
+  const int64_t shape[] = {8, 3}, rows = 9, edges[] = {8 * width, 3};
+  const int64_t ranges[] = {0, 3, 8}, types[] = {0, 1, 0, 0, 0, 1, 1, -1};
+  double positions[8][3] = {{0}, {10}, {0.25}, {0}, {0.25}, {10}, {20}, {0}};
+  const DP_View xyz{positions,
+                    {cpu, DP_FLOAT64, 2, shape, nullptr, sizeof positions}};
+  const DP_View boundaries{
+      ranges, {cpu, DP_INT64, 1, shape + 1, nullptr, sizeof ranges}};
+  int64_t offsets[9], sources[8 * width], shifts[8 * width][3]{};
+  for (int i = 0; i <= 8; ++i) {
+    offsets[i] = i * width;
+  }
+  std::fill_n(sources, 8 * width, -1);
+  sources[0] = 2;
+  sources[2 * width] = 0;
+  sources[3 * width + 1] = 4;
+  sources[4 * width + 1] = 3;
+  DP_Neighbors neighbors{
+      {offsets, {cpu, DP_INT64, 1, &rows, nullptr, sizeof offsets}},
+      {sources, {cpu, DP_INT64, 1, edges, nullptr, sizeof sources}},
+      {shifts, {cpu, DP_INT64, 2, edges, nullptr, sizeof shifts}},
+      nullptr};
+  auto call = water<2>(DP_OPEN);
+  call.frames.positions = &xyz;
+  call.frames.atom_types = {types,
+                            {cpu, DP_INT64, 1, shape, nullptr, sizeof types}};
+  call.frames.slot_offsets = &boundaries;
+  double forces[24];
+  uint8_t valid[8]{};
+  DP_Buffer force{forces, xyz.layout};
+  DP_Buffer mask{valid, {cpu, DP_BOOL, 1, shape, nullptr, sizeof valid}};
+  DP_OutputRequest outputs[] = {{"energy", nullptr, nullptr},
+                                {"virial", nullptr, nullptr},
+                                {"force", &force, &mask}};
+  call.outputs = outputs;
+  call.output_count = std::size(outputs);
+  call.neighbors = &neighbors;
+  const auto invalid = [&] {
+    std::fill_n(forces, 24, 42.);
+    std::fill_n(valid, 8, 0);
+    reject(DP_INVALID_ARGUMENT, [&] { external.evaluate(call); });
+    check(std::all_of(std::begin(forces), std::end(forces),
+                      [](double x) { return x == 42.; }) &&
+              std::none_of(std::begin(valid), std::end(valid),
+                           [](uint8_t v) { return v; }),
+          "Rejected selected slots modified outputs");
+  };
+  sources[2 * width] = 3;
+  invalid();
+  sources[2 * width] = 0;
+  for (int64_t bad : {5, 7, -2, 8}) {
+    sources[3 * width + 1] = bad;
+    invalid();
+  }
+  sources[3 * width + 1] = 4;
+  ++offsets[4];
+  invalid();
+  --offsets[4];
+  neighbors.stable_ids = &call.frames.atom_types;
+  invalid();
+  neighbors.stable_ids = nullptr;
+
+  // For r <= 0.5 the cutoff switch is unity. Doubling both statistics
+  // in column one gives the column-zero environment at twice the distance.
+  // Its force therefore doubles and its virial stays unchanged.
+  auto reference = call;
+  reference.neighbors = nullptr;
+  request_energy(reference);
+  reference.output_count = 4;
+  for (int column : {1, 0}) {
+    positions[4][0] = column ? 0.5 : 0.25;
+    const auto expected = full.evaluate(reference);
+    positions[4][0] = 0.25;
+    const auto result = external.evaluate(call);
+    compare("energy", values(result, "energy", 2),
+            values(expected, "energy", 2), 2);
+    compare("virial", values(result, "virial", 18),
+            values(expected, "virial", 18), 18);
+    const auto* f = values(expected, "force", 24);
+    check(std::abs(f[9]) > 1e-6 && valid[3] && valid[4] && !valid[7],
+          "Missing oxygen response or misplaced validity");
+    for (int i = 0; i < 24; ++i) {
+      const double value = f[i] * (column && i >= 9 ? 2 : 1);
+      compare("force", forces + i, &value, 1);
+    }
+    if (column) {
+      sources[2 * width] = 3;
+      invalid();
+      sources[2 * width] = 0;
+      for (int center : {3, 4}) {
+        std::swap(sources[center * width], sources[center * width + 1]);
+      }
+    }
+  }
+}
+
 // Each frame contains the same six sites. Move the three vacant slots
 // across the occupied block without reallocating any candidate arrays.
 void packed_vacancies(const deepmd::Program& program) {
@@ -446,6 +551,7 @@ int main(int, char** argv) {
             values(result, "atom_energy", 6), 6);
   }
   deepmd::Program limited(directory + "/deeppot_sea_no_atomic_virial.pt2");
+  selected_slots(limited);
   deepmd::Session session(limited, entry(limited, DP_PERIODIC).entry_id, cpu);
   auto call = water(DP_PERIODIC);
   DP_OutputRequest unsupported{"atom_virial", nullptr, nullptr};

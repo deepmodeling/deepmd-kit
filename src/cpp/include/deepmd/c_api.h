@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 /** ABI of the structures below. The SDK target supplies DP_BUILD_ID. */
-#define DP_ABI_VERSION 10u
+#define DP_ABI_VERSION 11u
 #ifndef DP_BUILD_ID
 #define DP_BUILD_ID ((const char*)0)
 #endif
@@ -154,7 +154,7 @@ typedef struct {
  * product of the three vector lengths must exceed 1e-6.
  *
  * CPU DP_PADDED entries accept independent slot_offsets and point_offsets.
- * CPU DP_CANDIDATES entries accept slot_offsets only. Each supplied view
+ * CPU DP_CANDIDATES and DP_SELECTED accept slot_offsets only. Each view
  * contains F+1 increasing DP_INT64 boundaries starting at zero. Repeated
  * boundaries are allowed only for slots of CPU DP_PADDED entries with
  * dynamic slot width that accept frames with zero real atoms.
@@ -226,14 +226,19 @@ enum DP_Distribution {
   DP_PARTIAL_ROWS = 3
 };
 enum DP_Boundary { DP_OPEN = 0, DP_PERIODIC = 1 };
-enum DP_LayoutKind { DP_PADDED = 0, DP_CANDIDATES = 1, DP_DOMAIN = 2 };
+enum DP_LayoutKind {
+  DP_PADDED = 0,
+  DP_CANDIDATES = 1,
+  DP_DOMAIN = 2,
+  DP_SELECTED = 3
+};
 enum DP_Exchange { DP_NO_EXCHANGE = 0, DP_ADD_TO_OWNERS = 1, DP_FRAME_SUM = 2 };
 
 typedef struct {
   const char* entry_id;
   int32_t device_kind;
   int32_t boundary;
-  /** DP_LayoutKind selects complete frames, candidates or a spatial domain. */
+  /** DP_LayoutKind determines the required neighbor and partition inputs. */
   int32_t layout;
   /** Fixed extents of each compiled call. Zero denotes a dynamic axis.
    * slot_count is the slot width, including any padding or copies. */
@@ -251,6 +256,10 @@ typedef struct {
   /** Per-output DP_Exchange for a domain entry, NULL for complete frames.
    * Every rank participates even if it does not request that output. */
   const int32_t* exchange;
+  /** DP_SELECTED declares one mixed width or one width per type in
+   * type_map order. The other layouts report zero and NULL. */
+  uint64_t neighbor_slot_count;
+  const int64_t* neighbor_slots;
 } DP_EntryInfo;
 
 typedef struct {
@@ -282,16 +291,28 @@ typedef struct {
 } DP_OutputRequest;
 
 /**
- * Candidate rows in original atom order, including all potential contributors.
+ * Directed rows in original atom order. Pass NULL for DP_PADDED.
  * For C slots and E records, offsets (C+1,) starts at zero, is nondecreasing
- * and ends at E. Each source (E,) is an absolute slot in the same frame as
+ * and ends at E. Each occupied source (E,) is an absolute slot in the frame of
  * its center. image_shifts (E,3) adds integer multiples of the cell rows to
  * the stored source position. Use zero shifts for open frames. All arrays
- * use DP_INT64. The deployment program decides which candidates contribute.
+ * use DP_INT64.
+ *
+ * DP_SELECTED takes complete frames with exactly W records per center,
+ * where W is the sum of neighbor_slots. Preserve every column, including
+ * holes (source -1 and zero shift). Vacant centers have only holes.
+ * Occupied sources must address real atoms in the declared type segment
+ * for per-type widths. The program applies exclusions and cutoff without
+ * reordering or refilling slots. Pass NULL for stable_ids.
+ *
+ * DP_CANDIDATES and DP_DOMAIN require all potential contributors and
+ * forbid holes. The program decides which candidates contribute.
  * For DP_DOMAIN only the O owned rows are centers. offsets has O+1 elements
  * and source addresses any of the P rows, including translated copies.
- * CUDA candidate arrays reside on the session device. Their producer must
- * guarantee the offset, source range and image invariants before submission.
+ *
+ * CUDA neighbor arrays reside on the session device. Their producer must
+ * guarantee offsets, frame membership, image shifts and, for DP_SELECTED,
+ * column order, occupancy and type segments before submission.
  */
 typedef struct {
   DP_View offsets;

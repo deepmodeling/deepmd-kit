@@ -178,6 +178,7 @@ def test_trained_checkpoint(
     monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
     assert inspect(artifact.path) == artifact.info
     assert artifact.info.type_map == ("C", "N")
+    assert all(entry.layout != "selected" for entry in artifact.info.entries)
     device = torch.device("cpu")
     evaluate = deploy.load(
         artifact.path,

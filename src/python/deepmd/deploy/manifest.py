@@ -38,7 +38,7 @@ _REVISION = 2
 
 @dataclass(frozen=True, slots=True)
 class TensorSpec:
-    """Physical axes per frame or the flat row axis of a candidate list."""
+    """Physical axes per frame or the flat row axis of external neighbors."""
 
     name: str
     dtype: str
@@ -127,6 +127,7 @@ class Entry:
     operator: str | None = None
     operators: tuple[str, ...] | None = None
     constants: tuple[Constant, ...] | None = None
+    neighbor_slots: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.exchange is not None:
@@ -138,10 +139,10 @@ class Entry:
         return self.operator is not None or self.operators is not None
 
     @property
-    def _neighbor_slots(self) -> slice:
+    def _neighbor_slice(self) -> slice:
         start = 2 + (self.boundary == "periodic")
         stop = start
-        if self.layout in ("candidates", "domain"):
+        if self.layout != "padded":
             stop += 3
             if len(self.inputs) > stop and self.inputs[stop].name == "stable_ids":
                 stop += 1
@@ -149,12 +150,12 @@ class Entry:
 
     @property
     def neighbor_inputs(self) -> tuple[TensorSpec, ...]:
-        """External candidate tensors in the program's positional order."""
-        return self.inputs[self._neighbor_slots]
+        """External neighbor tensors in the program's positional order."""
+        return self.inputs[self._neighbor_slice]
 
     @property
     def conditions(self) -> tuple[TensorSpec, ...]:
-        return self.inputs[self._neighbor_slots.stop :]
+        return self.inputs[self._neighbor_slice.stop :]
 
     @property
     def arguments(self) -> tuple[TensorSpec, ...]:
@@ -403,6 +404,19 @@ def _constant(item: dict, members: dict[str, int]) -> Constant:
 
 def _entry(record: dict, members: dict[str, int], *, reciprocal: bool) -> Entry:
     _check_fields(record, Entry)
+    if record["layout"] == "selected":
+        slots = record.get("neighbor_slots")
+        if (
+            not isinstance(slots, list)
+            or any(type(n) is not int or n < 0 for n in slots)
+            or not 0 < sum(slots) < 2**63
+        ):
+            raise ValueError(
+                "Expected nonnegative neighbor_slots with positive total width"
+            )
+        record["neighbor_slots"] = tuple(slots)
+    elif "neighbor_slots" in record:
+        raise ValueError("Only selected entries may declare neighbor_slots")
     for key in ("inputs", "outputs"):
         record[key] = _slots(record[key])
     if "operators" in record:
@@ -437,11 +451,12 @@ def _entry(record: dict, members: dict[str, int], *, reciprocal: bool) -> Entry:
         raise ValueError(f"Invalid entry id {entry.entry_id!r}")
     if (
         entry.device not in ("cpu", "cuda")
-        or entry.layout not in ("padded", "candidates", "domain")
+        or entry.layout not in ("padded", "candidates", "selected", "domain")
         or (
-            entry.layout in ("candidates", "domain")
+            entry.layout != "padded"
             and (type(entry.edge_count) is not int or entry.edge_count < 0)
         )
+        or (entry.layout == "selected" and entry.edge_count != 0)
         or (entry.layout == "padded" and entry.edge_count is not None)
         or entry.boundary not in ("open", "periodic")
         or not _name(entry.torch_version)
@@ -485,16 +500,18 @@ def _entry(record: dict, members: dict[str, int], *, reciprocal: bool) -> Entry:
             f"Invalid or missing program for {entry.entry_id}: {entry.program!r}"
         )
     dtype = entry.inputs[0].dtype
+    stable_ids = any(slot.name == "stable_ids" for slot in entry.inputs)
     signature = frame_inputs(
         dtype,
         periodic=entry.boundary == "periodic",
         cell_dtype="float64" if reciprocal else dtype,
-        candidates=entry.layout in ("candidates", "domain"),
-        stable_ids=any(slot.name == "stable_ids" for slot in entry.inputs),
+        candidates=entry.layout != "padded",
+        stable_ids=stable_ids,
     )
     if (
         dtype not in ("float32", "float64")
         or entry.inputs[: len(signature)] != signature
+        or (entry.layout == "selected" and stable_ids)
     ):
         raise ValueError(f"Invalid frame signature for {entry.entry_id}")
     if "remote_sources" in record and (
@@ -628,6 +645,15 @@ def decode(data: bytes, members: dict[str, int]) -> Manifest:
     quantities = {}
     conditions = {}
     for entry in entries:
+        if entry.neighbor_slots is not None and (
+            len(entry.neighbor_slots) not in (1, len(elements))
+            or not record.get("bounded_neighbors")
+            or record.get("virtual_scale") is not None
+        ):
+            raise ValueError(
+                "Selected entries require bounded physical neighbors and "
+                "one mixed or one per-type neighbor_slots width"
+            )
         for slot in entry.conditions:
             if conditions.setdefault(slot.name, slot) != slot:
                 raise ValueError(f"Inconsistent condition {slot.name!r}")

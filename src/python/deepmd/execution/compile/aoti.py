@@ -523,14 +523,22 @@ def _dependencies(graph: torch.fx.GraphModule, evaluate: Evaluator) -> tuple[str
 
 
 def input_metadata(
-    names: tuple[str, ...], inputs: tuple[torch.Tensor, ...]
+    names: tuple[str, ...],
+    inputs: tuple[torch.Tensor, ...],
+    *,
+    neighbor_slots: tuple[int, ...] | None = None,
 ) -> dict[str, str]:
-    """Record the ordered tensor arguments supplied to export."""
+    """Record the ordered tensor signature and any physical slot allocation."""
     signature = [
         (name, str(value.dtype).removeprefix("torch."))
         for name, value in zip(names, inputs, strict=True)
     ]
-    return {"DEEPMD_INPUT_SIGNATURE": json.dumps(signature, separators=(",", ":"))}
+    metadata = {"DEEPMD_INPUT_SIGNATURE": json.dumps(signature, separators=(",", ":"))}
+    if neighbor_slots is not None:
+        metadata["DEEPMD_NEIGHBOR_SLOTS"] = json.dumps(
+            neighbor_slots, separators=(",", ":")
+        )
+    return metadata
 
 
 def compile_program(
@@ -579,7 +587,9 @@ def compile_program(
         )
     operators = _dependencies(exported.graph_module, evaluate)
     options = configure_inductor(aoti=True)
-    options["aot_inductor.metadata"] = input_metadata(input_names, inputs)
+    options["aot_inductor.metadata"] = input_metadata(
+        input_names, inputs, neighbor_slots=evaluate.neighbor_slots
+    )
     # The uniform frame width is a symbolic fill value. Inductor's cumsum
     # rewrite assumes the fill is a literal when forming the frame offsets.
     options["pattern_matcher"] = False
@@ -629,6 +639,9 @@ def compile_program(
         evaluate.computation.type_map,
         evaluate.computation.cutoff,
         evaluate.computation.bounded_neighbors,
+        layout=evaluate.target.layout,
+        neighbor_slots=evaluate.neighbor_slots,
+        neighbor_names=tuple(evaluate.neighbor_specs),
         neighbors=neighbors,
         exchange=exchange,
         remote_sources=evaluate.remote_sources,

@@ -17,6 +17,8 @@ from deepmd.dpmodel.neighbor.local.exclusions import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from deepmd.atomistic.frames import (
         AtomicFrames,
     )
@@ -30,7 +32,7 @@ class SelectedSlots(NamedTuple):
 
     Each index in slots addresses the extended image table. Only the owner
     mapping folds images back to the local atom axis. The supplied order
-    and vacancies are independent of row width. Model pair exclusions may
+    and vacancies describe a mixed parent row. Model pair exclusions may
     clear additional slots without changing any surviving position.
     """
 
@@ -38,6 +40,101 @@ class SelectedSlots(NamedTuple):
     types: Array
     slots: Array
     owners: Array
+
+
+class SelectedTypeSlots(SelectedSlots):
+    """Final species blocks in the model's type order, including all vacancies."""
+
+    __slots__ = ()
+
+
+def validate_selected_shape(
+    offsets: "torch.Tensor",
+    source: "torch.Tensor",
+    image_shifts: "torch.Tensor",
+    types: "torch.Tensor",
+    neighbor_slots: tuple[int, ...],
+) -> None:
+    """Check selected tensor metadata without reading device values."""
+    import torch
+
+    for value in (offsets, source, image_shifts):
+        if (
+            not isinstance(value, torch.Tensor)
+            or value.device != types.device
+            or value.dtype != torch.int64
+        ):
+            raise ValueError(f"Selected rows require int64 on {types.device}")
+    nf, width = types.shape
+    limit = sum(neighbor_slots)
+    if (
+        offsets.ndim != 1
+        or source.ndim != 1
+        or image_shifts.shape != (source.shape[0], 3)
+    ):
+        raise ValueError("Expected selected offsets, sources and one 3D shift per slot")
+    torch._check(
+        offsets.shape[0] == nf * width + 1,
+        lambda: "Expected one selected row per atom slot",
+    )
+    torch._check(
+        source.shape[0] == nf * width * limit,
+        lambda: "Selected record count does not match the declared row width",
+    )
+
+
+def validate_selected_rows(
+    offsets: "torch.Tensor",
+    source: "torch.Tensor",
+    image_shifts: "torch.Tensor",
+    types: "torch.Tensor",
+    periodic: bool,
+    neighbor_slots: tuple[int, ...],
+) -> tuple["torch.Tensor", "torch.Tensor"]:
+    """Check fixed rows and return flat center and safe source indices.
+
+    The three int64 tensors share the device of the rectangular atom types
+    with shape (F, S). Every center has W = sum(neighbor_slots) records.
+    A single capacity denotes a mixed row. Each additional capacity denotes
+    a separate species block. Vacancies gather their own center.
+    """
+    import torch
+
+    from deepmd.tensors.array_api import (
+        xp_check_all,
+    )
+
+    validate_selected_shape(offsets, source, image_shifts, types, neighbor_slots)
+    width = types.shape[1]
+    limit = sum(neighbor_slots)
+    rows = torch.arange(offsets.shape[0], dtype=torch.int64, device=types.device)
+    index = torch.arange(source.shape[0], dtype=torch.int64, device=types.device)
+    dst = index // limit
+    hole = source == -1
+    # Validate all values together, substituting the center before any
+    # gather so even a malformed index is safe on asynchronous devices.
+    width = torch.sym_max(width, 1)
+    local = (source >= 0) & (source // width == dst // width)
+    src = torch.where(local, source, dst)
+    zero = (image_shifts == 0).all(dim=1)
+    flat = types.flatten()
+    species = flat[src]
+    checks = [
+        (offsets == rows * limit).all(),
+        (hole | local).all(),
+        (zero | ~hole if periodic else zero).all(),
+        (hole | ((flat[dst] >= 0) & (species >= 0))).all(),
+    ]
+    if len(neighbor_slots) > 1:
+        ends = source.new_tensor(neighbor_slots).cumsum(0)
+        expected = torch.searchsorted(ends, index % limit, right=True)
+        checks.append((hole | (species == expected)).all())
+    xp_check_all(
+        torch.stack(checks),
+        "Invalid selected rows: check fixed offsets, same-frame sources, zero "
+        "shifts for vacancies and open frames, real endpoints and type blocks",
+    )
+    return dst, src
 
 
 def stable_id_rows(ids: Array, nframes: int, slots: int) -> Array:
@@ -164,8 +261,11 @@ class NeighborList:
         mapping
             Local owner of each extended atom with shape (nf, nall).
         """
-        positions, types, rows, owners = self._build(coord, atype, box, rcut, sel)
+        result = self._build(coord, atype, box, rcut, sel)
+        positions, types, rows, owners = result
         rows = apply_pair_exclusion_nlist(rows, types, pair_excl)
+        if isinstance(result, SelectedSlots):
+            return result._replace(slots=rows)
         return positions, types, rows, owners
 
     def _build(

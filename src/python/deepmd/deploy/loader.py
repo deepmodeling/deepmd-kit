@@ -27,6 +27,8 @@ from deepmd.atomistic.frames import (
 from deepmd.atomistic.neighbors import (
     original_first_types,
     stable_id_rows,
+    validate_selected_rows,
+    validate_selected_shape,
 )
 from deepmd.atomistic.quantities import (
     ModelOutputs,
@@ -233,7 +235,27 @@ def _neighbors(
             raise ValueError("Whole-frame entries build their own neighbors")
         return ()
     if offsets is None or source is None or shifts is None:
-        raise ValueError("Candidates require offsets, source and image_shifts")
+        raise ValueError(f"{entry.layout} requires offsets, source and image_shifts")
+    if entry.layout == "selected":
+        if stable_ids is not None:
+            raise ValueError("Selected slots do not consume stable_ids")
+        assert entry.neighbor_slots is not None
+        # Device producers and the CPU SDK validate record values. A vacant
+        # batch must be checked before replacing its offsets for execution.
+        if types.is_cuda or (entry.requires_native and types.numel() > 0):
+            validate_selected_shape(
+                offsets, source, shifts, types, entry.neighbor_slots
+            )
+        else:
+            validate_selected_rows(
+                offsets,
+                source,
+                shifts,
+                types,
+                entry.boundary == "periodic",
+                entry.neighbor_slots,
+            )
+        return offsets, source, shifts
     if any(
         x.device != types.device or x.dtype != torch.int64
         for x in (offsets, source, shifts)
@@ -299,9 +321,18 @@ def _vacant_inputs(entry: Entry, args: list[torch.Tensor], nf: int) -> None:
     conditions or edges, while frame-level conditions and outputs remain
     those of the actual calculation.
     """
+    width = sum(entry.neighbor_slots or ())
     for i, (slot, arg) in enumerate(zip(entry.arguments, args, strict=True)):
         if slot.name == "offsets":
-            args[i] = arg.new_zeros(nf + 1)
+            args[i] = (
+                torch.arange(nf + 1, device=arg.device, dtype=arg.dtype) * width
+                if width
+                else arg.new_zeros(nf + 1)
+            )
+        elif slot.name == "source" and width:
+            args[i] = arg.new_full((nf * width,), -1)
+        elif slot.name == "image_shifts" and width:
+            args[i] = arg.new_zeros((nf * width, 3))
         elif "atom" in slot.axes:
             fill = -1 if slot.name == "atom_types" else 0
             args[i] = arg.new_full((nf, 1, *arg.shape[2:]), fill)

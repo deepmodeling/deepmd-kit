@@ -10,6 +10,8 @@ import torch
 
 from deepmd.atomistic.neighbors import (
     NeighborList,
+    SelectedTypeSlots,
+    validate_selected_rows,
 )
 from deepmd.dpmodel import (
     build,
@@ -18,15 +20,25 @@ from deepmd.dpmodel.neighbor.local.exclusions import (
     PairExclusions,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
+    AtomicNeighborhood,
+)
+from deepmd.dpmodel.neighbor.local.neighborhood import (
     build_batch_graph as reference_batch,
+)
+from deepmd.dpmodel.neighbor.local.neighborhood import (
+    selected_slots,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     mixed_slots,
     rank_candidate_rows,
+    ranked_graph_view,
     type_slots,
 )
 from deepmd.execution.geometry.batch import (
     build_batch_graph,
+)
+from deepmd.execution.geometry.candidates import (
+    CandidateRows,
 )
 from deepmd.execution.geometry.frames import (
     forward_graph,
@@ -374,6 +386,121 @@ def test_selected_image_slots(
     )
     torch.testing.assert_close(force[:, 0], points.new_tensor([0.0, 1.0, -1.0]))
     torch.testing.assert_close(virial[0, :, 0], points.new_full((3,), 0.2))
+
+
+class _SpeciesRows(NeighborList):
+    def __init__(self, rows: torch.Tensor) -> None:
+        self.rows = rows
+
+    def _build(
+        self,
+        coord: torch.Tensor,
+        atype: torch.Tensor,
+        box: torch.Tensor | None,
+        rcut: float,
+        sel: list[int],
+    ) -> SelectedTypeSlots:
+        owners = torch.arange(atype.shape[1], device=atype.device)[None]
+        return SelectedTypeSlots(coord, atype, self.rows, owners)
+
+
+@pytest.mark.parametrize("name", ["se_r", "se_e2_a", "se_e3"])
+@pytest.mark.parametrize("sel", [[2], [1, 0, 2]])
+def test_final_species_slots(name: str, sel: list[int]) -> None:
+    """Real and vacant statistics use the physical columns, including for one type."""
+    config = model_config(name)
+    config["type_map"] = config["type_map"][: len(sel)]
+    config["descriptor"].update(sel=sel, precision="float64")
+    model = build(config).to(env.DEVICE).eval()
+    atomic = model.atomic_model
+    layout = selected_slots(AtomicNeighborhood(atomic, True))
+    assert layout == tuple(sel)
+    descriptor = model.get_descriptor()
+    mean, scale = descriptor.get_stat_mean_and_stddev()
+    mean[:] = 0.1
+    mean[:, -1] = 0.4
+    scale[:, -1] = 2
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
+        dtype=torch.float64,
+        device=env.DEVICE,
+        requires_grad=True,
+    )
+    types = torch.tensor([[0, len(sel) - 1]], device=env.DEVICE)
+    width = sum(sel)
+    rows = types.new_full((1, 2, width), -1)
+    rows[0, 0, -1] = 1
+    rows[0, 1, 0] = 0
+    # The dense descriptor reads the exact supplied matrix independently
+    # of graph construction and of the reduction over vacant intervals.
+    expected = descriptor(coord, types, rows)[0][0]
+    (gradient,) = torch.autograd.grad(expected.sum(), coord)
+    assert gradient.abs().max() > 0
+    external = _SpeciesRows(rows)
+    physical = CandidateRows(
+        types.new_tensor([0, width, 2 * width]),
+        rows.flatten(),
+        types.new_zeros((2 * width, 3)),
+        None,
+        neighbor_slots=layout,
+    )
+    for inputs in ({"neighbor_list": external}, {"candidates": physical}):
+        graph, flat, _ = reference_batch(atomic, coord, types, None, **inputs)
+        actual = descriptor.call_graph(graph, flat).invariant
+        torch.testing.assert_close(actual, expected)
+        (pullback,) = torch.autograd.grad(actual.sum(), coord)
+        torch.testing.assert_close(pullback, gradient)
+
+
+def test_selected_hybrid_parent() -> None:
+    """Species children allocate from all parent columns after a mixed vacancy."""
+    config = model_config("hybrid")
+    for child in config["descriptor"]["list"]:
+        child["sel"] = [1, 1, 1]
+    atomic = build(config).to(env.DEVICE).eval().atomic_model
+    layout = selected_slots(AtomicNeighborhood(atomic, True))
+    assert layout == (3,)
+    types = torch.tensor([[0, 0, 1]], device=env.DEVICE)
+    coord = torch.zeros((1, 3, 3), dtype=torch.float64, device=env.DEVICE)
+    coord[0, :, 0] = coord.new_tensor([0, 1, 2])
+    rows = CandidateRows(
+        types.new_tensor([0, 3, 6, 9]),
+        types.new_tensor([1, -1, 2, -1, -1, -1, -1, -1, -1]),
+        types.new_zeros((9, 3)),
+        None,
+        neighbor_slots=layout,
+    )
+    graph, flat, _ = reference_batch(atomic, coord, types, None, candidates=rows)
+    assert mixed_slots(graph, 3).slot.tolist() == [0, 2]
+    child = ranked_graph_view(graph, 3, precision=None, prefix=False)
+    blocks = tuple(type_slots(child, flat, [1, 1, 1]))
+    assert [group.slot.tolist() for group in blocks] == [[0], [0], []]
+
+
+def test_selected_row_validation() -> None:
+    """Reject invalid records before gathering and recheck borrowed rows on reuse."""
+    types = torch.tensor([[0, 1, -1], [1, 0, 0]], device=env.DEVICE)
+    source = types.new_full((12,), -1)
+    shifts = types.new_zeros((12, 3))
+    offsets = torch.arange(0, 13, 2, device=env.DEVICE)
+
+    def check() -> None:
+        validate_selected_rows(offsets, source, shifts, types, True, (1, 1))
+
+    for invalid in (-2, 0, 2, 3, 6):
+        source[1] = invalid
+        with pytest.raises(ValueError):
+            check()
+    source[1] = 1
+    shifts[0, 0] = 1
+    with pytest.raises(ValueError):
+        check()
+    shifts[0, 0] = 0
+    offsets[1] = 1
+    with pytest.raises(ValueError):
+        check()
+    offsets[1] = 2
+    check()
 
 
 @pytest.mark.parametrize(

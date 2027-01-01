@@ -620,10 +620,10 @@ class SeGraphEnv(NamedTuple):
     """Environment rows of one species block with capacity W.
 
     The E selected edges have center indices ``dst`` and normalized
-    rows ``env`` with shape (E, D). Each of the N centers uses the
-    suffix of ``vacant`` starting at ``count``, its
-    number of occupied slots. The table has shape (ntypes, W, D) and
-    is indexed by center type and slot.
+    rows ``env`` with shape (E, D). The occupied slots form a prefix
+    of length ``count`` unless ``slot`` gives their physical columns.
+    The vacant table has shape (ntypes, W, D) and is indexed by center
+    type and slot.
     The optional boolean ``keep`` identifies edges eligible for angles.
     """
 
@@ -632,6 +632,7 @@ class SeGraphEnv(NamedTuple):
     env: Array
     vacant: Array
     keep: Array | None
+    slot: Array | None
 
 
 def se_graph_env(
@@ -680,6 +681,9 @@ def se_graph_env(
     if keep is not None:
         env = env * xp.astype(keep[:, None], env.dtype)
 
+    assigned = (
+        graph.selection is not None and graph.selection.assigned_slots is not None
+    )
     start = 0
     for tt, group in enumerate(groups):
         left, right = descriptor.sel_cumsum[tt : tt + 2]
@@ -690,6 +694,7 @@ def se_graph_env(
             env[start:end, :],
             vacant[:, left:right, :],
             None if keep is None else keep[start:end],
+            group.slot if assigned else None,
         )
         start = end
 

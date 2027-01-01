@@ -242,7 +242,7 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
     cuda = device.type == "cuda"
     magnetic = type(model) is NativeSpinEnergyModel
     if (
-        evaluate.target.layout == "domain"
+        evaluate.target.layout not in ("padded", "candidates")
         or type(model) not in (EnergyModel, LinearEnergyModel, NativeSpinEnergyModel)
         or type(atomic) not in (DPAtomicModel, LinearEnergyAtomicModel)
         or type(learned) is not DPAtomicModel

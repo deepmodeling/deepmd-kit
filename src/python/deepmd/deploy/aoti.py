@@ -63,9 +63,16 @@ def load_program(
             )
     inputs, outputs = map(treespec_loads, loader.get_call_spec())
     result = outputs.unflatten(range(outputs.num_leaves))
+    # Candidate and selected rows share tensor names and dtypes. Only the
+    # physical slot widths distinguish their semantics and type segments.
+    widths = json.loads(metadata.get("DEEPMD_NEIGHBOR_SLOTS", "[]"))
     if (
         json.loads(metadata.get("DEEPMD_INPUT_SIGNATURE", "null"))
         != [[slot.name, slot.dtype] for slot in entry.arguments]
+        or ("DEEPMD_NEIGHBOR_SLOTS" in metadata) != (entry.layout == "selected")
+        or not isinstance(widths, list)
+        or any(type(width) is not int for width in widths)
+        or tuple(widths) != (entry.neighbor_slots or ())
         or inputs.unflatten(range(inputs.num_leaves))
         != (tuple(range(len(entry.arguments))), {})
         or not isinstance(result, dict)

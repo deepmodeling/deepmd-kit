@@ -30,7 +30,9 @@ from deepmd.atomistic.cell import (
 from deepmd.atomistic.neighbors import (
     NeighborList,
     SelectedSlots,
+    SelectedTypeSlots,
     stable_id_rows,
+    validate_selected_rows,
 )
 from deepmd.dpmodel.definition.precision import (
     get_xp_precision,
@@ -568,7 +570,7 @@ def _full_graph(
 
 @dataclass(frozen=True, slots=True)
 class CandidateRows:
-    """Directed source rows and image shifts for one batch or partition."""
+    """Directed image rows with optional fixed physical slot assignments."""
 
     offsets: torch.Tensor
     source: torch.Tensor
@@ -576,6 +578,7 @@ class CandidateRows:
     stable_ids: torch.Tensor | None
     owned: int | None = None
     first_atom_type: torch.Tensor | None = None
+    neighbor_slots: tuple[int, ...] | None = None
 
     def checked_centers(self, nf: int, width: int, periodic: bool) -> torch.Tensor:
         """Validate frame membership and return the flattened center indices."""
@@ -612,10 +615,20 @@ class CandidateRows:
     ) -> ImageEdges:
         """Attach each candidate to its current image before any cutoff."""
         nf, width = types.shape
-        dst = self.checked_centers(nf, width, cell is not None)
-        # The position gather saves source indices for the force pullback.
-        # Inference tensors cannot be saved on the differentiation tape.
-        src = self.source.clone() if self.source.is_inference() else self.source
+        if self.neighbor_slots is None:
+            dst = self.checked_centers(nf, width, cell is not None)
+            # Inference tensors cannot be saved for the force pullback.
+            src = self.source.clone() if self.source.is_inference() else self.source
+        else:
+            dst, src = validate_selected_rows(
+                self.offsets,
+                self.source,
+                self.shifts,
+                types,
+                cell is not None,
+                self.neighbor_slots,
+            )
+            positions = torch.where((types >= 0)[..., None], positions, 0.0)
         shifts = self.shifts
         if cell is None:
             centers = positions
@@ -672,6 +685,21 @@ class CandidateRows:
         delta = images - centers[dst]
         distance = torch.linalg.vector_norm(delta.detach(), dim=-1)
         cutoff = atomic.get_rcut()
+        precision = atomic.ranked_edge_precision()
+        edge_dtype = get_xp_precision(torch, precision) if precision else None
+        if self.neighbor_slots is not None:
+            occupied = keep & (distance <= cutoff)
+            images = torch.where(occupied[:, None], images, centers[dst])
+            return ranked_image_graph(
+                ImageEdges(centers, dst, src, images),
+                types,
+                cutoff,
+                list(self.neighbor_slots),
+                pair_excl=atomic.pair_excl,
+                edge_dtype=edge_dtype,
+                occupied=occupied,
+                assigned_slots=True,
+            )
         selected = torch.nonzero(keep & (distance <= cutoff)).flatten()
         owners = src if edges.stable_ids is None else edges.stable_ids[src]
         order = nearest_neighbors(
@@ -683,14 +711,13 @@ class CandidateRows:
             shifts=shifts[selected] if cell is not None else None,
         )
         selected = selected[order]
-        precision = atomic.ranked_edge_precision()
         return ranked_image_graph(
             ImageEdges(centers, dst[selected], src[selected], images[selected]),
             types,
             cutoff,
             atomic.get_sel(),
             pair_excl=atomic.pair_excl,
-            edge_dtype=get_xp_precision(torch, precision) if precision else None,
+            edge_dtype=edge_dtype,
             sort_neighbors=atomic.need_sorted_nlist_for_lower(),
         )
 
@@ -796,7 +823,7 @@ def with_candidates(
     exchange: FrameExchange | None = None,
     first_atom_type: torch.Tensor | None = None,
 ) -> Evaluator:
-    """Bind directed candidate images to one calculation.
+    """Bind directed candidates or already selected slots to one calculation.
 
     In a partition the offsets describe owned centers, with the copies
     following those centers on the physical node axis. In complete frames
@@ -812,6 +839,20 @@ def with_candidates(
     """
     if evaluate.computation.neighborhood is None:
         raise ValueError("This calculation has no local neighborhood")
+    if evaluate.target.layout == "selected":
+        if stable_ids is not None or exchange is not None:
+            raise ValueError("Selected slots do not accept stable IDs or partitions")
+        if evaluate.neighbor_slots is None:
+            raise ValueError("This calculation has no selected slot layout")
+        rows = CandidateRows(
+            offsets,
+            source,
+            image_shifts,
+            None,
+            first_atom_type=first_atom_type,
+            neighbor_slots=evaluate.neighbor_slots,
+        )
+        return _bind_candidates(evaluate, rows)
     for value in (offsets, source, image_shifts, stable_ids):
         if value is not None and (
             value.device != evaluate.target.device or value.dtype != torch.int64
@@ -918,6 +959,7 @@ def build_external_graph(
     """
     xp = array_api_compat.array_namespace(coord, atype)
     distance = occupied = None
+    species_slots = False
     if not isinstance(neighbor_list, (NeighborList, ImageEdges)):
         if not array_api_compat.is_numpy_array(coord):
             raise TypeError("ASE requires NumPy inputs or precomputed ImageEdges.")
@@ -941,6 +983,11 @@ def build_external_graph(
             xp.reshape(coord, (nf, nloc, 3)), atype, box, rcut, sel
         )
         selected = isinstance(result, SelectedSlots)
+        species_slots = isinstance(result, SelectedTypeSlots)
+        if species_slots:
+            if mixed_types or sort_neighbors or result.slots.shape[-1] != sum(sel):
+                raise ValueError("Expected complete final species blocks")
+            _check_type_slots(result, atype, sel)
         if selected:
             sort_neighbors = False
         edges, occupied = _candidate_images(
@@ -958,8 +1005,42 @@ def build_external_graph(
         occupied=occupied,
         distance=distance,
         mixed_types=mixed_types,
+        assigned_slots=species_slots,
         with_csr=with_csr,
     )
+
+
+def _check_type_slots(result: SelectedTypeSlots, atype: Array, sel: list[int]) -> None:
+    """Check extended image indices against their declared species blocks."""
+    xp = array_api_compat.array_namespace(result.slots)
+    nf, nloc, width = result.slots.shape
+    rows = xp.reshape(result.slots, (nf, nloc * width))
+    xp_check_all(
+        (rows >= -1) & (rows < result.types.shape[1]),
+        "Selected source is outside the image table",
+    )
+    indices = xp.where(rows >= 0, rows, 0)
+    types = xp.take_along_axis(result.types, indices, axis=1)
+    owners = xp.take_along_axis(result.owners, indices, axis=1)
+    xp_check_all(
+        (rows < 0) | ((owners >= 0) & (owners < nloc)),
+        "Selected image requires a local owner",
+    )
+    local = xp.take_along_axis(atype, xp.where(rows < 0, 0, owners), axis=1)
+    types = xp.reshape(types, result.slots.shape)
+    xp_check_all(
+        (result.slots < 0)
+        | ((atype[:, :, None] >= 0) & (types == xp.reshape(local, types.shape))),
+        "Selected images must match their physical atom types",
+    )
+    start = 0
+    for species, size in enumerate(sel):
+        block = slice(start, start + size)
+        xp_check_all(
+            (result.slots[:, :, block] < 0) | (types[:, :, block] == species),
+            "Selected source type does not match its slot block",
+        )
+        start += size
 
 
 def _candidate_images(

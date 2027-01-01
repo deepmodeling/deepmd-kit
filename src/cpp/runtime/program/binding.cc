@@ -85,6 +85,21 @@ void check_signature(Loader& runner, const DP_EntryInfo& entry) {
   verify(signature != metadata.end() &&
              Json::parse(signature->second, nullptr, false) == arguments,
          "AOTInductor input signature disagrees with the entry.");
+  // A candidate program can take the same three tensors. Bind the physical
+  // column assignment independently of tensor names, dtypes and total width.
+  const auto slots = metadata.find("DEEPMD_NEIGHBOR_SLOTS");
+  verify((slots != metadata.end()) == (entry.layout == DP_SELECTED),
+         "AOTInductor neighbor layout disagrees with the entry.");
+  if (slots != metadata.end()) {
+    const auto widths = Json::parse(slots->second, nullptr, false);
+    verify(widths.is_array() && widths.size() == entry.neighbor_slot_count &&
+               std::equal(widths.begin(), widths.end(), entry.neighbor_slots,
+                          [](const Json& width, int64_t expected) {
+                            return width.is_number_unsigned() &&
+                                   width.get<uint64_t>() == uint64_t(expected);
+                          }),
+           "AOTInductor neighbor slots disagree with the entry.");
+  }
   const auto spec = runner.get_call_spec();
   const auto inputs = Json::parse(spec.at(0)).at(1).at("children_spec");
   const auto outputs = Json::parse(spec.at(1)).at(1);

@@ -76,13 +76,14 @@ class Target:
     """Execution device and the neighborhood supplied by the caller.
 
     Padded frames use the model's search. Candidate rows describe directed
-    images of complete frames. Domain rows require a partition and exchange.
+    images of complete frames. Selected rows preserve all physical columns
+    and holes in a complete frame. Domain rows require a partition and exchange.
     Geometry uses the interface precision unless a session fixes its own
     floating-point dtype for coordinates, neighbor selection and forces.
     """
 
     device: torch.device
-    layout: Literal["padded", "candidates", "domain"] = "padded"
+    layout: Literal["padded", "candidates", "selected", "domain"] = "padded"
     geometry_dtype: torch.dtype | None = None
 
     def __post_init__(self) -> None:
@@ -92,7 +93,7 @@ class Target:
             resolve_device,
         )
 
-        if self.layout not in ("padded", "candidates", "domain"):
+        if self.layout not in ("padded", "candidates", "selected", "domain"):
             raise ValueError(f"Unknown execution layout {self.layout!r}")
         if self.geometry_dtype not in (None, torch.float32, torch.float64):
             raise ValueError(
@@ -134,6 +135,7 @@ class Evaluator:
     frame_program: Callable[..., DirectValues] | None = None
     kernel: Callable[..., DirectValues] | None = None
     operators: tuple[str, ...] = ()
+    neighbor_slots: tuple[int, ...] | None = None
 
     @property
     def frame_requirements(self) -> FrameRequirements:
@@ -202,7 +204,8 @@ class Evaluator:
         )
 
         if (
-            not self.supports_candidates
+            self.target.layout == "selected"
+            or not self.supports_candidates
             or self.model.atomic_model.requires_complete_frames()
             or self.request.features
         ):
@@ -230,6 +233,20 @@ class Evaluator:
         )
 
     @property
+    def neighbor_specs(self) -> dict[str, QuantitySpec]:
+        """Ordered neighborhood tensors, excluding the domain exchange."""
+        from deepmd.atomistic.neighbors import (
+            candidate_specs,
+        )
+
+        if self.target.layout == "padded":
+            return {}
+        return candidate_specs(
+            stable_ids=self.target.layout != "selected"
+            and self.computation.bounded_neighbors
+        )
+
+    @property
     def input_specs(
         self,
     ) -> dict[
@@ -239,15 +256,7 @@ class Evaluator:
         | tuple[QuantitySpec | None, ...]
         | type[Partition],
     ]:
-        inputs = {"frames": self.frame_requirements}
-        if self.target.layout != "padded":
-            from deepmd.atomistic.neighbors import (
-                candidate_specs,
-            )
-
-            inputs.update(
-                candidate_specs(stable_ids=self.computation.bounded_neighbors)
-            )
+        inputs = {"frames": self.frame_requirements, **self.neighbor_specs}
         if self.target.layout == "domain":
             from deepmd.execution.exchange.rows import (
                 Partition,
@@ -278,6 +287,11 @@ class Evaluator:
         partition: Partition | None = None,
     ) -> ModelOutputs | Prediction:
         """Evaluate a batch of complete frames or one spatial partition.
+
+        For selected rows, each of the F * S frame slots has exactly
+        sum(neighbor_slots) records in model order. Sources are absolute
+        slots in the same frame or -1 for a hole with zero image shift.
+        The three neighbor tensors are int64 on the target device.
 
         For a domain, positions, types and site conditions are in owned-then-copy
         order. Offsets have shape (O + 1,) for O owned centers. Sources index
@@ -370,7 +384,9 @@ class Evaluator:
             )
 
             if offsets is None or source is None or image_shifts is None:
-                raise ValueError("Candidates require offsets, source and image_shifts")
+                raise ValueError(
+                    f"{self.target.layout} inputs require offsets, source and image_shifts"
+                )
             if stable_ids is not None and "stable_ids" not in self.input_specs:
                 raise ValueError("This calculation does not consume stable_ids")
             if (
@@ -548,7 +564,23 @@ def _resolve(
             result = replace(result, computation=selected)
     if target.layout == "candidates" and not result.supports_candidates:
         raise ValueError("This calculation cannot use external candidates")
-    if target.layout != "padded" and model.needs_first_atom_type():
+    if target.layout == "selected":
+        from deepmd.dpmodel.neighbor.local.neighborhood import (
+            selected_slots,
+        )
+
+        if request.step is not None:
+            raise ValueError("Selected slots cannot cover displaced force differences")
+        slots = selected_slots(selected.neighborhood)
+        if (
+            not result.supports_candidates
+            or not selected.bounded_neighbors
+            or selected.site_offsets is not None
+            or slots is None
+        ):
+            raise ValueError("This calculation cannot use selected neighbor slots")
+        result = replace(result, neighbor_slots=slots)
+    if target.layout in ("candidates", "domain") and model.needs_first_atom_type():
         frames = selected.frame_requirements
         frames = replace(
             frames,
@@ -607,7 +639,7 @@ def bind(
         return evaluator
     if target.layout != "padded":
         if graph_method is not None or compile:
-            raise ValueError("Explicit candidates cannot use an internal graph plan")
+            raise ValueError("External neighbors cannot use an internal graph plan")
         return evaluator
     if graph_method is None and not compile:
         from deepmd.execution.geometry.candidates import (

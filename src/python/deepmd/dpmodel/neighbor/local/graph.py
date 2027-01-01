@@ -97,6 +97,8 @@ class NeighborSelection:
     """Reserved query type for vacant slots, or -1 for the descriptor's default."""
     first_atom_type: Array | None = None
     """Type at the original first slot, one per supplied physical frame."""
+    assigned_slots: tuple[int, ...] | None = None
+    """Physical slot layout at this level, cleared when allocating child views."""
 
 
 @dataclass

@@ -36,10 +36,20 @@ def main() -> None:
     model = source_model(data)
     deploy.freeze(model, directory / "deeppot_sea.pt2")
     request = execution.Request(outputs=("energy", "force", "virial", "atom_energy"))
+    # Each oxygen in the water fixture has at most one oxygen neighbor.
+    # Scaling both statistics preserves the vacant second column and halves
+    # the raw environment contribution when a caller occupies that column.
+    mean, scale = model.get_descriptor().get_stat_mean_and_stddev()
+    mean[0, 1] *= 2
+    scale[0, 1] *= 2
+    device = resolve_device()
     deploy.freeze(
         model,
         directory / "deeppot_sea_no_atomic_virial.pt2",
-        entries=((request, execution.Target(resolve_device())),),
+        entries=(
+            (request, execution.Target(device)),
+            (request, execution.Target(device, "selected")),
+        ),
     )
 
     # The masked driver excludes the coincident pair in the MPI deviation test.

@@ -15,6 +15,9 @@ from deepmd.dpmodel.descriptor.se.embedding import (
     se_embedding,
     se_graph_env,
 )
+from deepmd.dpmodel.neighbor.local.selection import (
+    vacant_intervals,
+)
 from deepmd.tensors.array_api import (
     Array,
     xp_add_at,
@@ -85,8 +88,9 @@ def moment_input(value: Array) -> Array:
     return xp.astype(value, xp.result_type(value.dtype, xp.float32), copy=False)
 
 
-def _vacant_sum(vacant: Array, atype: Array, count: Array) -> Array:
-    """Sum the suffix of unoccupied slots for each center."""
+def _vacant_sum(vacant: Array, atype: Array, group: SeGraphEnv) -> Array:
+    """Sum vacant suffixes or gaps between assigned species slots."""
+    count = group.count
     xp = array_api_compat.array_namespace(vacant)
     ntypes, width = vacant.shape[:2]
     # A center with k real neighbors uses slots [k, width) of its type.
@@ -95,7 +99,12 @@ def _vacant_sum(vacant: Array, atype: Array, count: Array) -> Array:
     sums = xp.cumulative_sum(rows, axis=1, include_initial=True)
     shape = (ntypes * (width + 1), *vacant.shape[2:])
     sums = xp.reshape(sums, shape)
-    return xp_take_rows(sums, atype * (width + 1) + (width - count))
+    if group.slot is None:
+        return xp_take_rows(sums, atype * (width + 1) + (width - count))
+    owner, lo, hi = vacant_intervals(count, group.slot, width)
+    end = xp_take_rows(atype, owner) * (width + 1) + width
+    gaps = xp_take_rows(sums, end - lo) - xp_take_rows(sums, end - hi)
+    return segment_sum(gaps, owner, count.shape[0])
 
 
 def project_edges(
@@ -167,10 +176,10 @@ def _species_sum(
     vacant, real = _embed(descriptor, species, group, atype, lookup)
     vacant, real = moment_input(vacant), moment_input(real)
     if radial_only:
-        return xp_add_at(_vacant_sum(vacant, atype, group.count), group.dst, real)
+        return xp_add_at(_vacant_sum(vacant, atype, group), group.dst, real)
 
     product = moment_input(group.vacant)[..., :, None] * vacant[..., None, :]
-    missing = _vacant_sum(product, atype, group.count)
+    missing = _vacant_sum(product, atype, group)
     return project_edges(group.dst, group.count, moment_input(group.env), real, missing)
 
 

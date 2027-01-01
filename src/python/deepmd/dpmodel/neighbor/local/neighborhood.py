@@ -429,6 +429,35 @@ class AtomicNeighborhood:
         )
 
 
+def selected_slots(neighborhood: object) -> tuple[int, ...] | None:
+    """Return the physical row contract of a bounded atom-only calculation.
+
+    A composite consumes the complete mixed parent ranking. Its children
+    still apply their prefixes, cutoffs and species quotas to that row.
+    Only an independent species descriptor consumes final type blocks.
+    """
+    if not isinstance(neighborhood, AtomicNeighborhood) or not neighborhood.bounded:
+        return None
+    atomic = neighborhood.atomic
+    if (
+        atomic.requires_complete_frames()
+        or atomic.requires_full_neighbors()
+        or not atomic.supports_ranked_neighbors()
+    ):
+        return None
+    sel = tuple(atomic.get_sel())
+    if any(width < 0 for width in sel) or sum(sel) <= 0:
+        return None
+    if atomic.mixed_types():
+        return (sum(sel),)
+    descriptor = getattr(atomic, "descriptor", None)
+    if descriptor is None:
+        return None
+    if any(child is not descriptor for child in descriptor.iter_leaf_descriptors()):
+        return (sum(sel),)
+    return sel if len(sel) == atomic.get_ntypes() else None
+
+
 def build_batch_graph(
     atomic: "BaseAtomicModel",
     coord: Array,

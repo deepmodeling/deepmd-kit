@@ -684,7 +684,10 @@ def _ranked_selection(
         )
         graph = graph.mask_edges(distance <= rcut)
     return replace(
-        graph, selection=replace(selection, limit=limit, preserve_holes=True)
+        graph,
+        selection=replace(
+            selection, limit=limit, preserve_holes=True, assigned_slots=None
+        ),
     )
 
 
@@ -719,8 +722,22 @@ def _species_rows(
     """Yield selected masks, slot numbers and counts in center order."""
     xp = array_api_compat.array_namespace(dst)
     rows = _center_rows(graph, dst, n_nodes)
+    assigned = (
+        graph.selection is not None and graph.selection.assigned_slots is not None
+    )
+    if assigned:
+        if tuple(sel) != graph.selection.assigned_slots:
+            raise ValueError("The selected species blocks do not match the descriptor")
+        column = xp_index_iota(dst) - xp_take_rows(rows, dst)
+        start = 0
     for species, width in enumerate(sel):
         active = valid & (src_type == species)
+        if assigned:
+            slot = column - start
+            start += width
+            _, counts = _masked_positions(active, rows)
+            yield active, slot, counts[1:] - counts[:-1]
+            continue
         position, starts = _masked_positions(active, rows)
         slot = position - xp_take_rows(starts, dst)
         count = xp.clip(starts[1:] - starts[:-1], max=width)
@@ -742,7 +759,7 @@ def ordered_type_mask(graph: NeighborGraph, atype: Array, sel: Sequence[int]) ->
 def type_slots(
     graph: NeighborGraph, atype: Array, sel: Sequence[int]
 ) -> Iterator[TypeSlots]:
-    """Assign slots within the surviving distance-ordered rows of each center."""
+    """Read assigned columns or allocate each species from the mixed parent row."""
     xp = array_api_compat.array_namespace(atype)
     src_type = xp_take_rows(atype, graph.edge_index[0, :])
     dst, valid, src_type, order = _center_order(graph, src_type)
@@ -764,18 +781,16 @@ def subslots(graph: NeighborGraph, slots: TypeSlots, keep: Array) -> TypeSlots:
     return TypeSlots(edges, xp_take_rows(slots.slot, ids), rows[1:] - rows[:-1])
 
 
-def _vacant_intervals(
+def vacant_intervals(
     count: Array,
     slot: Array | None,
-    atype: Array,
     width: int,
 ) -> tuple[Array, Array, Array]:
-    """Return each vacancy interval in the flattened type-by-slot table."""
+    """Return each vacancy interval as its owner and local slot bounds."""
     xp = array_api_compat.array_namespace(count)
     centers = xp_index_iota(count)
-    base = xp.astype(atype, xp.int64, copy=False) * width
     if slot is None:
-        return centers, base + count, base + width
+        return centers, count, xp.full_like(count, width)
 
     # Each occupied slot closes a gap. One additional boundary per center
     # closes the final gap, including the entire row of an isolated center.
@@ -791,8 +806,7 @@ def _vacant_intervals(
     following = xp.where(final, 0, rank + 1)
     origin = xp.zeros((1,), dtype=rank.dtype, device=array_api_compat.device(rank))
     start = xp.concat((origin, following))[:-1]
-    offset = xp_take_rows(base, owner)
-    return owner, start + offset, end + offset
+    return owner, start, end
 
 
 def vacant_rows(
@@ -831,7 +845,10 @@ def vacant_rows(
     # A gap [lo, hi) intersects the runs starting before hi, except those
     # ending before lo. Prefix counts give both bounds on the run index.
     begin, stop = prefix(starts), prefix(ends)
-    center, lo, hi = _vacant_intervals(count, slot, atype, empty.shape[1])
+    center, lo, hi = vacant_intervals(count, slot, empty.shape[1])
+    base = xp.astype(atype, xp.int64, copy=False) * empty.shape[1]
+    offset = base if slot is None else xp_take_rows(base, center)
+    lo, hi = lo + offset, hi + offset
     first = xp_take_rows(stop, lo)
     limit = xp_take_rows(begin, hi)
     size = xp.where(hi > lo, limit - first, xp.zeros_like(first))
@@ -906,15 +923,16 @@ def ranked_image_graph(
     coord_dtype: Any | None = None,
     sort_neighbors: bool = False,
     mixed_types: bool = True,
+    assigned_slots: bool = False,
     occupied: Array | None = None,
     distance: Array | None = None,
     with_csr: bool = False,
 ) -> NeighborGraph:
     """Bind selected images at the precisions of the descriptor and its input.
 
-    Providers with separate species budgets assign them before the final
-    distance check. A hole has a safe lookup index but does not consume a
-    species quota. Pair exclusions do not admit replacement neighbors.
+    A mixed parent row allocates species quotas from surviving images.
+    Final species blocks retain their columns through masking and pair
+    exclusions. A hole always has a safe lookup index.
     CSR views are attached after exclusions and any distance reordering.
     """
     xp = array_api_compat.array_namespace(atype)
@@ -945,9 +963,10 @@ def ranked_image_graph(
             physical,
             preserve_holes=not sort_neighbors,
             sources=sources,
+            assigned_slots=tuple(sel) if assigned_slots else None,
         ),
     )
-    if occupied is not None and not mixed_types:
+    if occupied is not None and not mixed_types and not assigned_slots:
         graph.edge_mask = ordered_type_mask(graph, xp.reshape(atype, (-1,)), sel)
     if distance is not None:
         graph.edge_mask &= distance <= rcut

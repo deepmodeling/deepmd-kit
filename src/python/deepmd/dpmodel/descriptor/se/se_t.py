@@ -224,6 +224,7 @@ class DescrptSeT(SpeciesSE):
                 group.env,
                 group.vacant if has_mean else None,
                 atype,
+                slot=group.slot,
                 keep=group.keep,
             )
             for group in se_graph_env(self, graph, atype)

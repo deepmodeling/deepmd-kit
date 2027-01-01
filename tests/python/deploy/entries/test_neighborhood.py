@@ -14,6 +14,8 @@ import torch
 
 from deepmd import (
     checkpoint,
+    deploy,
+    execution,
     infer,
 )
 from deepmd.atomistic.frames import (
@@ -21,6 +23,9 @@ from deepmd.atomistic.frames import (
 )
 from deepmd.dpmodel import (
     build,
+)
+from deepmd.dpmodel.composition.evaluation.selection import (
+    EnergyModel,
 )
 from deepmd.execution.geometry.frames import (
     forward_graph,
@@ -40,6 +45,7 @@ from tests.cases.model_inputs.parameters import (
 from tests.python.deploy.entries.frames import (
     ENERGY,
     freeze_frames,
+    rewrite_manifest,
 )
 from tests.support.execution.atomic_energy import (
     atomic_energy_reference,
@@ -53,10 +59,11 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     config = deepcopy(DPA1_CONFIG)
     config["pair_exclude_types"] = [[0, 1]]
     reference = build(config).cpu().eval()
-    mean, _ = reference.get_descriptor().get_stat_mean_and_stddev()
+    mean, scale = reference.get_descriptor().get_stat_mean_and_stddev()
     mean.fill_(0.01)
     # An excluded nearest neighbor leaves the surviving pair in a later slot.
     mean[:, 0, :] *= 2
+    scale[:, 1, :] *= 2
     # Each frame supplies its own first atom's type to vacant concat slots.
     order = np.array([[0, 1, 2, 3], [1, 0, 2, 3]])
     coord = np.array(
@@ -98,7 +105,21 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     ).reshape(coord.shape)
 
     reference.restore_neighborhood(True)
-    frozen = freeze_frames(reference, tmp_path / "slots.pt2", ENERGY[:3])
+    path = tmp_path / "slots.pt2"
+    request = execution.Request(ENERGY[:3])
+    device = torch.device("cpu")
+    padded = execution.Target(device)
+    candidates = execution.Target(device, "candidates")
+    selected = execution.Target(device, "selected")
+    artifact = deploy.freeze(
+        reference,
+        path,
+        entries=tuple((request, t) for t in (candidates, selected, padded)),
+    )
+    frozen = deploy.load(
+        path, request=request, target=padded, expected=artifact.identity
+    )
+    assert frozen.entry(False).neighbor_slots is None
     actual = frozen(AtomicFrames(positions, types))
     np.testing.assert_allclose(
         actual["energy"], expected_energy[:, 0], rtol=1e-10, atol=1e-10
@@ -108,6 +129,113 @@ def test_dpa1_preserves_vacant_slots(tmp_path: Path) -> None:
     np.testing.assert_allclose(
         actual["virial"], expected_virial, rtol=1e-10, atol=1e-10
     )
+    _check_selected_dimers(reference, path, selected)
+
+
+def _check_selected_dimers(
+    model: EnergyModel, path: Path, target: execution.Target
+) -> None:
+    """Place the same periodic oxygen pair in different physical columns."""
+    width = sum(model.get_sel())
+    cell = torch.eye(3, dtype=torch.float64).repeat(2, 1, 1) * 14
+    positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [13.0, 0.25, 0.5]], dtype=torch.float64
+    ).repeat(2, 1, 1)
+    types = torch.zeros((2, 2), dtype=torch.int64)
+    frames = AtomicFrames(positions, types, pbc=True, cell=cell)
+
+    # Unwrap the dimer explicitly. The dense atomic equations consume local
+    # slots directly, independently of the deployment image and row adapters.
+    unwrapped = positions.clone()
+    unwrapped[:, 1] -= cell[:, 0]
+    unwrapped.requires_grad_()
+    slots = torch.full((2, 2, width), -1, dtype=torch.int64)
+    slots[0, :, 0] = slots[1, :, 1] = torch.tensor([1, 0])
+    atomic = model.atomic_model.forward_common_atomic(unwrapped, types, slots)
+    energy = atomic["energy"].sum(dim=(1, 2))
+    (gradient,) = torch.autograd.grad(energy.sum(), unwrapped)
+    force = -gradient
+    virial = force.transpose(1, 2) @ unwrapped.detach()
+    assert abs(energy[0] - energy[1]) > 1e-6
+    assert force[1].abs().max() > 1e-6
+
+    source = slots.clone()
+    source[1, :, 1] += 2
+    shifts = torch.zeros((*slots.shape, 3), dtype=torch.int64)
+    shifts[0, :, 0, 0] = shifts[1, :, 1, 0] = torch.tensor([-1, 1])
+    rows = {
+        "offsets": torch.arange(5) * width,
+        "source": source.flatten(),
+        "image_shifts": shifts.reshape(-1, 3),
+    }
+    request = execution.Request(ENERGY[:3])
+    with deploy.load(path, request=request, target=target) as selected:
+        assert selected.entry(True).neighbor_slots == (width,)
+        assert set(selected.input_specs) == {"frames", *rows}
+        with pytest.raises(ValueError, match="stable_ids"):
+            selected(frames, **rows, stable_ids=torch.arange(2))
+        empty = selected(
+            AtomicFrames(positions[:, :0], types[:, :0], pbc=True, cell=cell),
+            offsets=rows["offsets"][:1],
+            source=rows["source"][:0],
+            image_shifts=rows["image_shifts"][:0],
+        )
+        assert empty["force"].shape == (2, 0, 3)
+        torch.testing.assert_close(empty["energy"], torch.zeros_like(energy))
+        torch.testing.assert_close(empty["virial"], torch.zeros_like(virial))
+    with infer.open_session(path, device="cpu", neighbor_skin=0.25) as session:
+        ordinary = session.prepare(outputs=ENERGY[:3])
+        external = session.prepare(outputs=ENERGY[:3], target=target)
+        before = ordinary(frames)
+        actual = external(frames, **rows)
+        after = ordinary(frames)
+        for name, expected in zip(ENERGY[:3], (energy, force, virial), strict=True):
+            torch.testing.assert_close(actual[name], expected, rtol=1e-10, atol=1e-10)
+            for result in (before, after):
+                torch.testing.assert_close(
+                    result[name],
+                    expected[:1].expand_as(expected),
+                    rtol=1e-10,
+                    atol=1e-10,
+                )
+    _check_slot_signatures(path, frames, rows)
+
+
+def _check_slot_signatures(
+    path: Path, frames: AtomicFrames, rows: dict[str, torch.Tensor]
+) -> None:
+    """Reject compatible tensor signatures that describe different physics."""
+
+    def split(manifest: dict) -> None:
+        for entry in manifest["entries"]:
+            if entry["layout"] == "selected":
+                entry["neighbor_slots"].append(0)
+
+    def relabel(manifest: dict) -> None:
+        entries = [e for e in manifest["entries"] if e["layout"] == "selected"]
+        manifest["entries"] = entries
+        for entry in entries:
+            entry["layout"] = "candidates"
+            del entry["neighbor_slots"]
+
+    occupied = rows["source"] >= 0
+    candidates = {
+        "offsets": torch.arange(5),
+        "source": rows["source"][occupied],
+        "image_shifts": rows["image_shifts"][occupied],
+    }
+    request = execution.Request(ENERGY[:3])
+    device = torch.device("cpu")
+    for target, change, inputs in (
+        (execution.Target(device, "selected"), split, rows),
+        (execution.Target(device, "candidates"), relabel, candidates),
+    ):
+        altered = rewrite_manifest(path, path.with_name(f"{target.layout}.pt2"), change)
+        with deploy.load(altered, request=request, target=target) as evaluate:
+            with pytest.raises(
+                ValueError, match=r"Call signature|input signature|AOTInductor neighbor"
+            ):
+                evaluate(frames, **inputs)
 
 
 @pytest.mark.parametrize(("family", "width"), [("dpa1", 2), ("dpa4", 2), ("dpa4.5", 1)])

@@ -57,7 +57,9 @@ with your filenames and the intended `DEVICE`.
   the intended task, elements and electronic state before freezing.
   See `dp skills read deepmd-finetune references/dpa4.md`.
 - Freezing preserves neighbor limits and physical cutoffs. The input
-  layout determines who supplies candidate neighbors. Check the
+  layout determines who selects neighbors. If the host supplies
+  preassigned columns, use the explicit Python `selected` export in
+  `dp skills read deepmd-simulation references/sdk.md`. Check the
   declared layouts, boundary conditions and required fields against
   the client before using the program.
 - Freezing preserves the source periodic summation method. Request

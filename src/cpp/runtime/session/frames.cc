@@ -47,30 +47,42 @@ at::Tensor index_vector(Arrays& arrays,
   return value;
 }
 
-struct Candidates {
+struct NeighborRows {
   at::Tensor offsets;
   at::Tensor source;
   at::Tensor shifts;
 
-  Candidates(Arrays& arrays,
-             const Batch& batch,
-             const DP_EntryInfo& entry,
-             const DP_Neighbors& input,
-             const DP_Partition* domain)
+  NeighborRows(Arrays& arrays,
+               const Batch& batch,
+               const DP_EntryInfo& entry,
+               const DP_Neighbors& input,
+               const DP_Partition* domain,
+               const at::Tensor& types)
       : offsets(index_vector(arrays, input.offsets, "offsets").contiguous()),
         source(index_vector(arrays, input.source, "source").contiguous()),
         shifts(arrays.read(input.image_shifts, "image_shifts")) {
     const auto slots = domain ? domain->owned_count : batch.begin(batch.frames);
     const auto edges = source.numel();
-    check_extent(edges, entry.edge_count, 0, "candidate edges");
+    check_extent(edges, entry.edge_count, 0, "neighbor records");
     require(shifts.scalar_type() == at::kLong &&
                 shifts.sizes() == at::IntArrayRef{edges, 3},
             "Expected int64 image shifts with shape (E,3).");
     require(offsets.numel() == slots + 1,
-            "Expected one candidate row per slot.");
+            "Expected one neighbor row per center.");
+    int64_t width = 0;
+    if (entry.layout == DP_SELECTED) {
+      width = std::accumulate(entry.neighbor_slots,
+                              entry.neighbor_slots + entry.neighbor_slot_count,
+                              int64_t{0});
+      constexpr int64_t max_records = INT64_MAX / (3 * sizeof(int64_t));
+      require(width <= max_records / (batch.frames * batch.atoms),
+              "Padded image shift storage overflows.");
+      require(edges == slots * width,
+              "Expected one record per selected neighbor slot.");
+    }
     if (source.is_cuda()) {
-      // CUDA producers establish the CSR and frame membership invariants
-      // before submission. Device indices remain on the producer stream.
+      // CUDA producers establish row, occupancy and frame membership
+      // invariants before submission. Indices stay on the producer stream.
       return;
     }
     require(entry.boundary == DP_PERIODIC || !shifts.any().item<bool>(),
@@ -78,7 +90,11 @@ struct Candidates {
     const auto* rows = offsets.const_data_ptr<int64_t>();
     const auto* columns = source.const_data_ptr<int64_t>();
     require(rows[0] == 0 && rows[slots] == edges,
-            "Candidate offsets must span every edge.");
+            "Neighbor offsets must span every record.");
+    if (width) {
+      selected(batch, entry, types, width);
+      return;
+    }
     for (int64_t f = 0; f < batch.frames; ++f) {
       const auto begin = batch.begin(f);
       const auto end = batch.begin(f + 1);
@@ -105,6 +121,67 @@ struct Candidates {
       offsets = std::move(padded);
       source = batch.row_map.index_select(0, source);
     }
+  }
+
+  void selected(const Batch& batch,
+                const DP_EntryInfo& entry,
+                const at::Tensor& types,
+                int64_t width) {
+    const auto* rows = offsets.const_data_ptr<int64_t>();
+    const auto* columns = source.const_data_ptr<int64_t>();
+    const auto images = shifts.accessor<int64_t, 2>();
+    const auto species = types.accessor<int64_t, 2>();
+    auto check_row = [&](int64_t f, int64_t begin, int64_t end, int64_t i) {
+      require(rows[i + 1] == (i + 1) * width,
+              "Each selected row must have the declared slot width.");
+      auto edge = rows[i];
+      for (size_t t = 0; t < entry.neighbor_slot_count; ++t) {
+        const auto stop = edge + entry.neighbor_slots[t];
+        for (; edge < stop; ++edge) {
+          const auto j = columns[edge];
+          if (j == -1) {
+            require(!images[edge][0] && !images[edge][1] && !images[edge][2],
+                    "Empty neighbor slots require zero image shifts.");
+            continue;
+          }
+          require(j >= begin && j < end,
+                  "Selected source must belong to the center's frame.");
+          const auto type = species[f][j - begin];
+          require(species[f][i - begin] >= 0 && type >= 0,
+                  "Selected neighbors require occupied endpoints.");
+          require(
+              entry.neighbor_slot_count == 1 || type == static_cast<int64_t>(t),
+              "Selected source lies in the wrong type segment.");
+        }
+      }
+    };
+    for (int64_t f = 0; f < batch.frames; ++f) {
+      const auto begin = batch.begin(f);
+      const auto end = batch.begin(f + 1);
+      for (int64_t i = begin; i < end; ++i) {
+        check_row(f, begin, end, i);
+      }
+    }
+    if (!batch.row_map.defined()) {
+      return;
+    }
+    // Translate validated absolute indices only. Each additional padded
+    // center contributes a full row of holes, preserving physical columns.
+    const auto* mapping = batch.row_map.const_data_ptr<int64_t>();
+    auto mapped = source.new_full({batch.frames * batch.atoms * width}, -1);
+    auto* out = mapped.mutable_data_ptr<int64_t>();
+    for (int64_t i = 0; i < batch.row_map.numel(); ++i) {
+      auto* row = out + mapping[i] * width;
+      for (int64_t e = rows[i]; e < rows[i + 1]; ++e) {
+        if (columns[e] != -1) {
+          row[e - rows[i]] = mapping[columns[e]];
+        }
+      }
+    }
+    source = std::move(mapped);
+    shifts = batch.padded(shifts.reshape({-1, width, 3}), 0).view({-1, 3});
+    offsets = at::arange(batch.frames * batch.atoms + 1, offsets.options())
+                  .mul_(width);
   }
 };
 
@@ -606,7 +683,7 @@ Batch::Batch(Arrays& arrays,
     require(point_offsets.numel() - 1 == frames,
             "Point offsets must match the number of frames.");
   }
-  if (!input.slot_offsets || entry.layout != DP_CANDIDATES) {
+  if (!input.slot_offsets || entry.layout == DP_PADDED) {
     return;
   }
   require(frames <= INT64_MAX / atoms / 3 / positions.element_size(),
@@ -695,7 +772,8 @@ Inputs::Inputs(Arrays& arrays,
                    arrays.device.is_cuda() && bool(session.runner.installed)));
   }
   if (call.neighbors) {
-    Candidates edges(arrays, batch, entry, *call.neighbors, call.partition);
+    NeighborRows edges(arrays, batch, entry, *call.neighbors, call.partition,
+                       slots.types);
     arguments.push_back(std::move(edges.offsets));
     arguments.push_back(std::move(edges.source));
     arguments.push_back(std::move(edges.shifts));

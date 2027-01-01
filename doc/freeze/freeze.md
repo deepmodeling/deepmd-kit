@@ -59,10 +59,13 @@ task needs a complete nonperiodic molecule.
 ## Prepare for a simulation
 
 Check the device, boundary conditions, inputs and outputs of each
-entry with `dp show model.pt2 deployment --json`. The input layout
-determines whether the program receives a complete structure or
-external neighbor candidates. A client using external candidates
-must provide every neighbor required by the model, including periodic
+entry with `dp show model.pt2 deployment --json`. Use `padded` for
+internal search. For a host that already assigns
+physical neighbor columns, explicitly freeze a `selected` entry with
+Python and retain empty columns. See the [SDK example](/skills/deepmd-simulation/references/sdk.md#freeze-and-call-selected-rows-from-python)
+for the matching load and session calls. LAMMPS uses `candidates` or
+`domain`. A client using external candidates must provide every
+neighbor required by the model, including periodic
 images. A multi-rank calculation also needs support for the actual
 domain exchanges. Check the [LAMMPS guide](../third-party/lammps-command.md)
 and test a static structure at the intended rank count.

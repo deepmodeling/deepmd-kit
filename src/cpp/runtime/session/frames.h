@@ -24,7 +24,7 @@ struct Arrays {
 };
 
 // Complete frames retain independent atom and point boundaries until a
-// rectangular slice is passed to the runner. Only candidate CSR batches
+// rectangular slice is passed to the runner. External neighbor rows
 // use row_map to translate absolute source slots to padded indices.
 struct Batch {
   int64_t frames = 0;
