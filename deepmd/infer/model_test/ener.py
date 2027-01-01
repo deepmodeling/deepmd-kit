@@ -4,33 +4,36 @@
 from dataclasses import (
     dataclass,
 )
-from pathlib import (
-    Path,
-)
 from typing import (
     TYPE_CHECKING,
+    Any,
     ClassVar,
     NamedTuple,
 )
 
 import numpy as np
 
-from deepmd.infer.model_test.base import (
-    ChunkContext,
-    ModelTester,
-    save_txt_file,
-)
-from deepmd.utils.data import (
+from deepmd.data.reader import (
     DeepmdData,
 )
-from deepmd.utils.eval_metrics import (
+from deepmd.evaluation.metrics import (
     DP_TEST_HESSIAN_METRIC_KEYS,
     DP_TEST_SPIN_WEIGHTED_METRIC_KEYS,
     DP_TEST_WEIGHTED_FORCE_METRIC_KEYS,
     DP_TEST_WEIGHTED_METRIC_KEYS,
     compute_energy_type_metrics,
     compute_error_stat,
+    compute_spin_force_metrics,
     compute_weighted_error_stat,
+    real_atom_mask,
+    symmetrize_virial,
+)
+from deepmd.infer.inputs import (
+    evaluate_batch,
+)
+from deepmd.infer.model_test.base import (
+    ChunkContext,
+    ModelTester,
 )
 
 if TYPE_CHECKING:
@@ -44,11 +47,6 @@ __all__ = ["EnerTester", "SpinEnerTester"]
 def _reshape_force_by_atom(force_array: np.ndarray, natoms: int) -> np.ndarray:
     """Reshape flattened force arrays into `[nframes, natoms, 3]`."""
     return np.reshape(force_array, [-1, natoms, 3])
-
-
-def _real_atom_mask(atype: np.ndarray, nframes: int, natoms: int) -> np.ndarray:
-    """Select non-padding atoms, broadcasting fixed types across frames."""
-    return np.broadcast_to(np.reshape(atype, [-1, natoms]) >= 0, (nframes, natoms))
 
 
 def _concat_force_rows(
@@ -131,7 +129,7 @@ def _align_spin_force_arrays(
     force_real_prediction = prediction_force_by_atom.reshape(-1, 3)
     force_real_reference = reference_force_by_atom.reshape(-1, 3)
     if exclude_padding:
-        real_mask = _real_atom_mask(
+        real_mask = real_atom_mask(
             atype, prediction_force_by_atom.shape[0], natoms
         ).reshape(-1)
         force_real_prediction = force_real_prediction[real_mask]
@@ -151,10 +149,8 @@ def _align_spin_force_arrays(
 
 def _write_energy_test_details(
     *,
-    detail_path: Path,
-    system: str,
-    natoms: int,
-    append_detail: bool,
+    context: ChunkContext,
+    atom_counts: np.ndarray,
     reference_energy: np.ndarray,
     prediction_energy: np.ndarray,
     reference_force: np.ndarray,
@@ -162,6 +158,7 @@ def _write_energy_test_details(
     reference_virial: np.ndarray | None,
     prediction_virial: np.ndarray | None,
     out_put_spin: bool,
+    symm_virial: bool = False,
     reference_stress: np.ndarray | None = None,
     prediction_stress: np.ndarray | None = None,
     reference_force_real: np.ndarray | None = None,
@@ -172,6 +169,9 @@ def _write_energy_test_details(
     prediction_hessian: np.ndarray | None = None,
 ) -> None:
     """Write energy-type detail outputs after arrays have been aligned."""
+    detail_path = context.detail_path
+    assert detail_path is not None
+    system = f"symm_v=1\n{context.system}" if symm_virial else context.system
     pe = np.concatenate(
         (
             np.reshape(reference_energy, [-1, 1]),
@@ -179,18 +179,17 @@ def _write_energy_test_details(
         ),
         axis=1,
     )
-    save_txt_file(
+    context.write_detail(
         detail_path.with_suffix(".e.out"),
         pe,
         header=f"{system}: data_e pred_e",
-        append=append_detail,
     )
-    pe_atom = pe / natoms
-    save_txt_file(
+    denominator = np.where(atom_counts > 0, atom_counts, np.nan)[:, None]
+    pe_atom = pe / denominator
+    context.write_detail(
         detail_path.with_suffix(".e_peratom.out"),
         pe_atom,
         header=f"{system}: data_e pred_e",
-        append=append_detail,
     )
     if not out_put_spin:
         pf = np.concatenate(
@@ -200,11 +199,10 @@ def _write_energy_test_details(
             ),
             axis=1,
         )
-        save_txt_file(
+        context.write_detail(
             detail_path.with_suffix(".f.out"),
             pf,
             header=f"{system}: data_fx data_fy data_fz pred_fx pred_fy pred_fz",
-            append=append_detail,
         )
     else:
         if reference_force_real is None or prediction_force_real is None:
@@ -216,11 +214,10 @@ def _write_energy_test_details(
             ),
             axis=1,
         )
-        save_txt_file(
+        context.write_detail(
             detail_path.with_suffix(".fr.out"),
             pf_real,
             header=f"{system}: data_fx data_fy data_fz pred_fx pred_fy pred_fz",
-            append=append_detail,
         )
         if (reference_force_magnetic is None) != (prediction_force_magnetic is None):
             raise ValueError(
@@ -237,11 +234,10 @@ def _write_energy_test_details(
                 ),
                 axis=1,
             )
-            save_txt_file(
+            context.write_detail(
                 detail_path.with_suffix(".fm.out"),
                 pf_mag,
                 header=f"{system}: data_fmx data_fmy data_fmz pred_fmx pred_fmy pred_fmz",
-                append=append_detail,
             )
     if (reference_virial is None) != (prediction_virial is None):
         raise ValueError(
@@ -255,22 +251,20 @@ def _write_energy_test_details(
             ),
             axis=1,
         )
-        save_txt_file(
+        context.write_detail(
             detail_path.with_suffix(".v.out"),
             pv,
             header=f"{system}: data_vxx data_vxy data_vxz data_vyx data_vyy "
             "data_vyz data_vzx data_vzy data_vzz pred_vxx pred_vxy pred_vxz pred_vyx "
             "pred_vyy pred_vyz pred_vzx pred_vzy pred_vzz",
-            append=append_detail,
         )
-        pv_atom = pv / natoms
-        save_txt_file(
+        pv_atom = pv / denominator
+        context.write_detail(
             detail_path.with_suffix(".v_peratom.out"),
             pv_atom,
             header=f"{system}: data_vxx data_vxy data_vxz data_vyx data_vyy "
             "data_vyz data_vzx data_vzy data_vzz pred_vxx pred_vxy pred_vxz pred_vyx "
             "pred_vyy pred_vyz pred_vzx pred_vzy pred_vzz",
-            append=append_detail,
         )
     if (reference_stress is None) != (prediction_stress is None):
         raise ValueError(
@@ -284,13 +278,12 @@ def _write_energy_test_details(
             ),
             axis=1,
         )
-        save_txt_file(
+        context.write_detail(
             detail_path.with_suffix(".s.out"),
             ps,
             header=f"{system} (eV/Å³): data_sxx data_sxy data_sxz data_syx "
             "data_syy data_syz data_szx data_szy data_szz pred_sxx pred_sxy pred_sxz "
             "pred_syx pred_syy pred_syz pred_szx pred_szy pred_szz",
-            append=append_detail,
         )
     if reference_hessian is not None and prediction_hessian is not None:
         hessian_detail = np.concatenate(
@@ -300,11 +293,10 @@ def _write_energy_test_details(
             ),
             axis=1,
         )
-        save_txt_file(
+        context.write_detail(
             detail_path.with_suffix(".h.out"),
             hessian_detail,
             header=f"{system}: data_h pred_h (3Na*3Na matrix in row-major order)",
-            append=append_detail,
         )
 
 
@@ -392,8 +384,13 @@ class EnerTester(ModelTester):
     #: A spin model reports a real and a magnetic force instead.
     reports_plain_force: ClassVar[bool] = True
 
+    def __init__(self, dp: Any, *, atomic: bool, symm_virial: bool = False) -> None:
+        super().__init__(dp, atomic=atomic)
+        self.symm_virial = symm_virial
+
     def add_data_requirements(self, data: DeepmdData) -> None:
         """Declare the labels an energy test consumes."""
+        super().add_data_requirements(data)
         dp = self.dp
         data.add("energy", 1, atomic=False, must=False, high_prec=True)
         data.add("force", 3, atomic=True, must=False, high_prec=False)
@@ -403,31 +400,11 @@ class EnerTester(ModelTester):
             data.add("efield", 3, atomic=True, must=True, high_prec=False)
         if self.atomic:
             data.add("atom_ener", 1, atomic=True, must=True, high_prec=False)
-        if dp.get_dim_fparam() > 0:
-            data.add(
-                "fparam",
-                dp.get_dim_fparam(),
-                atomic=False,
-                must=not dp.has_default_fparam(),
-                high_prec=False,
-            )
-        if dp.get_dim_aparam() > 0:
-            data.add(
-                "aparam", dp.get_dim_aparam(), atomic=True, must=True, high_prec=False
-            )
-        if dp.has_chg_spin_ebd():
-            data.add(
-                "charge_spin",
-                2,
-                atomic=False,
-                must=not dp.has_default_chg_spin(),
-                high_prec=False,
-            )
         if dp.has_spin:
             data.add("spin", 3, atomic=True, must=True, high_prec=False)
             data.add("force_mag", 3, atomic=True, must=False, high_prec=False)
-        if dp.has_hessian:
-            data.add("hessian", 1, atomic=True, must=True, high_prec=False)
+        if dp.supports_hessian:
+            data.add("hessian", 1, atomic=False, must=False, special_shape="hessian")
 
     def evaluate_chunk(
         self,
@@ -442,50 +419,41 @@ class EnerTester(ModelTester):
         find_force = test_data.get("find_force")
         find_virial = test_data.get("find_virial")
         find_atom_pref = test_data.get("find_atom_pref")
-        mixed_type = data.mixed_type
-        natoms = len(test_data["type"][0])
-        nframes = test_data["box"].shape[0]
-
-        coord = test_data["coord"].reshape([nframes, -1])
+        atype = test_data["type"]
+        nframes, natoms = atype.shape
         box = test_data["box"] if data.pbc else None
         efield = test_data["efield"].reshape([nframes, -1]) if dp.has_efield else None
         spin = test_data["spin"].reshape([nframes, -1]) if dp.has_spin else None
-        if mixed_type:
-            atype = test_data["type"].reshape([nframes, -1])
-        else:
-            atype = test_data["type"][0]
-        fparam = (
-            test_data["fparam"]
-            if dp.get_dim_fparam() > 0 and test_data["find_fparam"] != 0.0
-            else None
+        has_hessian = (
+            "hessian" in test_data
+            and test_data.get("find_hessian", dp.has_hessian) == 1
+            and (dp.has_hessian or dp.supports_hessian)
         )
-        aparam = test_data["aparam"] if dp.get_dim_aparam() > 0 else None
-        charge_spin = (
-            test_data["charge_spin"]
-            if dp.has_chg_spin_ebd() and test_data.get("find_charge_spin", 0.0) != 0.0
-            else None
-        )
-
-        ret = dp.eval(
-            coord,
-            box,
-            atype,
-            fparam=fparam,
-            aparam=aparam,
+        reports_virial = find_virial == 1 and data.pbc
+        request_virial = reports_virial or context.detail_path is not None
+        ret = evaluate_batch(
+            dp,
+            data,
+            test_data,
             atomic=self.atomic,
             efield=efield,
-            mixed_type=mixed_type,
             spin=spin,
-            charge_spin=charge_spin,
+            hessian=has_hessian,
+            _request_virial=request_virial,
         )
         energy = ret[0].reshape([nframes, 1])
         force = ret[1].reshape([nframes, -1])
-        virial = ret[2].reshape([nframes, 9])
+        virial = ret[2].reshape([nframes, 9]) if request_virial else None
+        if self.symm_virial and virial is not None:
+            virial = symmetrize_virial(virial)
+            test_data = dict(test_data)
+            if "virial" in test_data:
+                test_data["virial"] = symmetrize_virial(test_data["virial"])
         optional_outputs = _split_optional_ener_outputs(
             ret,
             has_atom_ener=self.atomic,
             has_spin=dp.has_spin,
-            has_hessian=dp.has_hessian,
+            has_hessian=has_hessian,
             numb_test=nframes,
         )
 
@@ -501,8 +469,9 @@ class EnerTester(ModelTester):
             find_atom_pref=find_atom_pref,
         )
 
-        real_atoms = _real_atom_mask(atype, nframes, natoms)
-        has_real_atoms = bool(np.any(real_atoms))
+        real_atoms = real_atom_mask(atype, nframes, natoms)
+        atom_counts = real_atoms.sum(axis=1)
+        has_real_atoms = bool(np.any(atom_counts))
         metric_force = force
         metric_reference_force = test_data["force"]
         if self.reports_plain_force:
@@ -513,7 +482,6 @@ class EnerTester(ModelTester):
                 real_atoms
             ]
 
-        reports_virial = find_virial == 1 and data.pbc
         shared_metrics = compute_energy_type_metrics(
             prediction={
                 "energy": energy,
@@ -534,21 +502,25 @@ class EnerTester(ModelTester):
                     else {}
                 ),
             },
-            natoms=natoms,
+            natoms=atom_counts,
             has_pbc=data.pbc,
         )
         errors.update(
             shared_metrics.as_weighted_average_errors(DP_TEST_WEIGHTED_METRIC_KEYS)
         )
         if find_energy == 1 and (
-            shared_metrics.energy is None or shared_metrics.energy_per_atom is None
+            shared_metrics.energy is None
+            or (has_real_atoms and shared_metrics.energy_per_atom is None)
         ):
             raise RuntimeError("Energy metrics are unavailable for dp test.")
 
         prediction_stress = None
         reference_stress = None
         if reports_virial:
-            if shared_metrics.virial is None or shared_metrics.virial_per_atom is None:
+            assert virial is not None
+            if shared_metrics.virial is None or (
+                has_real_atoms and shared_metrics.virial_per_atom is None
+            ):
                 raise RuntimeError("Virial metrics are unavailable for dp test.")
             # Stress sigma = -virial / volume, in eV/Å³ (tensile-positive
             # convention). The errors come from the shared metrics; the
@@ -564,7 +536,7 @@ class EnerTester(ModelTester):
             prediction_stress = -virial / volume
             reference_stress = -test_data["virial"] / volume
 
-        if dp.has_hessian and has_real_atoms:
+        if has_hessian and has_real_atoms:
             # A Hessian entry is valid only when both Cartesian indices
             # belong to real atoms in the same frame.
             real_dof = np.repeat(real_atoms, 3, axis=1)
@@ -577,20 +549,29 @@ class EnerTester(ModelTester):
                     test_data["hessian"].reshape(nframes, -1)[real_pairs],
                 ).as_weighted_average_errors(*DP_TEST_HESSIAN_METRIC_KEYS)
             )
-        if self.atomic:
-            errors.update(
-                compute_error_stat(
-                    optional_outputs.atom_energy.reshape([-1]),
-                    test_data["atom_ener"].reshape([-1]),
-                ).as_weighted_average_errors(*self.per_system_only)
-            )
+        if self.atomic and has_real_atoms:
+            if not self.reports_plain_force and dp.get_ntypes_spin():
+                # Legacy spin models return compact energies without the
+                # magnetic partner sites present in the force layout.
+                ntypes_real = dp.get_ntypes() - dp.get_ntypes_spin()
+                energy_sites = real_atoms & (atype < ntypes_real)
+                atom_energy = optional_outputs.atom_energy.ravel()
+            else:
+                energy_sites = real_atoms
+                atom_energy = optional_outputs.atom_energy[energy_sites]
+            if atom_energy.size:
+                reference = test_data["atom_ener"].reshape(nframes, natoms)
+                errors.update(
+                    compute_error_stat(
+                        atom_energy, reference[energy_sites]
+                    ).as_weighted_average_errors(*self.per_system_only)
+                )
 
         if context.detail_path is not None:
             _write_energy_test_details(
-                detail_path=context.detail_path,
-                system=context.system,
-                natoms=natoms,
-                append_detail=context.append_detail,
+                context=context,
+                symm_virial=self.symm_virial,
+                atom_counts=atom_counts,
                 reference_energy=test_data["energy"],
                 prediction_energy=energy,
                 reference_force=test_data["force"],
@@ -604,8 +585,8 @@ class EnerTester(ModelTester):
                 prediction_force_real=force_details.prediction_real,
                 reference_force_magnetic=force_details.reference_magnetic,
                 prediction_force_magnetic=force_details.prediction_magnetic,
-                reference_hessian=test_data["hessian"] if dp.has_hessian else None,
-                prediction_hessian=optional_outputs.hessian if dp.has_hessian else None,
+                reference_hessian=test_data["hessian"] if has_hessian else None,
+                prediction_hessian=optional_outputs.hessian,
             )
 
         return errors
@@ -656,7 +637,7 @@ class EnerTester(ModelTester):
             forces the shared detail writer already covers.
         """
         if find_force == 1 and find_atom_pref == 1:
-            real_atoms = _real_atom_mask(atype, prediction_force.shape[0], natoms)
+            real_atoms = real_atom_mask(atype, prediction_force.shape[0], natoms)
             if not np.any(real_atoms):
                 return _ForceDetails()
             weighted_force = compute_weighted_error_stat(
@@ -676,10 +657,8 @@ class EnerTester(ModelTester):
 class SpinEnerTester(EnerTester):
     """Test a spin energy model, whose force splits into real and magnetic.
 
-    Everything else an energy model reports carries over unchanged: the
-    magnetic degrees of freedom enter the virial only through the virtual
-    atoms, whose displacement the model removes again, so the virial is with
-    respect to the real atomic positions as for any other energy model.
+    Energy and virial comparisons use the energy tester. Magnetic force
+    alignment accounts for native and virtual-atom spin representations.
     """
 
     reports_plain_force = False
@@ -724,27 +703,19 @@ class SpinEnerTester(EnerTester):
                 exclude_padding=True,
             )
         )
-        if find_force == 1 and metric_real.size:
-            errors.update(
-                compute_error_stat(
-                    metric_real, metric_reference_real
-                ).as_weighted_average_errors(
-                    *DP_TEST_SPIN_WEIGHTED_METRIC_KEYS["force_real"]
-                )
+        if find_force_mag == 1 and (metric_mag is None or metric_reference_mag is None):
+            raise RuntimeError(
+                "Spin magnetic force metrics require magnetic force arrays and mask."
             )
-        if find_force_mag == 1:
-            if metric_mag is None or metric_reference_mag is None:
-                raise RuntimeError(
-                    "Spin magnetic force metrics require magnetic force arrays and mask."
-                )
-            if metric_mag.size:
-                errors.update(
-                    compute_error_stat(
-                        metric_mag, metric_reference_mag
-                    ).as_weighted_average_errors(
-                        *DP_TEST_SPIN_WEIGHTED_METRIC_KEYS["force_magnetic"]
-                    )
-                )
+        metrics = compute_spin_force_metrics(
+            metric_real if find_force else None,
+            metric_reference_real if find_force else None,
+            force_magnetic_prediction=metric_mag if find_force_mag else None,
+            force_magnetic_reference=metric_reference_mag if find_force_mag else None,
+        )
+        errors.update(
+            metrics.as_weighted_average_errors(DP_TEST_SPIN_WEIGHTED_METRIC_KEYS)
+        )
         return _ForceDetails(
             reference_real=reference_real,
             prediction_real=force_real,

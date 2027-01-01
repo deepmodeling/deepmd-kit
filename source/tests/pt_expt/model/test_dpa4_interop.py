@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Fast (no-AOTI) tests for DPA4/SeZM model contracts across PT and PT-expt.
+"""Fast (no-AOTI) tests for DPA4/SeZM model contracts and legacy checkpoint interop.
 
-``BaseModel.deserialize`` recognises pt's ``SeZMModel`` wrapper (top-level
-``type`` in {SeZM, sezm, dpa4}, ``@version`` 1) and its ``sezm_atomic`` atomic
-dict (``@version`` 3), validates the versions, strips the pt-only ``dens`` head
-state, and rejects pt-only features pt_expt does not implement.  These cases
-are otherwise only exercised by the CI-skipped AOTI parity test
-(``source/tests/pt_expt/infer/test_dpa4_deep_eval.py``); the tests here run in
-CI and need neither ``torch.export`` nor AOTInductor.
+``BaseModel.deserialize`` recognises legacy pt ``SeZMModel`` wrappers (top-level
+``type`` in {SeZM, sezm, dpa4}) and ``sezm_atomic`` atomic dicts, validates the
+versions, strips the pt-only ``dens`` head state, and rejects pt-only features
+that pt_expt does not implement.
 """
 
 from __future__ import (
@@ -15,43 +12,34 @@ from __future__ import (
 )
 
 import copy
-from typing import (
-    TYPE_CHECKING,
-)
 
 import pytest
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.dpmodel.descriptor.dpa4_serialization import (
+    normalize_sezm_atomic,
+)
 from deepmd.pt.model.model import get_model as pt_get_model
-from deepmd.pt.optimizer.hybrid_muon import (
-    HybridMuonOptimizer,
-    adam_route_patterns,
-    get_adam_route,
-)
 from deepmd.pt_expt.model import get_model as pt_expt_get_model
-from deepmd.pt_expt.model.dpa4_model import (
-    DPA4EnergyModel,
-)
 from deepmd.pt_expt.model.ener_model import (
     EnergyModel,
 )
 from deepmd.pt_expt.model.model import (
     BaseModel,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
+)
+from deepmd.pt_expt.train.optimizer.hybrid_muon import (
+    HybridMuonOptimizer,
+    get_adam_route,
 )
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-
-if TYPE_CHECKING:
-    from collections.abc import (
-        Callable,
-    )
 
 # Small fp64 DPA4 config (channels 8, n_radial 4, lmax 1, mmax 1, n_blocks 1)
 # -- only large enough to serialize a real pt SeZM wrapper + sezm_atomic dict.
@@ -124,14 +112,9 @@ def _forward_smoke(model: EnergyModel) -> dict:
 
 class TestDPA4Interop:
     @pytest.mark.parametrize(
-        "get_model", [pt_get_model, pt_expt_get_model], ids=["pt", "pt_expt"]
-    )  # backend model factory
-    @pytest.mark.parametrize(
         "layout", ["plain", "hybrid", "linear", "zbl", "spin", "default"]
     )  # descriptor and model composition
-    def test_adam_routing(
-        self, get_model: Callable[[dict], torch.nn.Module], layout: str
-    ) -> None:
+    def test_adam_routing(self, layout: str) -> None:
         """Composite models preserve radial AdamW updates and other Muon updates."""
         config = copy.deepcopy(_DPA4_RAW_CONFIG)
         config["descriptor"].update(n_focus=1, use_env_seed=True)
@@ -164,21 +147,25 @@ class TestDPA4Interop:
                 "models": [config, hybrid],
             }
         elif layout == "zbl":
-            config.update(
-                bridging_method="ZBL", bridging_r_inner=0.8, bridging_r_outer=1.2
-            )
+            config.update(bridging_method="ZBL")
         elif layout == "spin":
             config["spin"] = {"use_spin": [True, False], "scheme": "native"}
         elif layout == "default":
             config = hybrid
             config["descriptor"] = config["descriptor"]["list"][0]
-        model = get_model(config).to("cpu")
-        patterns = adam_route_patterns([model])
+        model = pt_expt_get_model(config).to("cpu")
+        patterns = model.adam_route_patterns()
         parameters = dict(model.named_parameters())
-        radial_inputs = (
+        routed_inputs = (
             "radial_embedding.net.0.",
             "env_seed_embedding.rbf_proj_layer1.",
         )
+        if layout == "spin":
+            routed_inputs += (
+                "env_seed_embedding.spin_output_proj.",
+                "spin_embedding.mag_layer2.",
+                "spin_embedding.pair_layer.",
+            )
         matrices = {
             name: parameter
             for name, parameter in parameters.items()
@@ -187,9 +174,11 @@ class TestDPA4Interop:
             and get_adam_route(name) == "muon"
         }
         expected = {
-            name for name in matrices if any(path in name for path in radial_inputs)
+            name for name in matrices if any(path in name for path in routed_inputs)
         }
-        assert len(expected) == {"default": 0, "linear": 4}.get(layout, 2)
+        assert len(expected) == {"default": 0, "linear": 4}.get(
+            layout, len(routed_inputs)
+        )
         assert {
             name for name in matrices if any(pattern in name for pattern in patterns)
         } == expected
@@ -263,10 +252,10 @@ class TestDPA4Interop:
         config["descriptor"].update(env_exp=5, basis_type=basis_type)
         model_params = _normalize_model(config)
         assert model_params["descriptor"]["env_exp"] == 5
-        pt_model = pt_get_model(model_params).to(env.DEVICE).eval()
+        model = pt_expt_get_model(model_params).to(env.DEVICE).eval()
         generator = torch.Generator(device=env.DEVICE).manual_seed(29)
         with torch.no_grad():
-            for parameter in pt_model.parameters():
+            for parameter in model.parameters():
                 parameter.add_(
                     0.01
                     * torch.randn(
@@ -276,26 +265,26 @@ class TestDPA4Interop:
                         generator=generator,
                     )
                 )
-        expt_model = BaseModel.deserialize(pt_model.serialize()).to(env.DEVICE).eval()
-        for model in (pt_model, expt_model):
-            descriptor = model.atomic_model.descriptor
+        restored = BaseModel.deserialize(model.serialize()).to(env.DEVICE).eval()
+        for candidate in (model, restored):
+            descriptor = candidate.atomic_model.descriptor
             assert descriptor.env_exp == 5
             assert descriptor.radial_basis.exponent == 0
             assert descriptor.radial_basis.envelope is None
-        expected = _forward_smoke(pt_model)
-        actual = _forward_smoke(expt_model)
+        expected = _forward_smoke(model)
+        actual = _forward_smoke(restored)
         assert expected["force"].abs().max().item() > 1e-10
         for key in ("energy", "force", "virial"):
             torch.testing.assert_close(
-                actual[key], expected[key], rtol=1e-9, atol=1e-10
+                actual[key], expected[key], rtol=1e-12, atol=1e-12
             )
 
     def test_serialize_layout(self, pt_dpa4_model) -> None:
         """The pt serialize layout matches the interop override's expectations."""
         ser = pt_dpa4_model.serialize()
-        # wrapper: recognised model type + @version 1
+        # wrapper: recognised model type + @version 2
         assert ser["type"].lower() in ("sezm", "dpa4")
-        assert ser["@version"] == 1
+        assert ser["@version"] == 2
         # nested atomic: sezm_atomic @version 3 carrying the pt-only dens state
         atomic = ser["atomic_model"]
         assert atomic["type"] == "sezm_atomic"
@@ -316,7 +305,7 @@ class TestDPA4Interop:
         """The pt-only ``dens_force_rmsd`` @variable is dropped on normalize."""
         atomic = pt_dpa4_model.serialize()["atomic_model"]
         assert set(atomic["@variables"]) >= {"out_bias", "out_std", "dens_force_rmsd"}
-        normalized = DPA4EnergyModel._normalize_pt_sezm_atomic(atomic)
+        normalized = normalize_sezm_atomic(atomic)
         assert set(normalized["@variables"]) == {"out_bias", "out_std"}
         # version coerced to the standard atomic schema, type rewritten
         assert normalized["@version"] == 2
@@ -367,7 +356,7 @@ class TestDPA4Interop:
             ),
             # unsupported wrapper @version (Fix 1 guard) -> ValueError
             (
-                lambda s: s.__setitem__("@version", 2),
+                lambda s: s.__setitem__("@version", 3),
                 ValueError,
                 "not compatible",
             ),
@@ -387,7 +376,7 @@ class TestDPA4Interop:
         """Both in-range atomic @versions {2, 3} normalize without raising."""
         atomic = pt_dpa4_model.serialize()["atomic_model"]
         atomic["@version"] = version
-        normalized = DPA4EnergyModel._normalize_pt_sezm_atomic(atomic)
+        normalized = normalize_sezm_atomic(atomic)
         assert normalized["@version"] == 2
 
 

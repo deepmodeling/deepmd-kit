@@ -1,14 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for pt_expt property-model inference via the DeepProperty interface.
-
-Verifies the full pipeline:
-    PropertyModel.serialize() -> deserialize_to_file(.pte) -> DeepEval(.pte)
-
-A pt_expt property checkpoint could be trained but not evaluated: the pt_expt
-DeepEval.model_type did not dispatch property models (raising "Unknown model
-type") and did not expose the property metadata getters. This checks the
-dispatch and the get_var_name / get_task_dim / get_intensive getters.
-"""
+"""Check property-model dispatch, metadata and inference after export."""
 
 import os
 import tempfile
@@ -26,14 +17,14 @@ from deepmd.infer.deep_property import (
 from deepmd.pt_expt.descriptor.se_e2_a import (
     DescrptSeA,
 )
+from deepmd.pt_expt.export.serialization import (
+    deserialize_to_file,
+)
 from deepmd.pt_expt.fitting import (
     PropertyFittingNet,
 )
 from deepmd.pt_expt.model import (
     PropertyModel,
-)
-from deepmd.pt_expt.utils.serialization import (
-    deserialize_to_file,
 )
 
 from ...seed import (
@@ -71,17 +62,11 @@ class TestDeepEvalProperty(unittest.TestCase):
     def tearDownClass(cls) -> None:
         os.unlink(cls.tmpfile.name)
 
-    def test_model_type_is_property(self) -> None:
+    def test_property_metadata(self) -> None:
         self.assertIs(self.dp.deep_eval.model_type, DeepProperty)
         self.assertIsInstance(self.dp, DeepProperty)
-
-    def test_get_var_name(self) -> None:
         self.assertEqual(self.dp.deep_eval.get_var_name(), self.model.get_var_name())
-
-    def test_get_task_dim(self) -> None:
         self.assertEqual(self.dp.deep_eval.get_task_dim(), self.task_dim)
-
-    def test_get_intensive(self) -> None:
         self.assertEqual(self.dp.deep_eval.get_intensive(), self.model.get_intensive())
 
     def test_eval_shape(self) -> None:

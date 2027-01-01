@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from collections.abc import (
     Callable,
+    Sequence,
 )
 from typing import (
     Any,
@@ -11,14 +12,27 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_softmax,
+    xp_take_rows,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.env_mat import (
+    compute_smooth_weight,
+)
+from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
+    NeighborGraph,
+    apply_pair_exclusion,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.graph.selection import (
+    needs_ranked_view,
+)
+from deepmd.dpmodel.neighbor.nlist import (
+    apply_pair_exclusion_nlist,
     build_multiple_neighbor_list,
     get_multiple_nlist_key,
-    nlist_distinguish_types,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    pair_exclusion_stat_path,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -37,12 +51,54 @@ from .base_atomic_model import (
 from .dp_atomic_model import (
     DPAtomicModel,
 )
-from .inner_potential import (
-    InnerPotentialAtomicModel,
-)
 from .pairtab_atomic_model import (
     PairTabAtomicModel,
 )
+
+
+def _excluded_pair_names(
+    type_map: Sequence[str], pairs: Sequence[Sequence[int]]
+) -> set[frozenset[str]]:
+    """Identify unordered pairs independently of the model's type numbering."""
+    return {frozenset((type_map[i], type_map[j])) for i, j in pairs}
+
+
+def _remap_types(atype: Array, lookup: Array) -> Array:
+    """Translate real sites to a child's type order and retain padding sentinels."""
+    xp = array_api_compat.array_namespace(atype)
+    valid = atype >= 0
+    indices = xp.reshape(xp.where(valid, atype, 0), (-1,))
+    mapped = xp.reshape(xp_take_rows(lookup, indices), atype.shape)
+    return xp.where(valid, mapped, atype)
+
+
+def _remap_input_samples(
+    sampler: Callable[[], list[dict]], type_ids: list[int]
+) -> Callable[[], list[dict]]:
+    """Translate the atom types and inherited masks read by input statistics."""
+    from deepmd.dpmodel.stats.samples import (
+        map_stat_sampler,
+    )
+
+    def remap(sample: dict) -> dict:
+        row = sample.copy()
+        atype = sample["atype"]
+        xp = array_api_compat.array_namespace(atype)
+        lookup = xp.asarray(
+            type_ids, dtype=atype.dtype, device=array_api_compat.device(atype)
+        )
+        row["atype"] = _remap_types(atype, lookup)
+        if "atom_exclude_types" in sample:
+            row["atom_exclude_types"] = [
+                type_ids[i] for i in sample["atom_exclude_types"]
+            ]
+        if "pair_exclude_types" in sample:
+            row["pair_exclude_types"] = [
+                (type_ids[i], type_ids[j]) for i, j in sample["pair_exclude_types"]
+            ]
+        return row
+
+    return map_stat_sampler(sampler, remap)
 
 
 @BaseAtomicModel.register("linear")
@@ -80,15 +136,16 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         super().__init__(type_map, **kwargs)
         super().init_out_stat()
 
-        # check all sub models are of mixed type.
-        model_mixed_type = []
-        for m in models:
-            if not m.mixed_types():
-                model_mixed_type.append(m)
-        if len(model_mixed_type) > 0:
-            raise ValueError(
-                f"LinearAtomicModel only supports AtomicModel of mixed type, the following models are not mixed type: {model_mixed_type}."
-            )
+        for index, model in enumerate(models):
+            if not model.fitting_output_def().is_energy():
+                raise ValueError(
+                    f"linear_ener sub-model {index} requires an energy fitting "
+                    "with a differentiable scalar energy output."
+                )
+            if not model.mixed_types():
+                raise ValueError(
+                    f"linear_ener sub-model {index} must support mixed types."
+                )
 
         # Fail fast: a sum mixing an intensive with an extensive term is not
         # physically meaningful, so such a composition must not exist.
@@ -121,31 +178,41 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         # A long-range module is evaluated on the NeighborGraph lower and
         # attributes each pair energy to both atoms of the pair. It is not
         # combined with a sub-model without that lower, which sends the whole
-        # composition to the dense route, with a bridging term, which defines
-        # the close-pair limit of a learned local energy, nor with atom
-        # exclusion, which removes atomic outputs.
-        long_range = any(m.has_long_range() for m in models)
-        if long_range and not all(m.uses_graph_lower() for m in models):
-            raise NotImplementedError(
-                "a sub-model carrying a long-range module is evaluated on the "
-                "NeighborGraph lower, which every sub-model of the composition "
-                "must provide"
-            )
-        if long_range and any(isinstance(m, InnerPotentialAtomicModel) for m in models):
-            raise NotImplementedError(
-                "an inner_potential bridging term cannot be combined with a "
-                "sub-model carrying a long-range module"
-            )
-        if self.atom_exclude_types and long_range:
-            raise NotImplementedError(
-                "`atom_exclude_types` is not supported with a sub-model carrying "
-                "a long-range module"
-            )
+        # composition to the dense route, nor with atom exclusion, which
+        # removes atomic outputs. An analytical bridging term runs on the same
+        # graph and reads the raw geometry itself -- the contact clamp of the
+        # learned descriptor bounds the separation that descriptor reads, not
+        # the pair sums of the composition -- so it combines with the module.
+        long_range_models = [m for m in models if m.has_long_range()]
+        if long_range_models:
+            if not all(m.uses_graph_lower() for m in models):
+                raise NotImplementedError(
+                    "a sub-model carrying a long-range module is evaluated on the "
+                    "NeighborGraph lower, which every sub-model of the composition "
+                    "must provide"
+                )
+            if self.atom_exclude_types:
+                raise NotImplementedError(
+                    "`atom_exclude_types` is not supported with a sub-model carrying "
+                    "a long-range module"
+                )
+            # A family builder or a serialized child can carry model-wide
+            # exclusions. The shared pair topology must already exclude them.
+            shared_pairs = _excluded_pair_names(type_map, self.pair_exclude_types)
+            for child in long_range_models:
+                child_pairs = _excluded_pair_names(
+                    child.get_type_map(), child.get_pair_exclude_types()
+                )
+                if not child_pairs.issubset(shared_pairs):
+                    raise ValueError(
+                        "a long-range sub-model takes its pair exclusions from the "
+                        "composition; set `pair_exclude_types` on the composition"
+                    )
         # The composition builds every topology once for all sub-models: the
         # pairs of a periodic batch are guards only, which would silence a
         # module serving non-periodic systems alone, and a reciprocal-space
         # topology is built with the parameters of a single module.
-        declared = [m.required_topologies() for m in models if m.has_long_range()]
+        declared = [m.required_topologies() for m in long_range_models]
         periodic = any(name != ALL_PAIRS for names in declared for name in names)
         if len(declared) > 1 and periodic:
             raise NotImplementedError(
@@ -162,7 +229,6 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         self.models = models
         self.type_map = type_map
         self._rebuild_mapping_state()
-        self.mixed_types_list = [model.mixed_types() for model in self.models]
         if isinstance(weights, str):
             assert weights in ["sum", "mean"]
         elif isinstance(weights, list):
@@ -181,20 +247,21 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             for pattern in model.adam_route_patterns()
         ]
 
-    def _rebuild_mapping_state(self) -> None:
-        """Rebuild ``mapping_list`` and everything derived from it.
+    def adamw_route_patterns(self) -> list[str]:
+        """Collect child explicit AdamW override patterns under their indexed parameter paths."""
+        return [
+            f"models.{index}.{pattern}"
+            for index, model in enumerate(self.models)
+            for pattern in model.adamw_route_patterns()
+        ]
 
-        The ONE owner of the mapping state: called at construction and after
-        ``change_type_map`` (submodels may reorder or add species).
-        ``_graph_mapping_is_identity`` is a static composition property
-        computed EAGERLY here: the graph route requires identity atype
-        mappings, and checking at forward time would iterate (possibly
-        traced) tensors and trip ``torch.export``'s data-dependent guards.
-        """
-        self.mapping_list = self._build_mapping_list()
-        self._graph_mapping_is_identity = all(
-            list(m) == list(range(len(m))) for m in self.mapping_list
+    def _rebuild_mapping_state(self) -> None:
+        """Identify unchanged type orders before mappings become device buffers."""
+        mappings = self._build_mapping_list()
+        self._identity_mappings = tuple(
+            np.array_equal(m, np.arange(len(m), dtype=m.dtype)) for m in mappings
         )
+        self.mapping_list = mappings
 
     def _build_mapping_list(self) -> list[Array]:
         """Map common type IDs to the current type IDs of every submodel."""
@@ -237,6 +304,14 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """Returns whether the atomic model has message passing."""
         return any(model.has_message_passing() for model in self.models)
 
+    def observe_contacts(self, graph: Any, atype: Array) -> None:
+        """Record only contacts visible to each child."""
+        for index, model in enumerate(self.models):
+            child_types = self._child_types(index, atype)
+            model.observe_contacts(
+                apply_pair_exclusion(graph, child_types, model.pair_excl), child_types
+            )
+
     def has_message_passing_across_ranks(self) -> bool:
         """ANY child needing the exchange makes the composition need it."""
         return any(m.has_message_passing_across_ranks() for m in self.models)
@@ -261,6 +336,12 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
     def supports_graph_export(self) -> bool:
         """All children trace into one artifact; each must be exportable."""
         return all(m.supports_graph_export() for m in self.models)
+
+    def supports_canonical_graph(self) -> bool:
+        """All children read one graph without pair exclusion; each must serve it."""
+        return self.pair_excl is None and all(
+            m.supports_canonical_graph() for m in self.models
+        )
 
     def need_sorted_nlist_for_lower(self) -> bool:
         """Returns whether the atomic model needs sorted nlist when using `forward_lower`."""
@@ -295,9 +376,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 if model_with_new_type_stat is not None
                 else None,
             )
-        # Submodels may reorder existing species or add new ones.  Rebuild only
-        # after every submodel has changed so runtime type IDs use their new maps
-        # (also refreshes the derived _graph_mapping_is_identity flag).
+        # Submodels may reorder existing species or add new ones.
         self._rebuild_mapping_state()
 
     def get_model_rcuts(self) -> list[float]:
@@ -319,10 +398,6 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """Get the processed sels for each individual models. Not distinguishing types."""
         return [model.get_nsel() for model in self.models]
 
-    def get_model_sels(self) -> list[int | list[int]]:
-        """Get the sels for each individual models."""
-        return [model.get_sel() for model in self.models]
-
     def _sort_rcuts_sels(self) -> tuple[list[float], list[int]]:
         # sort the pair of rcut and sels in ascending order, first based on sel, then on rcut.
         zipped = sorted(
@@ -330,6 +405,13 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             key=lambda x: (x[1], x[0]),
         )
         return [p[0] for p in zipped], [p[1] for p in zipped]
+
+    def compression_feature_error(self) -> str | None:
+        """Check every term, including compositions without a fused evaluator."""
+        for index, model in enumerate(self.models):
+            if (reason := model.compression_feature_error()) is not None:
+                return f"Sub-model {index}: {reason}"
+        return None
 
     def enable_compression(
         self,
@@ -354,6 +436,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         check_frequency
             The overflow check frequency
         """
+        self.check_compression_features()
         for model in self.models:
             model.enable_compression(
                 min_nbor_dist,
@@ -372,16 +455,49 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """
         return any(m.compression_needs_min_nbor_dist() for m in self.models)
 
-    def uses_graph_lower(self) -> bool:
-        """Graph-capable iff EVERY child supports the graph lower.
+    def requires_full_neighbor_list(self) -> bool:
+        """Retain every neighbor if any child requires the complete graph."""
+        return any(model.requires_full_neighbor_list() for model in self.models)
 
-        All children evaluate on the one shared graph, so a single
-        dense-only child (e.g. ``PairTabAtomicModel`` in standard DP+ZBL)
-        forces the whole composition onto the dense route; a graph
-        descriptor plus an analytical graph term (ZBL bridging) stays on the
-        graph route.
-        """
+    def uses_graph_lower(self) -> bool:
+        """All children must select the same full neighborhood."""
         return all(m.uses_graph_lower() for m in self.models)
+
+    def supports_graph_lower(self) -> bool:
+        """Every child must be able to evaluate the shared graph.
+
+        A dense-only child prevents graph evaluation and cannot be combined
+        at inference with a child requiring the complete neighborhood.
+        """
+        return all(m.supports_graph_lower() for m in self.models)
+
+    def min_frame_size(self) -> int:
+        """Smallest supported number of real atoms in a frame."""
+        return max(model.min_frame_size() for model in self.models)
+
+    def requires_complete_frames(self) -> bool:
+        """Preserve molecular coordinates alongside local neighborhoods."""
+        return any(model.requires_complete_frames() for model in self.models)
+
+    @property
+    def uses_neighbor_slots(self) -> bool:
+        """Molecular compositions rank only the terms that consume local edges."""
+        if self.requires_complete_frames():
+            return any(needs_ranked_view(model) for model in self.models)
+        return any(model.uses_neighbor_slots for model in self.models)
+
+    def ranked_edge_precision(self) -> str | None:
+        """Share one working precision or retain endpoints for distinct precisions."""
+        precisions = {
+            model.ranked_edge_precision()
+            for model in self.models
+            if needs_ranked_view(model)
+        }
+        return precisions.pop() if len(precisions) == 1 else None
+
+    def uses_multihop_geometry(self) -> bool:
+        """The atomic virial must include message paths of every term."""
+        return any(model.uses_multihop_geometry() for model in self.models)
 
     def fused_decomposition(self) -> "tuple[Any, Any] | None":
         """Merge the children's parts when the composition is their plain sum.
@@ -394,7 +510,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         The analytical child contributes no output bias to the pipeline,
         because its output statistics are never computed and remain zero.
         """
-        if self.weights != "sum" or not self._graph_mapping_is_identity:
+        if self.weights != "sum" or not all(self._identity_mappings):
             return None
         parts = [model.fused_decomposition() for model in self.models]
         if any(part is None for part in parts) or any(
@@ -438,6 +554,11 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         """
         return any(m.supports_native_spin() for m in self.models)
 
+    @property
+    def requires_global_count(self) -> bool:
+        """A shared graph supplies the counts required by any term."""
+        return any(model.requires_global_count for model in self.models)
+
     def has_long_range(self) -> bool:
         """ANY child carrying a long-range module makes the composition carry one."""
         return any(m.has_long_range() for m in self.models)
@@ -462,9 +583,26 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             params.update(model.topology_params())
         return params
 
+    def constant_weights(self) -> list[float] | None:
+        """Return constant per-child weights, or ``None`` when weights vary with geometry."""
+        nmodels = len(self.models)
+        if self.weights == "sum":
+            return [1.0] * nmodels
+        if self.weights == "mean":
+            return [1.0 / nmodels] * nmodels
+        if isinstance(self.weights, list):
+            return [float(w) for w in self.weights]
+        return None
+
+    def _child_types(self, index: int, atype: Array) -> Array:
+        """Express the supplied sites in a child's species order."""
+        if self._identity_mappings[index]:
+            return atype
+        return _remap_types(atype, self.mapping_list[index])
+
     def forward_atomic_graph(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: Array,
         fparam: Array | None = None,
         aparam: Array | None = None,
@@ -476,13 +614,10 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
     ) -> dict[str, Array]:
         """Graph-route linear combination on the flat node axis.
 
-        Every child consumes the SAME graph and topologies, so on autograd
-        backends the shared geometry leaves make the summed energy's force
-        and virial exactly the sum of the children's -- one backward covers
-        the whole composition (this is what makes analytical bridging terms
-        compose with the learned model for free). Each child evaluates its
-        complete energy, including its long-range module, before its weight
-        applies.
+        Each child masks its own excluded pairs on the shared geometry.
+        A single backward pass through the edge vectors differentiates the
+        weighted sum of complete child energies, including output biases
+        and long-range contributions.
 
         Only constant weights are supported here (``"sum"``/``"mean"`` or a
         per-child float list); the distance-switched ZBL-interpolation
@@ -524,27 +659,19 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         NotImplementedError
             For non-constant weights or children with remapped type maps.
         """
-        import array_api_compat
-
         self._check_graph_mapping()
-        nmodels = len(self.models)
-        if self.weights == "sum":
-            weights = [1.0] * nmodels
-        elif self.weights == "mean":
-            weights = [1.0 / nmodels] * nmodels
-        elif isinstance(self.weights, list):
-            weights = [float(w) for w in self.weights]
-        else:
+        weights = self.constant_weights()
+        if weights is None:
             raise NotImplementedError(
                 "the graph route supports constant weights only "
                 "('sum'/'mean'/list); distance-switched weights are a "
                 "dense-route feature"
             )
-        xp = array_api_compat.array_namespace(graph.edge_vec)
+        self.check_graph_selection(graph)
         energy = None
         for model, ww in zip(self.models, weights, strict=True):
             ret = model.forward_common_atomic_graph(
-                graph,
+                apply_pair_exclusion(graph, atype, model.pair_excl),
                 atype,
                 fparam=fparam,
                 aparam=aparam,
@@ -556,7 +683,22 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             )
             contrib = ret["energy"] * ww
             energy = contrib if energy is None else energy + contrib
-        return {"energy": xp.astype(energy, graph.edge_vec.dtype)}
+        return {"energy": energy}
+
+    def _embedding_child(self) -> DPAtomicModel:
+        """Select the descriptor that supplies this composition's embeddings."""
+        self._check_graph_mapping()
+        for model in self.models:
+            if isinstance(model, DPAtomicModel):
+                return model
+        raise NotImplementedError(
+            "this linear model has no descriptor-fitting child, so it provides "
+            "no embedding."
+        )
+
+    def get_embedding_spec(self, xp: Any, edge_dtype: Any) -> tuple[int, Any]:
+        """Use the same learned child for the buffer and its contents."""
+        return self._embedding_child().get_embedding_spec(xp, edge_dtype)
 
     def forward_embedding_graph(
         self,
@@ -566,6 +708,8 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         fparam: Array | None = None,
         aparam: Array | None = None,
         charge_spin: Array | None = None,
+        *,
+        output: str = "all",
     ) -> dict[str, Array]:
         """Embeddings of the first descriptor-fitting child of the composition.
 
@@ -588,6 +732,9 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             atomic parameter. N x nda
         charge_spin
             frame-level conditioning, forwarded to the child.
+        output
+            The node descriptor, the last hidden fitting activation
+            (``"atomic_feature"``), or ``"all"`` including their frame sum.
 
         Returns
         -------
@@ -601,20 +748,15 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             For children with remapped type maps, or when no child is a
             descriptor-fitting model.
         """
-        self._check_graph_mapping()
-        for model in self.models:
-            if isinstance(model, DPAtomicModel):
-                return model.forward_common_embedding_graph(
-                    graph,
-                    atype,
-                    fparam=fparam,
-                    aparam=aparam,
-                    charge_spin=charge_spin,
-                    node_mask=node_mask,
-                )
-        raise NotImplementedError(
-            "this linear model has no descriptor-fitting child, so it provides "
-            "no embedding."
+        child = self._embedding_child()
+        return child.forward_common_embedding_graph(
+            apply_pair_exclusion(graph, atype, child.pair_excl),
+            atype,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            output=output,
+            node_mask=node_mask,
         )
 
     def _check_graph_mapping(self) -> None:
@@ -626,7 +768,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             If a child remaps the atom types, which the graph route does not
             support.
         """
-        if not self._graph_mapping_is_identity:
+        if not all(self._identity_mappings):
             raise NotImplementedError(
                 "the graph route supports children sharing the parent "
                 "type_map only (no atype remapping)"
@@ -642,6 +784,9 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         aparam: Array | None = None,
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
+        *,
+        embedding_output: str | None = None,
+        node_mask: Array | None = None,
     ) -> dict[str, Array]:
         """Return atomic prediction.
 
@@ -663,55 +808,67 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             MPI communication metadata. Forwarded to each sub-model so GNN
             sub-descriptors can perform parallel ghost exchange. ``None`` for
             non-parallel inference (default).
+        charge_spin
+            Frame-level charge and spin conditions.
+        embedding_output
+            Select the embeddings of the first descriptor-fitting child.
+            This child uses its own selection width, cutoff and exclusions.
+        node_mask
+            Sites counted in the structural feature, with shape (nf, nloc).
 
         Returns
         -------
         result_dict
             the result dict, defined by the fitting net output def.
         """
+        self.check_nlist_lower()
         xp = array_api_compat.array_namespace(extended_coord, extended_atype, nlist)
         nframes, _nloc, _nnei = nlist.shape
         extended_coord = xp.reshape(extended_coord, (nframes, -1, 3))
-        sorted_rcuts, sorted_sels = self._sort_rcuts_sels()
+        child = None
+        embedding: dict[str, Any] = {}
+        if embedding_output is None:
+            sorted_rcuts, sorted_sels = self._sort_rcuts_sels()
+        else:
+            child = self._embedding_child()
+            sorted_rcuts, sorted_sels = [child.get_rcut()], [child.get_nsel()]
+            embedding = {"embedding_output": embedding_output, "node_mask": node_mask}
         nlists = build_multiple_neighbor_list(
             extended_coord,
             nlist,
             sorted_rcuts,
             sorted_sels,
         )
-        raw_nlists = [
-            nlists[get_multiple_nlist_key(rcut, sel)]
-            for rcut, sel in zip(
-                self.get_model_rcuts(), self.get_model_nsels(), strict=True
-            )
-        ]
-        nlists_ = [
-            nl if mt else nlist_distinguish_types(nl, extended_atype, sel)
-            for mt, nl, sel in zip(
-                self.mixed_types_list, raw_nlists, self.get_model_sels(), strict=True
-            )
-        ]
+        # Child masks use child type IDs. Models with equal cutoffs and widths
+        # share the same geometric list but may exclude different pairs.
+        child_nlists = []
         ener_list = []
-        for i, model in enumerate(self.models):
-            type_map_model = self.mapping_list[i]
-            ener_list.append(
-                model.forward_atomic(
-                    extended_coord,
-                    type_map_model[extended_atype],
-                    nlists_[i],
-                    mapping,
-                    fparam,
-                    aparam,
-                    comm_dict,
-                    charge_spin=charge_spin,
-                )["energy"]
+        for index, model in enumerate(self.models):
+            if child is not None and model is not child:
+                continue
+            child_types = self._child_types(index, extended_atype)
+            key = get_multiple_nlist_key(model.get_rcut(), model.get_nsel())
+            child_nlist = apply_pair_exclusion_nlist(
+                nlists[key], child_types, model.pair_excl
             )
-        weights = self._compute_weight(extended_coord, extended_atype, nlists_)
+            result = model.forward_common_atomic(
+                extended_coord,
+                child_types,
+                child_nlist,
+                mapping,
+                fparam,
+                aparam,
+                comm_dict,
+                charge_spin=charge_spin,
+                **embedding,
+            )
+            if child is not None:
+                return result
+            child_nlists.append(child_nlist)
+            ener_list.append(result["energy"])
+        weights = self._compute_weight(extended_coord, extended_atype, child_nlists)
 
-        fit_ret = {
-            "energy": xp.sum(xp.stack(ener_list) * xp.stack(weights), axis=0),
-        }  # (nframes, nloc, 1)
-        return fit_ret
+        return {"energy": xp.sum(xp.stack(ener_list) * xp.stack(weights), axis=0)}
 
     @staticmethod
     def remap_atype(ori_map: list[str], new_map: list[str]) -> Array:
@@ -768,6 +925,11 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         return dd
 
     @classmethod
+    def _deserialize_child(cls, data: dict) -> BaseAtomicModel:
+        """Restore a child through the backend atomic-model registry."""
+        return BaseAtomicModel.get_class_by_type(data["type"]).deserialize(data)
+
+    @classmethod
     def deserialize(cls, data: dict) -> "LinearEnergyAtomicModel":
         data = data.copy()
         check_version_compatibility(data.pop("@version", 2), 3, 2)
@@ -775,12 +937,19 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         data.pop("type", None)
         if "weights" not in data:
             data["weights"] = "mean"
-        models = [
-            BaseAtomicModel.get_class_by_type(model["type"]).deserialize(model)
-            for model in data["models"]
-        ]
+        models = [cls._deserialize_child(model) for model in data["models"]]
         data["models"] = models
         return super().deserialize(data)
+
+    def child_stat_sampler(
+        self, child: BaseAtomicModel, sampler: Callable[[], list[dict]]
+    ) -> tuple[Callable[[], list[dict]], list[tuple[int, int]]]:
+        """Translate the parent's wrapped samples and mask to the child's types."""
+        pairs = self.pair_exclude_types
+        if child.get_type_map() == self.type_map:
+            return sampler, pairs
+        ids = self.remap_atype(child.get_type_map(), self.type_map).tolist()
+        return _remap_input_samples(sampler, ids), [(ids[i], ids[j]) for i, j in pairs]
 
     def compute_or_load_stat(
         self,
@@ -803,29 +972,27 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         compute_or_load_out_stat : bool
             Whether to compute the output statistics.
         """
-        # Compute observed type once at parent level, then propagate to
-        # sub-models via preset_observed_type to avoid redundant computation.
-        obs_stat_path = stat_file_path
-        if obs_stat_path is not None and self.type_map is not None:
-            obs_stat_path = obs_stat_path / " ".join(self.type_map)
+        parent_path = stat_file_path
+        if parent_path is not None:
+            parent_path /= " ".join(self.type_map)
+        wrapped_sampler = self._make_wrapped_sampler(sampled_func)
         self._collect_and_set_observed_type(
-            sampled_func, obs_stat_path, preset_observed_type
+            wrapped_sampler, parent_path, preset_observed_type
         )
 
         for md in self.models:
+            child_sampler, pairs = self.child_stat_sampler(md, wrapped_sampler)
             md.compute_or_load_stat(
-                sampled_func,
-                stat_file_path,
+                child_sampler,
+                pair_exclusion_stat_path(
+                    stat_file_path, [*pairs, *md.get_pair_exclude_types()]
+                ),
                 compute_or_load_out_stat=False,
                 preset_observed_type=self._observed_type,
             )
 
-        if stat_file_path is not None and self.type_map is not None:
-            stat_file_path /= " ".join(self.type_map)
-
         if compute_or_load_out_stat:
-            wrapped_sampler = self._make_wrapped_sampler(sampled_func)
-            self.compute_or_load_out_stat(wrapped_sampler, stat_file_path)
+            self.compute_or_load_out_stat(wrapped_sampler, parent_path)
 
     def _compute_weight(
         self,
@@ -833,34 +1000,16 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         extended_atype: Array,
         nlists_: list[Array],
     ) -> list[Array]:
-        """This should be a list of user defined weights that matches the number of models to be combined."""
-        xp = array_api_compat.array_namespace(extended_coord, extended_atype)
-        nmodels = len(self.models)
-        nframes, nloc, _ = nlists_[0].shape
-        dev = array_api_compat.device(extended_coord)
-        if isinstance(self.weights, str):
-            if self.weights == "sum":
-                return [
-                    xp.ones((nframes, nloc, 1), dtype=extended_coord.dtype, device=dev)
-                    for _ in range(nmodels)
-                ]
-            elif self.weights == "mean":
-                return [
-                    xp.ones((nframes, nloc, 1), dtype=extended_coord.dtype, device=dev)
-                    / nmodels
-                    for _ in range(nmodels)
-                ]
-            else:
-                raise ValueError(
-                    "`weights` must be 'sum' or 'mean' when provided as a string."
-                )
-        elif isinstance(self.weights, list):
-            return [
-                xp.ones((nframes, nloc, 1), dtype=extended_coord.dtype, device=dev) * w
-                for w in self.weights
-            ]
-        else:
-            raise NotImplementedError
+        """Broadcast constant coefficients over frames, atoms and energy channels."""
+        weights = self.constant_weights()
+        if weights is None:
+            raise ValueError("Expected 'sum', 'mean' or a weight for each energy term.")
+        xp = array_api_compat.array_namespace(extended_coord)
+        device = array_api_compat.device(extended_coord)
+        return [
+            xp.full((1, 1, 1), weight, dtype=extended_coord.dtype, device=device)
+            for weight in weights
+        ]
 
     def get_dim_fparam(self) -> int:
         """Get the number (dimension) of frame parameters of this atomic model.
@@ -1049,10 +1198,7 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
     def deserialize(cls, data: Any) -> "DPZBLLinearEnergyAtomicModel":
         data = data.copy()
         check_version_compatibility(data.pop("@version", 1), 2, 2)
-        models = [
-            BaseAtomicModel.get_class_by_type(model["type"]).deserialize(model)
-            for model in data["models"]
-        ]
+        models = [cls._deserialize_child(model) for model in data["models"]]
         data["dp_model"], data["zbl_model"] = models[0], models[1]
         data.pop("@class", None)
         data.pop("type", None)
@@ -1066,66 +1212,46 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         # only set case_idx for dpmodel
         self.models[0].set_case_embd(case_idx)
 
+    def constant_weights(self) -> list[float] | None:
+        """Distance-switched ZBL interpolation weights depend on local geometry."""
+        return None
+
+    def _switch_index(self) -> int:
+        """Use the wider child neighborhood, favoring the table for equal widths."""
+        return 1 if self.models[1].get_nsel() >= self.models[0].get_nsel() else 0
+
+    def _switch_coefficient(self, sigma: Array) -> Array:
+        """Evaluate the ZBL fraction, retaining only DP for empty environments."""
+        xp = array_api_compat.array_namespace(sigma)
+        weight = compute_smooth_weight(sigma, self.sw_rmin, self.sw_rmax)
+        # A narrow interval can lose precision in (rmax - rmin) at the
+        # clipped upper endpoint. Enforce both branches in distance space.
+        weight = xp.where(sigma <= self.sw_rmin, xp.ones_like(weight), weight)
+        active = (sigma != 0) & (sigma < self.sw_rmax)
+        return xp.where(active, weight, xp.zeros_like(weight))
+
     def _compute_weight(
         self,
         extended_coord: Array,
         extended_atype: Array,
         nlists_: list[Array],
     ) -> list[Array]:
-        """ZBL weight.
-
-        Returns
-        -------
-        list[Array]
-            the atomic ZBL weight for interpolation. (nframes, nloc, 1)
-        """
-        assert self.sw_rmax > self.sw_rmin, (
-            "The upper boundary `sw_rmax` must be greater than the lower boundary `sw_rmin`."
-        )
-
+        """Return the two interpolation weights with shape (nframes, nloc, 1)."""
         xp = array_api_compat.array_namespace(extended_coord, extended_atype)
-        dp_nlist = nlists_[0]
-        zbl_nlist = nlists_[1]
-
-        zbl_nnei = zbl_nlist.shape[-1]
-        dp_nnei = dp_nlist.shape[-1]
-
-        # use the larger rr based on nlist
-        nlist_larger = zbl_nlist if zbl_nnei >= dp_nnei else dp_nlist
-        masked_nlist = xp.maximum(nlist_larger, xp.zeros_like(nlist_larger))
-        pairwise_rr = PairTabAtomicModel._get_pairwise_dist(
-            extended_coord, masked_nlist
+        nlist = nlists_[self._switch_index()]
+        valid = nlist >= 0
+        distance = PairTabAtomicModel._get_pairwise_dist(
+            extended_coord, xp.maximum(nlist, xp.zeros_like(nlist))
         )
-
-        numerator = xp.sum(
-            xp.where(
-                nlist_larger != -1,
-                pairwise_rr * xp.exp(-pairwise_rr / self.smin_alpha),
-                xp.zeros_like(nlist_larger),
-            ),
-            axis=-1,
-        )  # masked nnei will be zero, no need to handle
-        denominator = xp.sum(
-            xp.where(
-                nlist_larger != -1,
-                xp.exp(-pairwise_rr / self.smin_alpha),
-                xp.zeros_like(nlist_larger),
-            ),
-            axis=-1,
-        )  # handle masked nnei.
-        with np.errstate(divide="ignore", invalid="ignore"):
-            sigma = numerator / denominator
-        u = (sigma - self.sw_rmin) / (self.sw_rmax - self.sw_rmin)
-        coef = xp.zeros_like(u)
-        left_mask = sigma < self.sw_rmin
-        mid_mask = (self.sw_rmin <= sigma) & (sigma < self.sw_rmax)
-        right_mask = sigma >= self.sw_rmax
-        coef = xp.where(left_mask, xp.ones_like(coef), coef)
-        with np.errstate(invalid="ignore"):
-            smooth = -6 * u**5 + 15 * u**4 - 10 * u**3 + 1
-        coef = xp.where(mid_mask, smooth, coef)
-        coef = xp.where(right_mask, xp.zeros_like(coef), coef)
-        # to handle masked atoms
-        coef = xp.where(sigma != 0, coef, xp.zeros_like(coef))
-        self.zbl_weight = coef
-        return [1 - xp.expand_dims(coef, axis=-1), xp.expand_dims(coef, axis=-1)]
+        # Shift before exponentiation even for a single very distant neighbor.
+        # Empty rows require finite logits and contribute zero distance.
+        distance = xp.where(valid, distance, xp.zeros_like(distance))
+        if self.get_nsel() > 0:
+            logits = xp.where(valid, -distance / self.smin_alpha, -xp.inf)
+            logits = xp.where(xp.any(valid, axis=-1, keepdims=True), logits, 0.0)
+            distance = distance * xp_softmax(logits)
+        sigma = xp.sum(distance, axis=-1)
+        coefficient = self._switch_coefficient(sigma)
+        self.zbl_weight = coefficient
+        weight = coefficient[..., None]
+        return [1 - weight, weight]

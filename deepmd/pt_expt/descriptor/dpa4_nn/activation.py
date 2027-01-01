@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """pt_expt DPA4 activations with the optional fused gated-activation kernel.
 
-The dpmodel activations are array-API only. This wrapper injects the fused
-Triton gated activation around :class:`GatedActivation`, mirroring
-``deepmd.pt.model.descriptor.sezm_nn.activation``: one kernel per focus stream
+For :class:`GatedActivation`, one fused Triton kernel per focus stream
 replaces the gate projection, the sigmoid expansion and the degree-wise
 multiply of the self-gated focus-major layout. The gate is resolved at
 construction so export records a static dispatch choice; unsupported layouts
@@ -28,6 +26,9 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
     triton_train_level,
+)
+from deepmd.pt_expt.runtime.precision import (
+    supports_block_kernels,
 )
 
 if TYPE_CHECKING:
@@ -66,6 +67,7 @@ class GatedActivation(GatedActivationDP):
             and self.layout == "fndc"
             and self.activation_function == "silu"
             and not self.mlp_bias
+            and self.experts is None
             and register_footprint_ok
             and max(self.triton_infer_level, self.triton_train_level) >= 1
         ):
@@ -75,7 +77,12 @@ class GatedActivation(GatedActivationDP):
 
             self._fused_gated_act = fused_gated_activation
 
-    def call(self, x: torch.Tensor, gate: torch.Tensor | None = None) -> torch.Tensor:
+    def call(
+        self,
+        x: torch.Tensor,
+        gate: torch.Tensor | None = None,
+        route: Any = None,
+    ) -> torch.Tensor:
         active_level = (
             self.triton_train_level if self.training else self.triton_infer_level
         )
@@ -84,6 +91,7 @@ class GatedActivation(GatedActivationDP):
             and gate is None
             and x.is_cuda
             and active_level >= 1
+            and supports_block_kernels(self.training)
         ):
             n_focus, n_edge = x.shape[0], x.shape[1]
             weight = self.gate_linear.weight.view(
@@ -97,4 +105,4 @@ class GatedActivation(GatedActivationDP):
                 self.channels,
             )
             return out.view_as(x)
-        return super().call(x, gate)
+        return super().call(x, gate, route)

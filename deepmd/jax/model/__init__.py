@@ -3,27 +3,37 @@ from deepmd.jax.atomic_model.linear_atomic_model import (
     DPZBLLinearEnergyAtomicModel,
 )
 
-from .dipole_model import (
+from .dp_linear_model import (
+    LinearEnergyModel,
+)
+from .dp_model import (
     DipoleModel,
-)
-from .dos_model import (
     DOSModel,
-)
-from .ener_model import (
     EnergyModel,
-)
-from .polar_model import (
     PolarModel,
-)
-from .property_model import (
     PropertyModel,
+)
+from .dp_zbl_model import (
+    DPZBLModel,
+)
+from .dpa4_model import (
+    DPA4EnergyModel,
+    DPA4PropertyModel,
+)
+from .native_spin_model import (
+    NativeSpinEnergyModel,
 )
 
 __all__ = [
     "DOSModel",
+    "DPA4EnergyModel",
+    "DPA4PropertyModel",
     "DPZBLLinearEnergyAtomicModel",
+    "DPZBLModel",
     "DipoleModel",
     "EnergyModel",
+    "LinearEnergyModel",
+    "NativeSpinEnergyModel",
     "PolarModel",
     "PropertyModel",
 ]

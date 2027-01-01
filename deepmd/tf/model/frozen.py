@@ -10,6 +10,12 @@ from typing import (
     NoReturn,
 )
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.entrypoints.convert_backend import (
     convert_backend,
 )
@@ -36,12 +42,6 @@ from deepmd.tf.utils.graph import (
 )
 from deepmd.tf.utils.learning_rate import (
     LearningRateExp,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.path import (
     DPPath,

@@ -1,60 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate the COMBINED native-spin + charge-spin FiLM DPA4 .pt2 fixture.
+"""Generate native-spin DPA4 with a categorical charge and spin condition.
 
-One archive, ``deeppot_dpa4_spin_chgspin.pt2``: a native-spin (``scheme=
-"native"``) DPA4 whose descriptor ALSO carries ``add_chg_spin_ebd=True``
-(``get_dim_chg_spin() == 2``) and a stored ``default_chg_spin``. That
-combination is a supported public configuration (see
-``source/tests/pt_expt/model/test_dpa4_native_spin.py``'s
-``TestCombinedChargeSpin*``); ``charge_spin`` rides the CONDITIONAL slot-13
-tail of the graph-spin ABI, after the native ``spin`` input at slot 10.
-
-Why this fixture exists
------------------------
-The C++/LAMMPS spin inference path grew a runtime ``charge_spin`` argument
-(``DeepSpin::compute(..., charge_spin)``, ``DP_DeepSpinCompute3``,
-``pair_deepspin``'s keyword). Before this fixture nothing demonstrated that a
-runtime ``charge_spin`` actually reaches the model: every existing spin
-fixture has ``dim_chg_spin == 0``, so the whole argument was inert and a dead
-seam would have been invisible. The sibling non-spin fixture
-(``gen_chg_spin.py`` -> ``chg_spin.pt2``, DPA3) covers ``DeepPot`` only; the
-``DeepSpin`` ingestion seam is a SEPARATE code path
-(``DeepSpinPTExpt::compute``, two overloads) and needs its own model.
-
-Generation mirrors ``gen_dpa4_spin.py`` exactly: the dpmodel is built
-in-process from ``NATIVE_SPIN_CONFIG`` (imported from that script -- this
-fixture is that model plus the charge-spin FiLM, and nothing else) with a
-fixed weight-init seed, its zero-initialized residual projections are
-jittered away from exact zero with a fixed RNG seed
-(``jitter_zero_arrays``), and the result is frozen directly to the
-graph-kind ``.pt2``. Both ``get_model``/weight-init and
-``np.random.default_rng(seed)`` are deterministic, so this reproduces
-byte-identical weights on every machine/CI run without committing a
-serialized-weights file to git.
-
-Without the jitter a freshly built DPA4 collapses to a type-embedding-only
-descriptor (see ``jitter_zero_arrays``'s docstring): force and force_mag
-would be identically zero regardless of geometry/spin, and -- since the
-charge-spin FiLM feeds those same zero-initialized residual projections --
-the ``charge_spin`` response would vanish too, making the fixture vacuous
-for exactly the property it exists to pin.
-
-The sidecar ``deeppot_dpa4_spin_chgspin.expected`` carries FOUR sections,
-PBC and NoPbc x default and explicit ``charge_spin``:
-
-- ``pbc_default`` / ``nopbc_default``   -- eval with NO charge_spin, i.e. the
-  model's stored ``default_chg_spin = [0.0, 1.0]``. This is what an EMPTY
-  runtime ``charge_spin`` must reproduce in C++ (backward compatibility).
-- ``pbc_explicit`` / ``nopbc_explicit`` -- eval with ``charge_spin =
-  [1.0, 2.0]``.
-
-``ChargeSpinEmbedding`` is CATEGORICAL (it casts the frame ``(charge, spin)``
-pair to int64 lookup indices: ``charge + 100`` and ``spin``), so the two
-probes are integer-valued and land on distinct rows: ``[0.0, 1.0]`` ->
-(100, 1), ``[1.0, 2.0]`` -> (101, 2).
-
-Consumed by ``source/api_cc/tests/test_deepspin_dpa4_chgspin_ptexpt.cc``.
+The default state [0, 1] and explicit state [1, 2] select different
+embedding rows in both channels. Fixed random perturbations of the residual
+projections make the responses distinguishable. The reference file records
+both states for the C++ periodic and isolated systems and the LAMMPS cell.
 """
 
 import copy
@@ -77,8 +28,7 @@ from dpa4_fixtures import (
     jitter_zero_arrays,
 )
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
@@ -92,7 +42,7 @@ from gen_dpa4_spin import (
 
 # Stored fallback used whenever the caller passes no charge_spin. Written to
 # the .pt2 metadata as ``default_chg_spin`` and read back by
-# ``DeepSpinPTExpt::init`` into ``default_chg_spin_``; an EMPTY runtime
+# ``NativeSpinPTExpt::init`` into ``default_chg_spin_``; an EMPTY runtime
 # charge_spin must reproduce exactly this. Same value as gen_chg_spin.py's
 # non-spin DPA3 fixture, for cross-fixture consistency.
 _DEFAULT_CHG_SPIN = [0.0, 1.0]
@@ -167,6 +117,7 @@ def _check_metadata(pt2_path: str) -> None:
     """Assert the frozen archive's metadata, including the charge-spin slot."""
     with zipfile.ZipFile(pt2_path) as zf:
         md = json.loads(zf.read("model/extra/metadata.json").decode("utf-8"))
+        names = zf.namelist()
     print("\n// metadata:")  # noqa: T201
     print(  # noqa: T201
         json.dumps(
@@ -217,10 +168,11 @@ def _check_metadata(pt2_path: str) -> None:
         f"{pt2_path}: metadata default_chg_spin = {stored_default!r}, expected "
         f"{_DEFAULT_CHG_SPIN!r}"
     )
-    # Native spin rides the with-comm artifact on the graph lower, so the
-    # archive carries the nested forward_lower_with_comm.pt2 for the C++
-    # multi-rank path (a SECOND inductor compile).
-    assert md["has_comm_artifact"] is True
+    # The graph lower of native spin carries the halo exchange of its
+    # further blocks in its main program, so the archive holds no with-comm
+    # artifact for multi-rank runs.
+    assert md["has_comm_artifact"] is False
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
     assert md["has_message_passing"] is True
     assert md["use_spin"] == [True, False]
     for key in ("atom_energy", "energy", "force", "force_mag", "virial"):
@@ -278,12 +230,11 @@ def _eval_one(dp, cell, charge_spin, label: str) -> tuple[dict, float]:
 
 
 def main():
-    from deepmd.pt_expt.utils.serialization import (
+    prepare_runtime()
+
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
-
-    ensure_inductor_compiler()
-    load_custom_ops()
 
     base_dir = os.path.dirname(__file__)
     pt2_path = os.path.join(base_dir, "deeppot_dpa4_spin_chgspin.pt2")
@@ -372,7 +323,12 @@ def main():
         )
     assert abs(e_explicit_default - e_pbc_default) < 1e-12
 
-    # ---- 6. Write the sidecar reference ----
+    # The LAMMPS cell must exceed twice the ghost cutoff in each dimension.
+    lammps_cell = (np.eye(3) * 13.0).reshape(1, 9)
+    lammps_default, _ = _eval_one(dp, lammps_cell, None, "LAMMPS default")
+    lammps_explicit, _ = _eval_one(
+        dp, lammps_cell, _EXPLICIT_CHG_SPIN, "LAMMPS explicit"
+    )
     write_expected_ref(
         ref_path,
         sections={
@@ -380,6 +336,8 @@ def main():
             "pbc_explicit": pbc_explicit,
             "nopbc_default": nopbc_default,
             "nopbc_explicit": nopbc_explicit,
+            "lammps_default": lammps_default,
+            "lammps_explicit": lammps_explicit,
         },
         source_script="source/tests/infer/gen_dpa4_spin_chgspin.py",
     )

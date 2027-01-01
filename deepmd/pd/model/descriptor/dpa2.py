@@ -8,12 +8,19 @@ from typing import (
 
 import paddle
 
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
 )
-from deepmd.dpmodel.utils import EnvMat as DPEnvMat
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.neighbor.env_mat import EnvMat as DPEnvMat
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.pd.model.network.mlp import (
@@ -40,13 +47,6 @@ from deepmd.pd.utils.update_sel import (
 )
 from deepmd.pd.utils.utils import (
     to_numpy_array,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_pair_exclude_types,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -129,20 +129,6 @@ class DescrptDPA2(BaseDescriptor, paddle.nn.Layer):
             Whether to use bias in the type embedding layer.
         type_map : list[str], Optional
             A list of strings. Give the name to each type of atoms.
-
-        Returns
-        -------
-        descriptor:         paddle.Tensor
-            the descriptor of shape nb x nloc x g1_dim.
-            invariant single-atom representation.
-        g2:                 paddle.Tensor
-            invariant pair-atom representation.
-        h2:                 paddle.Tensor
-            equivariant pair-atom representation.
-        rot_mat:            paddle.Tensor
-            rotation matrix for equivariant fittings
-        sw:                 paddle.Tensor
-            The switch function for decaying inverse distance.
 
         References
         ----------

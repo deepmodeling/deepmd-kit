@@ -28,6 +28,9 @@ import numpy as np
 from deepmd.common import (
     j_get_type,
 )
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
@@ -73,9 +76,6 @@ from deepmd.tf.utils.spin import (
 )
 from deepmd.tf.utils.type_embed import (
     TypeEmbedNet,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 from deepmd.utils.path import (
     DPPath,

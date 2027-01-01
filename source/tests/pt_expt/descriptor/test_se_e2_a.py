@@ -11,14 +11,14 @@ from deepmd.dpmodel.descriptor import DescrptSeA as DPDescrptSeA
 from deepmd.pt_expt.descriptor.se_e2_a import (
     DescrptSeA,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.neighbor.exclude_mask import (
+    PairExcludeMask,
+)
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
-)
-from deepmd.pt_expt.utils.exclude_mask import (
-    PairExcludeMask,
 )
 
 from ...common.test_mixins import (
@@ -137,7 +137,7 @@ class TestDescrptSeA(TestCaseSingleFrameWithNlist):
     @pytest.mark.parametrize("tos", [True, False])  # type_one_side
     @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
     def test_compressed_forward(self, tos, prec) -> None:
-        from deepmd.pt.cxx_op import (
+        from deepmd.pt_expt.runtime.cxx_op import (
             ENABLE_CUSTOMIZED_OP,
         )
 

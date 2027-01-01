@@ -14,6 +14,7 @@
 #include "force.h"
 #include "input.h"
 #include "modify.h"
+#include "modify_lookup.h"
 #include "update.h"
 #include "variable.h"
 
@@ -107,10 +108,10 @@ void ComputeDeepmdFparamDedn::init() {
                "compute deepmd/fparam/dedn requires an active pair style");
   }
   pair = dynamic_cast<PairDeepMD*>(force->pair);
-  if (!pair) {
-    error->all(
-        FLERR,
-        "compute deepmd/fparam/dedn currently requires pair_style deepmd");
+  if (!pair || pair->kokkosable) {
+    error->all(FLERR,
+               "compute deepmd/fparam/dedn requires the host neighbor list "
+               "of pair_style deepmd");
   }
   if (pair->get_dim_fparam() != 1) {
     error->all(FLERR,
@@ -131,11 +132,7 @@ double ComputeDeepmdFparamDedn::get_source_value() {
   }
 
   if (source_type == SRC_COMPUTE) {
-    int icompute = modify->find_compute(source_id);
-    if (icompute < 0) {
-      error->all(FLERR, "Compute source not found: " + source_id);
-    }
-    Compute* compute = modify->compute[icompute];
+    Compute* compute = deepmd_compute_by_id(modify, source_id);
     if (!compute) {
       error->all(FLERR, "Compute source not found: " + source_id);
     }
@@ -143,30 +140,20 @@ double ComputeDeepmdFparamDedn::get_source_value() {
       if (!compute->scalar_flag) {
         error->all(FLERR, "Compute source is not scalar: " + source_id);
       }
-      if (!(compute->invoked_flag & Compute::INVOKED_SCALAR)) {
-        compute->compute_scalar();
-        compute->invoked_flag |= Compute::INVOKED_SCALAR;
-      }
+      invoke_parameter_compute(lmp, compute, Compute::INVOKED_SCALAR);
       return compute->scalar;
     }
     if (!compute->vector_flag) {
       error->all(FLERR, "Compute source is not vector-valued: " + source_id);
     }
-    if (!(compute->invoked_flag & Compute::INVOKED_VECTOR)) {
-      compute->compute_vector();
-      compute->invoked_flag |= Compute::INVOKED_VECTOR;
-    }
+    invoke_parameter_compute(lmp, compute, Compute::INVOKED_VECTOR);
     if (source_index >= compute->size_vector) {
       error->all(FLERR, "Compute source index is out of range: " + source_id);
     }
     return compute->vector[source_index];
   }
 
-  int ifix = modify->find_fix(source_id);
-  if (ifix < 0) {
-    error->all(FLERR, "Fix source not found: " + source_id);
-  }
-  Fix* fix = modify->fix[ifix];
+  Fix* fix = deepmd_fix_by_id(modify, source_id);
   if (!fix) {
     error->all(FLERR, "Fix source not found: " + source_id);
   }

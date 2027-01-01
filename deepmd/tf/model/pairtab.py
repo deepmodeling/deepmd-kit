@@ -8,6 +8,12 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.tf.env import (
     GLOBAL_TF_FLOAT_PRECISION,
     MODEL_VERSION,
@@ -32,12 +38,6 @@ from deepmd.tf.utils.pair_tab import (
 )
 from deepmd.tf.utils.update_sel import (
     UpdateSel,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 

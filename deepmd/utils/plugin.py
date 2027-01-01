@@ -11,6 +11,7 @@ from collections.abc import (
 )
 from typing import (
     Any,
+    ClassVar,
 )
 
 
@@ -117,6 +118,7 @@ def make_plugin_registry(name: str | None = None) -> type[object]:
 
     class PR:
         __plugins = Plugin()
+        _plugin_loader: ClassVar[Callable[[], None] | None] = None
 
         @staticmethod
         def register(key: str) -> Callable[[object], object]:
@@ -143,19 +145,20 @@ def make_plugin_registry(name: str | None = None) -> type[object]:
         @classmethod
         def get_class_by_type(cls, class_type: str) -> type[object]:
             """Get the class by the plugin type."""
-            if class_type in PR.__plugins.plugins:
-                return PR.__plugins.plugins[class_type]
+            plugins = cls.get_plugins()
+            if class_type in plugins:
+                return plugins[class_type]
             else:
                 # did you mean
-                matches = difflib.get_close_matches(
-                    class_type, PR.__plugins.plugins.keys()
-                )
+                matches = difflib.get_close_matches(class_type, plugins.keys())
                 dym_message = f"Did you mean: {matches[0]}?" if matches else ""
                 raise RuntimeError(f"Unknown {name} type: {class_type}. {dym_message}")
 
         @classmethod
         def get_plugins(cls) -> dict[str, type[object]]:
             """Get all the registered plugins."""
+            if cls._plugin_loader is not None:
+                cls._plugin_loader()
             return PR.__plugins.plugins
 
     return PR

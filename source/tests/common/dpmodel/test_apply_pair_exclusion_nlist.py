@@ -7,10 +7,10 @@
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
     build_neighbor_list,
 )
@@ -213,7 +213,7 @@ def _local_system():
 
 def test_default_neighbor_list_pair_excl_equals_seam() -> None:
     """DefaultNeighborList(pair_excl=excl) nlist equals build-then-apply."""
-    from deepmd.dpmodel.utils.default_neighbor_list import (
+    from deepmd.dpmodel.neighbor.default import (
         DefaultNeighborList,
     )
 
@@ -245,7 +245,7 @@ def test_default_neighbor_list_pair_excl_equals_seam() -> None:
 def test_vesin_neighbor_list_pair_excl_equals_seam() -> None:
     """VesinNeighborList(pair_excl=excl) nlist equals build-then-apply."""
     torch = pytest.importorskip("torch")
-    from deepmd.pt_expt.utils.vesin_neighbor_list import (
+    from deepmd.pt_expt.neighbor.vesin_neighbor_list import (
         VesinNeighborList,
         is_vesin_torch_available,
     )
@@ -253,8 +253,10 @@ def test_vesin_neighbor_list_pair_excl_equals_seam() -> None:
     if not is_vesin_torch_available():
         pytest.skip("vesin.torch not installed")
 
-    coord = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64)
-    atype = torch.tensor([[0, 1]], dtype=torch.int64)
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=torch.float64, device="cpu"
+    )
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device="cpu")
     rcut = 1.5
     sel = [4]
     excl = PairExcludeMask(2, [(0, 1)])
@@ -285,15 +287,15 @@ def test_nv_nlist_edges_pair_excl_raises():
     """
     import torch
 
-    from deepmd.dpmodel.utils.exclude_mask import (
+    from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
     )
-    from deepmd.pt.utils.nv_nlist import (
+    from deepmd.pt_expt.neighbor.nv_nlist import (
         NvNeighborList,
     )
 
-    coord = torch.zeros((1, 4, 3), dtype=torch.float64)
-    atype = torch.zeros((1, 4), dtype=torch.int64)
+    coord = torch.zeros((1, 4, 3), dtype=torch.float64, device="cpu")
+    atype = torch.zeros((1, 4), dtype=torch.int64, device="cpu")
     pe = PairExcludeMask(2, [(0, 1)])
     nl = NvNeighborList()
     with pytest.raises(NotImplementedError, match="return_mode='edges'"):

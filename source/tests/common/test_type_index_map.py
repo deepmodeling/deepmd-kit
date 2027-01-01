@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
 
-from deepmd.utils.finetune import (
+from deepmd.config.type_map import (
     get_index_between_two_maps,
     map_atom_exclude_types,
     map_pair_exclude_types,

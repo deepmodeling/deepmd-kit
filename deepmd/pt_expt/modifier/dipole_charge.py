@@ -12,9 +12,10 @@ from deepmd.dpmodel.modifier.dipole_charge import (
     compute_ewald_grids,
     ewald_reciprocal_energy,
     extend_dplr_system,
+    mask_virtual_coordinates,
     validate_charge_maps,
 )
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     load_dp_model,
 )
 from deepmd.pt_expt.model.model import (
@@ -126,10 +127,8 @@ class DipoleChargeModifier(torch.nn.Module, DipoleChargeModifierBase):
             self.model_charge_map,
             self.sys_charge_map,
         )
-        grids = compute_ewald_grids(box.detach(), self.ewald_h)
-        force_coord = coord
-        if not force_coord.requires_grad:
-            force_coord = force_coord.clone().requires_grad_(True)
+        grids = compute_ewald_grids(box, self.ewald_h)
+        force_coord = mask_virtual_coordinates(coord, atype).requires_grad_(True)
         strain = torch.zeros(
             (coord.shape[0], 3, 3), dtype=coord.dtype, device=coord.device
         ).requires_grad_(True)

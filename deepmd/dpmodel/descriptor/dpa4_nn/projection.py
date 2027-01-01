@@ -32,11 +32,11 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_einsum,
 )
-from deepmd.dpmodel.utils.lebedev import (
+from deepmd.dpmodel.math.lebedev import (
     LEBEDEV_PRECISION_TO_NPOINTS,
     load_lebedev_rule,
 )
-from deepmd.dpmodel.utils.spherical_harmonics import (
+from deepmd.dpmodel.math.spherical_harmonics import (
     real_spherical_harmonics,
 )
 from deepmd.utils.version import (
@@ -132,6 +132,21 @@ class BaseGridProjector(NativeOP):
         from_grid_mat = xp.astype(from_grid_mat, grid.dtype)
         return xp_einsum("jg,ngc->njc", from_grid_mat, grid)
 
+    def sphere_projection_matrices(
+        self, points: np.ndarray, weights: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Build one-frame transforms from unit directions and normalized weights."""
+        if self.n_frames != 1:
+            raise ValueError("sphere quadrature requires a single frame")
+        return self._quadrature_matrices(
+            self._build_coefficient_index(), points, weights
+        )
+
+    def _quadrature_matrices(
+        self, coeff_index: np.ndarray, points: np.ndarray, weights: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        raise NotImplementedError
+
     def _build_coefficient_index(self) -> np.ndarray:
         """Build the coefficient subset consumed by the projector matrices."""
         if self.coefficient_layout == "m_major":
@@ -177,12 +192,14 @@ class S2GridProjector(BaseGridProjector):
         self,
         *,
         lmax: int,
+        parity: bool = False,
         mmax: int | None = None,
         precision: str = DEFAULT_PRECISION,
         grid_resolution_list: list[int] | None = None,
         coefficient_layout: str = "packed",
         grid_method: str = "e3nn",
     ) -> None:
+        self.parity = bool(parity)
         lmax_i = int(lmax)
         mmax_i = int(lmax_i if mmax is None else mmax)
         self.grid_method = str(grid_method).lower()
@@ -239,8 +256,27 @@ class S2GridProjector(BaseGridProjector):
         coeff_index: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
         if self.grid_method == "lebedev":
-            return self._build_lebedev_projection_mats(coeff_index)
-        return self._build_e3nn_projection_mats(coeff_index)
+            return self._quadrature_matrices(
+                coeff_index, *load_lebedev_rule(self.lebedev_precision)
+            )
+        to_grid, from_grid = self._build_e3nn_projection_mats(coeff_index)
+        if (
+            self.parity
+            and self.phi_resolution % 2 == 0
+            and self.theta_resolution % 2 == 0
+        ):
+            # Paired antipodal samples have equal quadrature weights. Enforce
+            # their fixed harmonic parity before constructing backend buffers.
+            alpha = np.arange(self.phi_resolution, dtype=np.int64)
+            beta = np.arange(self.theta_resolution, dtype=np.int64)
+            antipode = (
+                (self.theta_resolution - 1 - beta[:, None]) * self.phi_resolution
+                + (alpha[None, :] + self.phi_resolution // 2) % self.phi_resolution
+            ).reshape(-1)
+            sign = np.asarray([(-1) ** math.isqrt(int(index)) for index in coeff_index])
+            to_grid = 0.5 * (to_grid + to_grid[antipode] * sign[None, :])
+            from_grid = 0.5 * (from_grid + from_grid[:, antipode] * sign[:, None])
+        return to_grid, from_grid
 
     def _build_e3nn_projection_mats(
         self,
@@ -314,11 +350,9 @@ class S2GridProjector(BaseGridProjector):
         ]
         return to_grid_mat, from_grid_mat
 
-    def _build_lebedev_projection_mats(
-        self,
-        coeff_index: np.ndarray,
+    def _quadrature_matrices(
+        self, coeff_index: np.ndarray, points: np.ndarray, weights: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
-        points, weights = load_lebedev_rule(self.lebedev_precision)
         points = np.asarray(points, dtype=np.float64)
         weights = np.asarray(weights, dtype=np.float64)
         # exact numpy replacement for e3nn spherical_harmonics(
@@ -351,6 +385,7 @@ class S2GridProjector(BaseGridProjector):
             "@version": 1,
             "config": {
                 "lmax": self.lmax,
+                "parity": self.parity,
                 "mmax": self.mmax,
                 "precision": np.dtype(PRECISION_DICT[self.precision]).name,
                 "grid_resolution_list": self.grid_resolution_list,
@@ -418,7 +453,13 @@ class SO3GridProjector(BaseGridProjector):
         self,
         coeff_index: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        points, weights = load_lebedev_rule(self.lebedev_precision)
+        return self._quadrature_matrices(
+            coeff_index, *load_lebedev_rule(self.lebedev_precision)
+        )
+
+    def _quadrature_matrices(
+        self, coeff_index: np.ndarray, points: np.ndarray, weights: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         points = np.asarray(points, dtype=np.float64)
         weights = np.asarray(weights, dtype=np.float64)
         gamma = np.arange(self.n_gamma, dtype=np.float64) * (
@@ -599,6 +640,8 @@ def _normalize_s2_grid_resolution(
     resolution = [int(grid_resolution_list[0]), int(grid_resolution_list[1])]
     if resolution[0] < 1 or resolution[1] < 1:
         raise ValueError("grid resolutions must be positive")
+    if method == "e3nn" and resolution[1] % 2:
+        raise ValueError("The e3nn S2 grid requires an even polar resolution.")
     return resolution
 
 

@@ -6,6 +6,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.tf.common import (
     get_activation_func,
     get_precision,
@@ -19,9 +22,6 @@ from deepmd.tf.env import (
 )
 from deepmd.tf.utils.network import (
     embedding_net_rand_seed_shift,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 from .descriptor import (

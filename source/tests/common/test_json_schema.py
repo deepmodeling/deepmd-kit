@@ -8,19 +8,22 @@ from typing import (
 )
 
 import pytest
+from dargs.dargs import (
+    ArgumentKeyError,
+)
 from jsonschema import (
     Draft202012Validator,
 )
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.config.presets import (
+    MODEL_PRESETS,
+)
 from deepmd.utils.argcheck import (
     gen_json_schema,
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.model_preset import (
-    MODEL_PRESETS,
 )
 
 
@@ -197,6 +200,8 @@ def test_multi_task_branch_preset_and_shared_references(
         "shared_dict": {
             "type_map": ["O", "H"],
             "descriptor": {"type": "dpa4", "use_amp": True},
+            "spin": {"scheme": "native", "use_spin": ["O"]},
+            "bias": {"energy": {"O": -430.1, "H": -13.6}},
         },
         "model_dict": {
             "a": {
@@ -204,6 +209,8 @@ def test_multi_task_branch_preset_and_shared_references(
                 "type_map": "type_map",
                 "descriptor": "descriptor:1",
                 "fitting_net": {"seed": 42},
+                "spin": "spin",
+                "preset_out_bias": "bias",
             }
         },
     }
@@ -212,3 +219,25 @@ def test_multi_task_branch_preset_and_shared_references(
     _assert_valid(validators[True], _input(model, multi_task=True))
     model["model_dict"]["a"]["preset"] = "unknown"
     assert not validators[True].is_valid(_input(model, multi_task=True))
+
+
+@pytest.mark.parametrize("descriptor", ["dpa4", "dpa4c"])
+@pytest.mark.parametrize("scheme", ["native:soc", "native:nonsoc"])
+def test_native_mode_has_one_public_configuration_entry(
+    validators: dict[bool, Draft202012Validator], descriptor: str, scheme: str
+) -> None:
+    data = _input(
+        {
+            "type_map": ["Fe"],
+            "descriptor": {"type": descriptor},
+            "fitting_net": {"type": "ener"},
+            "spin": {"scheme": scheme, "use_spin": [True]},
+        }
+    )
+    _assert_valid(validators[False], data)
+    normalized = normalize(data)
+    assert normalized["model"]["spin"]["scheme"] == scheme
+    assert "spin_mode" not in normalized["model"]["descriptor"]
+    data["model"]["descriptor"]["spin_mode"] = "exchange"
+    with pytest.raises(ArgumentKeyError, match="spin_mode"):
+        normalize(data)

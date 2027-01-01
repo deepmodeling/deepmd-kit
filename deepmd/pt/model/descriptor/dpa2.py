@@ -9,12 +9,19 @@ from typing import (
 
 import torch
 
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
 )
-from deepmd.dpmodel.utils import EnvMat as DPEnvMat
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.neighbor.env_mat import EnvMat as DPEnvMat
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.pt.model.network.mlp import (
@@ -25,12 +32,6 @@ from deepmd.pt.model.network.mlp import (
 from deepmd.pt.model.network.network import (
     TypeEmbedNet,
     TypeEmbedNetConsistent,
-)
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    PRECISION_DICT,
 )
 from deepmd.pt.utils.nlist import (
     build_multiple_neighbor_list,
@@ -46,12 +47,11 @@ from deepmd.pt.utils.utils import (
     ActivationFn,
     to_numpy_array,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.pt_expt.runtime import (
+    env,
 )
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_pair_exclude_types,
+from deepmd.pt_expt.runtime.env import (
+    PRECISION_DICT,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -134,20 +134,6 @@ class DescrptDPA2(BaseDescriptor, torch.nn.Module):
             Whether to use bias in the type embedding layer.
         type_map : list[str], Optional
             A list of strings. Give the name to each type of atoms.
-
-        Returns
-        -------
-        descriptor:         torch.Tensor
-            the descriptor of shape nb x nloc x g1_dim.
-            invariant single-atom representation.
-        g2:                 torch.Tensor
-            invariant pair-atom representation.
-        h2:                 torch.Tensor
-            equivariant pair-atom representation.
-        rot_mat:            torch.Tensor
-            rotation matrix for equivariant fittings
-        sw:                 torch.Tensor
-            The switch function for decaying inverse distance.
 
         References
         ----------

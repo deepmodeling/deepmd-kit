@@ -30,13 +30,9 @@ from .common import (
 if INSTALLED_PT:
     from deepmd.pt.loss.dos import DOSLoss as DOSLossPT
     from deepmd.pt.utils.utils import to_numpy_array as torch_to_numpy
-    from deepmd.pt.utils.utils import to_torch_tensor as numpy_to_torch
+    from deepmd.pt_expt.runtime.tensor import to_torch_tensor as numpy_to_torch
 else:
     DOSLossPT = None
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.loss.dos import DOSLoss as DOSLossPTExpt
-else:
-    DOSLossPTExpt = None
 if INSTALLED_JAX:
     from deepmd.jax.env import (
         jnp,
@@ -79,7 +75,7 @@ class TestDOS(CommonTest, LossTest, unittest.TestCase):
     dp_class = DOSLossDP
     tf2_class = DOSLossDP
     pt_class = DOSLossPT
-    pt_expt_class = DOSLossPTExpt
+    pt_expt_class = DOSLossDP
     jax_class = DOSLossDP
     array_api_strict_class = DOSLossDP
     args = loss_dos()

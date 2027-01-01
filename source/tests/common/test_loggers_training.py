@@ -70,7 +70,7 @@ def test_console_scopes_before_distributed_initialization(
     if local_rank is None:
         monkeypatch.delenv("LOCAL_RANK")
     set_log_handles(logging.DEBUG)
-    logger = logging.getLogger("deepmd.dpmodel.utils.lmdb_data")
+    logger = logging.getLogger("deepmd.data.lmdb.reader")
     logger.info("Dataset summary")
     logger.info("Compile finished", extra={"rank_scope": "all"})
     logger.info("Global metric", extra={"rank_scope": "global"})
@@ -163,12 +163,14 @@ def test_lmdb_scan_worker_inherits_the_rank_file(
     import lmdb
     import msgpack
 
-    from deepmd.dpmodel.utils.lmdb_data import (
-        LmdbDataReader,
-        collect_lmdb_sampling_groups,
-    )
-    from deepmd.utils.data import (
+    from deepmd.data.fields import (
         DataRequirementItem,
+    )
+    from deepmd.data.lmdb.reader import (
+        LmdbDataReader,
+    )
+    from deepmd.data.lmdb.sampling import (
+        collect_lmdb_sampling_groups,
     )
 
     from .dpmodel.test_lmdb_data import (
@@ -202,6 +204,7 @@ def test_lmdb_scan_worker_inherits_the_rank_file(
         reader.add_data_requirement(
             [DataRequirementItem("force", 3, atomic=True, must=False)]
         )
+        reader._use_scalar_groups(True)
         groups = collect_lmdb_sampling_groups(reader)
     finally:
         reader.close()

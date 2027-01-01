@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
 

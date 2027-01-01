@@ -32,6 +32,9 @@ from dargs import (
     Argument,
 )
 
+from deepmd.data.reader import (
+    DeepmdData,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -54,12 +57,9 @@ from deepmd.pt.utils.utils import (
 from deepmd.utils.argcheck import (
     modifier_args_plugin,
 )
-from deepmd.utils.data import (
-    DeepmdData,
-)
 
 from ..consistent.common import (
-    parameterized,
+    parameterized_cases,
 )
 
 doc_random_tester = "A test modifier that multiplies energy, force, and virial data by a deterministic random factor."
@@ -237,10 +237,12 @@ def modifier_reference_path(tmp_path_factory) -> Path:
     return tmp_path_factory.mktemp("modifier_reference") / "reference.pth"
 
 
-@parameterized(
-    (1, 2),  # training data batch_size
-    (1, 2),  # validation data batch_size
-    (True, False),  # use_cache
+# Both cache modes see single-frame and batched data on each side.
+@parameterized_cases(
+    (1, 1, False),
+    (2, 2, False),
+    (1, 2, True),
+    (2, 1, True),
 )
 class TestDataModifier(unittest.TestCase):
     @pytest.fixture

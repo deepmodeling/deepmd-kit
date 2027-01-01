@@ -14,7 +14,7 @@ from unittest.mock import (
 
 import numpy as np
 
-from deepmd.utils.batch_size import (
+from deepmd.infer.batch_size import (
     RetrySignal,
 )
 

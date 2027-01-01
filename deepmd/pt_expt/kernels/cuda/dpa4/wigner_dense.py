@@ -35,9 +35,10 @@ from torch._subclasses.fake_tensor import (
     FakeTensor,
 )
 
-from .so2_conv import (
-    _monomial_exponents,
-    _monomials,
+from .wigner_tables import (
+    monomial_exponents,
+    monomials,
+    wigner_samples,
 )
 
 __all__ = [
@@ -92,20 +93,8 @@ def wigner_dense_tables(lmax: int) -> tuple[torch.Tensor, ...]:
     cached = _DENSE_TABLE_CACHE.get(lmax)
     if cached is not None:
         return cached
-    from deepmd.pt.model.descriptor.sezm_nn.wignerd import (
-        WignerDCalculator,
-        quaternion_normalize,
-    )
-
-    calc = WignerDCalculator(lmax=lmax, dtype=torch.float64)
-    device = next(calc.buffers()).device if any(True for _ in calc.buffers()) else "cpu"
-    generator = torch.Generator().manual_seed(2026)
-    n_fit = max(4 * _monomial_exponents(2 * lmax).shape[0], 4096)
-    q = quaternion_normalize(
-        torch.randn(n_fit, 4, dtype=torch.float64, generator=generator, device="cpu")
-    ).to(device)
-    d_full, _ = calc(q)
-
+    q, d_full = wigner_samples(lmax, monomial_exponents(2 * lmax).shape[0])
+    n_fit = q.shape[0]
     dim = (lmax + 1) ** 2
     elem_ptr = [0]
     elem_pos: list[int] = []
@@ -115,9 +104,9 @@ def wigner_dense_tables(lmax: int) -> tuple[torch.Tensor, ...]:
         start = l * l
         size = 2 * l + 1
         block = d_full[:, start : start + size, start : start + size]
-        exps = _monomial_exponents(2 * l).to(device)
+        exps = monomial_exponents(2 * l).to(q.device)
         sol = torch.linalg.lstsq(
-            _monomials(q, exps), block.reshape(n_fit, -1)
+            monomials(q, exps), block.reshape(n_fit, -1)
         ).solution.cpu()  # (M_2l, size * size)
         exps = exps.cpu()
         for r in range(size):

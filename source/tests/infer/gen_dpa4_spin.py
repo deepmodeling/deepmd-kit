@@ -11,34 +11,19 @@ Two archives, IDENTICAL weights, differing only in model-level exclusion:
 The second one is deliberately anti-vacuous for the C++ ingestion seam. Model-
 level exclusion is a BUILD-time transform (decision #18/A4) owned by the
 neighbor-graph construction, so the .pt2 lower consumes a pre-excluded
-``edge_mask`` and never re-applies it; ``DeepSpinPTExpt`` must fold it in at
+``edge_mask`` and never re-applies it; ``NativeSpinPTExpt`` must fold it in at
 its build seam (``applyPairExclusion``). Keeping the descriptor exclusion
 empty is what makes the fixture load-bearing: the ``type="dpa4"`` model alias
 copies ``pair_exclude_types`` into ``descriptor.exclude_types``, which bakes an
 equivalent mask INTO the compiled artifact and would mask a dead C++ seam.
 
-Generation follows ``gen_dpa4.py``'s Section B pattern: the dpmodel is built in-process
-from the inline ``NATIVE_SPIN_CONFIG`` below with a fixed weight-init seed,
-its zero-initialized residual projections are jittered away from exact zero
-with a fixed RNG seed (``jitter_zero_arrays``, imported from
-``source/tests/dpa4_fixtures.py``), and the result is frozen directly to the
-graph-kind ``.pt2`` -- no intermediate ``.yaml`` is read or written. Both
-``get_model``/weight-init and ``np.random.default_rng(seed)`` are
-deterministic, so this reproduces byte-identical weights on every machine/CI
-run without committing a serialized-weights file to git.
+The generator uses fixed seeds for the model weights and for perturbing
+the zero-initialized residual projections. This makes both mechanical and
+magnetic forces sensitive to their inputs. Both archives use the native
+spin graph program.
 
-The native spin scheme has NO dense/nlist lower at all, spin rides the
-NeighborGraph lower exclusively (see
-``deepmd/pt_expt/model/native_spin_model.py``'s module docstring and
-``source/tests/pt_expt/model/test_dpa4_export.py`` Task 6). Without the
-jitter, a freshly built DPA4 collapses to a type-embedding-only descriptor
-(see ``jitter_zero_arrays``'s docstring): every force AND force_mag would be
-identically zero regardless of geometry/spin, making this fixture vacuous
-for the C++/LAMMPS consumers (Tasks 9/10).
-
-Also writes a sidecar ``.expected`` reference file (PBC and NoPbc per-atom
-energy/force/force_mag/virial) consumed by the C++ tests, mirroring
-``gen_spin.py``'s field convention.
+The reference files include periodic and nonperiodic outputs for C++.
+The baseline also carries the four-atom LAMMPS system and its outputs.
 """
 
 import copy
@@ -46,6 +31,9 @@ import json
 import os
 import sys
 import zipfile
+from typing import (
+    Any,
+)
 
 import numpy as np
 
@@ -62,8 +50,7 @@ from dpa4_fixtures import (
 )
 from gen_common import (
     derive_pair_exclude_pt2,
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
@@ -164,6 +151,7 @@ def _check_metadata(pt2_path: str, expected_exclude: list) -> None:
     """Assert the frozen archive's metadata, including the exclusion field."""
     with zipfile.ZipFile(pt2_path) as zf:
         md = json.loads(zf.read("model/extra/metadata.json").decode("utf-8"))
+        names = zf.namelist()
     print("\n// metadata:")  # noqa: T201
     print(  # noqa: T201
         json.dumps(
@@ -191,11 +179,11 @@ def _check_metadata(pt2_path: str, expected_exclude: list) -> None:
         f"{md.get('lower_input_kind')!r}"
     )
     assert md["is_spin"] is True
-    # Native spin rides the with-comm artifact on the graph lower, so the
-    # archive carries the nested forward_lower_with_comm.pt2 for the C++
-    # multi-rank path (a SECOND inductor compile -- this generator is the
-    # slowest of the set for that reason).
-    assert md["has_comm_artifact"] is True
+    # The graph lower of native spin carries the halo exchange of its
+    # further blocks in its main program, so the archive holds no with-comm
+    # artifact for multi-rank runs.
+    assert md["has_comm_artifact"] is False
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
     assert md["has_message_passing"] is True
     assert md["use_spin"] == [True, False]
     # The exclusion travels as METADATA -- work still owed by the feeder, NOT
@@ -208,7 +196,39 @@ def _check_metadata(pt2_path: str, expected_exclude: list) -> None:
         assert key in md["output_keys"]
 
 
-def _eval_and_write_ref(pt2_path: str, ref_path: str) -> float:
+def lammps_reference(dp: Any) -> dict[str, np.ndarray]:
+    """Evaluate the four-atom NiO system used for LAMMPS domain splits."""
+    coord = np.array(
+        [
+            [12.83, 2.56, 2.18],
+            [12.09, 2.87, 2.74],
+            [3.51, 2.51, 2.60],
+            [4.27, 3.22, 1.56],
+        ]
+    )
+    spin = np.zeros_like(coord)
+    spin[:2, 2] = 1.2737
+    types = np.array([0, 0, 1, 1], dtype=np.int32)
+    box = np.eye(3) * 13.0
+    e, f, _, ae, av, fm, _ = dp.eval(
+        coord[None], box.reshape(1, 9), types, atomic=True, spin=spin[None]
+    )
+    return {
+        "coord": coord,
+        "spin": spin,
+        "atype": types,
+        "box": box,
+        "e": e,
+        "ae": ae,
+        "f": f,
+        "fm": fm,
+        "av": av,
+    }
+
+
+def _eval_and_write_ref(
+    pt2_path: str, ref_path: str, *, include_lammps: bool = False
+) -> float:
     """Evaluate one archive (PBC + NoPbc) and write its ``.expected`` sidecar.
 
     Returns the PBC total energy so the caller can assert that the excluded
@@ -265,24 +285,27 @@ def _eval_and_write_ref(pt2_path: str, ref_path: str) -> float:
             f"(O) atoms; got max |force_mag| = {fm_nospin_max:.3e}."
         )
 
+    sections = {
+        "pbc": {
+            "expected_e": ae1[0, :, 0],
+            "expected_f": f1[0],
+            "expected_fm": fm1[0],
+            "expected_tot_v": v1[0],
+            "expected_atom_v": av1[0],
+        },
+        "nopbc": {
+            "expected_e": ae_np[0, :, 0],
+            "expected_f": f_np[0],
+            "expected_fm": fm_np[0],
+            "expected_tot_v": v_np[0],
+            "expected_atom_v": av_np[0],
+        },
+    }
+    if include_lammps:
+        sections["lammps"] = lammps_reference(dp)
     write_expected_ref(
         ref_path,
-        sections={
-            "pbc": {
-                "expected_e": ae1[0, :, 0],
-                "expected_f": f1[0],
-                "expected_fm": fm1[0],
-                "expected_tot_v": v1[0],
-                "expected_atom_v": av1[0],
-            },
-            "nopbc": {
-                "expected_e": ae_np[0, :, 0],
-                "expected_f": f_np[0],
-                "expected_fm": fm_np[0],
-                "expected_tot_v": v_np[0],
-                "expected_atom_v": av_np[0],
-            },
-        },
+        sections=sections,
         source_script="source/tests/infer/gen_dpa4_spin.py",
     )
     print(f"Wrote {ref_path}")  # noqa: T201
@@ -290,12 +313,11 @@ def _eval_and_write_ref(pt2_path: str, ref_path: str) -> float:
 
 
 def main():
-    from deepmd.pt_expt.utils.serialization import (
+    prepare_runtime()
+
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
-
-    ensure_inductor_compiler()
-    load_custom_ops()
 
     base_dir = os.path.dirname(__file__)
     base_pt2 = os.path.join(base_dir, "deeppot_dpa4_spin_graph.pt2")
@@ -319,12 +341,7 @@ def main():
         "version": "3.0.0",
     }
 
-    # ---- 2. Freeze directly to graph-kind .pt2 (the ONLY inductor compile) ----
-    # Native-spin DPA4 has NO dense/nlist lower at all (spin rides the
-    # NeighborGraph lower exclusively -- see the module docstring above), so
-    # ``lower_kind="auto"`` resolves to "graph" for this model
-    # (``_resolve_lower_kind``); the virtual-atom ``spin_ener`` scheme would
-    # instead hard-stop at "nlist". Pinned explicitly here for clarity.
+    # === Step 2. Export the native-spin graph ===
     print(f"Exporting to {base_pt2} (lower_kind='graph') ...")  # noqa: T201
     pt_expt_deserialize_to_file(
         base_pt2, data, do_atomic_virial=True, lower_kind="graph"
@@ -332,7 +349,9 @@ def main():
     print("Export done.")  # noqa: T201
     _check_metadata(base_pt2, [])
     e_base = _eval_and_write_ref(
-        base_pt2, os.path.join(base_dir, "deeppot_dpa4_spin_graph.expected")
+        base_pt2,
+        os.path.join(base_dir, "deeppot_dpa4_spin_graph.expected"),
+        include_lammps=True,
     )
 
     # ---- 3. Derive the pair-excluded variant -- NO second compile ----

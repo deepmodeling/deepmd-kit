@@ -40,11 +40,8 @@ class RecordingTrainEntrypoint(AbstractTrainEntrypoint):
             "training": {},
         }
 
-    def validate_options(
-        self,
-        config: dict[str, Any],
-        options: TrainEntrypointOptions,
-    ) -> None:
+    def validate_options(self, options: TrainEntrypointOptions) -> None:
+        super().validate_options(options)
         self.events.append("validate_options")
 
     def preprocess_config(
@@ -129,9 +126,9 @@ def test_train_entrypoint_runs_common_pipeline(tmp_path: Path) -> None:
     )
 
     assert entrypoint.events == [
+        "validate_options",
         "prepare_options",
         "load_config:input.json",
-        "validate_options",
         "preprocess_config",
         "update_input",
         "normalize_config:True",

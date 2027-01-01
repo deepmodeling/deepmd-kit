@@ -12,7 +12,14 @@ concurrency:
   cancel-in-progress: true
 name: Test C++
 jobs:
+  changes:
+    uses: ./.github/workflows/docs_only.yml
+    permissions:
+      contents: read
+
   testcc:
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     name: Test C++
     runs-on: ${{ matrix.check_memleak == false && github.repository_owner == 'deepmodeling' && 'cpu' || 'ubuntu-22.04' }}
     # Paddle's external interface download is occasionally unavailable. Keep
@@ -59,6 +66,7 @@ jobs:
           source/install/uv_with_retry.sh pip install --system --group pin_tensorflow_cpu --group pin_pytorch_cpu --group pin_jax_cpu --torch-backend cpu
           export TENSORFLOW_ROOT=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("tensorflow").origin).parent)')
           export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
+          . source/install/build_parallel.sh
           source/install/uv_with_retry.sh pip install --system -e .[cpu,test,lmp,jax,torch] mpi4py mpich
         env:
           DP_ENABLE_PYTORCH: 1
@@ -108,14 +116,14 @@ jobs:
           source_fingerprint=$(git ls-files -s -- \
             uv.lock pyproject.toml \
             backend source/CMakeLists.txt source/cmake source/config \
-            source/install/test_cc_local.sh \
+            source/install/build_native.sh source/install/build_parallel.sh source/install/test_cc_local.sh \
             source/tests/dpa4_fixtures.py \
             'source/tests/infer/gen_*.py' \
             'source/tests/infer/*.yaml' \
             'source/tests/infer/*.pth' \
             'deepmd/*.py' \
             deepmd/dpmodel deepmd/pt deepmd/pt_expt deepmd/jax \
-            deepmd/infer deepmd/utils deepmd/backend \
+            deepmd/infer deepmd/utils deepmd/backend deepmd/config deepmd/data deepmd/evaluation deepmd/loggers \
             source/op/pt \
             source/lib/CMakeLists.txt source/lib/include source/lib/src \
             | sha256sum | cut -c1-16)
@@ -124,7 +132,7 @@ jobs:
       - name: Cache generated PyTorch C++ fixtures
         id: pt-fixture-cache
         if: matrix.enable_pytorch
-        uses: actions/cache@v6
+        uses: actions/cache@v6.1.0
         with:
           path: |
             source/tests/infer/*.pth
@@ -136,7 +144,7 @@ jobs:
           key: pt-cxx-fixtures-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cache.outputs.fingerprint }}-py311-${{ matrix.check_memleak && 'lsan' || 'regular' }}-${{ steps.native-cache.outputs.source_fingerprint }}
       - name: Cache TorchInductor
         if: matrix.enable_pytorch
-        uses: actions/cache@v6
+        uses: actions/cache@v6.1.0
         with:
           path: .cache/torchinductor
           key: torchinductor-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cache.outputs.fingerprint }}-py311-${{ matrix.check_memleak && 'lsan' || 'regular' }}-${{ steps.native-cache.outputs.source_fingerprint }}
@@ -188,6 +196,36 @@ jobs:
           done >> "${manifest}"
           LC_ALL=C sort -u -o "${manifest}" "${manifest}"
           echo "Cached fixture manifest now contains $(wc -l < "${manifest}") files"
+      - name: Check out LAMMPS for the built-in registry test
+        if: matrix.enable_pytorch && !matrix.check_memleak
+        uses: actions/checkout@v7
+        with:
+          repository: lammps/lammps
+          ref: 8de817dd79bfe4525d5d39246a212d833e6dee07 # stable_30Sep2026
+          path: lammps-builtin
+          sparse-checkout: |
+            cmake
+            src
+            lib/kokkos
+            tools
+      - name: Check built-in Kokkos pair style registration
+        if: matrix.enable_pytorch && !matrix.check_memleak
+        run: |
+          echo "include(\"$PWD/source/lmp/builtin.cmake\")" >> lammps-builtin/cmake/CMakeLists.txt
+          build="$RUNNER_TEMP/lammps-builtin-build"
+          cmake -S lammps-builtin/cmake -B "$build" -D CMAKE_PREFIX_PATH="$PWD/dp_test" \
+            -D BUILD_MPI=OFF -D PKG_KOKKOS=ON -D Kokkos_ENABLE_SERIAL=ON
+          # The registration pass must work without class-definition headers or version macros.
+          for header in source/lmp/pair_{deepmd,dpa4spin}_kokkos.h; do
+            c++ -E -P -x c++ -DPAIR_CLASS -DLMP_KOKKOS "$header" > /dev/null
+          done
+          registry="$build/styles/style_pair.cpp"
+          for style in {deepmd,dpa4spin}/kk{,/host,/device}; do
+            if ! sed -n '/^#ifdef LMP_KOKKOS$/,/^#endif/p' "$registry" | grep -F "add_builtin(\"$style\","; then
+              echo "Missing Kokkos-guarded registration for $style" >&2
+              exit 1
+            fi
+          done
       # test lammps
       - run: |
           cp ${{ github.workspace }}/source/build_tests/paddle_inference_install_dir/paddle/lib/*.so ${{ github.workspace }}/dp_test/lib/
@@ -222,6 +260,9 @@ jobs:
           ENABLE_JAX: ${{ matrix.enable_tensorflow && '1' || '0' }}
           ENABLE_PADDLE: ${{ matrix.enable_paddle && '1' || '0' }}
         if: ${{ !matrix.check_memleak }}
+      - name: Check SDK uninstall ownership across CMake configurations
+        if: matrix.enable_pytorch && !matrix.check_memleak
+        run: source/install/test_sdk_install.sh dp_test
       - name: Upload coverage to Codecov (non-blocking)
         uses: codecov/codecov-action@v7
         continue-on-error: true
@@ -243,7 +284,7 @@ jobs:
       id-token: write
   pass:
     name: Pass testing C++
-    needs: [testcc]
+    needs: [changes, testcc]
     runs-on: ubuntu-slim
     if: always()
     steps:
@@ -251,3 +292,4 @@ jobs:
         uses: re-actors/alls-green@release/v1
         with:
           jobs: ${{ toJSON(needs) }}
+          allowed-skips: ${{ needs.changes.outputs.docs_only == 'true' && 'testcc' || '' }}

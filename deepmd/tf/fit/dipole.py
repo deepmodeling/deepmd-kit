@@ -5,6 +5,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
@@ -34,9 +37,6 @@ from deepmd.tf.utils.learning_rate import (
 from deepmd.tf.utils.network import (
     one_layer,
     one_layer_rand_seed_shift,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

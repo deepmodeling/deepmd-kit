@@ -26,9 +26,6 @@ import unittest
 
 import torch
 
-from deepmd.pt.cxx_op import (
-    ENABLE_CUSTOMIZED_OP,
-)
 from deepmd.pt.model.model import (
     get_model,
 )
@@ -37,6 +34,9 @@ from deepmd.pt.utils import (
 )
 from deepmd.pt.utils.nlist import (
     extend_input_and_build_neighbor_list,
+)
+from deepmd.pt_expt.runtime.cxx_op import (
+    ENABLE_CUSTOMIZED_OP,
 )
 
 from ...consistent.common import (

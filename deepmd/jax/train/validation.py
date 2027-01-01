@@ -15,19 +15,23 @@ import numpy as np
 from deepmd.dpmodel.train.validation import (
     FullValidatorBase,
 )
+from deepmd.evaluation.metrics import (
+    ENERGY_FULL_VALIDATION_PROFILE,
+    SPIN_FULL_VALIDATION_PROFILE,
+)
 from deepmd.jax.env import (
     jax,
     jnp,
+    nnx,
 )
 from deepmd.jax.utils.auto_batch_size import (
     AutoBatchSize,
 )
-from deepmd.utils.eval_metrics import (
-    FULL_VALIDATION_WEIGHTED_METRIC_KEYS,
-    compute_energy_type_metrics,
+from deepmd.jax.utils.graph_batch import (
+    prepare_graph_batch,
 )
-from deepmd.utils.weight_avg import (
-    weighted_average,
+from deepmd.jax.utils.precision import (
+    MatmulPrecisionPolicy,
 )
 
 if TYPE_CHECKING:
@@ -49,97 +53,58 @@ class JAXFullValidator(FullValidatorBase):
         num_steps: int,
         rank: int,
         restart_training: bool,
+        loss: Any = None,
         checkpoint_dir: Any = None,
+        full_val_file: Any = None,
+        best_checkpoint_prefix: str = "best.ckpt",
+        precision_policy: MatmulPrecisionPolicy | None = None,
     ) -> None:
         self.validation_data = validation_data
         self.model = model
-        self.auto_batch_size = AutoBatchSize(silent=True)
+        self.auto_batch_size = AutoBatchSize(maximum_batch_size=1024, silent=True)
+        self.matmul_precision = precision_policy or MatmulPrecisionPolicy()
         super().__init__(
             validating_params=validating_params,
             state_store=state_store,
             num_steps=num_steps,
             rank=rank,
             restart_training=restart_training,
+            loss=loss,
             checkpoint_dir=checkpoint_dir,
+            full_val_file=full_val_file,
+            best_checkpoint_prefix=best_checkpoint_prefix,
             best_checkpoint_suffix=".jax",
+            profile=(
+                SPIN_FULL_VALIDATION_PROFILE
+                if model.has_spin()
+                else ENERGY_FULL_VALIDATION_PROFILE
+            ),
+        )
+        self._evaluate_batch = self._make_batch_evaluator()
+
+    def _make_batch_evaluator(self) -> Any:
+        """Compile the lower-interface evaluator for each static batch shape."""
+        from deepmd.jax.train.trainer import (
+            _evaluate_inputs,
         )
 
-    def evaluate_all_systems(self) -> dict[str, float]:
-        """Evaluate every validation system and aggregate metrics."""
-        system_metrics = [
-            self._evaluate_system(data_system)
-            for data_system in self._iter_validation_data_systems()
-        ]
-        aggregated = weighted_average([metric for metric in system_metrics if metric])
-        return {
-            metric_key: float(aggregated[metric_key])
-            for metric_key, _, _ in self.table_column_specs
-            if metric_key in aggregated
-        }
+        precision = self.matmul_precision
+        graph, _ = nnx.split(self.model)
 
-    def propagate_error(self, error_message: str | None) -> str | None:
-        """Broadcast rank-0 full-validation failures to all JAX processes."""
-        if jax.process_count() <= 1:
-            return error_message
-        from jax.experimental import (
-            multihost_utils,
-        )
+        def evaluate(state: Any, inputs: dict[str, Any]) -> dict[str, Any]:
+            model = nnx.merge(graph, state)
+            model.eval()
+            with precision.applied(training=False):
+                return _evaluate_inputs(model, inputs)
 
-        has_error = multihost_utils.broadcast_one_to_all(
-            np.asarray(error_message is not None, dtype=np.bool_),
-            is_source=self.rank == 0,
-        )
-        if not bool(np.asarray(has_error).item()):
-            return None
-        return error_message or "Full validation failed on rank 0; see rank-0 logs."
+        compiled = jax.jit(evaluate)
 
-    def _iter_validation_data_systems(self) -> Any:
-        """Yield DeepmdData-like validation systems."""
-        validation_data = self.validation_data
-        if hasattr(validation_data, "data_systems"):
-            yield from validation_data.data_systems
-            return
-        if hasattr(validation_data, "get_test"):
-            yield validation_data
-            return
-        if hasattr(validation_data, "systems"):
-            for dataset in validation_data.systems:
-                yield getattr(dataset, "data_system", dataset)
-            return
-        raise TypeError(
-            "JAX full validation expects a DeepmdDataSystem, DeepmdData-like "
-            f"object, or loader set; got {type(validation_data)!r}."
-        )
+        def evaluate_model(model: BaseModel, inputs: dict[str, Any]) -> dict[str, Any]:
+            # Failed asynchronous executions must not replace live parameters
+            # with error-bearing output buffers before automatic batch retries.
+            return compiled(nnx.state(model), inputs)
 
-    def _evaluate_system(self, data_system: Any) -> dict[str, tuple[float, float]]:
-        """Evaluate one validation system."""
-        test_data = data_system.get_test()
-        natoms = int(test_data["type"].shape[1])
-        nframes = int(test_data["coord"].shape[0])
-        has_pbc = bool(getattr(data_system, "pbc", False))
-        include_virial = has_pbc and bool(test_data.get("find_virial", 0.0))
-        prediction = self._predict_outputs(
-            coord=test_data["coord"].reshape(nframes, -1),
-            atom_types=test_data["type"],
-            box=test_data["box"] if has_pbc else None,
-            fparam=test_data["fparam"]
-            if self.model.get_dim_fparam() > 0
-            and bool(test_data.get("find_fparam", 0.0))
-            else None,
-            aparam=test_data["aparam"] if self.model.get_dim_aparam() > 0 else None,
-            include_virial=include_virial,
-            natoms=natoms,
-            nframes=nframes,
-        )
-        shared_metrics = compute_energy_type_metrics(
-            prediction=prediction,
-            test_data=test_data,
-            natoms=natoms,
-            has_pbc=has_pbc,
-        )
-        return shared_metrics.as_weighted_average_errors(
-            FULL_VALIDATION_WEIGHTED_METRIC_KEYS
-        )
+        return evaluate_model
 
     def _predict_outputs(
         self,
@@ -149,11 +114,19 @@ class JAXFullValidator(FullValidatorBase):
         box: np.ndarray | None,
         fparam: np.ndarray | None,
         aparam: np.ndarray | None,
+        spin: np.ndarray | None = None,
+        charge_spin: np.ndarray | None = None,
+        include_atom_energy: bool = False,
         include_virial: bool,
         natoms: int,
         nframes: int,
     ) -> dict[str, np.ndarray]:
-        """Predict energy, force, and virial for the full validation batch."""
+        """Collect frame outputs or the atomic contributions for weighted energy."""
+        widths = self._prediction_widths(
+            natoms,
+            include_atom_energy=include_atom_energy,
+            include_virial=include_virial,
+        )
 
         def predict_batch(
             coord_batch: np.ndarray,
@@ -161,61 +134,57 @@ class JAXFullValidator(FullValidatorBase):
             box_batch: np.ndarray | None,
             fparam_batch: np.ndarray | None,
             aparam_batch: np.ndarray | None,
+            spin_batch: np.ndarray | None,
+            charge_spin_batch: np.ndarray | None,
         ) -> dict[str, np.ndarray]:
-            from deepmd.jax.train.trainer import (
-                _evaluate_model_dict,
-                prepare_input,
-            )
-
-            coord_input = jnp.asarray(coord_batch.reshape(-1, natoms * 3))
-            type_input = jnp.asarray(atom_types_batch)
-            box_input = (
-                jnp.asarray(box_batch.reshape(-1, 9)) if box_batch is not None else None
-            )
-            fparam_input = (
-                jnp.asarray(fparam_batch.reshape(-1, self.model.get_dim_fparam()))
-                if fparam_batch is not None
-                else None
-            )
-            aparam_input = (
-                jnp.asarray(
-                    aparam_batch.reshape(-1, natoms, self.model.get_dim_aparam())
+            if self.model.uses_full_neighbor_list():
+                _, inputs = prepare_graph_batch(
+                    {
+                        "atype": atom_types_batch,
+                        "coord": coord_batch,
+                        "box": box_batch,
+                        "fparam": fparam_batch,
+                        "aparam": aparam_batch,
+                        "spin": spin_batch,
+                        "charge_spin": charge_spin_batch,
+                    },
+                    rcut=self.model.get_rcut(),
+                    ntypes=self.model.get_ntypes(),
+                    pair_exclude_types=self.model.atomic_model.pair_exclude_types,
+                    bucket_subdivisions=1,
                 )
-                if aparam_batch is not None
-                else None
-            )
-            extended_coord, extended_atype, nlist, mapping, fp, ap = prepare_input(
-                rcut=self.model.get_rcut(),
-                sel=self.model.get_sel(),
-                coord=coord_input,
-                atype=type_input,
-                box=box_input,
-                fparam=fparam_input,
-                aparam=aparam_input,
-            )
-            batch_output = _evaluate_model_dict(
-                self.model,
-                extended_coord,
-                extended_atype,
-                nlist,
-                mapping,
-                fp,
-                ap,
-            )
-            prediction = {
-                "energy": np.asarray(batch_output["energy"]).reshape(-1, 1),
-                "force": np.asarray(batch_output["force"]).reshape(-1, natoms * 3),
-            }
-            if include_virial:
-                if "virial" not in batch_output:
-                    raise KeyError(
-                        "Full validation requested virial metrics, but model "
-                        "output does not contain `virial`."
+                batch_output = self._evaluate_batch(
+                    self.model, jax.tree.map(jnp.asarray, inputs)
+                )
+                batch_frames = atom_types_batch.shape[0]
+                physical = atom_types_batch.reshape(-1) >= 0
+                for key in widths:
+                    if key in ("energy", "virial"):
+                        batch_output[key] = batch_output[key][:batch_frames]
+                        continue
+                    compact = np.asarray(batch_output[key])
+                    restored = np.zeros(
+                        (physical.size, *compact.shape[1:]), dtype=compact.dtype
                     )
-                prediction["virial"] = np.asarray(batch_output["virial"]).reshape(-1, 9)
-            return prediction
+                    restored[physical] = compact[: np.count_nonzero(physical)]
+                    batch_output[key] = restored.reshape(batch_frames, natoms, -1)
+            else:
+                batch_output = self._predict_dense_batch(
+                    coord_batch,
+                    atom_types_batch,
+                    box_batch,
+                    fparam_batch,
+                    aparam_batch,
+                    spin_batch,
+                    charge_spin_batch,
+                    natoms,
+                )
+            return {
+                key: np.asarray(batch_output[key]).reshape(-1, width)
+                for key, width in widths.items()
+            }
 
-        batch_prediction = self.auto_batch_size.execute_all(
+        return self.auto_batch_size.execute_all(
             predict_batch,
             nframes,
             natoms,
@@ -224,11 +193,60 @@ class JAXFullValidator(FullValidatorBase):
             box,
             fparam,
             aparam,
+            spin,
+            charge_spin,
         )
-        prediction = {
-            "energy": np.asarray(batch_prediction["energy"]),
-            "force": np.asarray(batch_prediction["force"]),
-        }
-        if include_virial:
-            prediction["virial"] = np.asarray(batch_prediction["virial"])
-        return prediction
+
+    def _predict_dense_batch(
+        self,
+        coord_batch: np.ndarray,
+        atom_types_batch: np.ndarray,
+        box_batch: np.ndarray | None,
+        fparam_batch: np.ndarray | None,
+        aparam_batch: np.ndarray | None,
+        spin_batch: np.ndarray | None,
+        charge_spin_batch: np.ndarray | None,
+        natoms: int,
+    ) -> dict[str, Any]:
+        """Evaluate models using the extended-coordinate neighbor-list contract."""
+        from deepmd.jax.train.trainer import (
+            prepare_input,
+        )
+
+        extended_coord, extended_atype, nlist, mapping, fp, ap = prepare_input(
+            rcut=self.model.get_rcut(),
+            sel=self.model.get_sel(),
+            coord=jnp.asarray(coord_batch.reshape(-1, natoms * 3)),
+            atype=jnp.asarray(atom_types_batch),
+            box=jnp.asarray(box_batch.reshape(-1, 9))
+            if box_batch is not None
+            else None,
+            fparam=(
+                jnp.asarray(fparam_batch.reshape(-1, self.model.get_dim_fparam()))
+                if fparam_batch is not None
+                else None
+            ),
+            aparam=(
+                jnp.asarray(
+                    aparam_batch.reshape(-1, natoms, self.model.get_dim_aparam())
+                )
+                if aparam_batch is not None
+                else None
+            ),
+            pair_excl=self.model.atomic_model.pair_excl,
+        )
+        return self._evaluate_batch(
+            self.model,
+            {
+                "extended_coord": extended_coord,
+                "extended_atype": extended_atype,
+                "nlist": nlist,
+                "mapping": mapping,
+                "fp": fp,
+                "ap": ap,
+                "spin": jnp.asarray(spin_batch) if spin_batch is not None else None,
+                "charge_spin": jnp.asarray(charge_spin_batch)
+                if charge_spin_batch is not None
+                else None,
+            },
+        )

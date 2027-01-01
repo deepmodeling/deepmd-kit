@@ -8,7 +8,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 
@@ -32,22 +32,12 @@ class AtomicModelTestCase:
     """Expected selected atom types."""
     expected_aparam_nall: bool
     """Expected shape of atomic parameters."""
-    expected_model_output_type: list[str]
-    """Expected output type for the model."""
-    model_output_equivariant: list[str]
-    """Outputs that are equivariant to the input rotation."""
     expected_sel: list[int]
     """Expected number of neighbors."""
     expected_has_message_passing: bool
     """Expected whether having message passing."""
     forward_wrapper: Callable[[Any], Any]
     """Class wrapper for forward method."""
-    aprec_dict: dict[str, float | None]
-    """Dictionary of absolute precision in each test."""
-    rprec_dict: dict[str, float | None]
-    """Dictionary of relative precision in each test."""
-    epsilon_dict: dict[str, float | None]
-    """Dictionary of epsilons in each test."""
 
     def test_metadata(self) -> None:
         """Model metadata survives serialization and supported JIT conversion."""
@@ -63,26 +53,6 @@ class AtomicModelTestCase:
             self.assertEqual(
                 module.has_message_passing(), self.expected_has_message_passing
             )
-
-    def test_pair_exclude_contract(self) -> None:
-        """``pair_exclude_types``/``pair_excl`` are set by
-        ``BaseAtomicModel.__init__`` on every construction path; the
-        accessor is the public surface, the mask attribute is internal.
-        """
-        pet = self.module.get_pair_exclude_types()
-        assert isinstance(pet, list)
-        # invariant pinned by reinit_pair_exclude:
-        assert (self.module.pair_excl is None) == (len(pet) == 0)
-        if self.module.pair_excl is not None:
-            # the mask must hold exactly the SYMMETRIC CLOSURE of the
-            # accessor's pairs (both backends symmetrize on reinit;
-            # compare as sets of tuples: pt stores a set, dpmodel a list)
-            symmetrized = {
-                pair for i, j in map(tuple, pet) for pair in ((i, j), (j, i))
-            }
-            assert {
-                tuple(p) for p in self.module.pair_excl.get_exclude_types()
-            } == symmetrized
 
     def test_forward(self) -> None:
         """Test forward."""

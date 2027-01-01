@@ -5,14 +5,25 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.config.loss import (
+    check_smooth_l1_beta,
+)
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
 from deepmd.dpmodel.loss.loss import (
     Loss,
 )
-from deepmd.utils.data import (
-    DataRequirementItem,
+from deepmd.dpmodel.loss.reduction import (
+    absolute_error,
+    frame_atom_counts,
+    label_frames,
+    mask_rows,
+    observed_mean,
+    smooth_l1_error,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -53,11 +64,15 @@ class PropertyLoss(Loss):
     metric : list[str]
         The metrics to report.
     beta : float
-        The 'beta' parameter in 'smooth_mae' loss.
+        Finite, nonnegative transition point for ``smooth_mae``. Zero gives
+        the absolute error.
     out_bias : list or None
-        The bias for normalization.
+        Bias for normalization. ``None`` reads ``model_dict["_out_bias"]``
+        when provided, otherwise zero.
     out_std : list or None
-        The standard deviation for normalization.
+        Nonzero scales for normalization. ``None`` uses the standard
+        deviations from ``model_dict["_out_std"]`` when available. A
+        missing scale or a constant column uses unit scale.
     intensive : bool
         Whether the property is intensive.
     **kwargs
@@ -76,6 +91,9 @@ class PropertyLoss(Loss):
         intensive: bool = False,
         **kwargs: Any,
     ) -> None:
+        check_smooth_l1_beta(beta)
+        if out_std is not None and 0.0 in out_std:
+            raise ValueError("Explicit out_std must contain only nonzero scales.")
         if metric is None:
             metric = ["mae"]
         self.task_dim = task_dim
@@ -86,6 +104,11 @@ class PropertyLoss(Loss):
         self.out_bias = out_bias
         self.out_std = out_std
         self.intensive = intensive
+
+    @property
+    def required_outputs(self) -> frozenset[str]:
+        """The objective reads the frame property under its configured name."""
+        return frozenset((self.var_name,))
 
     def call(
         self,
@@ -106,29 +129,36 @@ class PropertyLoss(Loss):
         pred = model_dict[var_name]
         xp = array_api_compat.array_namespace(pred)
         dev = array_api_compat.device(pred)
-        label = label_dict[var_name]
+        # Property labels are mandatory. Only static padding frames are absent.
+        frame_mask = label_frames(label_dict)
+        pred = mask_rows(pred, frame_mask)
+        label = mask_rows(xp.reshape(label_dict[var_name], pred.shape), frame_mask)
 
-        # Normalize by natoms for extensive properties (without mutating input)
         if not self.intensive:
-            if "mask" in model_dict:
-                # Per-frame real atom count: shape [nf] → broadcast over [nf, task_dim].
-                real_natoms = xp.reshape(
-                    xp.astype(xp.sum(model_dict["mask"], axis=-1), pred.dtype),
+            counts = frame_atom_counts(model_dict, pred.dtype)
+            if counts is None:
+                scale = natoms
+            else:
+                scale = xp.reshape(
+                    xp.where(counts > 0, counts, 1.0),
                     (-1,) + (1,) * (pred.ndim - 1),
                 )
-                pred = pred / real_natoms
-                label = label / real_natoms
-            else:
-                pred = pred / natoms
-                label = label / natoms
+            pred = pred / scale
+            label = label / scale
 
-        # Get out_std and out_bias
         if self.out_std is not None:
             out_std = xp.asarray(self.out_std, dtype=pred.dtype, device=dev)
+        elif "_out_std" in model_dict:
+            # Identify constant columns in the precision of the stored
+            # statistics. The atomic model retains their zero output scale.
+            std = model_dict["_out_std"]
+            out_std = xp.where(std == 0, 1.0, xp.astype(std, pred.dtype, copy=False))
         else:
             out_std = xp.ones((self.task_dim,), dtype=pred.dtype, device=dev)
         if self.out_bias is not None:
             out_bias = xp.asarray(self.out_bias, dtype=pred.dtype, device=dev)
+        elif "_out_bias" in model_dict:
+            out_bias = xp.astype(model_dict["_out_bias"], pred.dtype)
         else:
             out_bias = xp.zeros((self.task_dim,), dtype=pred.dtype, device=dev)
 
@@ -139,43 +169,42 @@ class PropertyLoss(Loss):
         norm_label = (label - out_bias) / out_std
         diff = norm_label - norm_pred
 
+        def root_mean_square(value: Array) -> Array:
+            mean_square = observed_mean(xp.square(value), frame_mask)
+            zero = mean_square == 0
+            safe_square = xp.where(zero, xp.ones_like(mean_square), mean_square)
+            return xp.where(zero, xp.zeros_like(mean_square), xp.sqrt(safe_square))
+
         if self.loss_func == "smooth_mae":
-            abs_diff = xp.abs(diff)
-            smooth_l1 = xp.where(
-                abs_diff < self.beta,
-                0.5 * diff**2 / self.beta,
-                abs_diff - 0.5 * self.beta,
-            )
-            loss = loss + xp.sum(smooth_l1)
+            loss = loss + xp.sum(smooth_l1_error(diff, self.beta))
         elif self.loss_func == "mae":
-            loss = loss + xp.sum(xp.abs(diff))
+            loss = loss + xp.sum(absolute_error(diff))
         elif self.loss_func == "mse":
             loss = loss + xp.sum(xp.square(diff))
         elif self.loss_func == "rmse":
-            loss = loss + xp.sqrt(xp.mean(xp.square(diff)))
+            loss = loss + root_mean_square(diff)
         elif self.loss_func == "mape":
-            loss = loss + xp.mean(xp.abs((label - pred) / (label + 1e-3)))
+            loss = loss + observed_mean(
+                absolute_error((label - pred) / (label + 1e-3)), frame_mask
+            )
         else:
             raise RuntimeError(f"Unknown loss function : {self.loss_func}")
 
         # metrics (computed on un-normalized values)
         if "smooth_mae" in self.metric:
-            abs_raw = xp.abs(label - pred)
-            more_loss["smooth_mae"] = xp.mean(
-                xp.where(
-                    abs_raw < self.beta,
-                    0.5 * (label - pred) ** 2 / self.beta,
-                    abs_raw - 0.5 * self.beta,
-                )
+            more_loss["smooth_mae"] = observed_mean(
+                smooth_l1_error(label - pred, self.beta), frame_mask
             )
         if "mae" in self.metric:
-            more_loss["mae"] = xp.mean(xp.abs(label - pred))
+            more_loss["mae"] = observed_mean(absolute_error(label - pred), frame_mask)
         if "mse" in self.metric:
-            more_loss["mse"] = xp.mean(xp.square(label - pred))
+            more_loss["mse"] = observed_mean(xp.square(label - pred), frame_mask)
         if "rmse" in self.metric:
-            more_loss["rmse"] = xp.sqrt(xp.mean(xp.square(label - pred)))
+            more_loss["rmse"] = root_mean_square(label - pred)
         if "mape" in self.metric:
-            more_loss["mape"] = xp.mean(xp.abs((label - pred) / (label + 1e-3)))
+            more_loss["mape"] = observed_mean(
+                absolute_error((label - pred) / (label + 1e-3)), frame_mask
+            )
 
         return loss, more_loss
 

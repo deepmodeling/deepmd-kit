@@ -12,6 +12,10 @@ import paddle
 from deepmd.common import (
     get_hash,
 )
+from deepmd.dpmodel.stats.environment import EnvMatStat as BaseEnvMatStat
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
+)
 from deepmd.pd.model.descriptor.env_mat import (
     prod_env_mat,
 )
@@ -23,10 +27,6 @@ from deepmd.pd.utils.exclude_mask import (
 )
 from deepmd.pd.utils.nlist import (
     extend_input_and_build_neighbor_list,
-)
-from deepmd.utils.env_mat_stat import EnvMatStat as BaseEnvMatStat
-from deepmd.utils.env_mat_stat import (
-    StatItem,
 )
 
 if TYPE_CHECKING:

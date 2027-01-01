@@ -16,9 +16,12 @@ from deepmd.dpmodel.descriptor.dpa2 import (
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
 )
-from deepmd.dpmodel.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.env_mat import (
     EnvMatStatSe,
     merge_env_stat,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.pt_expt.descriptor.dpa1 import (
     DescrptDPA1,
@@ -44,11 +47,8 @@ from deepmd.pt_expt.descriptor.se_t import (
 from deepmd.pt_expt.descriptor.se_t_tebd import (
     DescrptSeTTebd,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
-)
-from deepmd.utils.env_mat_stat import (
-    StatItem,
 )
 
 from ...seed import (
@@ -93,297 +93,50 @@ def _merge_stats(base_stats, link_stats, model_prob):
     return merged
 
 
-class TestStatMergeSeA:
-    """Test stat merging for se_e2_a descriptor."""
+@pytest.mark.parametrize(
+    ("descriptor", "last_dim", "model_prob"),
+    [(DescrptSeA, 4, 0.6), (DescrptSeR, 1, 1.0), (DescrptSeT, 4, 0.1)],
+)
+@pytest.mark.parametrize("resume", [False, True])
+def test_se_stat_merge(
+    descriptor: type, last_dim: int, model_prob: float, resume: bool
+) -> None:
+    """Sharing aliases SE buffers and preserves checkpoint statistics on resume."""
+    base = descriptor(2.2, 0.4, [5, 2], seed=GLOBAL_SEED).to(env.DEVICE)
+    link = descriptor(2.2, 0.4, [5, 2], seed=GLOBAL_SEED + 1).to(env.DEVICE)
+    rng = np.random.default_rng(GLOBAL_SEED)
+    base.stats = _make_stats(2, last_dim, rng)
+    link.stats = _make_stats(2, last_dim, rng)
+    mean = rng.normal(size=(2, 7, last_dim))
+    stddev = 0.1 + np.abs(rng.normal(size=mean.shape))
+    base.davg = torch.tensor(mean, device=env.DEVICE)
+    base.dstd = torch.tensor(stddev, device=env.DEVICE)
+    stats = base.stats
+    if not resume:
+        stats = _merge_stats(base.stats, link.stats, model_prob)
+        mean, stddev = _compute_expected_buffers(base, stats, last_dim)
 
-    rcut = 2.2
-    rcut_smth = 0.4
-    sel: ClassVar = [5, 2]
+    link.share_params(base, shared_level=0, model_prob=model_prob, resume=resume)
 
-    def setup_method(self) -> None:
-        self.device = env.DEVICE
-        self.rng = np.random.default_rng(GLOBAL_SEED)
-        self.ntypes = 2
-        self.nnei = sum(self.sel)
-        self.last_dim = 4
-
-    def _make_descriptor(self, seed):
-        return DescrptSeA(self.rcut, self.rcut_smth, self.sel, seed=seed).to(
-            self.device
-        )
-
-    @pytest.mark.parametrize("model_prob", [0.6, 1.0, 0.1])  # probability weight
-    def test_stat_merge(self, model_prob) -> None:
-        """Verify merged davg/dstd match manually computed values."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-
-        dd_base.stats = base_stats
-        dd_link.stats = link_stats
-
-        # Set initial davg/dstd on base
-        davg0 = self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        dstd0 = 0.1 + np.abs(
-            self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        )
-        dd_base.davg = torch.tensor(davg0, dtype=torch.float64, device=self.device)
-        dd_base.dstd = torch.tensor(dstd0, dtype=torch.float64, device=self.device)
-
-        # Compute expected
-        merged_stats = _merge_stats(base_stats, link_stats, model_prob)
-        expected_mean, expected_stddev = _compute_expected_buffers(
-            dd_base, merged_stats, self.last_dim
-        )
-
-        # share_params with stat merging
-        dd_link.share_params(
-            dd_base, shared_level=0, model_prob=model_prob, resume=False
-        )
-
-        # Verify buffers match expected
-        np.testing.assert_allclose(
-            dd_base.davg.detach().cpu().numpy(), expected_mean, rtol=1e-10
-        )
-        np.testing.assert_allclose(
-            dd_base.dstd.detach().cpu().numpy(), expected_stddev, rtol=1e-10
-        )
-
-        # Verify stats updated for chaining
-        for kk in merged_stats:
-            assert abs(dd_base.stats[kk].number - merged_stats[kk].number) < 1e-10
-            assert abs(dd_base.stats[kk].sum - merged_stats[kk].sum) < 1e-10
-
-    def test_buffers_aliased(self) -> None:
-        """After share_params, link buffers should be aliased to base."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        dd_link.share_params(dd_base, shared_level=0, model_prob=0.5, resume=False)
-
-        for key in dd_base._buffers:
-            assert dd_link._buffers[key] is dd_base._buffers[key], (
-                f"Buffer {key} not aliased"
-            )
-
-    def test_resume_skips_merge(self) -> None:
-        """resume=True should skip stat merging and preserve original buffers."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        dd_base.stats = base_stats
-        dd_link.stats = link_stats
-
-        davg0 = self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        dstd0 = 0.1 + np.abs(
-            self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        )
-        dd_base.davg = torch.tensor(davg0, dtype=torch.float64, device=self.device)
-        dd_base.dstd = torch.tensor(dstd0, dtype=torch.float64, device=self.device)
-
-        original_davg = dd_base.davg.clone()
-        original_dstd = dd_base.dstd.clone()
-
-        dd_link.share_params(dd_base, shared_level=0, model_prob=0.6, resume=True)
-
-        # Buffers should be unchanged
-        np.testing.assert_allclose(
-            dd_base.davg.detach().cpu().numpy(),
-            original_davg.detach().cpu().numpy(),
-        )
-        np.testing.assert_allclose(
-            dd_base.dstd.detach().cpu().numpy(),
-            original_dstd.detach().cpu().numpy(),
-        )
-
-    def test_none_stats_skips_merge(self) -> None:
-        """When stats is None, merging should be silently skipped."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        # stats is not set (default None)
-        assert getattr(dd_base, "stats", None) is None
-
-        davg0 = self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        dstd0 = 0.1 + np.abs(
-            self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        )
-        dd_base.davg = torch.tensor(davg0, dtype=torch.float64, device=self.device)
-        dd_base.dstd = torch.tensor(dstd0, dtype=torch.float64, device=self.device)
-        original_davg = dd_base.davg.clone()
-
-        # Should not raise
-        dd_link.share_params(dd_base, shared_level=0, model_prob=0.6, resume=False)
-
-        # davg should be unchanged (merge was skipped)
-        np.testing.assert_allclose(
-            dd_base.davg.detach().cpu().numpy(),
-            original_davg.detach().cpu().numpy(),
-        )
+    np.testing.assert_allclose(base.davg.detach().cpu().numpy(), mean, rtol=1e-10)
+    np.testing.assert_allclose(base.dstd.detach().cpu().numpy(), stddev, rtol=1e-10)
+    for key, item in stats.items():
+        assert abs(base.stats[key].number - item.number) < 1e-10
+        assert abs(base.stats[key].sum - item.sum) < 1e-10
+    for key, buffer in base._buffers.items():
+        assert link._buffers[key] is buffer, key
 
 
-class TestStatMergeSeR:
-    """Test stat merging for se_r descriptor."""
-
-    rcut = 2.2
-    rcut_smth = 0.4
-    sel: ClassVar = [5, 2]
-
-    def setup_method(self) -> None:
-        self.device = env.DEVICE
-        self.rng = np.random.default_rng(GLOBAL_SEED + 100)
-        self.ntypes = 2
-        self.nnei = sum(self.sel)
-        self.last_dim = 1
-
-    def _make_descriptor(self, seed):
-        return DescrptSeR(self.rcut, self.rcut_smth, self.sel, seed=seed).to(
-            self.device
-        )
-
-    @pytest.mark.parametrize("model_prob", [0.6, 1.0])  # probability weight
-    def test_stat_merge(self, model_prob) -> None:
-        """Verify merged davg/dstd match manually computed values."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-
-        dd_base.stats = base_stats
-        dd_link.stats = link_stats
-
-        davg0 = self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        dstd0 = 0.1 + np.abs(
-            self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        )
-        dd_base.davg = torch.tensor(davg0, dtype=torch.float64, device=self.device)
-        dd_base.dstd = torch.tensor(dstd0, dtype=torch.float64, device=self.device)
-
-        merged_stats = _merge_stats(base_stats, link_stats, model_prob)
-        expected_mean, expected_stddev = _compute_expected_buffers(
-            dd_base, merged_stats, self.last_dim
-        )
-
-        dd_link.share_params(
-            dd_base, shared_level=0, model_prob=model_prob, resume=False
-        )
-
-        np.testing.assert_allclose(
-            dd_base.davg.detach().cpu().numpy(), expected_mean, rtol=1e-10
-        )
-        np.testing.assert_allclose(
-            dd_base.dstd.detach().cpu().numpy(), expected_stddev, rtol=1e-10
-        )
-
-    def test_resume_skips_merge(self) -> None:
-        """resume=True should skip stat merging."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        dd_base.stats = base_stats
-        dd_link.stats = link_stats
-
-        davg0 = self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        dstd0 = 0.1 + np.abs(
-            self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        )
-        dd_base.davg = torch.tensor(davg0, dtype=torch.float64, device=self.device)
-        dd_base.dstd = torch.tensor(dstd0, dtype=torch.float64, device=self.device)
-        original_davg = dd_base.davg.clone()
-
-        dd_link.share_params(dd_base, shared_level=0, model_prob=0.6, resume=True)
-
-        np.testing.assert_allclose(
-            dd_base.davg.detach().cpu().numpy(),
-            original_davg.detach().cpu().numpy(),
-        )
-
-
-class TestStatMergeSeT:
-    """Test stat merging for se_t descriptor."""
-
-    rcut = 2.2
-    rcut_smth = 0.4
-    sel: ClassVar = [5, 2]
-
-    def setup_method(self) -> None:
-        self.device = env.DEVICE
-        self.rng = np.random.default_rng(GLOBAL_SEED + 200)
-        self.ntypes = 2
-        self.nnei = sum(self.sel)
-        self.last_dim = 4
-
-    def _make_descriptor(self, seed):
-        return DescrptSeT(self.rcut, self.rcut_smth, self.sel, seed=seed).to(
-            self.device
-        )
-
-    @pytest.mark.parametrize("model_prob", [0.6, 1.0])  # probability weight
-    def test_stat_merge(self, model_prob) -> None:
-        """Verify merged davg/dstd match manually computed values."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-
-        dd_base.stats = base_stats
-        dd_link.stats = link_stats
-
-        davg0 = self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        dstd0 = 0.1 + np.abs(
-            self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        )
-        dd_base.davg = torch.tensor(davg0, dtype=torch.float64, device=self.device)
-        dd_base.dstd = torch.tensor(dstd0, dtype=torch.float64, device=self.device)
-
-        merged_stats = _merge_stats(base_stats, link_stats, model_prob)
-        expected_mean, expected_stddev = _compute_expected_buffers(
-            dd_base, merged_stats, self.last_dim
-        )
-
-        dd_link.share_params(
-            dd_base, shared_level=0, model_prob=model_prob, resume=False
-        )
-
-        np.testing.assert_allclose(
-            dd_base.davg.detach().cpu().numpy(), expected_mean, rtol=1e-10
-        )
-        np.testing.assert_allclose(
-            dd_base.dstd.detach().cpu().numpy(), expected_stddev, rtol=1e-10
-        )
-
-    def test_resume_skips_merge(self) -> None:
-        """resume=True should skip stat merging."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        dd_base.stats = base_stats
-        dd_link.stats = link_stats
-
-        davg0 = self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        dstd0 = 0.1 + np.abs(
-            self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        )
-        dd_base.davg = torch.tensor(davg0, dtype=torch.float64, device=self.device)
-        dd_base.dstd = torch.tensor(dstd0, dtype=torch.float64, device=self.device)
-        original_davg = dd_base.davg.clone()
-
-        dd_link.share_params(dd_base, shared_level=0, model_prob=0.6, resume=True)
-
-        np.testing.assert_allclose(
-            dd_base.davg.detach().cpu().numpy(),
-            original_davg.detach().cpu().numpy(),
-        )
+def test_se_sharing_without_statistics() -> None:
+    """Missing statistics leave initialized buffers unchanged."""
+    base = DescrptSeA(2.2, 0.4, [5, 2], seed=GLOBAL_SEED).to(env.DEVICE)
+    link = DescrptSeA(2.2, 0.4, [5, 2], seed=GLOBAL_SEED + 1).to(env.DEVICE)
+    assert getattr(base, "stats", None) is None
+    base.davg.fill_(0.25)
+    initial = base.davg.clone()
+    link.share_params(base, shared_level=0, model_prob=0.6, resume=False)
+    torch.testing.assert_close(base.davg, initial, rtol=0, atol=0)
+    assert link.davg is base.davg
 
 
 class TestStatMergeDPA1:
@@ -507,7 +260,7 @@ class TestStatMergeDPA1:
 
 
 class TestStatMergeDPA2:
-    """Test stat merging for DPA2 descriptor (repinit and repformers blocks)."""
+    """Statistics for DPA2 repinit, three-body and repformer blocks."""
 
     rcut = 2.2
     rcut_smth = 0.4
@@ -520,13 +273,17 @@ class TestStatMergeDPA2:
         self.nnei = sum(self.sel_mix)
         self.last_dim = 4
 
-    def _make_descriptor(self, seed):
+    def _make_descriptor(self, seed: int, three_body: bool = False) -> DescrptDPA2:
         repinit = RepinitArgs(
             rcut=self.rcut,
             rcut_smth=self.rcut_smth,
             nsel=self.sel_mix,
             tebd_input_mode="strip",
             set_davg_zero=False,
+            use_three_body=three_body,
+            three_body_sel=5,
+            three_body_rcut=self.rcut,
+            three_body_rcut_smth=self.rcut_smth,
         )
         repformer = RepformerArgs(
             rcut=self.rcut / 2,
@@ -562,109 +319,51 @@ class TestStatMergeDPA2:
         ).to(self.device)
         return dd
 
-    @pytest.mark.parametrize("model_prob", [0.6, 1.0])  # probability weight
-    def test_stat_merge_repinit(self, model_prob) -> None:
-        """Verify merged mean/stddev on repinit block match expected values."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
+    @pytest.mark.parametrize(
+        ("three_body", "model_prob", "resume"),
+        [
+            (False, 0.6, False),
+            (True, 0.6, False),
+            (True, 1.0, False),
+            (True, 0.6, True),
+        ],
+    )
+    def test_stat_merge(
+        self, three_body: bool, model_prob: float, resume: bool
+    ) -> None:
+        """Each block uses its own statistics and neighbor count when sharing."""
+        base = self._make_descriptor(GLOBAL_SEED, three_body)
+        link = self._make_descriptor(GLOBAL_SEED + 1, three_body)
+        names = ["repinit", "repformers"]
+        if three_body:
+            names.append("repinit_three_body")
+        expected = {}
+        for name in names:
+            block = getattr(base, name)
+            other = getattr(link, name)
+            block.stats = _make_stats(self.ntypes, self.last_dim, self.rng)
+            other.stats = _make_stats(self.ntypes, self.last_dim, self.rng)
+            mean = self.rng.normal(size=block.mean.shape)
+            stddev = 0.1 + np.abs(self.rng.normal(size=block.stddev.shape))
+            block.mean = torch.tensor(mean, device=self.device)
+            block.stddev = torch.tensor(stddev, device=self.device)
+            if resume:
+                expected[name] = mean, stddev
+            else:
+                stats = _merge_stats(block.stats, other.stats, model_prob)
+                expected[name] = _compute_expected_buffers(block, stats, self.last_dim)
 
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
+        link.share_params(base, shared_level=0, model_prob=model_prob, resume=resume)
 
-        dd_base.repinit.stats = base_stats
-        dd_link.repinit.stats = link_stats
-
-        mean0 = self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        stddev0 = 0.1 + np.abs(
-            self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        )
-        dd_base.repinit.mean = torch.tensor(
-            mean0, dtype=torch.float64, device=self.device
-        )
-        dd_base.repinit.stddev = torch.tensor(
-            stddev0, dtype=torch.float64, device=self.device
-        )
-
-        merged_stats = _merge_stats(base_stats, link_stats, model_prob)
-        expected_mean, expected_stddev = _compute_expected_buffers(
-            dd_base.repinit, merged_stats, self.last_dim
-        )
-
-        dd_link.share_params(
-            dd_base, shared_level=0, model_prob=model_prob, resume=False
-        )
-
-        np.testing.assert_allclose(
-            dd_base.repinit.mean.detach().cpu().numpy(), expected_mean, rtol=1e-10
-        )
-        np.testing.assert_allclose(
-            dd_base.repinit.stddev.detach().cpu().numpy(), expected_stddev, rtol=1e-10
-        )
-
-    @pytest.mark.parametrize("model_prob", [0.6, 1.0])  # probability weight
-    def test_stat_merge_repformers(self, model_prob) -> None:
-        """Verify merged mean/stddev on repformers block match expected values."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        nnei_repformers = self.nnei // 2
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-
-        dd_base.repformers.stats = base_stats
-        dd_link.repformers.stats = link_stats
-
-        mean0 = self.rng.normal(size=(self.ntypes, nnei_repformers, self.last_dim))
-        stddev0 = 0.1 + np.abs(
-            self.rng.normal(size=(self.ntypes, nnei_repformers, self.last_dim))
-        )
-        dd_base.repformers.mean = torch.tensor(
-            mean0, dtype=torch.float64, device=self.device
-        )
-        dd_base.repformers.stddev = torch.tensor(
-            stddev0, dtype=torch.float64, device=self.device
-        )
-
-        merged_stats = _merge_stats(base_stats, link_stats, model_prob)
-        expected_mean, expected_stddev = _compute_expected_buffers(
-            dd_base.repformers, merged_stats, self.last_dim
-        )
-
-        dd_link.share_params(
-            dd_base, shared_level=0, model_prob=model_prob, resume=False
-        )
-
-        np.testing.assert_allclose(
-            dd_base.repformers.mean.detach().cpu().numpy(), expected_mean, rtol=1e-10
-        )
-        np.testing.assert_allclose(
-            dd_base.repformers.stddev.detach().cpu().numpy(),
-            expected_stddev,
-            rtol=1e-10,
-        )
-
-    def test_resume_skips_merge(self) -> None:
-        """resume=True should skip stat merging on all blocks."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        base_stats_ri = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats_ri = _make_stats(self.ntypes, self.last_dim, self.rng)
-        dd_base.repinit.stats = base_stats_ri
-        dd_link.repinit.stats = link_stats_ri
-
-        mean0 = self.rng.normal(size=(self.ntypes, self.nnei, self.last_dim))
-        dd_base.repinit.mean = torch.tensor(
-            mean0, dtype=torch.float64, device=self.device
-        )
-        original_mean = dd_base.repinit.mean.clone()
-
-        dd_link.share_params(dd_base, shared_level=0, model_prob=0.6, resume=True)
-
-        np.testing.assert_allclose(
-            dd_base.repinit.mean.detach().cpu().numpy(),
-            original_mean.detach().cpu().numpy(),
-        )
+        for name, (mean, stddev) in expected.items():
+            block = getattr(base, name)
+            assert getattr(link, name) is block
+            np.testing.assert_allclose(
+                block.mean.detach().cpu().numpy(), mean, rtol=1e-10
+            )
+            np.testing.assert_allclose(
+                block.stddev.detach().cpu().numpy(), stddev, rtol=1e-10
+            )
 
     def test_level1_no_merge(self) -> None:
         """Level 1 shares type_embedding only, no stat merging."""
@@ -928,159 +627,6 @@ class TestStatMergeSeTTebd:
         )
 
 
-class TestStatMergeDPA2ThreeBody:
-    """Test stat merging for DPA2 descriptor with use_three_body=True."""
-
-    rcut = 2.2
-    rcut_smth = 0.4
-    sel_mix: ClassVar = [7]
-
-    def setup_method(self) -> None:
-        self.device = env.DEVICE
-        self.rng = np.random.default_rng(GLOBAL_SEED + 600)
-        self.ntypes = 2
-        self.nnei = sum(self.sel_mix)
-        self.last_dim = 4
-        self.three_body_sel = 5
-        self.three_body_rcut = self.rcut
-        self.three_body_rcut_smth = self.rcut_smth
-
-    def _make_descriptor(self, seed):
-        repinit = RepinitArgs(
-            rcut=self.rcut,
-            rcut_smth=self.rcut_smth,
-            nsel=self.sel_mix,
-            tebd_input_mode="strip",
-            set_davg_zero=False,
-            use_three_body=True,
-            three_body_sel=self.three_body_sel,
-            three_body_rcut=self.three_body_rcut,
-            three_body_rcut_smth=self.three_body_rcut_smth,
-        )
-        repformer = RepformerArgs(
-            rcut=self.rcut / 2,
-            rcut_smth=self.rcut_smth,
-            nsel=self.nnei // 2,
-            nlayers=3,
-            g1_dim=20,
-            g2_dim=10,
-            axis_neuron=4,
-            update_g1_has_conv=True,
-            update_g1_has_drrd=False,
-            update_g1_has_grrg=False,
-            update_g1_has_attn=False,
-            update_g2_has_g1g1=False,
-            update_g2_has_attn=True,
-            update_h2=False,
-            attn1_hidden=20,
-            attn1_nhead=2,
-            attn2_hidden=10,
-            attn2_nhead=2,
-            attn2_has_gate=True,
-            update_style="res_residual",
-            set_davg_zero=False,
-        )
-        dd = DescrptDPA2(
-            self.ntypes,
-            repinit=repinit,
-            repformer=repformer,
-            smooth=True,
-            exclude_types=[],
-            add_tebd_to_repinit_out=False,
-            seed=seed,
-        ).to(self.device)
-        return dd
-
-    @pytest.mark.parametrize("model_prob", [0.6, 1.0])  # probability weight
-    def test_stat_merge_three_body(self, model_prob) -> None:
-        """Verify merged mean/stddev on repinit_three_body block."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        assert dd_base.use_three_body
-        assert dd_base.repinit_three_body is not None
-
-        # repinit_three_body is a DescrptBlockSeTTebd with mean/stddev
-        nnei_3b = self.three_body_sel
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-
-        dd_base.repinit_three_body.stats = base_stats
-        dd_link.repinit_three_body.stats = link_stats
-
-        mean0 = self.rng.normal(size=(self.ntypes, nnei_3b, self.last_dim))
-        stddev0 = 0.1 + np.abs(
-            self.rng.normal(size=(self.ntypes, nnei_3b, self.last_dim))
-        )
-        dd_base.repinit_three_body.mean = torch.tensor(
-            mean0, dtype=torch.float64, device=self.device
-        )
-        dd_base.repinit_three_body.stddev = torch.tensor(
-            stddev0, dtype=torch.float64, device=self.device
-        )
-
-        merged_stats = _merge_stats(base_stats, link_stats, model_prob)
-        expected_mean, expected_stddev = _compute_expected_buffers(
-            dd_base.repinit_three_body, merged_stats, self.last_dim
-        )
-
-        dd_link.share_params(
-            dd_base, shared_level=0, model_prob=model_prob, resume=False
-        )
-
-        np.testing.assert_allclose(
-            dd_base.repinit_three_body.mean.detach().cpu().numpy(),
-            expected_mean,
-            rtol=1e-10,
-        )
-        np.testing.assert_allclose(
-            dd_base.repinit_three_body.stddev.detach().cpu().numpy(),
-            expected_stddev,
-            rtol=1e-10,
-        )
-
-    def test_three_body_aliased(self) -> None:
-        """After share_params, repinit_three_body modules should be aliased."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        dd_base.repinit_three_body.stats = base_stats
-        dd_link.repinit_three_body.stats = link_stats
-
-        dd_link.share_params(dd_base, shared_level=0, model_prob=0.6, resume=False)
-
-        assert (
-            dd_link._modules["repinit_three_body"]
-            is dd_base._modules["repinit_three_body"]
-        )
-
-    def test_resume_skips_three_body_merge(self) -> None:
-        """resume=True should skip stat merging on three-body block."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        nnei_3b = self.three_body_sel
-        base_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        link_stats = _make_stats(self.ntypes, self.last_dim, self.rng)
-        dd_base.repinit_three_body.stats = base_stats
-        dd_link.repinit_three_body.stats = link_stats
-
-        mean0 = self.rng.normal(size=(self.ntypes, nnei_3b, self.last_dim))
-        dd_base.repinit_three_body.mean = torch.tensor(
-            mean0, dtype=torch.float64, device=self.device
-        )
-        original_mean = dd_base.repinit_three_body.mean.clone()
-
-        dd_link.share_params(dd_base, shared_level=0, model_prob=0.6, resume=True)
-
-        np.testing.assert_allclose(
-            dd_base.repinit_three_body.mean.detach().cpu().numpy(),
-            original_mean.detach().cpu().numpy(),
-        )
-
-
 class TestStatMergeHybrid:
     """Test stat merging for hybrid descriptor (passes model_prob to sub-descriptors)."""
 
@@ -1092,9 +638,8 @@ class TestStatMergeHybrid:
         self.device = env.DEVICE
         self.rng = np.random.default_rng(GLOBAL_SEED + 700)
         self.ntypes = 2
-        self.nnei = sum(self.sel)
 
-    def _make_descriptor(self, seed):
+    def _make_descriptor(self, seed: int) -> DescrptHybrid:
         """Create a hybrid descriptor with se_e2_a (last_dim=4) + se_r (last_dim=1)."""
         dd = DescrptHybrid(
             list=[
@@ -1104,128 +649,39 @@ class TestStatMergeHybrid:
         ).to(self.device)
         return dd
 
-    @pytest.mark.parametrize("model_prob", [0.6, 1.0])  # probability weight
-    def test_stat_merge_sub_descriptors(self, model_prob) -> None:
-        """Verify merged davg/dstd on each sub-descriptor match expected values."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
+    @pytest.mark.parametrize("resume", [False, True])
+    def test_stat_merge_sub_descriptors(self, resume: bool) -> None:
+        """A hybrid shares the radial and angular sub-descriptors independently."""
+        base = self._make_descriptor(GLOBAL_SEED)
+        link = self._make_descriptor(GLOBAL_SEED + 1)
+        expected = []
+        for block, other in zip(base.descrpt_list, link.descrpt_list, strict=True):
+            last_dim = block.davg.shape[-1]
+            block.stats = _make_stats(self.ntypes, last_dim, self.rng)
+            other.stats = _make_stats(self.ntypes, last_dim, self.rng)
+            mean = self.rng.normal(size=block.davg.shape)
+            stddev = 0.1 + np.abs(self.rng.normal(size=block.dstd.shape))
+            block.davg = torch.tensor(mean, device=self.device)
+            block.dstd = torch.tensor(stddev, device=self.device)
+            if resume:
+                expected.append((mean, stddev))
+            else:
+                stats = _merge_stats(block.stats, other.stats, 0.6)
+                expected.append(_compute_expected_buffers(block, stats, last_dim))
 
-        # SeA sub-descriptor (last_dim=4)
-        sea_base_stats = _make_stats(self.ntypes, 4, self.rng)
-        sea_link_stats = _make_stats(self.ntypes, 4, self.rng)
-        dd_base.descrpt_list[0].stats = sea_base_stats
-        dd_link.descrpt_list[0].stats = sea_link_stats
+        link.share_params(base, shared_level=0, model_prob=0.6, resume=resume)
 
-        davg0_sea = self.rng.normal(size=(self.ntypes, self.nnei, 4))
-        dstd0_sea = 0.1 + np.abs(self.rng.normal(size=(self.ntypes, self.nnei, 4)))
-        dd_base.descrpt_list[0].davg = torch.tensor(
-            davg0_sea, dtype=torch.float64, device=self.device
-        )
-        dd_base.descrpt_list[0].dstd = torch.tensor(
-            dstd0_sea, dtype=torch.float64, device=self.device
-        )
-
-        # SeR sub-descriptor (last_dim=1)
-        ser_base_stats = _make_stats(self.ntypes, 1, self.rng)
-        ser_link_stats = _make_stats(self.ntypes, 1, self.rng)
-        dd_base.descrpt_list[1].stats = ser_base_stats
-        dd_link.descrpt_list[1].stats = ser_link_stats
-
-        davg0_ser = self.rng.normal(size=(self.ntypes, self.nnei, 1))
-        dstd0_ser = 0.1 + np.abs(self.rng.normal(size=(self.ntypes, self.nnei, 1)))
-        dd_base.descrpt_list[1].davg = torch.tensor(
-            davg0_ser, dtype=torch.float64, device=self.device
-        )
-        dd_base.descrpt_list[1].dstd = torch.tensor(
-            dstd0_ser, dtype=torch.float64, device=self.device
-        )
-
-        # Compute expected for SeA
-        merged_sea = _merge_stats(sea_base_stats, sea_link_stats, model_prob)
-        exp_mean_sea, exp_std_sea = _compute_expected_buffers(
-            dd_base.descrpt_list[0], merged_sea, 4
-        )
-
-        # Compute expected for SeR
-        merged_ser = _merge_stats(ser_base_stats, ser_link_stats, model_prob)
-        exp_mean_ser, exp_std_ser = _compute_expected_buffers(
-            dd_base.descrpt_list[1], merged_ser, 1
-        )
-
-        # share_params on hybrid passes model_prob to each sub-descriptor
-        dd_link.share_params(
-            dd_base, shared_level=0, model_prob=model_prob, resume=False
-        )
-
-        # Verify SeA sub-descriptor buffers
-        np.testing.assert_allclose(
-            dd_base.descrpt_list[0].davg.detach().cpu().numpy(),
-            exp_mean_sea,
-            rtol=1e-10,
-        )
-        np.testing.assert_allclose(
-            dd_base.descrpt_list[0].dstd.detach().cpu().numpy(),
-            exp_std_sea,
-            rtol=1e-10,
-        )
-
-        # Verify SeR sub-descriptor buffers
-        np.testing.assert_allclose(
-            dd_base.descrpt_list[1].davg.detach().cpu().numpy(),
-            exp_mean_ser,
-            rtol=1e-10,
-        )
-        np.testing.assert_allclose(
-            dd_base.descrpt_list[1].dstd.detach().cpu().numpy(),
-            exp_std_ser,
-            rtol=1e-10,
-        )
-
-    def test_sub_descriptors_aliased(self) -> None:
-        """After share_params, sub-descriptor modules should be aliased."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        # Populate stats to avoid None-guard early return
-        for i in range(2):
-            last_dim = 4 if i == 0 else 1
-            dd_base.descrpt_list[i].stats = _make_stats(self.ntypes, last_dim, self.rng)
-            dd_link.descrpt_list[i].stats = _make_stats(self.ntypes, last_dim, self.rng)
-
-        dd_link.share_params(dd_base, shared_level=0, model_prob=0.6, resume=False)
-
-        for i in range(2):
-            assert (
-                dd_link.descrpt_list[i].davg.data_ptr()
-                == dd_base.descrpt_list[i].davg.data_ptr()
+        for block, other, (mean, stddev) in zip(
+            base.descrpt_list, link.descrpt_list, expected, strict=True
+        ):
+            assert block.davg is other.davg
+            assert block.dstd is other.dstd
+            np.testing.assert_allclose(
+                block.davg.detach().cpu().numpy(), mean, rtol=1e-10
             )
-
-    def test_resume_skips_merge(self) -> None:
-        """resume=True should skip stat merging on all sub-descriptors."""
-        dd_base = self._make_descriptor(GLOBAL_SEED)
-        dd_link = self._make_descriptor(GLOBAL_SEED + 1)
-
-        sea_base_stats = _make_stats(self.ntypes, 4, self.rng)
-        sea_link_stats = _make_stats(self.ntypes, 4, self.rng)
-        dd_base.descrpt_list[0].stats = sea_base_stats
-        dd_link.descrpt_list[0].stats = sea_link_stats
-
-        davg0 = self.rng.normal(size=(self.ntypes, self.nnei, 4))
-        dd_base.descrpt_list[0].davg = torch.tensor(
-            davg0, dtype=torch.float64, device=self.device
-        )
-        original_davg = dd_base.descrpt_list[0].davg.clone()
-
-        # Need stats on all sub-descriptors to avoid None guard
-        dd_base.descrpt_list[1].stats = _make_stats(self.ntypes, 1, self.rng)
-        dd_link.descrpt_list[1].stats = _make_stats(self.ntypes, 1, self.rng)
-
-        dd_link.share_params(dd_base, shared_level=0, model_prob=0.6, resume=True)
-
-        np.testing.assert_allclose(
-            dd_base.descrpt_list[0].davg.detach().cpu().numpy(),
-            original_davg.detach().cpu().numpy(),
-        )
+            np.testing.assert_allclose(
+                block.dstd.detach().cpu().numpy(), stddev, rtol=1e-10
+            )
 
 
 class TestMergeEnvStatUnit:

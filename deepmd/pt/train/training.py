@@ -25,6 +25,21 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.config.multi_task import (
+    get_case_embd_config,
+)
+from deepmd.data.fields import (
+    DataRequirementItem,
+    has_data_requirement,
+)
+from deepmd.data.group import (
+    GroupedTrainingDataLoader,
+    TrainingDataLoader,
+    iter_data_sources,
+)
+from deepmd.dpmodel.stats.output import (
+    ReduStatScanner,
+)
 from deepmd.dpmodel.train import (
     DEFAULT_TASK_KEY,
     CheckpointStore,
@@ -37,6 +52,23 @@ from deepmd.dpmodel.train import (
 )
 from deepmd.dpmodel.train.data import (
     add_training_data_requirements,
+)
+from deepmd.dpmodel.train.ema import (
+    EMA_CHECKPOINT_KEY,
+    get_ema_checkpoint_prefix,
+)
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
+from deepmd.dpmodel.train.finetune import (
+    warn_configuration_mismatch_during_finetune,
+)
+from deepmd.dpmodel.train.inference import (
+    infer_env_defaults,
+    scoped_env_defaults,
+)
+from deepmd.dpmodel.train.validation import (
+    resolve_best_checkpoint_dir,
 )
 from deepmd.loggers import (
     is_node_main_process,
@@ -71,12 +103,8 @@ from deepmd.pt.model.model.sezm_model import (
 )
 from deepmd.pt.optimizer import (
     AdaMuonOptimizer,
-    HybridMuonOptimizer,
     KFOptimizerWrapper,
     LKFOptimizer,
-)
-from deepmd.pt.optimizer.hybrid_muon import (
-    adam_route_patterns,
 )
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
@@ -88,18 +116,8 @@ from deepmd.pt.utils.dataloader import (
     DpLoaderSet,
     create_dataloader,
 )
-from deepmd.pt.utils.env import (
-    DEVICE,
-    JIT,
-    LOCAL_RANK,
-    SAMPLER_RECORD,
-)
 from deepmd.pt.utils.learning_rate import (
     BaseLR,
-)
-from deepmd.pt.utils.spin_finetune import (
-    compute_native_spin_input_stats,
-    get_native_spin_finetune_state,
 )
 from deepmd.pt.utils.stat import (
     make_stat_input,
@@ -107,39 +125,41 @@ from deepmd.pt.utils.stat import (
     scan_redu_stats,
     select_batch_frames,
 )
+from deepmd.pt_expt.checkpoint import (
+    apply_pt_checkpoint_defaults,
+    normalize_pt_model_params,
+)
+from deepmd.pt_expt.neighbor.contact_clamp import (
+    synchronize_contact_edges,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    JIT,
+    LOCAL_RANK,
+    SAMPLER_RECORD,
+)
+from deepmd.pt_expt.train import (
+    count_parameters,
+)
 from deepmd.pt_expt.train.ema import (
-    EMA_CHECKPOINT_KEY,
     ModelEMA,
-    get_ema_checkpoint_prefix,
 )
 from deepmd.pt_expt.train.gradient import (
     NonFiniteGradGuard,
     clip_grad_norm_,
 )
-from deepmd.pt_expt.train.utils import (
-    count_parameters,
-    infer_env_defaults,
-    resolve_best_checkpoint_dir,
-    scoped_env_defaults,
+from deepmd.pt_expt.train.optimizer.hybrid_muon import (
+    HybridMuonOptimizer,
+)
+from deepmd.pt_expt.train.spin_finetune import (
+    compute_native_spin_input_stats,
+    get_native_spin_finetune_state,
 )
 from deepmd.pt_expt.train.validation import (
     FullValidator,
     build_full_validators,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-    has_data_requirement,
-)
-from deepmd.utils.data_group import (
-    GroupedTrainingDataLoader,
-    TrainingDataLoader,
-    iter_data_sources,
-)
-from deepmd.utils.finetune import (
-    warn_configuration_mismatch_during_finetune,
-)
-from deepmd.utils.out_stat import (
-    ReduStatScanner,
 )
 
 if torch.__version__.startswith("2"):
@@ -164,11 +184,13 @@ from torch.distributed.optim import (
 )
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from deepmd.utils.stat_file import (
+from deepmd.data.stat_file import (
     StatFileSpec,
     open_stat_file,
-    run_stat_on_chief,
     stat_file_specs_by_task,
+)
+from deepmd.dpmodel.train.trainer import (
+    run_on_chief,
 )
 
 log = logging.getLogger(__name__)
@@ -194,6 +216,8 @@ class Trainer:
         Args:
         - config: The Dict-like configuration with training options.
         """
+        training_params = config["training"]
+        validate_training_backend(training_params, "pt")
         if init_model is not None:
             resume_model = init_model
         elif restart_model is not None:
@@ -206,7 +230,18 @@ class Trainer:
         has_initial_state = resuming or init_frz_model is not None
         self.restart_training = restart_model is not None
         model_params = config["model"]
-        training_params = config["training"]
+        if resuming:
+            resume_state = torch.load(
+                resume_model, map_location="cpu", weights_only=True
+            )
+            if "model" in resume_state:
+                resume_state = resume_state["model"]
+            resume_model_params = resume_state.get("_extra_state", {}).get(
+                "model_params"
+            )
+            if isinstance(resume_model_params, dict):
+                apply_pt_checkpoint_defaults(model_params, resume_model_params)
+            del resume_state
         optimizer_params = config.get("optimizer", {})
 
         validating_params = config.get("validating") or {}
@@ -359,11 +394,12 @@ class Trainer:
                 # sampling a few batches per system can miss rare elements
                 # entirely; scan every frame for the output statistics instead
                 get_sample.redu_stat_scanner = ReduStatScanner(
-                    lambda ntypes, keys, intensive: scan_redu_stats(
+                    lambda ntypes, keys, intensive, **kwargs: scan_redu_stats(
                         _training_data.dataloaders,
                         ntypes,
                         keys,
                         intensive=intensive,
+                        **kwargs,
                         min_pair_dist=_filter_enabled,
                         filter_enabled_by_system=getattr(
                             _training_data, "stat_filter_enabled", None
@@ -466,7 +502,6 @@ class Trainer:
             filter_enabled = add_training_data_requirements(
                 training_data,
                 training_params["training_data"],
-                model_params,
                 data_requirement,
                 lambda data, requirements: data.add_data_requirement(requirements),
             )
@@ -528,7 +563,6 @@ class Trainer:
                 filter_enabled = add_training_data_requirements(
                     training_data[model_key],
                     training_params["data_dict"][model_key]["training_data"],
-                    model_params["model_dict"][model_key],
                     data_requirement,
                     lambda data, requirements: data.add_data_requirement(requirements),
                 )
@@ -672,7 +706,7 @@ class Trainer:
         if resuming:
             log.info(f"Resuming from {resume_model}.")
             state_dict = torch.load(
-                resume_model, map_location=DEVICE, weights_only=True
+                resume_model, map_location=env.DEVICE, weights_only=True
             )
             if "model" in state_dict:
                 ema_state_dict = (
@@ -681,7 +715,7 @@ class Trainer:
                     else None
                 )
                 optimizer_state_dict = (
-                    state_dict["optimizer"] if finetune_model is None else None
+                    state_dict.get("optimizer") if finetune_model is None else None
                 )
                 state_dict = state_dict["model"]
             self.start_step = (
@@ -718,10 +752,12 @@ class Trainer:
                     new_state_dict = {}
                     target_state_dict = self.wrapper.state_dict()
                     # pretrained_model
-                    pretrained_model_params = state_dict["_extra_state"]["model_params"]
+                    pretrained_model_params = normalize_pt_model_params(
+                        state_dict["_extra_state"]["model_params"]
+                    )
                     with scoped_env_defaults(eval_env_defaults):
                         pretrained_model = get_model_for_wrapper(
-                            pretrained_model_params
+                            pretrained_model_params, resuming=True
                         )
                         pretrained_model_wrapper = ModelWrapper(pretrained_model)
                     pretrained_model_wrapper.load_state_dict(state_dict)
@@ -814,6 +850,13 @@ class Trainer:
                                     new_key = new_key.replace(".models.0.", ".")
                                 elif ".models.1." in new_key:
                                     use_random_initialization = True
+                                elif new_key.endswith(
+                                    (".contact_clamp.edges", ".contact_clamp.contacts")
+                                ):
+                                    # A bridged target fine-tuned from an
+                                    # unbridged source records its contacts
+                                    # and data edges from the covalent start.
+                                    use_random_initialization = True
                                 else:
                                     raise KeyError(
                                         f"Key {new_key} not found in pretrained model."
@@ -875,7 +918,7 @@ class Trainer:
                             else self.get_sample_func
                         )
                         if _finetune_rule.convert_to_native_spin:
-                            compute_native_spin_input_stats(model, sample_func)
+                            compute_native_spin_input_stats([(model, sample_func, 1.0)])
                         model = model_change_out_bias(
                             model,
                             sample_func,
@@ -894,7 +937,7 @@ class Trainer:
                     )
 
         if init_frz_model is not None:
-            frz_model = torch.jit.load(init_frz_model, map_location=DEVICE)
+            frz_model = torch.jit.load(init_frz_model, map_location=env.DEVICE)
             state = frz_model.state_dict()
             missing, unexpected = self.model.load_state_dict(state, strict=False)
             if missing or unexpected:
@@ -960,6 +1003,22 @@ class Trainer:
                         f"alpha={_lora_cfg.get('alpha', _lora_cfg['rank'])}"
                     )
 
+        self.bias_tasks = []
+        if self.change_bias_after_training and self.num_steps > self.start_step:
+            from deepmd.pt.model.model.spin_model import (
+                SpinModel,
+            )
+
+            for key, model in self.wrapper.model.items():
+                sampler = (
+                    self.get_sample_func[key]
+                    if self.multi_task
+                    else self.get_sample_func
+                )
+                if isinstance(model, SpinModel):
+                    model.validate_stat_sampler(sampler)
+                self.bias_tasks.append((model, sampler))
+
         if self.is_distributed:
             torch.cuda.set_device(LOCAL_RANK)
             if self.sharding.shards_parameters:
@@ -1021,7 +1080,7 @@ class Trainer:
 
             if self.opt_type in ("Adam", "AdamW"):
                 cls = torch.optim.Adam if self.opt_type == "Adam" else torch.optim.AdamW
-                extra = {"betas": adam_betas, "fused": DEVICE.type != "cpu"}
+                extra = {"betas": adam_betas, "fused": env.DEVICE.type != "cpu"}
             elif self.opt_type == "AdaMuon":
                 cls = AdaMuonOptimizer
                 extra = {
@@ -1041,9 +1100,6 @@ class Trainer:
                     "enable_gram": bool(self.opt_param.get("enable_gram")),
                     "flash_muon": bool(self.opt_param.get("flash_muon")),
                     "magma_muon": bool(self.opt_param.get("magma_muon")),
-                    "adam_patterns": adam_route_patterns(
-                        self._get_inner_module().model.values()
-                    ),
                     # FSDP2 shards parameters as DTensor; several torch._foreach_*
                     # ops lack DTensor sharding propagation on older PyTorch, so
                     # fall back to the per-tensor path under zero_stage >= 2.
@@ -1063,7 +1119,10 @@ class Trainer:
                 target_optimizer = (
                     self.optimizer.optim if self.sharding.stage == 1 else self.optimizer
                 )
-                target_optimizer.set_param_names(runtime_named_parameters)
+                target_optimizer.set_param_names(
+                    runtime_named_parameters,
+                    task_models=self._get_inner_module().model.values(),
+                )
             self._load_optimizer_state(optimizer_state_dict)
             self.scheduler = self._create_lr_scheduler(
                 self.optimizer,
@@ -1110,12 +1169,12 @@ class Trainer:
 
             def broadcast_failure(failed: bool) -> bool:
                 holder = [failed if self.rank == 0 else False]
-                dist.broadcast_object_list(holder, src=0, device=DEVICE)
+                dist.broadcast_object_list(holder, src=0, device=env.DEVICE)
                 return bool(holder[0])
 
             synchronize_failure = broadcast_failure
 
-        run_stat_on_chief(
+        run_on_chief(
             action,
             is_chief=self.rank == 0,
             synchronize_failure=synchronize_failure,
@@ -1137,7 +1196,7 @@ class Trainer:
         if not self.is_distributed:
             return value
         holder = [value]
-        dist.broadcast_object_list(holder, src=0, device=DEVICE)
+        dist.broadcast_object_list(holder, src=0, device=env.DEVICE)
         return holder[0]
 
     @staticmethod
@@ -1164,6 +1223,7 @@ class Trainer:
         """Create the live-weight and EMA-weight full validators."""
         return build_full_validators(
             validating_params=validating_params,
+            loss=self.loss,
             validation_data=validation_data,
             model=self.model,
             state_store=self._get_inner_module().train_infos,
@@ -1255,7 +1315,13 @@ class Trainer:
         self, optimizer_state_dict: dict[str, Any] | None
     ) -> None:
         """Load optimizer state for restart training when available."""
-        if optimizer_state_dict is None or not self.restart_training:
+        if not self.restart_training:
+            return
+        if optimizer_state_dict is None:
+            log.warning(
+                "The restart checkpoint has no optimizer state; optimizer "
+                "moments start at zero."
+            )
             return
         if self.sharding.shards_parameters:
             set_optimizer_state_dict(
@@ -1435,7 +1501,7 @@ class Trainer:
                         stable=not self.sharding.shards_parameters,
                     )
                     self.nonfinite_grad_guard.update(total_norm)
-                with torch.device(DEVICE):
+                with torch.device(env.DEVICE):
                     self.optimizer.step()
                 self.scheduler.step()
             elif self.opt_type == "LKF":
@@ -1482,8 +1548,9 @@ class Trainer:
             else:
                 raise ValueError(f"Not supported optimizer type '{self.opt_type}'")
 
+            synchronize_contact_edges(self.wrapper)
             if self.model_ema is not None:
-                self.model_ema.update(self.model)
+                self.model_ema.update()
 
             if self.metric_accumulator is not None:
                 self.metric_accumulator.add(
@@ -1651,30 +1718,27 @@ class Trainer:
                         fout, display_step_id, cur_lr, train_results, valid_results
                     )
 
-            if self.full_validator is not None:
-                self.full_validator.run(
-                    step_id=_step_id,
-                    display_step=display_step_id,
-                    lr=cur_lr,
-                    prepare_checkpoint=self.ensure_finite_gradients_for_checkpoint,
-                    save_checkpoint=(
-                        self.save_model_merged
-                        if self._lora_enabled
-                        else self.save_model
-                    ),
-                )
-            if self.ema_full_validator is not None:
-                self.ema_full_validator.run(
-                    step_id=_step_id,
-                    display_step=display_step_id,
-                    lr=cur_lr,
-                    prepare_checkpoint=self.ensure_finite_gradients_for_checkpoint,
-                    save_checkpoint=(
-                        self.save_ema_model_merged
-                        if self._lora_enabled
-                        else self.save_ema_model
-                    ),
-                )
+            # A resumable live checkpoint includes this step's EMA ranking.
+            for validator, save_checkpoint in (
+                (
+                    self.ema_full_validator,
+                    self.save_ema_model_merged
+                    if self._lora_enabled
+                    else self.save_ema_model,
+                ),
+                (
+                    self.full_validator,
+                    self.save_model_merged if self._lora_enabled else self.save_model,
+                ),
+            ):
+                if validator is not None:
+                    validator.run(
+                        step_id=_step_id,
+                        display_step=display_step_id,
+                        lr=cur_lr,
+                        prepare_checkpoint=self.ensure_finite_gradients_for_checkpoint,
+                        save_checkpoint=save_checkpoint,
+                    )
 
             should_save_checkpoint = display_step_id == self.num_steps or (
                 self.save_freq > 0
@@ -1752,21 +1816,12 @@ class Trainer:
                 self._discarded_training_batches,
             )
 
-        if self.change_bias_after_training and self.num_steps > self.start_step:
+        if self.bias_tasks:
             if self.rank == 0 or dist.get_rank() == 0:
-                if not self.multi_task:
-                    self.model = model_change_out_bias(
-                        self.model,
-                        self.get_sample_func,
-                        _bias_adjust_mode="change-by-statistic",
+                for model, sampler in self.bias_tasks:
+                    model_change_out_bias(
+                        model, sampler, _bias_adjust_mode="change-by-statistic"
                     )
-                else:
-                    for model_key in self.model_keys:
-                        self.model[model_key] = model_change_out_bias(
-                            self.model[model_key],
-                            self.get_sample_func[model_key],
-                            _bias_adjust_mode="change-by-statistic",
-                        )
             self._save_training_checkpoint(
                 step=self.num_steps - 1,
                 display_step=self.num_steps,
@@ -1919,17 +1974,30 @@ class Trainer:
         checkpoint_data: dict[str, Any],
         *,
         store: CheckpointStore,
+        lr: float,
+        step: int,
+        validation_state: dict[str, Any] | None,
     ) -> None:
         """Write a checkpoint file and apply the store's retention policy."""
         # === Only rank 0 writes to disk ===
         if self.rank != 0:
             return
+        # The wrapper's extra state refers to the live training dictionary.
+        # Only the serialized copy may include an unpublished validation score.
+        extra = checkpoint_data["model"]["_extra_state"]
+        extra["train_infos"] = {
+            **extra["train_infos"],
+            **(validation_state or {}),
+            "lr": float(lr),
+            "step": step,
+        }
         optim_state = checkpoint_data.get("optimizer")
         if optim_state is not None:
             for item in optim_state["param_groups"]:
                 item["lr"] = float(item["lr"])
         torch.save(checkpoint_data, save_path)
-        store.prune(save_path)
+        if validation_state is None:
+            store.prune(save_path)
 
     def save_model(
         self,
@@ -1937,14 +2005,12 @@ class Trainer:
         lr: float = 0.0,
         step: int = 0,
         *,
+        validation_state: dict[str, Any] | None = None,
         store: CheckpointStore | None = None,
         use_ema_weights: bool = False,
         include_ema_state: bool = True,
         include_optimizer: bool = True,
     ) -> None:
-        module = self._get_inner_module()
-        module.train_infos["lr"] = float(lr)
-        module.train_infos["step"] = step
         model_state, optim_state = self._collect_checkpoint_states(
             use_ema_weights=use_ema_weights,
             include_optimizer=include_optimizer,
@@ -1958,10 +2024,18 @@ class Trainer:
             Path(save_path),
             checkpoint_data,
             store=self.ckpt_store if store is None else store,
+            lr=lr,
+            step=step,
+            validation_state=validation_state,
         )
 
     def save_ema_model(
-        self, save_path: str | Path, lr: float = 0.0, step: int = 0
+        self,
+        save_path: str | Path,
+        lr: float = 0.0,
+        step: int = 0,
+        *,
+        validation_state: dict[str, Any] | None = None,
     ) -> None:
         """Save an EMA-weight checkpoint using the regular checkpoint format."""
         if self.model_ema is None:
@@ -1972,6 +2046,7 @@ class Trainer:
             save_path,
             lr=lr,
             step=step,
+            validation_state=validation_state,
             store=self.ema_ckpt_store,
             use_ema_weights=True,
             include_ema_state=False,
@@ -1984,6 +2059,7 @@ class Trainer:
         lr: float = 0.0,
         step: int = 0,
         *,
+        validation_state: dict[str, Any] | None = None,
         store: CheckpointStore | None = None,
         use_ema_weights: bool = False,
     ) -> None:
@@ -2010,8 +2086,6 @@ class Trainer:
         and EMA state.
         """
         module = self._get_inner_module()
-        module.train_infos["lr"] = float(lr)
-        module.train_infos["step"] = step
         model_state, _ = self._collect_checkpoint_states(
             use_ema_weights=use_ema_weights,
             include_optimizer=False,
@@ -2025,10 +2099,18 @@ class Trainer:
             Path(save_path),
             {"model": merged_state},
             store=self.ckpt_store if store is None else store,
+            lr=lr,
+            step=step,
+            validation_state=validation_state,
         )
 
     def save_ema_model_merged(
-        self, save_path: str | Path, lr: float = 0.0, step: int = 0
+        self,
+        save_path: str | Path,
+        lr: float = 0.0,
+        step: int = 0,
+        *,
+        validation_state: dict[str, Any] | None = None,
     ) -> None:
         """EMA-weight variant of :meth:`save_model_merged`."""
         if self.model_ema is None:
@@ -2039,6 +2121,7 @@ class Trainer:
             save_path,
             lr=lr,
             step=step,
+            validation_state=validation_state,
             store=self.ema_ckpt_store,
             use_ema_weights=True,
         )
@@ -2084,11 +2167,8 @@ class Trainer:
         raise RuntimeError(
             "Unable to collect a globally valid training batch for task "
             f"{task_key!r} after {max_attempts} attempts: no frame keeps every "
-            "atom pair beyond the frame-filter radius. A bridged model filters at "
-            "the midpoint of its bridging window, so lower "
-            "`bridging_fraction_inner` or `bridging_fraction_outer` there, or "
-            "`training_data.min_pair_dist` on any other model, or clean the "
-            "dataset."
+            "atom pair beyond `training_data.min_pair_dist`; lower it or clean "
+            "the dataset."
         )
 
     def get_data(
@@ -2123,10 +2203,10 @@ class Trainer:
                 continue
             elif not isinstance(batch_data[key], list):
                 if batch_data[key] is not None:
-                    batch_data[key] = batch_data[key].to(DEVICE, non_blocking=True)
+                    batch_data[key] = batch_data[key].to(env.DEVICE, non_blocking=True)
             else:
                 batch_data[key] = [
-                    item.to(DEVICE, non_blocking=True) for item in batch_data[key]
+                    item.to(env.DEVICE, non_blocking=True) for item in batch_data[key]
                 ]
         # we may need a better way to classify which are inputs and which are labels
         # now wrapper only supports the following inputs:
@@ -2474,9 +2554,9 @@ def get_single_model(
     _model_params: dict[str, Any],
 ) -> Any:
     if "use_srtab" in _model_params:
-        model = get_zbl_model(deepcopy(_model_params)).to(DEVICE)
+        model = get_zbl_model(deepcopy(_model_params)).to(env.DEVICE)
     else:
-        model = get_model(deepcopy(_model_params)).to(DEVICE)
+        model = get_model(deepcopy(_model_params)).to(env.DEVICE)
     return model
 
 
@@ -2491,39 +2571,16 @@ def get_model_for_wrapper(
     else:
         _model = {}
         model_keys = list(_model_params["model_dict"])
-        do_case_embd, case_embd_index = get_case_embd_config(_model_params)
+        case_embd_index = {}
+        if not resuming:
+            _, case_embd_index = get_case_embd_config(_model_params)
         for _model_key in model_keys:
             _model[_model_key] = get_single_model(
                 _model_params["model_dict"][_model_key],
             )
-            if do_case_embd and not resuming:
-                # only set case_embd when from scratch multitask training
+            if _model_key in case_embd_index:
                 _model[_model_key].set_case_embd(case_embd_index[_model_key])
     return _model
-
-
-def get_case_embd_config(_model_params: dict[str, Any]) -> tuple[bool, dict[str, int]]:
-    assert "model_dict" in _model_params, (
-        "Only support setting case embedding for multi-task model!"
-    )
-    model_keys = list(_model_params["model_dict"])
-    sorted_model_keys = sorted(model_keys)
-    numb_case_embd_list = [
-        _model_params["model_dict"][model_key]
-        .get("fitting_net", {})
-        .get("dim_case_embd", 0)
-        for model_key in sorted_model_keys
-    ]
-    if not all(item == numb_case_embd_list[0] for item in numb_case_embd_list):
-        raise ValueError(
-            f"All models must have the same dimension of case embedding, while the settings are: {numb_case_embd_list}"
-        )
-    if numb_case_embd_list[0] == 0:
-        return False, {}
-    case_embd_index = {
-        model_key: idx for idx, model_key in enumerate(sorted_model_keys)
-    }
-    return True, case_embd_index
 
 
 def model_change_out_bias(

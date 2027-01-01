@@ -80,6 +80,20 @@ def test_dense_spin_expansion_preserves_virtual_types(model) -> None:
     )
 
 
+@pytest.mark.parametrize("scale", [-0.5, 0.0])
+def test_magnetic_activity_is_independent_of_scale(scale: float) -> None:
+    """A signed or zero displacement leaves the configured magnetic types active."""
+    spin_config = {**MODEL_CONFIG["spin"], "virtual_scale": [scale]}
+    model = get_model({**MODEL_CONFIG, "spin": spin_config})
+    atype = np.array([[0, -1, 2]], dtype=np.int32)
+    coord = np.arange(9, dtype=np.float64).reshape(1, 3, 3)
+    prediction = model(coord, atype, np.ones_like(coord))
+    np.testing.assert_array_equal(prediction["mask_mag"], (atype == 2)[..., None])
+    _, magnetic, mask = model.process_spin_output(atype, np.ones((1, 6, 3)))
+    np.testing.assert_array_equal(mask, prediction["mask_mag"])
+    np.testing.assert_array_equal(magnetic[:, 2], scale)
+
+
 def test_real_type_sequence_bias_override(model) -> None:
     sample = {
         "coord": np.arange(9, dtype=np.float64).reshape(1, 3, 3),
@@ -95,15 +109,16 @@ def test_real_type_sequence_bias_override(model) -> None:
 def test_lower_spin_expansion_preserves_virtual_types(model) -> None:
     """Local and ghost placeholders remain negative in the switched layout."""
     extended_coord = np.arange(12, dtype=np.float64).reshape(1, 4, 3)
+    extended_coord[:, 3] = 0.1
     extended_atype = np.array([[0, -1, 2, -1]], dtype=np.int32)
     extended_spin = np.ones_like(extended_coord)
-    nlist = np.array([[[2, -1], [0, -1]]], dtype=np.int32)
+    nlist = np.array([[[0, 2, 3], [0, -1, -1]]], dtype=np.int32)
     mapping = np.array([[0, 1, 0, 1]], dtype=np.int32)
 
     (
         coord_updated,
         atype_updated,
-        _,
+        neighbors,
         _,
         coord_corr,
     ) = model.process_spin_input_lower(
@@ -115,6 +130,10 @@ def test_lower_spin_expansion_preserves_virtual_types(model) -> None:
     )
 
     np.testing.assert_array_equal(atype_updated, [[0, -1, 3, -1, 2, -1, 5, -1]])
+    pairs = model.extend_nlist(extended_atype, nlist)
+    np.testing.assert_array_equal(np.sum(pairs[:, 0] == 2, axis=-1), 1)
+    np.testing.assert_array_equal(neighbors[:, [1, 3]], -1)
+    assert not np.isin(neighbors, [1, 3, 5, 7]).any()
     for real_index, virtual_index in ((1, 3), (3, 7)):
         np.testing.assert_array_equal(
             coord_updated[:, virtual_index], extended_coord[:, real_index]

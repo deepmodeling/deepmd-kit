@@ -16,10 +16,25 @@ from typing import (
 from deepmd.common import (
     j_loader,
 )
-from deepmd.dpmodel.utils.lmdb_data import (
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.data.config import (
+    data_group_configs,
+)
+from deepmd.data.lmdb.validation import (
     LmdbTestData,
     LmdbTestDataNlocView,
+)
+from deepmd.data.paths import (
     is_lmdb,
+    process_systems,
+)
+from deepmd.data.reader import (
+    DeepmdData,
+)
+from deepmd.evaluation.reduction import (
+    merge_weighted_errors,
 )
 from deepmd.infer.deep_eval import (
     DeepEval,
@@ -28,21 +43,6 @@ from deepmd.infer.model_test import (
     build_tester,
 )
 from deepmd.utils import random as dp_random
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.data import (
-    DeepmdData,
-)
-from deepmd.utils.data_config import (
-    data_group_configs,
-)
-from deepmd.utils.data_path import (
-    process_systems,
-)
-from deepmd.utils.weight_avg import (
-    merge_weighted_errors,
-)
 
 __all__ = ["test"]
 
@@ -62,6 +62,7 @@ def test(
     detail_file: str,
     atomic: bool,
     head: str | None = None,
+    symm_virial: bool = False,
     **kwargs: Any,
 ) -> None:
     """Test model predictions.
@@ -90,6 +91,8 @@ def test(
         whether per atom quantities should be computed
     head : Optional[str], optional
         (Supported backend: PyTorch) Task head to test if in multi-task mode.
+    symm_virial : bool
+        Compare symmetric virials and stresses, including detail outputs.
     **kwargs
         additional arguments
 
@@ -138,7 +141,9 @@ def test(
 
     # init model
     dp = DeepEval(model, head=head)
-    tester = build_tester(dp, atomic=atomic)
+    tester = build_tester(dp, atomic=atomic, symm_virial=symm_virial)
+    if symm_virial:
+        log.info("# symm_v=1")
 
     for cc, system in enumerate(all_sys):
         log.info("# ---------------output of dp test--------------- ")

@@ -6,6 +6,12 @@ from typing import (
 import paddle
 import paddle.nn.functional as F
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.dpmodel.loss.reduction import (
+    resolve_huber_deltas,
+)
 from deepmd.pd.loss.loss import (
     TaskLoss,
 )
@@ -14,12 +20,6 @@ from deepmd.pd.utils import (
 )
 from deepmd.pd.utils.env import (
     GLOBAL_PD_FLOAT_PRECISION,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.loss import (
-    resolve_huber_deltas,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

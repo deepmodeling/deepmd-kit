@@ -6,21 +6,26 @@ from typing import (
 import torch
 import torch.nn.functional as F
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.dpmodel.loss.ener import (
+    atom_energy_coefficient_requirement,
+    weighted_energy,
+)
 from deepmd.dpmodel.loss.reduction import (
+    label_frames,
     masked_atom_mean,
     per_frame_component_mean,
 )
 from deepmd.pt.loss.loss import (
     TaskLoss,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -207,18 +212,12 @@ class EnergySpinLoss(TaskLoss):
             energy_pred = model_pred["energy"]
             energy_label = label["energy"]
             if self.enable_atom_ener_coeff and "atom_energy" in model_pred:
-                atom_ener_pred = model_pred["atom_energy"]
-                # when ener_coeff (\nu) is defined, the energy is defined as
-                # E = \sum_i \nu_i E_i
-                # instead of the sum of atomic energies.
-                #
-                # A case is that we want to train reaction energy
-                # A + B -> C + D
-                # E = - E(A) - E(B) + E(C) + E(D)
-                # A, B, C, D could be put far away from each other
-                atom_ener_coeff = label["atom_ener_coeff"]
-                atom_ener_coeff = atom_ener_coeff.reshape(atom_ener_pred.shape)
-                energy_pred = torch.sum(atom_ener_coeff * atom_ener_pred, dim=1)
+                energy_pred = weighted_energy(
+                    model_pred,
+                    label["atom_ener_coeff"],
+                    natoms,
+                    frames=label_frames(label, "energy"),
+                )
             find_energy = label.get("find_energy", 0.0)
             pref_e = pref_e * find_energy
             if self.loss_func == "mse":
@@ -598,17 +597,7 @@ class EnergySpinLoss(TaskLoss):
                 )
             )
         if self.enable_atom_ener_coeff:
-            label_requirement.append(
-                DataRequirementItem(
-                    "atom_ener_coeff",
-                    ndof=1,
-                    atomic=True,
-                    must=False,
-                    high_prec=False,
-                    default=1.0,
-                    source_policy="default",
-                )
-            )
+            label_requirement.append(atom_energy_coefficient_requirement())
         return label_requirement
 
     def serialize(self) -> dict:

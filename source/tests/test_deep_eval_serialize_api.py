@@ -1,145 +1,102 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import unittest
+"""Loading and serialization contracts for backend models and plugins."""
+
+from pathlib import (
+    Path,
+)
+from types import (
+    SimpleNamespace,
+)
 from unittest.mock import (
     Mock,
     patch,
 )
 
+import numpy as np
+import pytest
+
+from deepmd.dpmodel.model.base_model import (
+    BaseModel,
+)
+from deepmd.dpmodel.model.dp_model import (
+    DPModel,
+)
+from deepmd.dpmodel.model.model import (
+    get_model,
+)
+from deepmd.dpmodel.serialization import (
+    save_dp_model,
+)
+from deepmd.infer import (
+    DeepEval,
+    DeepPot,
+)
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
 )
+from source.tests.common.stat_file import (
+    energy_model_params,
+    energy_stat_sample,
+)
 
 
-class _DefaultSerializeBackend(DeepEvalBackend):
-    def __init__(self, model: object) -> None:
-        self._model = model
-
-    def eval(self, *args: object, **kwargs: object) -> dict:
-        return {}
-
-    def get_rcut(self) -> float:
-        return 0.0
-
-    def get_ntypes(self) -> int:
-        return 0
-
-    def get_type_map(self) -> list[str]:
-        return []
-
-    def get_dim_fparam(self) -> int:
-        return 0
-
-    def get_dim_aparam(self) -> int:
-        return 0
-
-    @property
-    def model_type(self) -> type:
-        return object
-
-    def get_sel_type(self) -> list[int]:
-        return []
-
-    def get_ntypes_spin(self) -> int:
-        return 0
-
-    def get_model(self) -> object:
-        return self._model
-
-
-class TestDeepEvalBackendSerialize(unittest.TestCase):
-    def test_default_serialize_delegates_to_model_when_available(self) -> None:
-        model = Mock()
-        model.serialize.return_value = {"@class": "Model"}
-        backend = _DefaultSerializeBackend(model)
-
-        self.assertEqual(backend.serialize(), {"@class": "Model"})
-        model.serialize.assert_called_once_with()
-
-    def test_default_serialize_has_clear_error_without_model_method(self) -> None:
-        backend = _DefaultSerializeBackend(object())
-
-        with self.assertRaisesRegex(
-            NotImplementedError, "does not implement serialize"
-        ):
-            backend.serialize()
-
-
-def _load_deep_eval_backend(module_name: str, backend_name: str):
-    try:
-        module = __import__(module_name, fromlist=["DeepEval"])
-    except ImportError as exc:
-        raise unittest.SkipTest(
-            f"{backend_name} backend is not importable: {exc}"
-        ) from exc
-    return module.DeepEval
-
-
-class TestPaddleDeepEvalSerialize(unittest.TestCase):
-    def test_jit_model_falls_back_to_file_serializer(self) -> None:
-        PaddleDeepEvalBackend = _load_deep_eval_backend(
-            "deepmd.pd.infer.deep_eval", "Paddle"
+def test_registered_model_output_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A registered model can identify its physical output by name alone."""
+    model = get_model(energy_model_params())
+    path = str(tmp_path / "custom.dp")
+    save_dp_model(path, {"model": model.serialize()})
+    # The generic model derives the physical quantity from its fitting outputs.
+    monkeypatch.setitem(BaseModel.get_plugins(), "ener", DPModel)
+    sample = energy_stat_sample()[0]
+    with DeepEval(path) as evaluator:
+        assert isinstance(evaluator, DeepPot)
+        energy, _, _, atomic, _ = evaluator.eval(
+            sample["coord"],
+            None,
+            sample["atype"],
+            atomic=True,
+            mixed_type=True,
+            fparam=sample["fparam"],
+            aparam=sample["aparam"],
         )
-        backend = object.__new__(PaddleDeepEvalBackend)
-        backend.model_path = "frozen_model.json"
-        backend.dp = object()
-
-        with patch("deepmd.pd.utils.serialization.serialize_from_file") as serialize:
-            serialize.return_value = {"model": {"@class": "RecoveredModel"}}
-
-            self.assertEqual(backend.serialize(), {"@class": "RecoveredModel"})
-
-        serialize.assert_called_once_with("frozen_model.json")
+        np.testing.assert_allclose(energy, atomic.sum(axis=1))
 
 
-class TestPyTorchDeepEvalSerialize(unittest.TestCase):
-    def test_jit_model_falls_back_to_file_serializer(self) -> None:
-        PyTorchDeepEvalBackend = _load_deep_eval_backend(
-            "deepmd.pt.infer.deep_eval", "PyTorch"
-        )
-        backend = object.__new__(PyTorchDeepEvalBackend)
-        backend.model_path = "frozen_model.pth"
-        backend.dp = Mock()
-        backend.dp.model = {"Default": object()}
-
-        with patch("deepmd.pt.utils.serialization.serialize_from_file") as serialize:
-            serialize.return_value = {"model": {"@class": "RecoveredModel"}}
-
-            self.assertEqual(backend.serialize(), {"@class": "RecoveredModel"})
-
-        serialize.assert_called_once_with("frozen_model.pth")
+def test_default_serialize() -> None:
+    backend = Mock(spec=DeepEvalBackend)
+    backend.get_model.return_value = SimpleNamespace(serialize=lambda: {"type": "ener"})
+    assert DeepEvalBackend.serialize(backend) == {"type": "ener"}
+    backend.get_model.return_value = object()
+    with pytest.raises(NotImplementedError):
+        DeepEvalBackend.serialize(backend)
 
 
-class TestPyTorchExportableDeepEvalSerialize(unittest.TestCase):
-    def test_raw_model_payload_fallback_is_preserved(self) -> None:
-        PyTorchExportableDeepEvalBackend = _load_deep_eval_backend(
-            "deepmd.pt_expt.infer.deep_eval", "PyTorch exportable"
-        )
-        backend = object.__new__(PyTorchExportableDeepEvalBackend)
-        backend.model_path = "frozen_model.pt"
+@pytest.mark.parametrize(("backend", "suffix"), [("pt", "pth"), ("pd", "json")])
+def test_jit_model_uses_file_serializer(backend: str, suffix: str) -> None:
+    module = pytest.importorskip(f"deepmd.{backend}.infer.deep_eval")
+    evaluator = object.__new__(module.DeepEval)
+    evaluator.model_path = f"model.{suffix}"
+    evaluator.dp = (
+        SimpleNamespace(model={"Default": object()}) if backend == "pt" else object()
+    )
+    payload = {"model": {"type": "ener"}}
+    with patch(
+        f"deepmd.{backend}.utils.serialization.serialize_from_file",
+        return_value=payload,
+    ) as serialize:
+        assert evaluator.serialize() == payload["model"]
+        serialize.assert_called_once_with(evaluator.model_path)
 
-        with patch(
-            "deepmd.pt_expt.utils.serialization.serialize_from_file"
-        ) as serialize:
-            serialize.return_value = {"@class": "RawExportedModel"}
 
-            self.assertEqual(backend.serialize(), {"@class": "RawExportedModel"})
-
-        serialize.assert_called_once_with("frozen_model.pt")
-
-
-class TestJAXDeepEvalSerialize(unittest.TestCase):
-    def test_savedmodel_reconstructs_tree_from_model_def_script(self) -> None:
-        JAXDeepEvalBackend = _load_deep_eval_backend(
-            "deepmd.jax.infer.deep_eval", "JAX"
-        )
-        backend = object.__new__(JAXDeepEvalBackend)
-        backend.model_path = "frozen_model.savedmodel"
-        backend.get_model_def_script = Mock(return_value={"type_map": ["O", "H"]})
-
-        model = Mock()
-        model.serialize.return_value = {"@class": "SavedModelTree"}
-        with patch("deepmd.jax.model.model.get_model", return_value=model) as get_model:
-            self.assertEqual(backend.serialize(), {"@class": "SavedModelTree"})
-
-        get_model.assert_called_once_with({"type_map": ["O", "H"]})
-        model.serialize.assert_called_once_with()
+def test_savedmodel_reconstructs_tree_from_model_definition() -> None:
+    module = pytest.importorskip("deepmd.jax.infer.deep_eval")
+    evaluator = object.__new__(module.DeepEval)
+    evaluator.model_path = "model.savedmodel"
+    definition = {"type_map": ["O", "H"]}
+    evaluator.get_model_def_script = lambda: definition
+    with patch("deepmd.jax.model.model.get_model") as get_model:
+        get_model.return_value.serialize.return_value = {"type": "ener"}
+        assert evaluator.serialize() == {"type": "ener"}
+        get_model.assert_called_once_with(definition)

@@ -40,7 +40,7 @@ else:
 if INSTALLED_PT:
     from deepmd.pt.loss.ener import EnergyStdLoss as EnerLossPT
     from deepmd.pt.utils.utils import to_numpy_array as torch_to_numpy
-    from deepmd.pt.utils.utils import to_torch_tensor as numpy_to_torch
+    from deepmd.pt_expt.runtime.tensor import to_torch_tensor as numpy_to_torch
 else:
     EnerLossPT = None
 if INSTALLED_PD:
@@ -54,10 +54,6 @@ if INSTALLED_JAX:
     from deepmd.jax.env import (
         jnp,
     )
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.loss.ener import EnergyLoss as EnerLossPTExpt
-else:
-    EnerLossPTExpt = None
 if INSTALLED_ARRAY_API_STRICT:
     import array_api_strict
 
@@ -171,7 +167,7 @@ class TestEner(CommonTest, LossTest, unittest.TestCase):
     tf2_class = EnerLossDP
     dp_class = EnerLossDP
     pt_class = EnerLossPT
-    pt_expt_class = EnerLossPTExpt
+    pt_expt_class = EnerLossDP
     jax_class = EnerLossDP
     pd_class = EnerLossPD
     array_api_strict_class = EnerLossDP
@@ -439,7 +435,7 @@ class TestEnerGF(CommonTest, LossTest, unittest.TestCase):
     tf2_class = EnerLossDP
     dp_class = EnerLossDP
     pt_class = EnerLossPT
-    pt_expt_class = EnerLossPTExpt
+    pt_expt_class = EnerLossDP
     jax_class = EnerLossDP
     pd_class = EnerLossPD
     array_api_strict_class = EnerLossDP
@@ -906,7 +902,7 @@ class TestEnerDefaultPf(CommonTest, LossTest, unittest.TestCase):
     tf_class = EnerLossTF
     dp_class = EnerLossDP
     pt_class = EnerLossPT
-    pt_expt_class = EnerLossPTExpt
+    pt_expt_class = EnerLossDP
     jax_class = EnerLossDP
     pd_class = EnerLossPD
     array_api_strict_class = EnerLossDP

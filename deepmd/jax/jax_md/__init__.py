@@ -38,7 +38,7 @@ def load_model(model: str | Path | Any) -> Any:
 
     model_path = str(Path(model).resolve())
     if model_path.endswith(".jax"):
-        data = serialize_from_file(model_path)
+        data = serialize_from_file(model_path, training=False)
         jax_model = BaseModel.deserialize(data["model"])
         jax_model.model_def_script = json.dumps(data.get("model_def_script", {}))
         return jax_model
@@ -331,7 +331,7 @@ def _eval_with_jax_md_neighbor(
     am = getattr(model, "atomic_model", None)
     pair_excl = am.pair_excl if am is not None else None
     if pair_excl is not None:
-        from deepmd.dpmodel.utils.nlist import (
+        from deepmd.dpmodel.neighbor.nlist import (
             apply_pair_exclusion_nlist,
         )
 

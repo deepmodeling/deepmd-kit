@@ -1,140 +1,107 @@
-# DeePMD-kit Contributing Guide
+# Contributing to DeePMD-kit
 
-Welcome to [DeePMD-kit](https://github.com/deepmodeling/deepmd-kit)!
+We welcome bug reports, code, documentation, examples and reviews. You can
+also help by answering questions or reproducing a reported problem.
 
-## What you can contribute
+## Choose a starting point
 
-You can either make a code contribution, help improve our document or offer help to other users. Your help is always appreciated. Come and have fun!
+Search [issues](https://github.com/deepmodeling/deepmd-kit/issues) and
+[discussions](https://github.com/deepmodeling/deepmd-kit/discussions) for
+related work. Add new evidence to an existing thread when possible.
 
-### Code contribution
+- Ask how to install, configure or use DeePMD-kit in [Q&A](https://github.com/deepmodeling/deepmd-kit/discussions/new?category=q-a).
+- [Report a bug](https://github.com/deepmodeling/deepmd-kit/issues/new?template=bug-report.yml)
+  when a command fails or a result differs from what you expect. Include the
+  smallest input and command you can share. For a numerical discrepancy, give
+  the reference, measured values and units.
+- [Request a feature](https://github.com/deepmodeling/deepmd-kit/issues/new?template=feature-request.yml)
+  to propose a capability, input parameter or output.
+- [Report a documentation or project issue](https://github.com/deepmodeling/deepmd-kit/issues/new?template=generic-issue.yml)
+  for a broken link, missing explanation or maintenance task.
 
-You can start from any one of the following items to help improve deepmd-kit
+Remove credentials and private data from logs and examples. For a change that
+affects several backends or a public interface, discuss the intended behavior
+with maintainers before investing in a large implementation.
 
-- Smash a bug
-- Implement a feature or add a patch, whatever you think deepmd-kit is missing
-- Browse [issues](https://github.com/deepmodeling/deepmd-kit/issues), find an issue labeled enhancement or bug, and help to solve it.
+## Set up a development branch
 
-See [here](#before-you-contribute) for some before-hand heads-up.
+[Fork the repository](https://github.com/deepmodeling/deepmd-kit/fork).
+Replace `YOUR-USERNAME` with your GitHub username and choose a branch name
+that describes the change.
 
-See [here](#how-to-contribute) to learn how to contribute.
+```bash
+git clone https://github.com/YOUR-USERNAME/deepmd-kit.git
+cd deepmd-kit
+git remote add upstream https://github.com/deepmodeling/deepmd-kit.git
+git fetch upstream
+git switch --no-track -c fix-model-loading upstream/master
+```
 
-### Document improvement
+If you already have a checkout, check your remotes with `git remote -v` and
+start from the fetch step.
 
-You can start from any one of the following items to help improve [DeePMD-kit Docs](https://deepmd.readthedocs.io/en/latest/?badge=latest):
+Follow the [source installation guide](doc/install/install-from-source.md)
+for your backend and build options. For Python development, install the
+checkout in an isolated environment with the test dependencies. Use the
+[Python CI workflow](.github/workflows/test_python.yml) for working examples
+of backend-specific environments.
 
-- Fix typos or format (punctuation, space, indentation, code block, etc.)
-- Fix or update inappropriate or outdated descriptions
-- Add missing content (sentence, paragraph, or a new document)
-- Translate docs changes from English to Chinese
+## Make and verify the change
 
-### Offer help
+Keep each pull request focused on one behavior or design change. Follow the
+[coding conventions](doc/development/coding-conventions.rst) and update
+affected documentation and examples. For a bug fix, include a regression case
+that fails on the original behavior.
 
-You can help other users of deepmd-kit in the following way
+Choose tests that exercise the changed code. For example, from the repository
+root, run the argument parser tests after changing CLI options.
 
-- Submit, reply to, and resolve [issues](https://github.com/deepmodeling/deepmd-kit/issues)
-- (Advanced) Review Pull Requests created by others
+```bash
+python -m pytest -q -rs source/tests/common/test_argument_parser.py
+```
 
-## Before you contribute
+Use the [repository guide](AGENTS.md) to locate related tests. Check that
+the relevant cases ran. For native and GPU changes, consult the
+[C++](.github/workflows/test_cc.yml) and [CUDA](.github/workflows/test_cuda.yml)
+workflows.
 
-### Developer guide
+To preview the documentation, check the [build prerequisites](doc/README),
+install the [documentation dependencies](doc/requirements.txt) and run
+`make -C doc html` from the repository root.
 
-See [documentation](https://deepmd.readthedocs.io/) for coding conventions, API and other needs-to-know of the code.
+The [pre-commit hooks](.pre-commit-config.yaml) check several languages and
+can rewrite files. You can install them with `prek install`. Review any fixes
+before committing.
 
-## How to contribute
+When using a coding agent, give it the expected behavior, a small example and
+any constraints the change must respect. Review the entire diff, including
+generated tests. Check that the tests would detect the original problem.
+Be ready to explain the change and reproduce the results you report.
 
-Please perform the following steps to create your Pull Request to this repository. If don't like to use commands, you can also use [GitHub Desktop](https://desktop.github.com/), which is easier to get started. Go to [git documentation](https://git-scm.com/doc) if you want to really master git.
+## Open a pull request
 
-### Step 1: Fork the repository
+Use [Conventional Commits](https://www.conventionalcommits.org/) for commit
+messages and pull request titles. The scope is optional. Examples include
+`fix(infer): preserve atom order across batches` and `docs: clarify model loading`.
 
-1. Visit the project: <https://github.com/deepmodeling/deepmd-kit>
-1. Click the **Fork** button on the top right and wait it to finish.
+Stage the intended files, review the staged diff and push your branch to your
+fork. For the example branch above, replace the paths and message as needed.
 
-### Step 2: Clone the forked repository to local storage and set configurations
+```bash
+git add -- path/to/implementation path/to/test
+git diff --cached
+git commit -m "fix(infer): preserve atom order across batches"
+git push -u origin fix-model-loading
+```
 
-1. Clone your own repo, not the public repo (from deepmodeling) !
+Open a [pull request](https://github.com/deepmodeling/deepmd-kit/compare)
+against `deepmodeling/deepmd-kit:master`. Describe the problem, the change
+and any compatibility impact. Link related issues. List the commands you ran,
+the results and any checks you could not run. For performance claims, include
+the workload, hardware, precision and comparable before-and-after measurements.
 
-   ```bash
-   git clone https://github.com/$username/deepmd-kit.git
-   # Replace `$username` with your GitHub ID
-   ```
+Respond to review comments and push follow-up commits to the same branch.
+For GPU coverage, a maintainer with labeling permission can trigger the
+`Test CUDA` workflow on the pull request.
 
-1. Add deepmodeling's repo as your remote repo, we can name it "upstream". And fetch upstream's latest codes to your workstation.
-
-   ```bash
-   git remote add upstream https://github.com/deepmodeling/deepmd-kit.git
-   # After you add a remote repo, your local repo will be automatically named "origin".
-
-   git fetch upstream
-
-   # If your current codes are behind the latest codes, you should merge latest codes first.
-   git merge upstream/master
-   ```
-
-1. Modify your codes and design unit tests.
-
-1. Commit your changes to a new branch
-
-   ```bash
-   git checkout -b branch1
-   git status # Checks the local status
-   git add <file> ... # Adds the file(s) you want to commit. If you want to commit all changes, you can directly use `git add.`
-   git commit -m "commit-message: update the xx"
-   ```
-
-1. Push the changed codes to your original repo on github.
-
-   ```bash
-   git push origin branch1
-   ```
-
-### Alternatively: Create a new branch
-
-1. Get your local master up-to-date with upstream/master.
-
-   ```bash
-   cd $working_dir/deepmd-kit
-   git fetch upstream
-   git checkout master
-   git rebase upstream/master
-   ```
-
-1. Create a new branch based on the master branch.
-
-   ```bash
-   git checkout -b new-branch-name
-   ```
-
-1. Modify your codes and design unit tests.
-
-1. Commit your changes
-
-   ```bash
-   git status # Checks the local status
-   git add <file> ... # Adds the file(s) you want to commit. If you want to commit all changes, you can directly use `git add.`
-   git commit -m "commit-message: update the xx"
-   ```
-
-1. Keep your branch in sync with upstream/master
-
-   ```bash
-   # While on your new branch
-   git fetch upstream
-   git rebase upstream/master
-   ```
-
-1. Push your changes to the remote
-
-   ```bash
-   git push -u origin new-branch-name # "-u" is used to track the remote branch from origin
-   ```
-
-### Step 3: Create a pull request
-
-1. Visit your fork at <https://github.com/$username/deepmd-kit> (replace `$username` with your GitHub ID)
-1. Click `pull requests`, followed by `New pull request` and `Compare & pull request` to create your PR.
-
-Now, your PR is successfully submitted! After this PR is merged, you will automatically become a contributor to DeePMD-kit.
-
-## Contact us
-
-E-mail: deepmodeling@deepmodeling.com
+For project correspondence, contact [DeepModeling](mailto:deepmodeling@deepmodeling.com).

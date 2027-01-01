@@ -19,7 +19,7 @@ from deepmd.pt.model.descriptor.se_r import (
 from deepmd.pt.utils import (
     env,
 )
-from deepmd.pt.utils.utils import (
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 

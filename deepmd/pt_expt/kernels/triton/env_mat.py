@@ -57,7 +57,7 @@ from torch.library import (
     wrap_triton,
 )
 
-from deepmd.dpmodel.utils.safe_gradient import (
+from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
 from deepmd.pt_expt.kernels.utils import (

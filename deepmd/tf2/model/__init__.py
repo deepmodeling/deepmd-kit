@@ -3,25 +3,19 @@ from deepmd.tf2.atomic_model.linear_atomic_model import (
     DPZBLLinearEnergyAtomicModel,
 )
 
-from .dipole_model import (
+from .dp_model import (
     DipoleModel,
-)
-from .dos_model import (
     DOSModel,
-)
-from .ener_model import (
+    DPZBLModel,
     EnergyModel,
-)
-from .polar_model import (
     PolarModel,
-)
-from .property_model import (
     PropertyModel,
 )
 
 __all__ = [
     "DOSModel",
     "DPZBLLinearEnergyAtomicModel",
+    "DPZBLModel",
     "DipoleModel",
     "EnergyModel",
     "PolarModel",

@@ -2,10 +2,10 @@
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     apply_pair_exclusion,
     attach_edge_csr,
@@ -86,7 +86,7 @@ def test_torch_namespace_smoke() -> None:
         edge_vec=torch.from_numpy(g.edge_vec),
         edge_mask=torch.from_numpy(g.edge_mask),
     )
-    atype = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
+    atype = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device="cpu")
     out = apply_pair_exclusion(gt, atype, PairExcludeMask(2, [(0, 1)]))
     np.testing.assert_array_equal(out.edge_mask.numpy(), [0, 1, 1, 0, 0])
 
@@ -140,7 +140,7 @@ def test_compact_torch_smoke() -> None:
         edge_vec=torch.from_numpy(g.edge_vec),
         edge_mask=torch.from_numpy(g.edge_mask),
     )
-    atype = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
+    atype = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device="cpu")
     out = apply_pair_exclusion(gt, atype, PairExcludeMask(2, [(0, 1)]), compact=True)
     np.testing.assert_array_equal(out.edge_mask.numpy(), [1, 1])
     assert out.edge_index.shape[1] == 2
@@ -201,13 +201,17 @@ def _toy_graph_with_angles():
     return dataclasses.replace(g, angle_index=angle_index, angle_mask=angle_mask)
 
 
-def test_compact_drops_angles_touching_excluded_edges() -> None:
-    """compact=True remaps angle_index and drops angles whose edges were excluded."""
+def test_angles_touching_excluded_edges() -> None:
+    """Both layouts retain exactly the angles with two surviving edges."""
     g = _toy_graph_with_angles()
     atype = np.array([0, 1, 0, 1], dtype=np.int64)
     # exclusion (0,1) masks edges 0 and 3 (see the mask-only test): survivors are
     # old edges [1, 2] -> new positions [0, 1]; padding edge 4 is dropped too.
-    out = apply_pair_exclusion(g, atype, PairExcludeMask(2, [(0, 1)]), compact=True)
+    exclusion = PairExcludeMask(2, [(0, 1)])
+    masked = apply_pair_exclusion(g, atype, exclusion)
+    np.testing.assert_array_equal(masked.angle_mask, [0, 1])
+    assert masked.angle_index is g.angle_index
+    out = apply_pair_exclusion(g, atype, exclusion, compact=True)
     # edges compacted to the two survivors
     assert out.edge_index.shape[1] == 2
     # angle0 = (edge0, edge1): edge0 excluded -> angle0 DROPPED.
@@ -292,7 +296,7 @@ def test_compact_angle_torch_smoke() -> None:
         angle_index=torch.from_numpy(g.angle_index),
         angle_mask=torch.from_numpy(g.angle_mask),
     )
-    atype = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
+    atype = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device="cpu")
     out = apply_pair_exclusion(gt, atype, PairExcludeMask(2, [(0, 1)]), compact=True)
     np.testing.assert_array_equal(out.angle_index.numpy(), [[0], [1]])
     np.testing.assert_array_equal(out.angle_mask.numpy(), [1])

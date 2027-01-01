@@ -5,6 +5,7 @@ from __future__ import (
     annotations,
 )
 
+import json
 import os
 from pathlib import (
     Path,
@@ -149,59 +150,56 @@ def test_init_validation(tmp_path, systems):
 
 
 # ---------------------------------------------------------------------------
-# 2. FT config
+# Pretrained single-task configuration
 # ---------------------------------------------------------------------------
 
 
-def test_config_ft(systems, dummy_ckpt, tmp_path):
+@pytest.mark.parametrize("freeze_backbone", [False, True], ids=["ft", "lp"])
+def test_pretrained_config(
+    systems: tuple[str, str], dummy_ckpt: str, tmp_path: Path, freeze_backbone: bool
+) -> None:
     train_glob, valid_glob = systems
-    t = DPATrainer(
+    trainer = DPATrainer(
         pretrained=dummy_ckpt,
-        freeze_backbone=False,
+        freeze_backbone=freeze_backbone,
         train_systems=train_glob,
         valid_systems=valid_glob,
         type_map=DUMMY_TYPE_MAP,
         output_dir=str(tmp_path / "out"),
     )
     with _patch_torch_load():
-        config = t._build_config()
-    cmd = t._build_cmd("input.json")
+        config = json.loads(json.dumps(trainer._build_config()))
+    cmd = trainer._build_cmd("input.json")
 
+    # Single-task fine-tuning copies only the backbone. The randomly
+    # initialized property head has no branch-specific case embedding.
     assert "--finetune" in cmd
-    # pretrained must immediately follow --finetune
     assert cmd[cmd.index("--finetune") + 1] == dummy_ckpt
-    # Paper alignment: single-task fine-tune passes NO --model-branch.
     assert "--model-branch" not in cmd
     assert "--skip-neighbor-stat" in cmd
+    assert "dim_case_embd" not in config["model"]["fitting_net"]
 
-    assert config["model"]["descriptor"]["trainable"] is True
+    descriptor = config["model"]["descriptor"]
+    assert descriptor["trainable"] is (not freeze_backbone)
+    assert descriptor["activation_function"] == "silut:3.0"
+    assert descriptor["repflow"]["fix_stat_std"] == 0.3
+    assert config["learning_rate"]["decay_steps"] == 1000
+    assert config["training"]["gradient_max_norm"] == 5.0
+    loss = config["loss"]
+    assert loss["type"] == "property"
+    assert loss["loss_func"] == "mse"
+    assert loss["metric"] == ["mae", "rmse"]
 
 
-# ---------------------------------------------------------------------------
-# 4. LP config
-# ---------------------------------------------------------------------------
-
-
-def test_config_lp(systems, dummy_ckpt, tmp_path):
-    train_glob, valid_glob = systems
-    t = DPATrainer(
+def test_explicit_case_embedding(dummy_ckpt: str) -> None:
+    trainer = DPATrainer(
         pretrained=dummy_ckpt,
-        freeze_backbone=True,
-        train_systems=train_glob,
-        valid_systems=valid_glob,
+        train_systems=["/data/sys"],
+        valid_systems=["/data/sys"],
         type_map=DUMMY_TYPE_MAP,
-        output_dir=str(tmp_path / "out"),
+        fitting_net_params={"dim_case_embd": 99},
     )
-    with _patch_torch_load():
-        config = t._build_config()
-    cmd = t._build_cmd("input.json")
-
-    assert "--finetune" in cmd
-    assert cmd[cmd.index("--finetune") + 1] == dummy_ckpt
-    # Paper alignment: single-task fine-tune passes NO --model-branch.
-    assert "--model-branch" not in cmd
-    assert "--skip-neighbor-stat" in cmd
-    assert config["model"]["descriptor"]["trainable"] is False
+    assert trainer._build_fitting_net()["dim_case_embd"] == 99
 
 
 # ---------------------------------------------------------------------------
@@ -255,10 +253,14 @@ def test_evaluate_parse(systems, tmp_path):
     open(fake_ckpt, "w").close()
 
     # Need an existing system path for the test glob to resolve.
-    test_glob = _make_systems(tmp_path, "test", 5)
+    test_glob = _make_systems(tmp_path, "test", 2)
 
     canned_stdout = (
-        "DEEPMD INFO    # number of test data : 42\n"
+        "DEEPMD INFO    # testing system : /tmp/number of test data 500/sample\n"
+        "DEEPMD INFO    # testing system : /tmp/number of systems 900/sample\n"
+        "DEEPMD INFO    # number of systems : 2\n"
+        "DEEPMD INFO    # number of test data : 12\n"
+        "[2026-12-06 10:00:00] DEEPMD INFO    # number of test data : 30 \n"
         "DEEPMD INFO    PROPERTY MAE            : 0.006789 units\n"
         "DEEPMD INFO    PROPERTY RMSE           : 0.012345 units\n"
     )
@@ -274,6 +276,7 @@ def test_evaluate_parse(systems, tmp_path):
     assert out["rmse"] == pytest.approx(0.012345)
     assert out["mae"] == pytest.approx(0.006789)
     assert out["n_frames"] == 42
+    assert out["n_systems"] == 2
     # evaluate() concatenates stdout + "\n" + stderr; canned_stdout must be in it.
     assert canned_stdout in out["_raw_stdout"]
     assert (

@@ -2,7 +2,10 @@
 #include "BackendPlugin.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <fstream>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -19,6 +22,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#if defined(__linux__)
+#include <link.h>
+#endif
 #endif
 
 namespace {
@@ -29,6 +35,21 @@ struct PluginHandle {
   deepmd::deepmd_delete_deeppot_backend_fn delete_deeppot = nullptr;
   deepmd::deepmd_free_backend_error_fn free_error = nullptr;
   std::string path;
+  std::string directory;
+};
+
+// The plugin ABI passes the backend kind, but no path, to load_op_library.
+// A factory may invoke another factory, and different threads can construct
+// models concurrently. Only the current call owns the operator search root.
+thread_local const PluginHandle* active_plugin = nullptr;
+
+struct PluginScope {
+  explicit PluginScope(const PluginHandle* plugin) : previous(active_plugin) {
+    active_plugin = plugin;
+  }
+  ~PluginScope() { active_plugin = previous; }
+
+  const PluginHandle* previous;
 };
 
 std::string path_separator() {
@@ -63,7 +84,7 @@ std::string dirname_of(const std::string& path) {
   if (pos == std::string::npos) {
     return "";
   }
-  return path.substr(0, pos);
+  return path.substr(0, pos + 1);
 }
 
 std::string join_path(const std::string& dir, const std::string& name) {
@@ -81,13 +102,12 @@ std::string join_path(const std::string& dir, const std::string& name) {
 #endif
 }
 
-std::string current_library_dir() {
+std::string library_directory(const void* address) {
 #if defined(_WIN32)
   HMODULE module = nullptr;
   if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          reinterpret_cast<LPCSTR>(&current_library_dir),
-                          &module)) {
+                          reinterpret_cast<LPCSTR>(address), &module)) {
     return "";
   }
   char path[MAX_PATH];
@@ -98,12 +118,17 @@ std::string current_library_dir() {
   return dirname_of(std::string(path, size));
 #else
   Dl_info info;
-  if (dladdr(reinterpret_cast<void*>(&current_library_dir), &info) == 0 ||
-      info.dli_fname == nullptr) {
+  if (dladdr(address, &info) == 0 || info.dli_fname == nullptr) {
     return "";
   }
   return dirname_of(info.dli_fname);
 #endif
+}
+
+const std::string& runtime_directory() {
+  static const auto directory =
+      library_directory(reinterpret_cast<const void*>(&library_directory));
+  return directory;
 }
 
 std::string library_file_name(const std::string& library_name) {
@@ -149,6 +174,92 @@ void* open_library(const std::string& path, std::string& error) {
   }
   return handle;
 #endif
+}
+
+std::string operator_library_name(deepmd::DPBackend backend) {
+  std::string name;
+  switch (backend) {
+    case deepmd::DPBackend::TensorFlow:
+      name = "deepmd_op";
+      break;
+    case deepmd::DPBackend::PyTorch:
+    case deepmd::DPBackend::PyTorchExportable:
+      name = "deepmd_op_pt";
+      break;
+    case deepmd::DPBackend::Paddle:
+      return library_file_name("deepmd_op_pd");
+    default:
+      return "";
+  }
+    // CMake MODULE libraries use .so even on macOS.
+#if defined(_WIN32)
+  return name + ".dll";
+#else
+  return "lib" + name + ".so";
+#endif
+}
+
+#if defined(__linux__)
+int loaded_module(dl_phdr_info* info, size_t, void* data) {
+  const char* slash = std::strrchr(info->dlpi_name, '/');
+  return std::strcmp(slash ? slash + 1 : info->dlpi_name,
+                     static_cast<const std::string*>(data)->c_str()) == 0;
+}
+
+bool reuse_pt_operator(std::string name, const std::string& path) {
+  // Absolute paths bypass SONAME matching and can register the same PyTorch
+  // schemas twice. Older MODULE builds have no SONAME to look up by name.
+  void* handle = dlopen(name.c_str(), RTLD_NOW | RTLD_NOLOAD);
+  if (handle == nullptr && !dl_iterate_phdr(loaded_module, &name)) {
+    return false;
+  }
+  if (handle != nullptr) {
+    const auto same_build = reinterpret_cast<int (*)(const char*)>(
+        dlsym(handle, "deepmd_pt_same_build"));
+    const bool compatible =
+        same_build && (path == name || same_build(path.c_str()));
+    dlclose(handle);
+    if (compatible) {
+      return true;
+    }
+  }
+  throw deepmd::deepmd_exception(
+      "Cannot verify that the loaded PyTorch operators match " + path +
+      ". Use the SDK and Python package from the same build.");
+}
+#endif
+
+void load_operator(const std::string& path) {
+  std::string error;
+  if (open_library(path, error) == nullptr) {
+    throw deepmd::deepmd_exception("Failed to load operator library " + path +
+                                   ": " + error);
+  }
+}
+
+void load_backend_operator(deepmd::DPBackend backend) {
+  const std::string name = operator_library_name(backend);
+  if (name.empty()) {
+    return;
+  }
+  // A separate plugin prefix may supply just the backend. Look beside the
+  // selected plugin and the SDK before using the build-tree search path.
+  std::string sibling =
+      active_plugin ? join_path(active_plugin->directory, name) : "";
+  if (sibling.empty() || !std::ifstream(sibling)) {
+    sibling = join_path(runtime_directory(), name);
+    if (!std::ifstream(sibling)) {
+      sibling = name;
+    }
+  }
+#if defined(__linux__)
+  if ((backend == deepmd::DPBackend::PyTorch ||
+       backend == deepmd::DPBackend::PyTorchExportable) &&
+      reuse_pt_operator(name, sibling)) {
+    return;
+  }
+#endif
+  load_operator(sibling);
 }
 
 void close_library(void* handle) {
@@ -238,7 +349,7 @@ std::shared_ptr<PluginHandle> load_plugin_with_symbols(
     }
   }
 
-  const std::string own_dir = current_library_dir();
+  const auto& own_dir = runtime_directory();
   if (!own_dir.empty()) {
     candidates.push_back(join_path(own_dir, library_name));
   }
@@ -280,6 +391,8 @@ std::shared_ptr<PluginHandle> load_plugin_with_symbols(
       close_library(handle);
       continue;
     }
+    plugin->directory = library_directory(
+        reinterpret_cast<const void*>(plugin->create_deeppot));
     plugins[cache_key] = plugin;
     return plugin;
   }
@@ -296,6 +409,18 @@ std::shared_ptr<PluginHandle> load_plugin(deepmd::DPBackend backend) {
 }
 
 }  // namespace
+
+void deepmd::load_op_library(DPBackend backend) {
+  load_backend_operator(backend);
+  const char* custom = std::getenv("DP_PLUGIN_PATH");
+  if (custom != nullptr) {
+    for (const auto& path : split_paths(custom)) {
+      std::cerr << "Loading customized plugin defined in DP_PLUGIN_PATH: "
+                << path << std::endl;
+      load_operator(path);
+    }
+  }
+}
 
 std::string deepmd::backend_name(DPBackend backend) {
   switch (backend) {
@@ -331,6 +456,7 @@ void* call_backend_create(const std::shared_ptr<PluginHandle>& plugin,
                           const std::string& action,
                           Function create) {
   try {
+    const PluginScope scope(plugin.get());
     return create();
   } catch (const std::exception& e) {
     std::string message = take_plugin_error(plugin, error_message);

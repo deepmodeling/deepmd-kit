@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import numpy as np
+import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     get_activation_fn,
 )
-from deepmd.pt_expt.utils.network import (
+from deepmd.pt_expt.nn.network import (
     _torch_activation,
 )
 
@@ -24,29 +25,11 @@ class TestSilutActivation:
         )
         self.x_torch = torch.tensor(self.x_np, dtype=torch.float64)
 
-    def test_silut_with_threshold(self) -> None:
-        """silut:10.0 matches dpmodel numerically."""
-        result = _torch_activation(self.x_torch, "silut:10.0")
-        dp_fn = get_activation_fn("silut:10.0")
-        expected = dp_fn(self.x_np)
-        np.testing.assert_allclose(
-            result.detach().numpy(), expected, rtol=1e-12, atol=1e-12
-        )
-
-    def test_silut_default_threshold(self) -> None:
-        """Silut without parameter uses default threshold 3.0."""
-        result = _torch_activation(self.x_torch, "silut")
-        dp_fn = get_activation_fn("silut")
-        expected = dp_fn(self.x_np)
-        np.testing.assert_allclose(
-            result.detach().numpy(), expected, rtol=1e-12, atol=1e-12
-        )
-
-    def test_silut_custom_silu_alias(self) -> None:
-        """custom_silu:5.0 is an alias for silut:5.0."""
-        result = _torch_activation(self.x_torch, "custom_silu:5.0")
-        dp_fn = get_activation_fn("custom_silu:5.0")
-        expected = dp_fn(self.x_np)
+    @pytest.mark.parametrize("name", ["silut:10.0", "silut", "custom_silu:5.0"])
+    def test_silut_matches_dpmodel(self, name: str) -> None:
+        """Explicit thresholds, the default threshold and the alias match dpmodel."""
+        result = _torch_activation(self.x_torch, name)
+        expected = get_activation_fn(name)(self.x_np)
         np.testing.assert_allclose(
             result.detach().numpy(), expected, rtol=1e-12, atol=1e-12
         )

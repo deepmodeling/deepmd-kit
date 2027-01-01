@@ -12,6 +12,18 @@ from typing import (
 
 import torch
 
+from deepmd.config.output_bias import (
+    check_preset_out_bias,
+    normalize_preset_out_bias,
+    preset_out_bias_rows,
+    recover_nonfinite_preset_bias,
+    remap_preset_out_bias,
+)
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_atom_exclude_types,
+    map_pair_exclude_types,
+)
 from deepmd.dpmodel.atomic_model import (
     make_base_atomic_model,
 )
@@ -19,13 +31,15 @@ from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils.stat import (
+from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
+)
+from deepmd.dpmodel.stats.output import (
+    get_redu_stat_scanner,
 )
 from deepmd.pt.utils import (
     AtomExcludeMask,
     PairExcludeMask,
-    env,
 )
 from deepmd.pt.utils.nlist import (
     extend_input_and_build_neighbor_list,
@@ -35,30 +49,19 @@ from deepmd.pt.utils.stat import (
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_atom_exclude_types,
-    map_pair_exclude_types,
-)
-from deepmd.utils.out_stat import (
-    get_redu_stat_scanner,
 )
 from deepmd.utils.path import (
     DPPath,
 )
-from deepmd.utils.preset_out_bias import (
-    check_preset_out_bias,
-    normalize_preset_out_bias,
-    preset_out_bias_rows,
-    recover_nonfinite_preset_bias,
-    remap_preset_out_bias,
-)
 
 log = logging.getLogger(__name__)
 dtype = env.GLOBAL_PT_FLOAT_PRECISION
-device = env.DEVICE
 
 BaseAtomicModel_ = make_base_atomic_model(torch.Tensor)
 
@@ -129,7 +132,7 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
         preset_observed_type
             User-specified observed types that take highest priority.
         """
-        from deepmd.dpmodel.utils.stat import (
+        from deepmd.dpmodel.stats.bias import (
             _restore_observed_type_from_file,
             _save_observed_type_to_file,
             collect_observed_types,
@@ -699,8 +702,20 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
         fitted_keys = self.bias_keys
         if preset:
             if observed_type is None:
-                sampled = sample_merged() if callable(sample_merged) else sample_merged
-                observed_type = collect_observed_types(sampled, self.type_map)
+                scanner = get_redu_stat_scanner(sample_merged)
+                if scanner is not None:
+                    from deepmd.dpmodel.stats.bias import (
+                        observed_types_from_counts,
+                    )
+
+                    observed_type = observed_types_from_counts(
+                        scanner.natoms_total(self.get_ntypes()), self.type_map
+                    )
+                else:
+                    sampled = (
+                        sample_merged() if callable(sample_merged) else sample_merged
+                    )
+                    observed_type = collect_observed_types(sampled, self.type_map)
             rows = preset_out_bias_rows(
                 preset,
                 self.type_map,
@@ -734,6 +749,7 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
             rcond=self.rcond,
             stats_distinguish_types=distinguish_types,
             intensive=self.get_intensive(),
+            atom_exclude_types=self.atom_exclude_types,
         )
         self._store_out_stat(out_bias, out_std, add=change)
 
@@ -806,13 +822,13 @@ class BaseAtomicModel(torch.nn.Module, BaseAtomicModel_):
     def _default_bias(self) -> torch.Tensor:
         ntypes = self.get_ntypes()
         return torch.zeros(
-            [self.n_out, ntypes, self.max_out_size], dtype=dtype, device=device
+            [self.n_out, ntypes, self.max_out_size], dtype=dtype, device=env.DEVICE
         )
 
     def _default_std(self) -> torch.Tensor:
         ntypes = self.get_ntypes()
         return torch.ones(
-            [self.n_out, ntypes, self.max_out_size], dtype=dtype, device=device
+            [self.n_out, ntypes, self.max_out_size], dtype=dtype, device=env.DEVICE
         )
 
     def _varsize(

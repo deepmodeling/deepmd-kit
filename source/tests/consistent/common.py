@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import inspect
 import itertools
 import os
 import re
@@ -27,6 +26,7 @@ from uuid import (
 )
 
 import numpy as np
+import pytest
 from dargs import (
     Argument,
 )
@@ -99,7 +99,6 @@ __all__ = [
     "INSTALLED_TF2",
     "RUN_TF2_BACKEND_TESTS",
     "CommonTest",
-    "parameterize_func",
     "parameterized",
     "parameterized_cases",
 ]
@@ -364,41 +363,6 @@ class CommonTest(ABC):
             data = obj.serialize(suffix=self.unique_id)
         return ret, data
 
-    def get_pt_ret_serialization_from_cls(self, obj):
-        ret = self.eval_pt(obj)
-        data = obj.serialize()
-        return ret, data
-
-    def get_dp_ret_serialization_from_cls(self, obj):
-        ret = self.eval_dp(obj)
-        data = obj.serialize()
-        return ret, data
-
-    def get_pt_expt_ret_serialization_from_cls(self, obj):
-        ret = self.eval_pt_expt(obj)
-        data = obj.serialize()
-        return ret, data
-
-    def get_tf2_ret_serialization_from_cls(self, obj):
-        ret = self.eval_tf2(obj)
-        data = obj.serialize()
-        return ret, data
-
-    def get_jax_ret_serialization_from_cls(self, obj):
-        ret = self.eval_jax(obj)
-        data = obj.serialize()
-        return ret, data
-
-    def get_pd_ret_serialization_from_cls(self, obj):
-        ret = self.eval_pd(obj)
-        data = obj.serialize()
-        return ret, data
-
-    def get_array_api_strict_ret_serialization_from_cls(self, obj):
-        ret = self.eval_array_api_strict(obj)
-        data = obj.serialize()
-        return ret, data
-
     def get_reference_backend(self):
         """Get the reference backend.
 
@@ -425,336 +389,225 @@ class CommonTest(ABC):
     def get_reference_ret_serialization(self, ref: RefBackend):
         if ref == self.RefBackend.DP:
             obj = self.init_backend_cls(self.dp_class)
-            return self.get_dp_ret_serialization_from_cls(obj)
+            return self.eval_dp(obj), obj.serialize()
         if ref == self.RefBackend.TF:
             obj = self.init_backend_cls(self.tf_class)
             self.reset_unique_id()
             return self.get_tf_ret_serialization_from_cls(obj)
         if ref == self.RefBackend.PT:
             obj = self.init_backend_cls(self.pt_class)
-            return self.get_pt_ret_serialization_from_cls(obj)
+            return self.eval_pt(obj), obj.serialize()
         if ref == self.RefBackend.PT_EXPT:
             if self.pt_expt_class is None:
                 raise ValueError("PT exportable class is not set")
             obj = self.init_backend_cls(self.pt_expt_class)
-            return self.get_pt_expt_ret_serialization_from_cls(obj)
+            return self.eval_pt_expt(obj), obj.serialize()
         if ref == self.RefBackend.JAX:
             obj = self.init_backend_cls(self.jax_class)
-            return self.get_jax_ret_serialization_from_cls(obj)
+            return self.eval_jax(obj), obj.serialize()
         if ref == self.RefBackend.PD:
             obj = self.init_backend_cls(self.pd_class)
-            return self.get_pd_ret_serialization_from_cls(obj)
+            return self.eval_pd(obj), obj.serialize()
         if ref == self.RefBackend.ARRAY_API_STRICT:
             obj = self.init_backend_cls(self.array_api_strict_class)
-            return self.get_array_api_strict_ret_serialization_from_cls(obj)
+            return self.eval_array_api_strict(obj), obj.serialize()
         if ref == self.RefBackend.TF2:
             if self.tf2_class is None:
                 raise ValueError("TF2 class is not set")
             obj = self.init_backend_cls(self.tf2_class)
-            return self.get_tf2_ret_serialization_from_cls(obj)
+            return self.eval_tf2(obj), obj.serialize()
         raise ValueError("No available reference")
 
-    def test_tf_consistent_with_ref(self) -> None:
-        """Test whether TF and reference are consistent."""
-        if self.skip_tf:
-            self.skipTest("Unsupported backend")
-        ref_backend = self.get_reference_backend()
-        if ref_backend == self.RefBackend.TF:
+    def _check_reference(
+        self, backend: RefBackend, cls: type, evaluate: Callable
+    ) -> None:
+        """Compare the target backend with a serialized reference model."""
+        reference = self.get_reference_backend()
+        if reference == backend:
             self.skipTest("Reference is self")
-        ret1, data1 = self.get_reference_ret_serialization(ref_backend)
-        ret1 = self.extract_ret(ret1, ref_backend)
-        self.reset_unique_id()
-        tf_obj = self.tf_class.deserialize(data1, suffix=self.unique_id)
-        ret2, data2 = self.get_tf_ret_serialization_from_cls(tf_obj)
-        ret2 = self.extract_ret(ret2, self.RefBackend.TF)
-        if tf_obj.__class__.__name__.startswith(("Polar", "Dipole", "DOS")):
-            # tf, pt serialization mismatch
-            common_keys = set(data1.keys()) & set(data2.keys())
-            data1 = {k: data1[k] for k in common_keys}
-            data2 = {k: data2[k] for k in common_keys}
+        expected, data = self.get_reference_ret_serialization(reference)
+        expected = self.extract_ret(expected, reference)
+        obj = cls.deserialize(data)
+        actual = self.extract_ret(evaluate(obj), backend)
+        serialized = obj.serialize()
+        if backend in (
+            self.RefBackend.PT,
+            self.RefBackend.PT_EXPT,
+            self.RefBackend.PD,
+            self.RefBackend.TF2,
+        ) and obj.__class__.__name__.startswith(("Polar", "Dipole", "DOS")):
+            # Tensor fitting metadata differs across backends.
+            keys = data.keys() & serialized.keys()
+            data = {k: data[k] for k in keys}
+            serialized = {k: serialized[k] for k in keys}
+        if backend not in (self.RefBackend.DP, self.RefBackend.ARRAY_API_STRICT):
+            data.pop("@variables", None)
+            serialized.pop("@variables", None)
+        np.testing.assert_equal(data, serialized)
+        self._compare_ret(expected, actual)
 
-        # not comparing version
-        data1.pop("@version")
-        data2.pop("@version")
+    def _check_round_trip(self, cls: type, evaluate: Callable) -> None:
+        """Compare all outputs and their dtypes before and after deserialization."""
+        model = self.init_backend_cls(cls)
+        expected = evaluate(model)
+        data = model.serialize()
+        restored = cls.deserialize(data)
+        actual = evaluate(restored)
+        np.testing.assert_equal(data, restored.serialize())
+        if isinstance(expected, dict):
+            self.assertEqual(expected.keys(), actual.keys())
+            actual = [actual[key] for key in expected]
+            expected = expected.values()
+        for left, right in zip(expected, actual, strict=True):
+            if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
+                np.testing.assert_allclose(left, right, rtol=self.rtol, atol=self.atol)
+                self.assertEqual(left.dtype, right.dtype)
+            else:
+                self.assertEqual(left, right)
 
-        np.testing.assert_equal(data1, data2)
-        self._compare_ret(ret1, ret2)
+    if INSTALLED_TF:
 
-    def test_tf_self_consistent(self) -> None:
-        """Test whether TF is self consistent."""
-        if self.skip_tf:
-            self.skipTest("Unsupported backend")
-        obj1 = self.init_backend_cls(self.tf_class)
-        self.reset_unique_id()
-        ret1, data1 = self.get_tf_ret_serialization_from_cls(obj1)
-        self.reset_unique_id()
-        obj2 = self.tf_class.deserialize(data1, suffix=self.unique_id)
-        ret2, data2 = self.get_tf_ret_serialization_from_cls(obj2)
-        np.testing.assert_equal(data1, data2)
-        for rr1, rr2 in zip(ret1, ret2, strict=True):
-            np.testing.assert_allclose(rr1, rr2, rtol=self.rtol, atol=self.atol)
-            assert rr1.dtype == rr2.dtype, f"{rr1.dtype} != {rr2.dtype}"
+        def test_tf_consistent_with_ref(self) -> None:
+            """Test whether TF and reference are consistent."""
+            if self.skip_tf:
+                self.skipTest("Unsupported backend")
+            ref_backend = self.get_reference_backend()
+            if ref_backend == self.RefBackend.TF:
+                self.skipTest("Reference is self")
+            ret1, data1 = self.get_reference_ret_serialization(ref_backend)
+            ret1 = self.extract_ret(ret1, ref_backend)
+            self.reset_unique_id()
+            tf_obj = self.tf_class.deserialize(data1, suffix=self.unique_id)
+            ret2, data2 = self.get_tf_ret_serialization_from_cls(tf_obj)
+            ret2 = self.extract_ret(ret2, self.RefBackend.TF)
+            if tf_obj.__class__.__name__.startswith(("Polar", "Dipole", "DOS")):
+                # tf, pt serialization mismatch
+                common_keys = set(data1.keys()) & set(data2.keys())
+                data1 = {k: data1[k] for k in common_keys}
+                data2 = {k: data2[k] for k in common_keys}
 
-    @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-    def test_dp_consistent_with_ref(self) -> None:
-        """Test whether DP and reference are consistent."""
-        if self.skip_dp:
-            self.skipTest("Unsupported backend")
-        ref_backend = self.get_reference_backend()
-        if ref_backend == self.RefBackend.DP:
-            self.skipTest("Reference is self")
-        ret1, data1 = self.get_reference_ret_serialization(ref_backend)
-        ret1 = self.extract_ret(ret1, ref_backend)
-        dp_obj = self.dp_class.deserialize(data1)
-        ret2 = self.eval_dp(dp_obj)
-        ret2 = self.extract_ret(ret2, self.RefBackend.DP)
-        data2 = dp_obj.serialize()
-        np.testing.assert_equal(data1, data2)
-        self._compare_ret(ret1, ret2)
+            # not comparing version
+            data1.pop("@version")
+            data2.pop("@version")
+
+            np.testing.assert_equal(data1, data2)
+            self._compare_ret(ret1, ret2)
+
+        def test_tf_self_consistent(self) -> None:
+            """Test whether TF is self consistent."""
+            if self.skip_tf:
+                self.skipTest("Unsupported backend")
+            obj1 = self.init_backend_cls(self.tf_class)
+            self.reset_unique_id()
+            ret1, data1 = self.get_tf_ret_serialization_from_cls(obj1)
+            self.reset_unique_id()
+            obj2 = self.tf_class.deserialize(data1, suffix=self.unique_id)
+            ret2, data2 = self.get_tf_ret_serialization_from_cls(obj2)
+            np.testing.assert_equal(data1, data2)
+            for rr1, rr2 in zip(ret1, ret2, strict=True):
+                np.testing.assert_allclose(rr1, rr2, rtol=self.rtol, atol=self.atol)
+                assert rr1.dtype == rr2.dtype, f"{rr1.dtype} != {rr2.dtype}"
 
     @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
     def test_dp_self_consistent(self) -> None:
-        """Test whether DP is self consistent."""
         if self.skip_dp:
             self.skipTest("Unsupported backend")
-        obj1 = self.init_backend_cls(self.dp_class)
-        ret1, data1 = self.get_dp_ret_serialization_from_cls(obj1)
-        obj1 = self.dp_class.deserialize(data1)
-        ret2, data2 = self.get_dp_ret_serialization_from_cls(obj1)
-        np.testing.assert_equal(data1, data2)
-        for rr1, rr2 in zip(ret1, ret2, strict=True):
-            if isinstance(rr1, np.ndarray) and isinstance(rr2, np.ndarray):
-                np.testing.assert_allclose(rr1, rr2, rtol=self.rtol, atol=self.atol)
-                assert rr1.dtype == rr2.dtype, f"{rr1.dtype} != {rr2.dtype}"
-            else:
-                self.assertEqual(rr1, rr2)
+        self._check_round_trip(self.dp_class, self.eval_dp)
 
-    def test_pt_consistent_with_ref(self) -> None:
-        """Test whether PT and reference are consistent."""
-        if self.skip_pt:
-            self.skipTest("Unsupported backend")
-        ref_backend = self.get_reference_backend()
-        if ref_backend == self.RefBackend.PT:
-            self.skipTest("Reference is self")
-        ret1, data1 = self.get_reference_ret_serialization(ref_backend)
-        ret1 = self.extract_ret(ret1, ref_backend)
-        obj = self.pt_class.deserialize(data1)
-        ret2 = self.eval_pt(obj)
-        ret2 = self.extract_ret(ret2, self.RefBackend.PT)
-        data2 = obj.serialize()
-        if obj.__class__.__name__.startswith(("Polar", "Dipole", "DOS")):
-            # tf, pt serialization mismatch
-            common_keys = set(data1.keys()) & set(data2.keys())
-            data1 = {k: data1[k] for k in common_keys}
-            data2 = {k: data2[k] for k in common_keys}
-        # drop @variables since they are not equal
-        data1.pop("@variables", None)
-        data2.pop("@variables", None)
-        np.testing.assert_equal(data1, data2)
-        self._compare_ret(ret1, ret2)
+    if INSTALLED_PT:
 
-    def test_pt_self_consistent(self) -> None:
-        """Test whether PT is self consistent."""
-        if self.skip_pt:
-            self.skipTest("Unsupported backend")
-        obj1 = self.init_backend_cls(self.pt_class)
-        ret1, data1 = self.get_pt_ret_serialization_from_cls(obj1)
-        obj2 = self.pt_class.deserialize(data1)
-        ret2, data2 = self.get_pt_ret_serialization_from_cls(obj2)
-        np.testing.assert_equal(data1, data2)
-        for rr1, rr2 in zip(ret1, ret2, strict=True):
-            if isinstance(rr1, np.ndarray) and isinstance(rr2, np.ndarray):
-                np.testing.assert_allclose(rr1, rr2, rtol=self.rtol, atol=self.atol)
-                assert rr1.dtype == rr2.dtype, f"{rr1.dtype} != {rr2.dtype}"
-            else:
-                self.assertEqual(rr1, rr2)
+        def test_pt_consistent_with_ref(self) -> None:
+            if self.skip_pt:
+                self.skipTest("Unsupported backend")
+            self._check_reference(self.RefBackend.PT, self.pt_class, self.eval_pt)
 
-    def test_pt_expt_consistent_with_ref(self) -> None:
-        """Test whether PT exportable and reference are consistent."""
-        if self.skip_pt_expt or self.pt_expt_class is None:
-            self.skipTest("Unsupported backend")
-        ref_backend = self.get_reference_backend()
-        if ref_backend == self.RefBackend.PT_EXPT:
-            self.skipTest("Reference is self")
-        ret1, data1 = self.get_reference_ret_serialization(ref_backend)
-        ret1 = self.extract_ret(ret1, ref_backend)
-        obj = self.pt_expt_class.deserialize(data1)
-        ret2 = self.eval_pt_expt(obj)
-        ret2 = self.extract_ret(ret2, self.RefBackend.PT_EXPT)
-        data2 = obj.serialize()
-        if obj.__class__.__name__.startswith(("Polar", "Dipole", "DOS")):
-            common_keys = set(data1.keys()) & set(data2.keys())
-            data1 = {k: data1[k] for k in common_keys}
-            data2 = {k: data2[k] for k in common_keys}
-        # drop @variables since they are not equal
-        data1.pop("@variables", None)
-        data2.pop("@variables", None)
-        np.testing.assert_equal(data1, data2)
-        self._compare_ret(ret1, ret2)
+        @pytest.mark.cpu_ci
+        def test_pt_self_consistent(self) -> None:
+            if self.skip_pt:
+                self.skipTest("Unsupported backend")
+            self._check_round_trip(self.pt_class, self.eval_pt)
 
-    def test_pt_expt_self_consistent(self) -> None:
-        """Test whether PT exportable is self consistent."""
-        if self.skip_pt_expt or self.pt_expt_class is None:
-            self.skipTest("Unsupported backend")
-        obj1 = self.init_backend_cls(self.pt_expt_class)
-        ret1, data1 = self.get_pt_expt_ret_serialization_from_cls(obj1)
-        obj2 = self.pt_expt_class.deserialize(data1)
-        ret2, data2 = self.get_pt_expt_ret_serialization_from_cls(obj2)
-        np.testing.assert_equal(data1, data2)
-        for rr1, rr2 in zip(ret1, ret2, strict=True):
-            if isinstance(rr1, np.ndarray) and isinstance(rr2, np.ndarray):
-                np.testing.assert_allclose(rr1, rr2, rtol=self.rtol, atol=self.atol)
-                assert rr1.dtype == rr2.dtype, f"{rr1.dtype} != {rr2.dtype}"
-            else:
-                self.assertEqual(rr1, rr2)
+    if INSTALLED_PT_EXPT:
 
-    @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-    def test_tf2_consistent_with_ref(self) -> None:
-        """Test whether TF2 and reference are consistent."""
-        if self.skip_tf2 or self.tf2_class is None:
-            self.skipTest("Unsupported backend")
-        ref_backend = self.get_reference_backend()
-        if ref_backend == self.RefBackend.TF2:
-            self.skipTest("Reference is self")
-        ret1, data1 = self.get_reference_ret_serialization(ref_backend)
-        ret1 = self.extract_ret(ret1, ref_backend)
-        obj = self.tf2_class.deserialize(data1)
-        ret2 = self.eval_tf2(obj)
-        ret2 = self.extract_ret(ret2, self.RefBackend.TF2)
-        data2 = obj.serialize()
-        if obj.__class__.__name__.startswith(("Polar", "Dipole", "DOS")):
-            common_keys = set(data1.keys()) & set(data2.keys())
-            data1 = {k: data1[k] for k in common_keys}
-            data2 = {k: data2[k] for k in common_keys}
-        # drop @variables since they are not equal across backends
-        data1.pop("@variables", None)
-        data2.pop("@variables", None)
-        np.testing.assert_equal(data1, data2)
-        self._compare_ret(ret1, ret2)
+        def test_pt_expt_consistent_with_ref(self) -> None:
+            if self.skip_pt_expt or self.pt_expt_class is None:
+                self.skipTest("Unsupported backend")
+            self._check_reference(
+                self.RefBackend.PT_EXPT, self.pt_expt_class, self.eval_pt_expt
+            )
 
-    @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-    def test_tf2_self_consistent(self) -> None:
-        """Test whether TF2 is self consistent."""
-        if self.skip_tf2 or self.tf2_class is None:
-            self.skipTest("Unsupported backend")
-        obj1 = self.init_backend_cls(self.tf2_class)
-        ret1, data1 = self.get_tf2_ret_serialization_from_cls(obj1)
-        obj2 = self.tf2_class.deserialize(data1)
-        ret2, data2 = self.get_tf2_ret_serialization_from_cls(obj2)
-        np.testing.assert_equal(data1, data2)
-        self._compare_ret(
-            self.extract_ret(ret1, self.RefBackend.TF2),
-            self.extract_ret(ret2, self.RefBackend.TF2),
-        )
+        @pytest.mark.cpu_ci
+        def test_pt_expt_self_consistent(self) -> None:
+            if self.skip_pt_expt or self.pt_expt_class is None:
+                self.skipTest("Unsupported backend")
+            self._check_round_trip(self.pt_expt_class, self.eval_pt_expt)
 
-    def test_jax_consistent_with_ref(self) -> None:
-        """Test whether JAX and reference are consistent."""
-        if self.skip_jax:
-            self.skipTest("Unsupported backend")
-        ref_backend = self.get_reference_backend()
-        if ref_backend == self.RefBackend.JAX:
-            self.skipTest("Reference is self")
-        ret1, data1 = self.get_reference_ret_serialization(ref_backend)
-        ret1 = self.extract_ret(ret1, ref_backend)
-        jax_obj = self.jax_class.deserialize(data1)
-        ret2 = self.eval_jax(jax_obj)
-        ret2 = self.extract_ret(ret2, self.RefBackend.JAX)
-        data2 = jax_obj.serialize()
-        # drop @variables since they are not equal
-        data1.pop("@variables", None)
-        data2.pop("@variables", None)
-        np.testing.assert_equal(data1, data2)
-        self._compare_ret(ret1, ret2)
+    if INSTALLED_TF2:
 
-    def test_jax_self_consistent(self) -> None:
-        """Test whether JAX is self consistent."""
-        if self.skip_jax:
-            self.skipTest("Unsupported backend")
-        obj1 = self.init_backend_cls(self.jax_class)
-        ret1, data1 = self.get_jax_ret_serialization_from_cls(obj1)
-        obj1 = self.jax_class.deserialize(data1)
-        ret2, data2 = self.get_jax_ret_serialization_from_cls(obj1)
-        np.testing.assert_equal(data1, data2)
-        for rr1, rr2 in zip(ret1, ret2, strict=True):
-            if isinstance(rr1, np.ndarray) and isinstance(rr2, np.ndarray):
-                np.testing.assert_allclose(rr1, rr2, rtol=self.rtol, atol=self.atol)
-                assert rr1.dtype == rr2.dtype, f"{rr1.dtype} != {rr2.dtype}"
-            else:
-                self.assertEqual(rr1, rr2)
+        @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
+        def test_tf2_consistent_with_ref(self) -> None:
+            if self.skip_tf2 or self.tf2_class is None:
+                self.skipTest("Unsupported backend")
+            self._check_reference(self.RefBackend.TF2, self.tf2_class, self.eval_tf2)
 
-    def test_pd_consistent_with_ref(self):
-        """Test whether PD and reference are consistent."""
-        if self.skip_pd:
-            self.skipTest("Unsupported backend")
-        ref_backend = self.get_reference_backend()
-        if ref_backend == self.RefBackend.PD:
-            self.skipTest("Reference is self")
-        ret1, data1 = self.get_reference_ret_serialization(ref_backend)
-        ret1 = self.extract_ret(ret1, ref_backend)
-        obj = self.pd_class.deserialize(data1)
-        ret2 = self.eval_pd(obj)
-        ret2 = self.extract_ret(ret2, self.RefBackend.PD)
-        data2 = obj.serialize()
-        if obj.__class__.__name__.startswith(("Polar", "Dipole", "DOS")):
-            # tf, pd serialization mismatch
-            common_keys = set(data1.keys()) & set(data2.keys())
-            data1 = {k: data1[k] for k in common_keys}
-            data2 = {k: data2[k] for k in common_keys}
-        # drop @variables since they are not equal
-        data1.pop("@variables", None)
-        data2.pop("@variables", None)
-        np.testing.assert_equal(data1, data2)
-        self._compare_ret(ret1, ret2)
+        @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
+        def test_tf2_self_consistent(self) -> None:
+            if self.skip_tf2 or self.tf2_class is None:
+                self.skipTest("Unsupported backend")
+            model = self.init_backend_cls(self.tf2_class)
+            expected = self.eval_tf2(model)
+            data = model.serialize()
+            restored = self.tf2_class.deserialize(data)
+            actual = self.eval_tf2(restored)
+            np.testing.assert_equal(data, restored.serialize())
+            self._compare_ret(
+                self.extract_ret(expected, self.RefBackend.TF2),
+                self.extract_ret(actual, self.RefBackend.TF2),
+            )
 
-    def test_pd_self_consistent(self):
-        """Test whether PD is self consistent."""
-        if self.skip_pd:
-            self.skipTest("Unsupported backend")
-        obj1 = self.init_backend_cls(self.pd_class)
-        ret1, data1 = self.get_pd_ret_serialization_from_cls(obj1)
-        obj2 = self.pd_class.deserialize(data1)
-        ret2, data2 = self.get_pd_ret_serialization_from_cls(obj2)
-        np.testing.assert_equal(data1, data2)
-        for rr1, rr2 in zip(ret1, ret2, strict=True):
-            if isinstance(rr1, np.ndarray) and isinstance(rr2, np.ndarray):
-                np.testing.assert_allclose(rr1, rr2, rtol=self.rtol, atol=self.atol)
-                assert rr1.dtype == rr2.dtype, f"{rr1.dtype} != {rr2.dtype}"
-            else:
-                self.assertEqual(rr1, rr2)
+    if INSTALLED_JAX:
 
-    @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-    def test_array_api_strict_consistent_with_ref(self) -> None:
-        """Test whether array_api_strict and reference are consistent."""
-        if self.skip_array_api_strict:
-            self.skipTest("Unsupported backend")
-        ref_backend = self.get_reference_backend()
-        if ref_backend == self.RefBackend.ARRAY_API_STRICT:
-            self.skipTest("Reference is self")
-        ret1, data1 = self.get_reference_ret_serialization(ref_backend)
-        ret1 = self.extract_ret(ret1, ref_backend)
-        array_api_strict_obj = self.array_api_strict_class.deserialize(data1)
-        ret2 = self.eval_array_api_strict(array_api_strict_obj)
-        ret2 = self.extract_ret(ret2, self.RefBackend.ARRAY_API_STRICT)
-        data2 = array_api_strict_obj.serialize()
-        np.testing.assert_equal(data1, data2)
-        self._compare_ret(ret1, ret2)
+        def test_jax_consistent_with_ref(self) -> None:
+            if self.skip_jax:
+                self.skipTest("Unsupported backend")
+            self._check_reference(self.RefBackend.JAX, self.jax_class, self.eval_jax)
 
-    @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-    def test_array_api_strict_self_consistent(self) -> None:
-        """Test whether array_api_strict is self consistent."""
-        if self.skip_array_api_strict:
-            self.skipTest("Unsupported backend")
-        obj1 = self.init_backend_cls(self.array_api_strict_class)
-        ret1, data1 = self.get_array_api_strict_ret_serialization_from_cls(obj1)
-        obj1 = self.array_api_strict_class.deserialize(data1)
-        ret2, data2 = self.get_array_api_strict_ret_serialization_from_cls(obj1)
-        np.testing.assert_equal(data1, data2)
-        for rr1, rr2 in zip(ret1, ret2, strict=True):
-            if isinstance(rr1, np.ndarray) and isinstance(rr2, np.ndarray):
-                np.testing.assert_allclose(rr1, rr2, rtol=self.rtol, atol=self.atol)
-                assert rr1.dtype == rr2.dtype, f"{rr1.dtype} != {rr2.dtype}"
-            else:
-                self.assertEqual(rr1, rr2)
+        def test_jax_self_consistent(self) -> None:
+            if self.skip_jax:
+                self.skipTest("Unsupported backend")
+            self._check_round_trip(self.jax_class, self.eval_jax)
+
+    if INSTALLED_PD:
+
+        def test_pd_consistent_with_ref(self) -> None:
+            if self.skip_pd:
+                self.skipTest("Unsupported backend")
+            self._check_reference(self.RefBackend.PD, self.pd_class, self.eval_pd)
+
+        def test_pd_self_consistent(self) -> None:
+            if self.skip_pd:
+                self.skipTest("Unsupported backend")
+            self._check_round_trip(self.pd_class, self.eval_pd)
+
+    if INSTALLED_ARRAY_API_STRICT:
+
+        @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
+        def test_array_api_strict_consistent_with_ref(self) -> None:
+            if self.skip_array_api_strict:
+                self.skipTest("Unsupported backend")
+            self._check_reference(
+                self.RefBackend.ARRAY_API_STRICT,
+                self.array_api_strict_class,
+                self.eval_array_api_strict,
+            )
+
+        @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
+        def test_array_api_strict_self_consistent(self) -> None:
+            if self.skip_array_api_strict:
+                self.skipTest("Unsupported backend")
+            self._check_round_trip(
+                self.array_api_strict_class, self.eval_array_api_strict
+            )
 
     def tearDown(self) -> None:
         """Clear the TF session."""
@@ -762,170 +615,41 @@ class CommonTest(ABC):
             clear_session()
 
 
-def _parameterized_with_cases(full_parameterized: list[tuple]) -> Callable:
-    def decorator(base_class: type):
-        class_module = sys.modules[base_class.__module__].__dict__
-        used_names: set[str] = set()
-        for pp in full_parameterized:
-
-            class TestClass(base_class):
-                param: ClassVar = pp
-
-            # generate a safe name for the class
-            parts = []
-            for x in pp:
-                s = str(x)
-                # replace non-alnum with underscore, collapse multiple underscores
-                s = re.sub(r"[^a-zA-Z0-9_]", "_", s)
-                s = re.sub(r"_+", "_", s)
-                # remove leading/trailing underscores
-                s = s.strip("_")
-                if s == "":
-                    s = "empty"
-                parts.append(s)
-            base_name = f"{base_class.__name__}_{'_'.join(parts)}"
-            name = base_name
-            suffix = 1
-            while name in used_names or name in class_module:
-                name = f"{base_name}_{suffix}"
-                suffix += 1
-
-            TestClass.__name__ = name
-            TestClass.__qualname__ = name
-            TestClass.__module__ = base_class.__module__
-
-            used_names.add(name)
-            class_module[name] = TestClass
-        # make unittest module happy by ignoring the original one
-        return object
-
-    return decorator
+def _parameter_name(value: Any) -> str:
+    """Give nested fixtures a stable name independent of function addresses."""
+    if isinstance(value, (tuple, list)):
+        return "_".join(filter(None, map(_parameter_name, value))) or "empty"
+    if isinstance(value, dict):
+        return "_".join(map(_parameter_name, value.items()))
+    name = getattr(value, "__name__", None) or str(value)
+    return re.sub(r"[^a-zA-Z0-9]+", "_", name).strip("_") or "empty"
 
 
-def parameterized(*attrs: tuple, **subblock_attrs: tuple) -> Callable:
-    """Parameterized test.
-
-    Original class will not be actually generated. Avoid inherbiting from it.
-    New classes are generated with the name of the original class and the
-    parameters.
-
-    Parameters
-    ----------
-    *attrs : tuple
-        The attributes to be parameterized.
-    **subblock_attrs : tuple
-        The sub-blocked attributes to be parameterized separately.
-
-    Returns
-    -------
-    object
-        The decorator.
-
-    Examples
-    --------
-    >>> @parameterized(
-    ...     (True, False),
-    ...     (True, False),
-    ... )
-    ... class TestSeA(CommonTest, unittest.TestCase):
-    ...     @property
-    ...     def data(self) -> dict:
-    ...         (
-    ...             param1,
-    ...             param2,
-    ...         ) = self.param
-    ...         return {
-    ...             "param1": param1,
-    ...             "param2": param2,
-    ...         }
-    """
-    global_combine = list(itertools.product(*attrs)) if len(attrs) else []
-    block_combine = []
-    for kk in subblock_attrs:
-        block_combine += (
-            list(itertools.product(*subblock_attrs[kk]))
-            if len(subblock_attrs[kk])
-            else []
-        )
-    full_parameterized = global_combine + block_combine
-
-    def decorator(base_class: type):
-        class_module = sys.modules[base_class.__module__].__dict__
-        for pp in full_parameterized:
-
-            class TestClass(base_class):
-                param: ClassVar = pp
-
-            name = f"{base_class.__name__}_{'_'.join(str(x) for x in pp)}"
-
-            class_module[name] = TestClass
-        # make unittest module happy by ignoring the original one
-        return object
-
-    return decorator
+def parameterized(*attrs: tuple) -> Callable:
+    """Generate a test class for each combination of parameters."""
+    return parameterized_cases(*itertools.product(*attrs))
 
 
 def parameterized_cases(*cases: tuple) -> Callable:
-    """Parameterized test with explicit case tuples.
-
-    This variant behaves like :func:`parameterized` but takes a curated list of
-    case tuples directly instead of computing their Cartesian product.
-
-    Parameters
-    ----------
-    *cases : tuple
-        Explicit case tuples.
-
-    Returns
-    -------
-    object
-        The decorator.
-    """
+    """Register one independently selectable unittest class per case."""
     if not cases:
         raise ValueError("parameterized_cases requires at least one case tuple")
-    return _parameterized_with_cases(list(cases))
 
+    def decorator(base_class: type) -> type:
+        namespace = vars(sys.modules[base_class.__module__])
+        for case in cases:
+            base_name = f"{base_class.__name__}_{_parameter_name(case)}"
+            name = base_name
+            suffix = 1
+            while name in namespace:
+                name = f"{base_name}_{suffix}"
+                suffix += 1
+            namespace[name] = type(
+                name,
+                (base_class,),
+                {"__module__": base_class.__module__, "param": case},
+            )
+        # Only the parameterized subclasses participate in discovery.
+        return object
 
-def parameterize_func(
-    func: Callable,
-    param_dict_list: dict[str, tuple],
-):
-    """Parameterize functions with different default values.
-
-    Parameters
-    ----------
-    func : Callable
-        The base function.
-    param_dict_list : dict[str, Tuple]
-        Dictionary of parameters with default values to be changed in base function, each of which is a tuple of choices.
-
-    Returns
-    -------
-    list_func
-        List of parameterized functions with changed default values.
-
-    """
-
-    def create_wrapper(_func, _new_sig, _pp):
-        def wrapper(*args, **kwargs):
-            bound_args = _new_sig.bind(*args, **kwargs)
-            bound_args.apply_defaults()
-            return _func(*bound_args.args, **bound_args.kwargs)
-
-        wrapper.__name__ = f"{_func.__name__}_{'_'.join(str(x) for x in _pp)}"
-        wrapper.__qualname__ = wrapper.__name__
-        return wrapper
-
-    list_func = []
-    param_keys = list(param_dict_list.keys())
-    for pp in itertools.product(*[param_dict_list[kk] for kk in param_keys]):
-        sig = inspect.signature(func)
-        new_params = dict(sig.parameters)
-        for ii, val in enumerate(pp):
-            val_name = param_keys[ii]
-            # only change the default value of func
-            new_params[val_name] = sig.parameters[val_name].replace(default=val)
-        new_sig = sig.replace(parameters=list(new_params.values()))
-        list_func.append(create_wrapper(func, new_sig, pp))
-
-    return list_func
+    return decorator

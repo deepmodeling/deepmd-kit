@@ -9,7 +9,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.learning_rate import (
+from deepmd.dpmodel.train.learning_rate import (
     BaseLR,
 )
 from deepmd.tf.env import (

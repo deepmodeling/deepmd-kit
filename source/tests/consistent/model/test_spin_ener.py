@@ -12,11 +12,11 @@ from deepmd.dpmodel.common import (
 )
 from deepmd.dpmodel.model.model import get_model as get_model_dp
 from deepmd.dpmodel.model.spin_model import SpinModel as SpinModelDP
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
 )
-from deepmd.dpmodel.utils.region import (
+from deepmd.dpmodel.neighbor.region import (
     normalize_coord,
 )
 from deepmd.env import (
@@ -30,15 +30,18 @@ from ..common import (
     CommonTest,
 )
 from .common import (
+    ModelAPITest,
+    ModelStatTest,
     ModelTest,
-    compare_variables_recursive,
+    _torch_sample,
+    _water_inputs,
 )
 
 if INSTALLED_PT:
     from deepmd.pt.model.model import get_model as get_model_pt
     from deepmd.pt.model.model.spin_model import SpinEnergyModel as SpinEnergyModelPT
     from deepmd.pt.utils.utils import to_numpy_array as torch_to_numpy
-    from deepmd.pt.utils.utils import to_torch_tensor as numpy_to_torch
+    from deepmd.pt_expt.runtime.tensor import to_torch_tensor as numpy_to_torch
 else:
     SpinEnergyModelPT = None
 if INSTALLED_PT_EXPT:
@@ -533,7 +536,7 @@ class TestSpinEnerLower(CommonTest, ModelTest, unittest.TestCase):
 
 
 @unittest.skipUnless(INSTALLED_PT and INSTALLED_PT_EXPT, "PT and PT_EXPT are required")
-class TestSpinEnerComputeOrLoadStat(unittest.TestCase):
+class TestSpinEnerComputeOrLoadStat(ModelStatTest, unittest.TestCase):
     """Test that compute_or_load_stat produces identical statistics on dp, pt, and pt_expt
     for spin models.
     """
@@ -544,43 +547,10 @@ class TestSpinEnerComputeOrLoadStat(unittest.TestCase):
             trim_pattern="_*",
         )
 
-        self._model_data = data
+        self._build_models(data, SpinEnergyModelPT, SpinEnergyModelPTExpt)
 
-        # Build dp model, then deserialize into pt and pt_expt to share weights
-        self.dp_model = get_model_dp(data)
-        serialized = self.dp_model.serialize()
-        self.pt_model = SpinEnergyModelPT.deserialize(serialized)
-        self.pt_expt_model = SpinEnergyModelPTExpt.deserialize(serialized)
-
-        # Test coords / atype / box for forward evaluation
-        self.coords = np.array(
-            [
-                12.83,
-                2.56,
-                2.18,
-                12.09,
-                2.87,
-                2.74,
-                0.25,
-                3.32,
-                1.68,
-                3.36,
-                3.00,
-                1.81,
-                3.51,
-                2.51,
-                2.60,
-                4.27,
-                3.22,
-                1.56,
-            ],
-            dtype=GLOBAL_NP_FLOAT_PRECISION,
-        ).reshape(1, -1, 3)
-        self.atype = np.array([0, 0, 1, 0, 1, 1], dtype=np.int32).reshape(1, -1)
-        self.box = np.array(
-            [13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0],
-            dtype=GLOBAL_NP_FLOAT_PRECISION,
-        ).reshape(1, 9)
+        self.coords, _, self.box = _water_inputs()
+        self.atype = np.array([[0, 0, 1, 0, 1, 1]], dtype=np.int32)
         self.spin = np.array(
             [
                 0.50,
@@ -605,7 +575,6 @@ class TestSpinEnerComputeOrLoadStat(unittest.TestCase):
             dtype=GLOBAL_NP_FLOAT_PRECISION,
         ).reshape(1, -1, 3)
 
-        # Mock training data for compute_or_load_stat
         natoms = 6
         nframes = 3
         numb_fparam = 2
@@ -647,24 +616,8 @@ class TestSpinEnerComputeOrLoadStat(unittest.TestCase):
             "aparam": aparam_stat,
             "find_aparam": np.float32(1.0),
         }
-        # pt / pt_expt sample (torch tensors)
-        pt_sample = {
-            "coord": numpy_to_torch(coords_stat),
-            "atype": numpy_to_torch(atype_stat),
-            "atype_ext": numpy_to_torch(atype_stat),
-            "box": numpy_to_torch(box_stat),
-            "natoms": numpy_to_torch(natoms_stat),
-            "energy": numpy_to_torch(energy_stat),
-            "find_energy": np.float32(1.0),
-            "spin": numpy_to_torch(spin_stat),
-            "fparam": numpy_to_torch(fparam_stat),
-            "find_fparam": np.float32(1.0),
-            "aparam": numpy_to_torch(aparam_stat),
-            "find_aparam": np.float32(1.0),
-        }
-
-        self.np_sampled = [np_sample]
-        self.pt_sampled = [pt_sample]
+        self.np_sample = np_sample
+        self.pt_sample = _torch_sample(np_sample)
 
         # fparam/aparam for eval
         nframes_eval = 1
@@ -715,133 +668,11 @@ class TestSpinEnerComputeOrLoadStat(unittest.TestCase):
         }
 
     def test_compute_stat(self) -> None:
-        # 1. Pre-stat forward consistency
-        dp_ret0 = self._eval_dp()
-        pt_ret0 = self._eval_pt()
-        pe_ret0 = self._eval_pt_expt()
-        for key in ("energy", "atom_energy"):
-            np.testing.assert_allclose(
-                dp_ret0[key],
-                pt_ret0[key],
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"Pre-stat dp vs pt mismatch in {key}",
-            )
-            np.testing.assert_allclose(
-                dp_ret0[key],
-                pe_ret0[key],
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"Pre-stat dp vs pt_expt mismatch in {key}",
-            )
-
-        # 2. Run compute_or_load_stat on all three backends
-        from copy import (
-            deepcopy,
-        )
-
-        self.dp_model.compute_or_load_stat(lambda: deepcopy(self.np_sampled))
-        self.pt_model.compute_or_load_stat(lambda: deepcopy(self.pt_sampled))
-        self.pt_expt_model.compute_or_load_stat(lambda: deepcopy(self.pt_sampled))
-
-        # 3. Serialize all three and compare @variables
-        dp_ser = self.dp_model.serialize()
-        pt_ser = self.pt_model.serialize()
-        pe_ser = self.pt_expt_model.serialize()
-        compare_variables_recursive(dp_ser, pt_ser)
-        compare_variables_recursive(dp_ser, pe_ser)
-
-        # 4. Post-stat forward consistency
-        dp_ret1 = self._eval_dp()
-        pt_ret1 = self._eval_pt()
-        pe_ret1 = self._eval_pt_expt()
-        for key in ("energy", "atom_energy"):
-            np.testing.assert_allclose(
-                dp_ret1[key],
-                pt_ret1[key],
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"Post-stat dp vs pt mismatch in {key}",
-            )
-            np.testing.assert_allclose(
-                dp_ret1[key],
-                pe_ret1[key],
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"Post-stat dp vs pt_expt mismatch in {key}",
-            )
-
-    def test_load_stat_from_file(self) -> None:
-        import tempfile
-        from pathlib import (
-            Path,
-        )
-
-        import h5py
-
-        from deepmd.utils.path import (
-            DPPath,
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            # Create separate stat files for each backend
-            dp_h5 = str((Path(tmpdir) / "dp_stat.h5").resolve())
-            pt_h5 = str((Path(tmpdir) / "pt_stat.h5").resolve())
-            pe_h5 = str((Path(tmpdir) / "pe_stat.h5").resolve())
-            for p in (dp_h5, pt_h5, pe_h5):
-                with h5py.File(p, "w"):
-                    pass
-
-            # 1. Compute stats and save to file
-            self.dp_model.compute_or_load_stat(
-                lambda: self.np_sampled, stat_file_path=DPPath(dp_h5, "a")
-            )
-            self.pt_model.compute_or_load_stat(
-                lambda: self.pt_sampled, stat_file_path=DPPath(pt_h5, "a")
-            )
-            self.pt_expt_model.compute_or_load_stat(
-                lambda: self.pt_sampled, stat_file_path=DPPath(pe_h5, "a")
-            )
-
-            # Save the computed serializations as reference
-            dp_ser_computed = self.dp_model.serialize()
-            pt_ser_computed = self.pt_model.serialize()
-            pe_ser_computed = self.pt_expt_model.serialize()
-
-            # 2. Build fresh models from the same initial weights
-            dp_model2 = get_model_dp(self._model_data)
-            pt_model2 = SpinEnergyModelPT.deserialize(dp_model2.serialize())
-            pe_model2 = SpinEnergyModelPTExpt.deserialize(dp_model2.serialize())
-
-            # 3. Load stats from file (should NOT call the sampled func)
-            def raise_error():
-                raise RuntimeError("Should load from file, not recompute")
-
-            dp_model2.compute_or_load_stat(
-                raise_error, stat_file_path=DPPath(dp_h5, "a")
-            )
-            pt_model2.compute_or_load_stat(
-                raise_error, stat_file_path=DPPath(pt_h5, "a")
-            )
-            pe_model2.compute_or_load_stat(
-                raise_error, stat_file_path=DPPath(pe_h5, "a")
-            )
-
-            # 4. Loaded models should match the computed ones
-            dp_ser_loaded = dp_model2.serialize()
-            pt_ser_loaded = pt_model2.serialize()
-            pe_ser_loaded = pe_model2.serialize()
-            compare_variables_recursive(dp_ser_computed, dp_ser_loaded)
-            compare_variables_recursive(pt_ser_computed, pt_ser_loaded)
-            compare_variables_recursive(pe_ser_computed, pe_ser_loaded)
-
-            # 5. Cross-backend consistency after loading
-            compare_variables_recursive(dp_ser_loaded, pt_ser_loaded)
-            compare_variables_recursive(dp_ser_loaded, pe_ser_loaded)
+        self._check_statistics(self.np_sample, self.pt_sample, self.pt_sample)
 
 
 @unittest.skipUnless(INSTALLED_PT and INSTALLED_PT_EXPT, "PT and PT_EXPT are required")
-class TestSpinEnerModelAPIs(unittest.TestCase):
+class TestSpinEnerModelAPIs(ModelAPITest, unittest.TestCase):
     """Test consistency of model-level APIs between dp, pt, and pt_expt for spin models.
 
     Both models are constructed from the same serialized weights
@@ -859,112 +690,26 @@ class TestSpinEnerModelAPIs(unittest.TestCase):
         self.pt_model = SpinEnergyModelPT.deserialize(serialized)
         self.pt_expt_model = SpinEnergyModelPTExpt.deserialize(serialized)
 
-    def test_translated_output_def(self) -> None:
-        """translated_output_def should return the same keys on dp, pt, and pt_expt."""
-        dp_def = self.dp_model.translated_output_def()
-        pt_def = self.pt_model.translated_output_def()
-        pt_expt_def = self.pt_expt_model.translated_output_def()
-        self.assertEqual(set(dp_def.keys()), set(pt_def.keys()))
-        self.assertEqual(set(dp_def.keys()), set(pt_expt_def.keys()))
-        for key in dp_def:
-            self.assertEqual(dp_def[key].shape, pt_def[key].shape)
-            self.assertEqual(dp_def[key].shape, pt_expt_def[key].shape)
-
-    def test_model_output_def(self) -> None:
-        """model_output_def should return the same keys and shapes on dp and pt."""
-        dp_def = self.dp_model.model_output_def().get_data()
-        pt_def = self.pt_model.model_output_def().get_data()
-        self.assertEqual(set(dp_def.keys()), set(pt_def.keys()))
-        for key in dp_def:
-            self.assertEqual(dp_def[key].shape, pt_def[key].shape)
-
-    def test_model_output_type(self) -> None:
-        """model_output_type should return the same list on dp and pt."""
-        self.assertEqual(
-            self.dp_model.model_output_type(),
-            self.pt_model.model_output_type(),
-        )
-
-    def test_do_grad_r(self) -> None:
-        """do_grad_r should return the same value on dp and pt."""
-        self.assertEqual(
-            self.dp_model.do_grad_r("energy"),
-            self.pt_model.do_grad_r("energy"),
-        )
-        self.assertTrue(self.dp_model.do_grad_r("energy"))
-
-    def test_do_grad_c(self) -> None:
-        """do_grad_c should return the same value on dp and pt."""
-        self.assertEqual(
-            self.dp_model.do_grad_c("energy"),
-            self.pt_model.do_grad_c("energy"),
-        )
-        self.assertTrue(self.dp_model.do_grad_c("energy"))
-
-    def test_get_rcut(self) -> None:
-        """get_rcut should return the same value on dp, pt, and pt_expt."""
+    def test_model_metadata(self) -> None:
         self.assertEqual(self.dp_model.get_rcut(), self.pt_model.get_rcut())
         self.assertEqual(self.dp_model.get_rcut(), self.pt_expt_model.get_rcut())
         self.assertAlmostEqual(self.dp_model.get_rcut(), 4.0)
-
-    def test_get_type_map(self) -> None:
-        """get_type_map should return the same list on dp, pt, and pt_expt."""
         self.assertEqual(self.dp_model.get_type_map(), self.pt_model.get_type_map())
         self.assertEqual(
             self.dp_model.get_type_map(), self.pt_expt_model.get_type_map()
         )
         self.assertEqual(self.dp_model.get_type_map(), ["O", "H", "B"])
-
-    def test_get_ntypes(self) -> None:
-        """get_ntypes should return the same value on dp, pt, and pt_expt."""
         self.assertEqual(self.dp_model.get_ntypes(), self.pt_model.get_ntypes())
         self.assertEqual(self.dp_model.get_ntypes(), self.pt_expt_model.get_ntypes())
         self.assertEqual(self.dp_model.get_ntypes(), 3)
-
-    def test_get_sel_type(self) -> None:
-        """get_sel_type should return the same list on dp and pt."""
         self.assertEqual(self.dp_model.get_sel_type(), self.pt_model.get_sel_type())
-
-    def test_get_dim_fparam(self) -> None:
-        """get_dim_fparam should return the same value on dp and pt."""
         self.assertEqual(self.dp_model.get_dim_fparam(), self.pt_model.get_dim_fparam())
         self.assertEqual(self.dp_model.get_dim_fparam(), 2)
-
-    def test_get_dim_aparam(self) -> None:
-        """get_dim_aparam should return the same value on dp and pt."""
         self.assertEqual(self.dp_model.get_dim_aparam(), self.pt_model.get_dim_aparam())
         self.assertEqual(self.dp_model.get_dim_aparam(), 3)
-
-    def test_get_nnei(self) -> None:
-        """get_nnei should return the same value on dp and pt."""
         self.assertEqual(self.dp_model.get_nnei(), self.pt_model.get_nnei())
-
-    def test_get_nsel(self) -> None:
-        """get_nsel should return the same value on dp and pt."""
         self.assertEqual(self.dp_model.get_nsel(), self.pt_model.get_nsel())
-
-    def test_is_aparam_nall(self) -> None:
-        """is_aparam_nall should return the same value on dp and pt."""
         self.assertEqual(self.dp_model.is_aparam_nall(), self.pt_model.is_aparam_nall())
-
-    def test_has_spin(self) -> None:
-        """has_spin should return True on all backends."""
         self.assertTrue(self.dp_model.has_spin())
         self.assertTrue(self.pt_model.has_spin())
         self.assertTrue(self.pt_expt_model.has_spin())
-
-    def test_get_model_def_script(self) -> None:
-        """get_model_def_script should return the same value on dp, pt, and pt_expt."""
-        dp_val = self.dp_model.get_model_def_script()
-        pt_val = self.pt_model.get_model_def_script()
-        pe_val = self.pt_expt_model.get_model_def_script()
-        self.assertEqual(dp_val, pt_val)
-        self.assertEqual(dp_val, pe_val)
-
-    def test_get_min_nbor_dist(self) -> None:
-        """get_min_nbor_dist should return the same value on dp, pt, and pt_expt."""
-        dp_val = self.dp_model.get_min_nbor_dist()
-        pt_val = self.pt_model.get_min_nbor_dist()
-        pe_val = self.pt_expt_model.get_min_nbor_dist()
-        self.assertEqual(dp_val, pt_val)
-        self.assertEqual(dp_val, pe_val)

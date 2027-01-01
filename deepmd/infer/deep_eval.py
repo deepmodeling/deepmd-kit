@@ -1,13 +1,35 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import logging
+import weakref
 from abc import (
     ABC,
     abstractmethod,
+)
+from collections.abc import (
+    Callable,
+)
+from contextlib import (
+    ExitStack,
+)
+from functools import (
+    cached_property,
+    partial,
+)
+from pathlib import (
+    Path,
+)
+from shutil import (
+    copyfile,
+)
+from tempfile import (
+    TemporaryDirectory,
 )
 from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
     Optional,
+    TypeVar,
 )
 
 import numpy as np
@@ -21,20 +43,238 @@ from deepmd.backend.backend import (
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     ModelOutputDef,
+    OutputVariableCategory,
+    OutputVariableDef,
 )
-from deepmd.utils.batch_size import (
+from deepmd.env import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
+from deepmd.infer.batch_size import (
     AutoBatchSize,
+)
+from deepmd.pretrained.registry import (
+    resolve_model_source,
+)
+from deepmd.utils.bibliography import (
+    log_citations,
 )
 
 if TYPE_CHECKING:
     import ase.neighborlist
 
+_LoadedT = TypeVar("_LoadedT")
 
-class DeepEvalBackend(ABC):
+
+def load_single_model(
+    source: Any,
+    loader: Callable[..., _LoadedT],
+    select_freezer: Callable[[_LoadedT], Callable[[str], list[str]] | None],
+    *,
+    head: str | int | None,
+    freeze: bool,
+    interface: str,
+    hint: str,
+    logger: logging.Logger,
+    owner: Callable[[_LoadedT], object] | None = None,
+    source_path: Path | None = None,
+    report_citations: bool = True,
+) -> _LoadedT:
+    """Load one model head and optionally publish its single-domain export.
+
+    The eager load determines the resolved head and export capability. Each
+    frozen evaluator owns a private file until its final reference expires.
+    The published copy is replaced atomically only after a successful load.
+    A portable source can supply its original path alongside live weights.
+    """
+    loaded = loader(source, head=head)
+    if isinstance(source, str) and not source.endswith(".pt"):
+        return loaded
+    freezer = select_freezer(loaded)
+    if freezer is None:
+        return loaded
+    if not freeze:
+        if isinstance(source, str):
+            warn_unfrozen_checkpoint(logger, interface, hint)
+        return loaded
+
+    loaded.close()
+    del loaded
+    if isinstance(source, str):
+        source_path = Path(source).resolve()
+    suffix = interface.lower()
+    publish_path = None
+    prefix = f".dp-{suffix}-"
+    if source_path is not None:
+        publish_path = source_path.with_name(f"{source_path.stem}-{suffix}_single.pt2")
+        prefix = f".{source_path.stem}-{suffix}-"
+        logger.info(
+            "Freezing %s checkpoint %s to %s", interface, source_path, publish_path
+        )
+    with ExitStack() as cleanup:
+        if publish_path is not None:
+            temporary = TemporaryDirectory(prefix=prefix, dir=publish_path.parent)
+            name = publish_path.name
+        else:
+            temporary = TemporaryDirectory(prefix=prefix)
+            name = "model.pt2"
+        cleanup.callback(temporary.cleanup)
+        private = Path(temporary.name) / name
+        keys = freezer(str(private))
+        loaded = loader(str(private))
+        if publish_path is not None:
+            # A separate inode protects the evaluator's private archive
+            # from later writes to the published file.
+            publication = Path(temporary.name) / "publish.pt2"
+            copyfile(private, publication)
+            publication.replace(publish_path)
+        target = loaded if owner is None else owner(loaded)
+        weakref.finalize(target, temporary.cleanup)
+        cleanup.pop_all()
+        if report_citations:
+            log_citations(keys)
+        return loaded
+
+
+def warn_unfrozen_checkpoint(
+    logger: logging.Logger,
+    interface: str,
+    hint: str,
+) -> None:
+    """Log a performance warning when running a ``.pt`` checkpoint directly."""
+    logger.warning(
+        "%s inference directly from a .pt checkpoint can be SUBSTANTIALLY "
+        "slower than a frozen .pt2 model. Use %s, or "
+        "freeze the checkpoint manually and load the .pt2 file. "
+        "freeze=False is intended for debugging and similar short runs "
+        "that avoid the upfront compilation overhead.",
+        interface,
+        hint,
+    )
+
+
+def _standardize_fparam_aparam(
+    fparam: np.ndarray | list | None,
+    aparam: np.ndarray | list | None,
+    nframes: int,
+    natoms: int,
+    dim_fparam: int,
+    dim_aparam: int,
+    *,
+    copy_shared: bool = True,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Normalize documented parameter shorthand to frame-major arrays.
+
+    This normalization must happen before automatic batching. In particular,
+    an ``(natoms, dim_aparam)`` shared atomic parameter has an atom axis first;
+    a batcher would otherwise mistake that axis for frames and slice it.
+
+    Parameters
+    ----------
+    fparam : np.ndarray or list or None
+        Frame parameters in full ``(nframes, dim_fparam)`` form or shared
+        ``(dim_fparam,)`` shorthand.
+    aparam : np.ndarray or list or None
+        Atomic parameters in full ``(nframes, natoms, dim_aparam)`` form,
+        shared-per-atom ``(natoms, dim_aparam)`` shorthand, or shared-for-all
+        ``(dim_aparam,)`` shorthand.
+    nframes : int
+        Number of input frames.
+    natoms : int
+        Number of atoms in each frame.
+    dim_fparam : int
+        Number of frame-parameter components.
+    dim_aparam : int
+        Number of atomic-parameter components.
+    copy_shared : bool, default: True
+        Materialize shared inputs as writable arrays. If False, return
+        read-only broadcast views so compatible backends can slice batches
+        without allocating the shared parameters for the whole trajectory.
+
+    Returns
+    -------
+    normalized_fparam : np.ndarray or None
+        Frame parameters with shape ``(nframes, dim_fparam)`` when provided.
+    normalized_aparam : np.ndarray or None
+        Atomic parameters with shape ``(nframes, natoms, dim_aparam)`` when
+        provided. The public wrapper may subsequently flatten the last two
+        axes to preserve its historical backend ABI.
+    """
+    if fparam is not None:
+        fparam = np.asarray(fparam)
+        if fparam.size == nframes * dim_fparam:
+            fparam = fparam.reshape(nframes, dim_fparam)
+        elif fparam.size == dim_fparam:
+            fparam = np.broadcast_to(
+                fparam.reshape(1, dim_fparam), (nframes, dim_fparam)
+            )
+            if copy_shared:
+                fparam = fparam.copy()
+        else:
+            raise RuntimeError(
+                "got wrong size of frame param, should be either "
+                f"{nframes} x {dim_fparam} or {dim_fparam}"
+            )
+    if aparam is not None:
+        aparam = np.asarray(aparam)
+        if aparam.size == nframes * natoms * dim_aparam:
+            aparam = aparam.reshape(nframes, natoms, dim_aparam)
+        elif aparam.size == natoms * dim_aparam:
+            aparam = np.broadcast_to(
+                aparam.reshape(1, natoms, dim_aparam), (nframes, natoms, dim_aparam)
+            )
+            if copy_shared:
+                aparam = aparam.copy()
+        elif aparam.size == dim_aparam:
+            aparam = np.broadcast_to(
+                aparam.reshape(1, 1, dim_aparam), (nframes, natoms, dim_aparam)
+            )
+            if copy_shared:
+                aparam = aparam.copy()
+        else:
+            raise RuntimeError(
+                "got wrong size of atomic param, should be either "
+                f"{nframes} x {natoms} x {dim_aparam} or "
+                f"{natoms} x {dim_aparam} or {dim_aparam}"
+            )
+    return fparam, aparam
+
+
+class _InputLayout:
+    """Share the frame and site axes of public and backend inputs."""
+
+    @staticmethod
+    def _get_natoms_and_nframes(
+        coords: np.ndarray,
+        atom_types: np.ndarray | list[int],
+    ) -> tuple[int, int]:
+        """Count sites and frames without materializing a coordinate matrix."""
+        natoms = np.asarray(atom_types).shape[-1]
+        if natoms == 0:
+            if coords.size:
+                raise ValueError("Nonempty coordinates require atom types")
+            frames = coords.shape[0]
+        else:
+            frames, remainder = divmod(coords.size, 3 * natoms)
+            if remainder:
+                raise ValueError(
+                    f"Cannot reshape {coords.size} coordinates for {natoms} atoms"
+                )
+        if frames == 0:
+            raise ValueError("Inference requires at least one frame, got 0")
+        return natoms, frames
+
+    @staticmethod
+    def _expande_atype(atype: np.ndarray, nframes: int, mixed_type: bool) -> np.ndarray:
+        if mixed_type:
+            return atype
+        row = atype.reshape(1, -1)
+        return row if nframes == 1 else np.tile(row, (nframes, 1))
+
+
+class DeepEvalBackend(_InputLayout, ABC):
     """Low-level Deep Evaluator interface.
 
-    Backends should inherbit implement this interface. High-level interface
-    will be built on top of this.
+    Each backend implements the operations used by the high-level evaluator.
 
     Parameters
     ----------
@@ -51,6 +291,11 @@ class DeepEvalBackend(ABC):
     **kwargs : dict
         Keyword arguments.
     """
+
+    # A backend that binds output tensors during construction must receive
+    # the concrete wrapper's schema in its constructor.
+    _supports_late_output_def: ClassVar[bool] = False
+    _checkpoint_path: str | None = None
 
     _OUTDEF_DP2BACKEND: ClassVar[dict] = {
         "energy": "atom_energy",
@@ -82,6 +327,159 @@ class DeepEvalBackend(ABC):
         "energy_derv_r_derv_r": "hessian",
     }
 
+    auto_batch_size: AutoBatchSize | None = None
+
+    @cached_property
+    def _request_defs(self) -> tuple[list[OutputVariableDef], list[OutputVariableDef]]:
+        """Separate frame requests from the full set of atomic outputs."""
+        outputs = list(self.output_def.var_defs.values())
+        frame = [
+            x
+            for x in outputs
+            if x.category
+            in (
+                OutputVariableCategory.REDU,
+                OutputVariableCategory.DERV_R,
+                OutputVariableCategory.DERV_C_REDU,
+                OutputVariableCategory.DERV_R_DERV_R,
+            )
+            or (
+                x.category == OutputVariableCategory.OUT
+                and not x.reducible
+                and x.name != "mask"
+            )
+        ]
+        return frame, outputs
+
+    def _get_request_defs(self, atomic: bool) -> list[OutputVariableDef]:
+        """Select the outputs of the requested resolution."""
+        return self._request_defs[atomic]
+
+    @staticmethod
+    def _needs_atomic_virial(request_defs: list[OutputVariableDef]) -> bool:
+        """Only the site derivative requires the atomic virial Jacobian."""
+        return any(d.category == OutputVariableCategory.DERV_C for d in request_defs)
+
+    def _get_output_shape(
+        self, odef: OutputVariableDef, nframes: int, natoms: int
+    ) -> list[int]:
+        if odef.category == OutputVariableCategory.DERV_C_REDU:
+            return [nframes, *odef.shape[:-1], 9]
+        elif odef.category == OutputVariableCategory.REDU:
+            return [nframes, *odef.shape, 1]
+        elif odef.category == OutputVariableCategory.DERV_C:
+            return [nframes, *odef.shape[:-1], natoms, 9]
+        elif odef.category in (
+            OutputVariableCategory.DERV_R,
+            OutputVariableCategory.DERV_R_MAG,
+        ):
+            return [nframes, *odef.shape[:-1], natoms, 3]
+        elif odef.category == OutputVariableCategory.OUT:
+            return [nframes, natoms, *odef.shape, 1]
+        elif odef.category == OutputVariableCategory.DERV_R_DERV_R:
+            return [nframes, 3 * natoms, 3 * natoms]
+        else:
+            raise RuntimeError("unknown category")
+
+    # Exact names take precedence for properties named "polar".
+    _RAW_ALIASES: ClassVar[dict[str, str]] = {
+        "polar": "polarizability",
+        "polar_redu": "polarizability_redu",
+    }
+
+    @staticmethod
+    def _output_array(value: Any) -> np.ndarray:
+        """Materialize one requested prediction as a host array."""
+        return np.asarray(value)
+
+    def _collect_outputs(
+        self,
+        result: dict,
+        request_defs: list[OutputVariableDef],
+        keys: tuple[str | None, ...] | None,
+        nframes: int,
+        natoms: int,
+    ) -> tuple[np.ndarray, ...]:
+        """Return requested model outputs with the public frame and atom axes."""
+        outputs = []
+        for i, d in enumerate(request_defs):
+            key = d.name if keys is None else keys[i]
+            if keys is None and key not in result:
+                key = self._RAW_ALIASES.get(d.name)
+            shape = self._get_output_shape(d, nframes, natoms)
+            value = result.get(key)
+            if value is not None:
+                value = self._output_array(value)
+                # Tensor derivatives have shape (frame, atom, *components,
+                # Cartesian). DeepTensor exposes components before atoms.
+                if (
+                    value.ndim > 3
+                    and value.shape[-2] != 1
+                    and d.category
+                    in (
+                        OutputVariableCategory.DERV_R,
+                        OutputVariableCategory.DERV_C,
+                    )
+                ):
+                    value = np.moveaxis(value, 1, -2)
+            outputs.append(
+                np.full(np.abs(shape), np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
+                if value is None
+                else value.reshape(shape)
+            )
+        return tuple(outputs)
+
+    def _batch_inputs(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None,
+        aparam: np.ndarray | None,
+        *,
+        copy_shared: bool = True,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray | None,
+        int,
+        int,
+    ]:
+        """Normalize frame and atomic parameters before the batcher slices them."""
+        types = np.asarray(atom_types, dtype=np.int32, order="C")
+        positions = np.asarray(coords, order="C")
+        natoms, nframes = self._get_natoms_and_nframes(positions, types)
+        positions = positions.reshape(nframes, natoms, 3)
+        if cells is not None:
+            cells = np.asarray(cells, order="C").reshape(nframes, 3, 3)
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            nframes,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
+            copy_shared=copy_shared,
+        )
+        return positions, cells, types, fparam, aparam, nframes, natoms
+
+    def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
+        """Adapt one batch to an automatically sized frame sequence."""
+        if self.auto_batch_size is None:
+            return inner_func
+        return partial(self.auto_batch_size.execute_all, inner_func, numb_test, natoms)
+
+    @staticmethod
+    def _named_outputs(
+        request_defs: list[OutputVariableDef], outputs: tuple | np.ndarray
+    ) -> dict[str, np.ndarray]:
+        """Preserve the frame axis when the batcher unwraps one output."""
+        if not isinstance(outputs, tuple):
+            outputs = (outputs,)
+        return {d.name: v for d, v in zip(request_defs, outputs, strict=True)}
+
     @abstractmethod
     def __init__(
         self,
@@ -109,9 +507,28 @@ class DeepEvalBackend(ABC):
 
     def __new__(cls, model_file: str, *args: object, **kwargs: object) -> Self:
         if cls is DeepEvalBackend:
-            backend = Backend.detect_backend_by_model(model_file)
-            return super().__new__(backend().deep_eval)
+            checkpoint = None
+            if str(model_file).endswith(".pt"):
+                from deepmd.pt_expt.checkpoint import (
+                    CheckpointPath,
+                )
+
+                checkpoint = CheckpointPath(model_file)
+            backend = Backend.detect_backend_by_model(checkpoint or model_file)
+            evaluator = super().__new__(backend().deep_eval)
+            evaluator._checkpoint_path = checkpoint
+            return evaluator
         return super().__new__(cls)
+
+    def _take_checkpoint(self, model_file: str) -> dict[str, Any]:
+        """Transfer the probed model state to a PyTorch evaluator exactly once."""
+        from deepmd.pt_expt.checkpoint import (
+            CheckpointPath,
+        )
+
+        source = self._checkpoint_path or model_file
+        self._checkpoint_path = None
+        return CheckpointPath.load(source)
 
     @abstractmethod
     def eval(
@@ -376,32 +793,7 @@ class DeepEvalBackend(ABC):
     @property
     @abstractmethod
     def model_type(self) -> type["DeepEval"]:
-        """The evaluator of the model type.
-
-        Each backend implements the dispatch on its own module so it can import
-        the concrete ``Deep*`` wrapper classes at the top level. Those wrappers
-        import ``DeepEval`` from this module, so a dispatch here would form an
-        import cycle (flagged by CodeQL). :meth:`_get_property_var_name` is
-        provided for the shared property branch.
-        """
-
-    @staticmethod
-    def _get_property_var_name(model: Any) -> str | None:
-        """Return the property variable name of ``model``, or ``None``.
-
-        Used by every backend's ``model_type`` to detect a property model.
-        Live dpmodel-family models always expose ``get_var_name`` (the base
-        class's concrete default returns ``None`` for non-property models);
-        ``get_var_name`` is only absent on frozen pt legacy models, and only
-        present-but-unimplemented -- raising ``NotImplementedError`` -- on
-        jax/tf2 artifacts, so probe defensively.
-        """
-        if not hasattr(model, "get_var_name"):
-            return None
-        try:
-            return model.get_var_name()
-        except NotImplementedError:
-            return None
+        """The evaluator of the model type."""
 
     @abstractmethod
     def get_sel_type(self) -> list[int]:
@@ -436,8 +828,12 @@ class DeepEvalBackend(ABC):
         return []
 
     def get_has_hessian(self) -> bool:
-        """Check if the model has hessian."""
+        """Whether the model returns the energy Hessian by default."""
         return False
+
+    def get_supports_hessian(self) -> bool:
+        """Whether a request for the energy Hessian can be satisfied."""
+        return self.get_has_hessian()
 
     def get_var_name(self) -> str:
         """Get the name of the fitting property (property models only)."""
@@ -493,6 +889,16 @@ class DeepEvalBackend(ABC):
             The model module implemented by the deep learning framework.
         """
 
+    def graph_freezer(
+        self, freeze_requested: bool
+    ) -> Callable[[str], list[str]] | None:
+        """Return a single-domain exporter for the selected head, if supported.
+
+        When only probing eligibility, the caller does not invoke the exporter.
+        A requested export must retain its weights after the evaluator closes.
+        """
+        return None
+
     def serialize(self) -> dict[str, Any]:
         """Serialize the loaded model as a model tree.
 
@@ -513,6 +919,109 @@ class DeepEvalBackend(ABC):
             f"{type(self).__name__} does not implement serialize(), and its "
             "model object has no serialize() method."
         )
+
+
+class FeatureEvaluator(DeepEvalBackend):
+    """Evaluate descriptor and fitting features on backends with embedding support."""
+
+    def eval_descriptor(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        charge_spin: np.ndarray | None = None,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Return the descriptor of each atom in native precision."""
+        return self._eval_feature(
+            "descriptor",
+            coords,
+            cells,
+            atom_types,
+            fparam,
+            aparam,
+            charge_spin,
+            **kwargs,
+        )
+
+    def eval_fitting_last_layer(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        charge_spin: np.ndarray | None = None,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Return the last hidden fitting activation of each atom."""
+        return self._eval_feature(
+            "fitting_last_layer",
+            coords,
+            cells,
+            atom_types,
+            fparam,
+            aparam,
+            charge_spin,
+            **kwargs,
+        )
+
+    def eval_embedding(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None = None,
+        aparam: np.ndarray | None = None,
+        charge_spin: np.ndarray | None = None,
+        dtype: str = "fp32",
+        **kwargs: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return descriptors, atomic features and their per-frame sums."""
+        if dtype not in ("fp32", "fp64", "native"):
+            raise ValueError("dtype must be one of 'fp32', 'fp64', or 'native'.")
+        coords, cells, atom_types, fparam, aparam, nf, na = self._batch_inputs(
+            coords, cells, atom_types, fparam, aparam
+        )
+        charge_spin = self._prepare_embedding(nf, charge_spin)
+        return self._eval_func(self._eval_embedding, nf, na)(
+            coords, cells, atom_types, fparam, aparam, charge_spin, dtype
+        )
+
+    @abstractmethod
+    def _prepare_embedding(
+        self, nframes: int, charge_spin: np.ndarray | None
+    ) -> np.ndarray | None:
+        """Check model support and return the conditions to split across batches."""
+
+    @abstractmethod
+    def _eval_embedding(
+        self,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None,
+        aparam: np.ndarray | None,
+        charge_spin: np.ndarray | None,
+        dtype: str,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Evaluate the three features for a single batch."""
+
+    @abstractmethod
+    def _eval_feature(
+        self,
+        feature: str,
+        coords: np.ndarray,
+        cells: np.ndarray | None,
+        atom_types: np.ndarray,
+        fparam: np.ndarray | None,
+        aparam: np.ndarray | None,
+        charge_spin: np.ndarray | None,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Evaluate an individual feature using the model's supported interface."""
 
 
 def _cast_output_dtype(array: np.ndarray, dtype: str) -> np.ndarray:
@@ -544,7 +1053,7 @@ def _cast_output_dtype(array: np.ndarray, dtype: str) -> np.ndarray:
     raise ValueError(f"Unknown dtype {dtype!r}; expected 'fp32', 'fp64', or 'native'.")
 
 
-class DeepEval(ABC):
+class DeepEval(_InputLayout, ABC):
     """High-level Deep Evaluator interface.
 
     The specific DeepEval, such as DeepPot and DeepTensor, should inherit
@@ -567,16 +1076,26 @@ class DeepEval(ABC):
         Keyword arguments.
     """
 
+    _detected_backend: DeepEvalBackend | None = None
+
     def __new__(cls, model_file: str, *args: object, **kwargs: object) -> Self:
+        source = resolve_model_source(str(model_file))
         if cls is DeepEval:
             deep_eval = DeepEvalBackend(
-                model_file,
+                source,
                 ModelOutputDef(FittingOutputDef([])),
                 *args,
                 **kwargs,
             )
-            return super().__new__(deep_eval.model_type)
-        return super().__new__(cls)
+            wrapper = super().__new__(deep_eval.model_type)
+            if deep_eval._supports_late_output_def:
+                wrapper._detected_backend = deep_eval
+            else:
+                deep_eval.close()
+        else:
+            wrapper = super().__new__(cls)
+        wrapper.model_file = source
+        return wrapper
 
     def __init__(
         self,
@@ -586,17 +1105,27 @@ class DeepEval(ABC):
         neighbor_list: Optional["ase.neighborlist.NewPrimitiveNeighborList"] = None,
         **kwargs: Any,
     ) -> None:
-        self.model_file = model_file
-        self.deep_eval = DeepEvalBackend(
-            model_file,
-            self.output_def,
-            *args,
-            auto_batch_size=auto_batch_size,
-            neighbor_list=neighbor_list,
-            **kwargs,
-        )
-        if self.deep_eval.get_has_spin() and hasattr(self, "output_def_mag"):
-            self.deep_eval.output_def = self.output_def_mag
+        if self._detected_backend is None:
+            self.deep_eval = DeepEvalBackend(
+                self.model_file,
+                self.output_def,
+                *args,
+                auto_batch_size=auto_batch_size,
+                neighbor_list=neighbor_list,
+                **kwargs,
+            )
+        else:
+            self.deep_eval = self._detected_backend
+            self._detected_backend = None
+            self.deep_eval.output_def = self.output_def
+        if self.deep_eval.get_has_spin():
+            self.deep_eval.output_def = getattr(
+                self, "output_def_mag", self.deep_eval.output_def
+            )
+        elif self.deep_eval.get_has_hessian():
+            self.deep_eval.output_def = getattr(
+                self, "output_def_hessian", self.deep_eval.output_def
+            )
 
     def close(self) -> None:
         """Close the underlying backend evaluator, releasing its resources."""
@@ -654,30 +1183,6 @@ class DeepEval(ABC):
     def get_dim_aparam(self) -> int:
         """Get the number (dimension) of atomic parameters of this DP."""
         return self.deep_eval.get_dim_aparam()
-
-    def _get_natoms_and_nframes(
-        self,
-        coords: np.ndarray,
-        atom_types: np.ndarray,
-        mixed_type: bool = False,
-    ) -> tuple[int, int]:
-        if mixed_type or atom_types.ndim > 1:
-            natoms = len(atom_types[0])
-        else:
-            natoms = len(atom_types)
-        if natoms == 0:
-            assert coords.size == 0
-        else:
-            coords = np.reshape(np.array(coords), [-1, natoms * 3])
-        nframes = coords.shape[0]
-        return natoms, nframes
-
-    def _expande_atype(
-        self, atype: np.ndarray, nframes: int, mixed_type: bool
-    ) -> np.ndarray:
-        if not mixed_type:
-            atype = np.tile(atype.reshape(1, -1), (nframes, 1))
-        return atype
 
     def eval_descriptor(
         self,
@@ -943,41 +1448,31 @@ class DeepEval(ABC):
         np.ndarray | None,
         np.ndarray | None,
     ]:
-        coords = np.array(coords)
+        coords = np.asarray(coords)
         if cells is not None:
-            cells = np.array(cells)
-        atom_types = np.array(atom_types, dtype=np.int32)
+            cells = np.asarray(cells)
+        atom_types = np.asarray(atom_types, dtype=np.int32)
         if fparam is not None:
-            fparam = np.array(fparam)
+            fparam = np.ascontiguousarray(fparam)
         if aparam is not None:
-            aparam = np.array(aparam)
-        natoms, nframes = self._get_natoms_and_nframes(coords, atom_types, mixed_type)
+            aparam = np.ascontiguousarray(aparam)
+        natoms, nframes = self._get_natoms_and_nframes(coords, atom_types)
         atom_types = self._expande_atype(atom_types, nframes, mixed_type)
         coords = coords.reshape(nframes, natoms, 3)
         if cells is not None:
             cells = cells.reshape(nframes, 3, 3)
-        if fparam is not None:
-            fdim = self.get_dim_fparam()
-            if fparam.size == nframes * fdim:
-                fparam = np.reshape(fparam, [nframes, fdim])
-            elif fparam.size == fdim:
-                fparam = np.tile(fparam.reshape([-1]), [nframes, 1])
-            else:
-                raise RuntimeError(
-                    f"got wrong size of frame param, should be either {nframes} x {fdim} or {fdim}"
-                )
+        fparam, aparam = _standardize_fparam_aparam(
+            fparam,
+            aparam,
+            nframes,
+            natoms,
+            self.get_dim_fparam(),
+            self.get_dim_aparam(),
+        )
         if aparam is not None:
-            fdim = self.get_dim_aparam()
-            if aparam.size == nframes * natoms * fdim:
-                aparam = np.reshape(aparam, [nframes, natoms * fdim])
-            elif aparam.size == natoms * fdim:
-                aparam = np.tile(aparam.reshape([-1]), [nframes, 1])
-            elif aparam.size == fdim:
-                aparam = np.tile(aparam.reshape([-1]), [nframes, natoms])
-            else:
-                raise RuntimeError(
-                    f"got wrong size of frame param, should be either {nframes} x {natoms} x {fdim} or {natoms} x {fdim} or {fdim}"
-                )
+            # Preserve the historical flattened backend ABI used by the public
+            # wrapper; backend adapters normalize it back to frame-major 3-D.
+            aparam = aparam.reshape(nframes, natoms * self.get_dim_aparam())
         return coords, cells, atom_types, fparam, aparam, nframes, natoms
 
     def get_sel_type(self) -> list[int]:
@@ -1016,8 +1511,13 @@ class DeepEval(ABC):
 
     @property
     def has_hessian(self) -> bool:
-        """Check if the model has hessian."""
+        """Whether the model returns the energy Hessian by default."""
         return self.deep_eval.get_has_hessian()
+
+    @property
+    def supports_hessian(self) -> bool:
+        """Whether the model can return the energy Hessian on request."""
+        return self.deep_eval.get_supports_hessian()
 
     def get_ntypes_spin(self) -> int:
         """Get the number of spin atom types of this model. Only used in old implement."""

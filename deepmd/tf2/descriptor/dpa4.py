@@ -27,11 +27,15 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Linear as SO2LinearDP
 from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
     WignerDCalculator as WignerDCalculatorDP,
 )
+from deepmd.dpmodel.nn.expert_route import (
+    reject_moe,
+)
 from deepmd.tf2.common import (
     register_dpmodel_mapping,
     tf,
     tf2_module,
     to_tf_tensor,
+    track_array,
     try_convert_module,
 )
 from deepmd.tf2.descriptor.base_descriptor import (
@@ -124,8 +128,6 @@ _TRAINABLE_ATTRS: dict[str, tuple[str, ...]] = {
         "focus_compete_bias",
     ),
     "SeZMTypeEmbedding": ("adam_type_embedding",),
-    "SpinEmbedding": ("adam_spin_vec_weight", "adam_spin_nbr_weight"),
-    "EnvironmentInitialEmbedding": ("spin_scale",),
     "DepthAttnRes": ("adamw_pseudo_query",),
     "S2GridNet": ("residual_scale",),
     "SO3GridNet": ("residual_scale",),
@@ -181,15 +183,6 @@ def _iter_object_tree(root: Any) -> Any:
     yield from visit(root)
 
 
-def _enable_tf2_parameter_attr(module: Any, name: str, *, trainable: bool) -> None:
-    attrs = set(getattr(module, "_tf2_array_variable_attrs", ()))
-    if name not in attrs:
-        tf.Module.__setattr__(module, "_tf2_array_variable_attrs", attrs | {name})
-    policies = dict(getattr(module, "_tf2_array_variable_trainable", {}))
-    policies[name] = trainable
-    tf.Module.__setattr__(module, "_tf2_array_variable_trainable", policies)
-
-
 def _enable_tf2_parameter_list_attr(module: Any, name: str, *, trainable: bool) -> None:
     attrs = set(getattr(module, "_tf2_array_variable_list_attrs", ()))
     if name not in attrs:
@@ -212,8 +205,7 @@ def _promote_parameters(
         value = getattr(module, name)
         if not _is_floating_array(value):
             continue
-        _enable_tf2_parameter_attr(module, name, trainable=trainable)
-        setattr(module, name, value)
+        track_array(module, name, value, trainable=trainable)
 
 
 def _promote_parameter_lists(
@@ -307,6 +299,12 @@ register_dpmodel_mapping(
 @tf2_module
 class DescrptDPA4(DescrptDPA4DP):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        from deepmd.dpmodel.descriptor.dpa4 import (
+            reject_pt_expt_only_dpa4_options,
+        )
+
+        reject_moe(kwargs, "DPA4 descriptor")
+        reject_pt_expt_only_dpa4_options(kwargs)
         super().__init__(*args, **kwargs)
         self._tf2_training_mode = False
         _promote_trainable_tree(self)

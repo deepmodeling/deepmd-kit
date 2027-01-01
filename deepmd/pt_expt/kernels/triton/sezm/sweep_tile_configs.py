@@ -67,6 +67,10 @@ Usage
     ``stack_fp32``.  The ``m = 0`` forward, ``|m| = 1`` forward and combined
     backward kernels are timed independently because their matrix widths and
     epilogues place different pressure on a launch tile.
+``fp32_parity``
+    The same three GEMMs for the reflection-preserving (parity) weights,
+    whose ``|m| = 1`` blocks are half as wide, keyed ``(focus_dim, lmax)`` ->
+    ``stack_fp32_parity``.  Only convolutions with parity weights request it.
 ``m0_gate``
     The fp32 ``m = 0`` GEMM with its sigmoid projection and residual gate
     epilogue fused, keyed ``(focus_dim, lmax)`` -> ``stack_m0_gate``.  This
@@ -79,6 +83,10 @@ Usage
     compared with the tuned fp32 stack over the full forward-plus-force-
     backward path.  ``None`` records that no candidate validated or that
     fp16x3 failed the 1% win margin.
+``fp16x3_parity``
+    The same sweep for the reflection-preserving (parity) weights, keyed
+    ``(focus_dim, lmax)`` -> ``stack_fp16x3_parity``.  Only convolutions with
+    parity weights request it, and it runs at ``DP_TRITON_INFER`` level 3.
 
 Interpretation guidance
 -----------------------
@@ -142,12 +150,20 @@ from torch.library import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterable,
         Iterator,
+        Sequence,
     )
     from typing import (
         Literal,
     )
 
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    compact_degree_kernel_layout,
+)
+from deepmd.pt_expt.kernels.so2 import (
+    value_path_supported,
+)
 from deepmd.pt_expt.kernels.triton.sezm.flash_atten import (
     _flash_bwd_block_kernel,
     _flash_bwd_kernel,
@@ -163,6 +179,7 @@ from deepmd.pt_expt.kernels.triton.sezm.so2_stack_fp16x3 import (
     _stack_fp16x3_m1_kernel,
 )
 from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
+    _kernel_layout_args,
     _mixing_stack_bwd_op,
     _mixing_stack_op,
     _mixing_stack_reference,
@@ -180,6 +197,7 @@ from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
 from deepmd.pt_expt.kernels.triton.sezm.tile_configs import (
     _STACK_GEMM_DEFAULT,
     GATE_BMM_MIN_FOCUS_DIM,
+    ROTATE_MIX_BWD_BLOCK_MAX_RANK,
     _runtime_tile_configs,
     gate_config,
     has_tile_config,
@@ -191,6 +209,7 @@ from deepmd.pt_expt.kernels.triton.sezm.tile_configs import (
 
 __all__ = [
     "collect_model_shape_keys",
+    "collect_model_sweep_specs",
     "tune_missing_configs",
 ]
 
@@ -267,6 +286,10 @@ _FP16X3_FINITE_EDGES = (4096, 20000, 65537, 131072)
 # ranking and stack-route selection use separate 1% margins because they
 # encode independent selection policies.
 _ROUTE_WIN_SPEEDUP = 1.03
+
+#: Marks a table key that was absent rather than mapped to an entry, so a
+#: shadowed lookup can restore the table exactly.
+_ABSENT = object()
 _NEAR_FASTEST_FACTOR = 1.01
 _STACK_WIN_SPEEDUP = 1.01
 
@@ -876,15 +899,17 @@ def sweep_rotate_fwd(
     if n_edge is None:
         n_edge = _saturating_edges(c_wide)
     row = (3 * lmax + 1) * cf
-    kernel_size = (lmax + 1) ** 2 + lmax**2
     n_nodes = max(n_edge // 128, 1)
 
     x = torch.randn(n_nodes, (lmax + 1) ** 2, c_wide, device=device)
     src = torch.randint(0, n_nodes, (n_edge,), device=device)
     wigner = _block_diag_wigner(n_edge, lmax, device)
-    kc = torch.randn(n_edge, kernel_size, device=device)
-    cb = torch.randn(1, c_wide, device=device)
+    layout = compact_degree_kernel_layout(lmax, 1, 1)
+    kc = torch.randn(n_edge, layout.projection_width, device=device)
+    cb = torch.randn(layout.basis_count, c_wide, device=device)
     u = torch.empty(n_focus, n_edge, row, device=device, dtype=torch.float32)
+
+    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(cb, lmax, 1, c_wide)
 
     def launch(warps: int, stages: int) -> None:
         _rotate_mix_fwd_kernel[(n_edge,)](
@@ -897,11 +922,19 @@ def sweep_rotate_fwd(
             n_edge,
             x.stride(0),
             x.stride(1),
+            *wigner.stride(),
             L=lmax,
             CF=cf,
             CW=c_wide,
             BC=triton.next_power_of_2(c_wide),
             RANK=1,
+            KCW=kcw,
+            NBAS=nbas,
+            FOLD=fold,
+            KCOL=kcol,
+            KNB=knb,
+            KBAS=kbas,
+            PACKED=False,
             num_warps=warps,
             num_stages=stages,
         )
@@ -950,12 +983,18 @@ def sweep_rotate_bwd(
     *,
     n_focus: int = 2,
     n_edge: int | None = None,
+    rank: int = 1,
+    candidates: Iterable[tuple[int, int, int]] = _EDGE_BLOCK_CANDIDATES,
     device: torch.device | str = "cuda",
 ) -> SweepResult:
     """Sweep the edge-block rotate+mix backward against the per-edge kernel.
 
     Returns the ``rotate_mix_bwd_block`` win-list entry under the key
-    ``(n_focus * cf, lmax)``.
+    ``(n_focus * cf, lmax)`` or ``(n_focus * cf, lmax, rank)`` for ranks
+    outside the shape key's coverage. ``candidates`` names the
+    ``(BLOCK_E, num_warps, num_stages)`` configurations to time and defaults to
+    the whole grid; a narrowed list re-judges a recorded entry without paying
+    for the grid again.
     """
     device = torch.device(device)
     c_wide = n_focus * cf
@@ -963,21 +1002,47 @@ def sweep_rotate_bwd(
         n_edge = _saturating_edges(c_wide)
     dim = (lmax + 1) ** 2
     row = (3 * lmax + 1) * cf
-    kernel_size = (lmax + 1) ** 2 + lmax**2
     n_nodes = max(n_edge // 128, 1)
 
     grad_u = torch.randn(n_focus, n_edge, row, device=device)
     x = torch.randn(n_nodes, dim, c_wide, device=device)
     src = torch.randint(0, n_nodes, (n_edge,), device=device)
     wigner = _block_diag_wigner(n_edge, lmax, device)
-    kc = torch.randn(n_edge, kernel_size, device=device)
-    cb = torch.randn(1, c_wide, device=device)
+    if rank == 0:
+        kc = torch.randn(n_edge, lmax + 1, c_wide, device=device)
+        cb = torch.randn(1, c_wide, device=device)
+    else:
+        layout = compact_degree_kernel_layout(lmax, 1, rank)
+        kc = torch.randn(n_edge, layout.projection_width, device=device)
+        cb = torch.randn(layout.basis_count, c_wide, device=device)
 
-    reference = _rotate_mix_bwd_op(grad_u, x, src, wigner, kc, cb, lmax, n_focus, 1)
-    base_ms = _bench(
-        lambda: _rotate_mix_bwd_op(grad_u, x, src, wigner, kc, cb, lmax, n_focus, 1),
-        iters=8,
-    )
+    # The per-edge launch is reached through the same routing rule as
+    # production, so a win-list entry that already covers this key would make
+    # the baseline the edge-block kernel measured against itself. The baseline
+    # therefore runs with both keys of the family pinned to "per-edge", which
+    # is exactly the routing the sweep is judging.
+    runtime = _runtime_tile_configs("rotate_mix_bwd_block")
+    keys = ((c_wide, lmax), (c_wide, lmax, rank))
+    saved = {key: runtime.get(key, _ABSENT) for key in keys}
+    runtime.update(dict.fromkeys(keys, None))
+    try:
+        reference = _rotate_mix_bwd_op(
+            grad_u, x, src, wigner, kc, cb, lmax, n_focus, rank
+        )
+        base_ms = _bench(
+            lambda: _rotate_mix_bwd_op(
+                grad_u, x, src, wigner, kc, cb, lmax, n_focus, rank
+            ),
+            iters=8,
+        )
+    finally:
+        for key, value in saved.items():
+            if value is _ABSENT:
+                runtime.pop(key, None)
+            else:
+                runtime[key] = value
+
+    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(cb, lmax, rank, c_wide)
 
     def launch(block_e: int, warps: int, stages: int) -> tuple[torch.Tensor, ...]:
         gxe = torch.empty(n_edge, dim, c_wide, device=device, dtype=torch.float32)
@@ -996,19 +1061,28 @@ def sweep_rotate_bwd(
             n_edge,
             x.stride(0),
             x.stride(1),
+            *wigner.stride(),
+            *gw.stride(),
             L=lmax,
             CF=cf,
             CW=c_wide,
             CP=triton.next_power_of_2(c_wide),
-            RANK=1,
+            RANK=rank,
+            KCW=kcw,
+            NBAS=nbas,
+            FOLD=fold,
+            KCOL=kcol,
+            KNB=knb,
+            KBAS=kbas,
             BLOCK_E=block_e,
+            PACKED=False,
             num_warps=warps,
             num_stages=stages,
         )
         return gxe, gw, gkc
 
     best = None
-    for cfg in _EDGE_BLOCK_CANDIDATES:
+    for cfg in candidates:
         try:
             outputs = launch(*cfg)
             torch.cuda.synchronize()
@@ -1021,7 +1095,13 @@ def sweep_rotate_bwd(
         if best is None or ms < best[0]:
             best = (ms, cfg)
             print(f"  BE={cfg[0]:3d} warps={cfg[1]} stages={cfg[2]}: {ms:8.3f} ms  <-")
-    key = (c_wide, lmax)
+    # A rank beyond the shape key's coverage carries its own key, matching the
+    # routing rule of ``rotate_mix_bwd_block_config``.
+    key = (
+        (c_wide, lmax)
+        if rank <= ROTATE_MIX_BWD_BLOCK_MAX_RANK
+        else (c_wide, lmax, rank)
+    )
     return {
         "rotate_mix_bwd_block": {
             key: _win_list_entry("rotate_mix_bwd_block", key, best, base_ms)
@@ -1289,22 +1369,33 @@ def sweep_fp32(
     n_focus: int = 2,
     n_edge: int | None = None,
     device: torch.device | str = "cuda",
+    parity: bool = False,
+    n_layers: int = 3,
 ) -> SweepResult:
     """Sweep the three IEEE-fp32 mixing-stack GEMM configurations.
 
-    The benchmark reproduces the three-layer production launch mix for each
-    slot: two gated-layer launches plus one identity-layer launch in forward,
-    and one final plus two gated-layer launches in backward.  The selected
-    tuple is checked end to end against the conservative fallback before it is
-    registered.
+    With ``parity`` the sweep covers the reflection-preserving weights, whose
+    ``|m| = 1`` blocks are half as wide, and registers the result under
+    ``stack_fp32_parity``.
+
+    The benchmark reproduces the production launch mix of an
+    ``n_layers``-layer stack for each slot: ``n_layers - 1`` gated-layer
+    launches plus one identity-layer launch in forward, and one final plus
+    ``n_layers - 1`` gated-layer launches in backward.  The gated and the
+    identity launches differ in their epilogues, so the layer count sets the
+    weight of each variant in the timed mix.  The selected tuple is checked
+    end to end against the conservative fallback before it is registered.
     """
     device = torch.device(device)
+    if n_layers < 2:
+        raise ValueError(
+            f"the fused mixing stack needs at least 2 layers, got n_layers={n_layers}"
+        )
     if n_edge is None:
         n_edge = _saturating_edges(cf)
-    n_layers = 3
     n_gated = n_layers - 1
     m0 = (lmax + 1) * cf
-    m1 = 2 * lmax * cf
+    m1 = (1 if parity else 2) * lmax * cf
     row = (3 * lmax + 1) * cf
     gate_width = lmax * cf
 
@@ -1370,7 +1461,8 @@ def sweep_fp32(
 
     def launch_m1(config: GemmConfig) -> None:
         bm, bn, bk, warps, stages = config
-        grid = (triton.cdiv(n_edge, bm) * triton.cdiv(m1, bn), n_focus)
+        tiles = (2 if parity else 1) * triton.cdiv(m1, bn)
+        grid = (triton.cdiv(n_edge, bm) * tiles, n_focus)
         for layer in range(n_gated):
             wrap_triton(_stack_gemm_m1_kernel)[grid](
                 u0,
@@ -1383,6 +1475,7 @@ def sweep_fp32(
                 layer,
                 L=lmax,
                 CF=cf,
+                PARITY=parity,
                 HAS_GATE=True,
                 V_EDGE_MAJOR=False,
                 APPLY_ALPHA=False,
@@ -1404,6 +1497,7 @@ def sweep_fp32(
             n_gated,
             L=lmax,
             CF=cf,
+            PARITY=parity,
             HAS_GATE=False,
             V_EDGE_MAJOR=True,
             APPLY_ALPHA=True,
@@ -1417,7 +1511,7 @@ def sweep_fp32(
 
     def launch_bwd(config: GemmConfig) -> None:
         bm, bn, bk, warps, stages = config
-        n_tiles = triton.cdiv(m0, bn) + triton.cdiv(m1, bn)
+        n_tiles = triton.cdiv(m0, bn) + (2 if parity else 1) * triton.cdiv(m1, bn)
         grid = (triton.cdiv(n_edge, bm) * n_tiles, n_focus)
         wrap_triton(_stack_gemm_bwd_kernel)[grid](
             grad_edge,
@@ -1433,6 +1527,7 @@ def sweep_fp32(
             G_EDGE_MAJOR=True,
             FOLD_ALPHA=True,
             RES_IS_GZ=True,
+            PARITY=parity,
             BLOCK_M=bm,
             BLOCK_N=bn,
             BLOCK_K=bk,
@@ -1454,6 +1549,7 @@ def sweep_fp32(
                 G_EDGE_MAJOR=False,
                 FOLD_ALPHA=False,
                 RES_IS_GZ=False,
+                PARITY=parity,
                 BLOCK_M=bm,
                 BLOCK_N=bn,
                 BLOCK_K=bk,
@@ -1467,11 +1563,7 @@ def sweep_fp32(
     m1_candidates = tuple(
         config for config in _FP32_GEMM_CANDIDATES if m1 % config[2] == 0
     )
-    bwd_candidates = tuple(
-        config
-        for config in _FP32_GEMM_CANDIDATES
-        if m0 % config[2] == 0 and m1 % config[2] == 0
-    )
+    bwd_candidates = tuple(config for config in m0_candidates if m1 % config[2] == 0)
     configs = (
         _select_fp32_config("stack fp32 forward m0", launch_m0, m0_candidates),
         _select_fp32_config("stack fp32 forward |m|=1", launch_m1, m1_candidates),
@@ -1480,7 +1572,8 @@ def sweep_fp32(
 
     key = (cf, lmax)
 
-    with _runtime_config_scope("stack_fp32", key) as install:
+    family = "stack_fp32_parity" if parity else "stack_fp32"
+    with _runtime_config_scope(family, key) as install:
         n_check = min(n_edge, 4096)
         u_check = u0[:, :n_check].contiguous()
         alpha_check = alpha[:n_check].contiguous()
@@ -1534,9 +1627,9 @@ def sweep_fp32(
                 f"IEEE-fp32 stack config validation failed for key {key}: "
                 f"relative errors {errors}"
             )
-        print(f"BEST stack_fp32[{key}] = {configs}  # errors {errors}")
+        print(f"BEST {family}[{key}] = {configs}  # errors {errors}")
         install(configs)
-    return {"stack_fp32": {key: configs}}
+    return {family: {key: configs}}
 
 
 def sweep_m0_gate(
@@ -1691,8 +1784,13 @@ def sweep_fp16x3(
     n_focus: int = 2,
     n_edge: int | None = None,
     device: torch.device | str = "cuda",
+    parity: bool = False,
 ) -> SweepResult:
     """Sweep and validate the four fp16x3 stack GEMM configurations.
+
+    With ``parity`` the sweep covers the reflection-preserving weights, whose
+    ``|m| = 1`` blocks are half as wide and launch over two sign tiles, and
+    concludes into the ``stack_fp16x3_parity`` family.
 
     Returns the ``stack_fp16x3`` entry under the key ``(cf, lmax)``:
     the fastest fp64-validated combination, or ``None`` when no candidate
@@ -1706,7 +1804,7 @@ def sweep_fp16x3(
         n_edge = _saturating_edges(cf)
     n_layers = 3
     m0 = (lmax + 1) * cf
-    m1 = 2 * lmax * cf
+    m1 = (1 if parity else 2) * lmax * cf
     half = lmax * cf
     row = (3 * lmax + 1) * cf
 
@@ -1714,16 +1812,21 @@ def sweep_fp16x3(
     alpha = torch.rand(n_edge, n_focus, device=device, dtype=torch.float32) + 0.1
     w0_all = torch.randn(n_layers, n_focus, m0, m0, device=device) * 0.2
     block_u = torch.randn(n_layers, n_focus, half, half, device=device) * 0.2
-    block_v = torch.randn(n_layers, n_focus, half, half, device=device) * 0.2
-    # The |m| = 1 weight carries the [[U, V], [-V, U]] complex structure of
-    # SO2Linear so the synthetic stack matches the production operator.
-    w1_all = torch.cat(
-        [
-            torch.cat([block_u, block_v], dim=3),
-            torch.cat([-block_v, block_u], dim=3),
-        ],
-        dim=2,
-    ).contiguous()
+    if parity:
+        # Reflection-preserving weights keep a single W_u block that both signs
+        # of the |m| = 1 pair share.
+        w1_all = block_u.contiguous()
+    else:
+        block_v = torch.randn(n_layers, n_focus, half, half, device=device) * 0.2
+        # The |m| = 1 weight carries the [[U, V], [-V, U]] complex structure of
+        # SO2Linear so the synthetic stack matches the production operator.
+        w1_all = torch.cat(
+            [
+                torch.cat([block_u, block_v], dim=3),
+                torch.cat([-block_v, block_u], dim=3),
+            ],
+            dim=2,
+        ).contiguous()
     gw_all = torch.randn(n_layers - 1, n_focus, cf, half, device=device) * 0.3
     w0h, w0l = _split_fp16(w0_all)
     w1h, w1l = _split_fp16(w1_all)
@@ -1766,7 +1869,10 @@ def sweep_fp16x3(
 
     def launch_m1(bm: int, bn: int, bk: int, warps: int, stages: int) -> None:
         wrap_triton(_stack_fp16x3_m1_kernel)[
-            (triton.cdiv(n_edge, bm) * triton.cdiv(m1, bn), n_focus)
+            (
+                triton.cdiv(n_edge, bm) * ((2 if parity else 1) * triton.cdiv(m1, bn)),
+                n_focus,
+            )
         ](
             u0,
             w1h,
@@ -1783,6 +1889,7 @@ def sweep_fp16x3(
             V_EDGE_MAJOR=False,
             APPLY_ALPHA=False,
             SAVE_Z=True,
+            PARITY=parity,
             BLOCK_M=bm,
             BLOCK_N=bn,
             BLOCK_K=bk,
@@ -1794,9 +1901,10 @@ def sweep_fp16x3(
         is_m1: bool, bm: int, bn: int, bk: int, warps: int, stages: int
     ) -> None:
         width = m1 if is_m1 else m0
+        tiles = (2 if parity and is_m1 else 1) * triton.cdiv(width, bn)
         wh, wl = (w1th, w1tl) if is_m1 else (w0th, w0tl)
         wrap_triton(_stack_fp16x3_bwd_kernel)[
-            (triton.cdiv(n_edge, bm) * triton.cdiv(width, bn), n_focus)
+            (triton.cdiv(n_edge, bm) * tiles, n_focus)
         ](
             gz,
             g_res,
@@ -1812,6 +1920,7 @@ def sweep_fp16x3(
             G_EDGE_MAJOR=False,
             FOLD_ALPHA=False,
             RES_IS_GZ=False,
+            PARITY=parity,
             BLOCK_M=bm,
             BLOCK_N=bn,
             BLOCK_K=bk,
@@ -1941,6 +2050,7 @@ def sweep_fp16x3(
         return finite_across_edges()
 
     key = (cf, lmax)
+    family = "stack_fp16x3_parity" if parity else "stack_fp16x3"
 
     def conclude() -> tuple | None:
         """Validate candidates through the live table; return the winner."""
@@ -1953,7 +2063,7 @@ def sweep_fp16x3(
                 break
         if pin is None:
             print(
-                f"BEST stack_fp16x3[{key}]: no pin combination validates; "
+                f"BEST {family}[{key}]: no pin combination validates; "
                 "the fp32 stack stays in charge"
             )
             return None
@@ -1973,7 +2083,7 @@ def sweep_fp16x3(
                     break
             if picked is None:
                 print(
-                    f"BEST stack_fp16x3[{key}]: {names[slot]} has no "
+                    f"BEST {family}[{key}]: {names[slot]} has no "
                     "validating candidate; the fp32 stack stays in charge"
                 )
                 return None
@@ -1989,13 +2099,13 @@ def sweep_fp16x3(
             install((pin,) * 4)
             if not validate():
                 print(
-                    f"BEST stack_fp16x3[{key}]: pin combination regressed; "
+                    f"BEST {family}[{key}]: pin combination regressed; "
                     "the fp32 stack stays in charge"
                 )
                 return None
             chosen = [(float("nan"), pin, -1)] * 4
         conclusion = tuple(cfg for _ms, cfg, _rank in chosen)
-        print(f"BEST stack_fp16x3[{key}] = {conclusion}")
+        print(f"BEST {family}[{key}] = {conclusion}")
         return conclusion
 
     def wins_against_fp32() -> bool:
@@ -2004,7 +2114,7 @@ def sweep_fp16x3(
         x_fp32_speed, z_fp32_speed, u_fp32_speed = _mixing_stack_op(
             u0, alpha, w0_all, w1_all, gw_all, lmax, cf, True
         )
-        x_fp16_speed, z_fp16_speed, u_fp16_speed = _mixing_stack_fp16x3_op(
+        x_fp16_speed, z_fp16_speed = _mixing_stack_fp16x3_op(
             u0, alpha, w0_all, w1_all, gw_all, lmax, cf, True
         )
 
@@ -2066,24 +2176,34 @@ def sweep_fp16x3(
         )
         return speedup >= _STACK_WIN_SPEEDUP
 
-    with _runtime_config_scope("stack_fp16x3", key) as install:
+    with _runtime_config_scope(family, key) as install:
         conclusion = conclude()
         if conclusion is not None and not wins_against_fp32():
             conclusion = None
         install(conclusion)
-    return {"stack_fp16x3": {key: conclusion}}
+    return {family: {key: conclusion}}
 
 
 @dataclass(frozen=True)
 class _SweepSpec:
-    """Describe one independently covered launch-configuration sweep."""
+    """Describe one independently covered launch-configuration sweep.
+
+    ``parity`` restricts the sweep to convolutions with reflection-preserving
+    weights (``True``) or with plain weights (``False``) and is passed on to the
+    sweep, which has a variant for each weight layout; ``None`` covers both and
+    passes nothing.  ``accepts_layers`` marks sweeps whose timed launch mix
+    depends on the mixing-stack depth.
+    """
 
     sweep: Callable[..., SweepResult]
     sentinel_family: str
     key_kind: Literal["focus", "wide"]
     min_level: int = 2
     accepts_heads: bool = False
+    accepts_layers: bool = False
+    accepts_mixer: bool = False
     train_only: bool = False
+    parity: bool | None = None
 
 
 _SWEEP_SPECS = {
@@ -2096,13 +2216,25 @@ _SWEEP_SPECS = {
         sweep_point_train, "point_train", "focus", train_only=True
     ),
     "rotate_fwd": _SweepSpec(sweep_rotate_fwd, "rotate_mix_fwd", "wide"),
-    "rotate_bwd": _SweepSpec(sweep_rotate_bwd, "rotate_mix_bwd_block", "wide"),
+    "rotate_bwd": _SweepSpec(
+        sweep_rotate_bwd, "rotate_mix_bwd_block", "wide", accepts_mixer=True
+    ),
     "flash_bwd": _SweepSpec(
         sweep_flash_bwd, "flash_bwd_edge", "wide", accepts_heads=True
     ),
-    "fp32": _SweepSpec(sweep_fp32, "stack_fp32", "focus"),
+    "fp32": _SweepSpec(
+        sweep_fp32, "stack_fp32", "focus", accepts_layers=True, parity=False
+    ),
+    "fp32_parity": _SweepSpec(
+        sweep_fp32, "stack_fp32_parity", "focus", accepts_layers=True, parity=True
+    ),
     "m0_gate": _SweepSpec(sweep_m0_gate, "stack_m0_gate", "focus"),
-    "fp16x3": _SweepSpec(sweep_fp16x3, "stack_fp16x3", "focus", min_level=3),
+    "fp16x3": _SweepSpec(
+        sweep_fp16x3, "stack_fp16x3", "focus", min_level=3, parity=False
+    ),
+    "fp16x3_parity": _SweepSpec(
+        sweep_fp16x3, "stack_fp16x3_parity", "focus", min_level=3, parity=True
+    ),
 }
 
 
@@ -2115,8 +2247,15 @@ def _run_sweep(
     n_head: int,
     n_edge: int | None,
     device: torch.device | str,
+    n_layers: int | None = None,
+    rank: int = 1,
 ) -> SweepResult:
-    """Run a sweep through its declarative argument contract."""
+    """Run a sweep through its declarative argument contract.
+
+    ``n_layers`` is forwarded only to depth-dependent sweeps; ``None`` keeps
+    each sweep's own default depth. Only mixer-dependent sweeps receive
+    the channel-basis rank.
+    """
     kwargs: dict[str, Any] = {
         "n_focus": n_focus,
         "n_edge": n_edge,
@@ -2124,6 +2263,12 @@ def _run_sweep(
     }
     if spec.accepts_heads:
         kwargs["n_head"] = n_head
+    if spec.accepts_layers and n_layers is not None:
+        kwargs["n_layers"] = n_layers
+    if spec.accepts_mixer:
+        kwargs["rank"] = rank
+    if spec.parity is not None:
+        kwargs["parity"] = spec.parity
     return spec.sweep(cf, lmax, **kwargs)
 
 
@@ -2152,36 +2297,59 @@ def _has_so2_value_path_interface(module: torch.nn.Module) -> bool:
     return all(hasattr(module, name) for name in _SO2_VALUE_PATH_ATTRIBUTES)
 
 
-def collect_model_shape_keys(model: torch.nn.Module) -> list[tuple[int, int, int, int]]:
-    """Collect the shape keys of every fused-value-path convolution in ``model``.
+def collect_model_sweep_specs(
+    model: torch.nn.Module,
+    *,
+    active_only: bool = False,
+) -> list[tuple[int, int, int, int, bool, int, int]]:
+    """Collect full value-path shape specs including mixer rank and depth.
 
-    Parameters
-    ----------
-    model : torch.nn.Module
-        A constructed SeZM model (weights need not be loaded; the shapes are
-        fixed by the hyperparameters).
-
-    Returns
-    -------
-    list[tuple[int, int, int, int]]
-        Deduplicated ``(focus_dim, lmax, n_focus, n_head)`` tuples, one per
-        distinct convolution shape whose layout is supported by the fused
-        value path.  Convolutions outside the supported layout never query
-        the tables and contribute no keys.
+    Returns deduplicated
+    ``(focus_dim, lmax, n_focus, n_head, parity, rank, mixing_layers)``
+    tuples for every supported convolution in ``model``. When ``active_only`` is
+    true, skip convolutions whose bound inference route does not invoke the
+    Triton value path.
     """
-    from .so2_value_path import (
-        _is_supported,
-    )
-
-    keys: list[tuple[int, int, int, int]] = []
+    specs: list[tuple[int, int, int, int, bool, int, int]] = []
     for module in model.modules():
         if not _has_so2_value_path_interface(module):
             continue
         conv: Any = module
-        if not _is_supported(conv):
+        if not value_path_supported(conv):
             continue
+        if active_only:
+            if getattr(conv, "_triton_value_path", None) is None:
+                continue
+            cuda_fn = getattr(conv, "_cuda_conv_fn", None)
+            if cuda_fn is not None and not getattr(cuda_fn, "_compete", False):
+                continue
         n_head = conv.n_atten_head if conv.n_atten_head > 0 else 1
-        key = (conv.so2_focus_dim, conv.lmax, conv.n_focus, n_head)
+        mixer = conv.radial_degree_mixer
+        rank = int(mixer.rank) if mixer is not None else 0
+        spec = (
+            conv.so2_focus_dim,
+            conv.lmax,
+            conv.n_focus,
+            n_head,
+            bool(conv.parity),
+            rank,
+            int(conv.mixing_layers),
+        )
+        if spec not in specs:
+            specs.append(spec)
+    return specs
+
+
+def collect_model_shape_keys(
+    model: torch.nn.Module,
+) -> list[tuple[int, int, int, int, bool]]:
+    """Collect the shape keys of every fused-value-path convolution in ``model``.
+
+    Returns deduplicated ``(focus_dim, lmax, n_focus, n_head, parity)`` tuples.
+    """
+    keys: list[tuple[int, int, int, int, bool]] = []
+    for spec in collect_model_sweep_specs(model):
+        key = spec[:5]
         if key not in keys:
             keys.append(key)
     return keys
@@ -2210,7 +2378,9 @@ def _load_model_params(model_path: str) -> dict[str, Any]:
 
 
 def tune_missing_configs(
-    shape_keys: list[tuple[int, int, int, int]],
+    shape_keys: Sequence[
+        tuple[int, int, int, int, bool] | tuple[int, int, int, int, bool, int, int]
+    ],
     *,
     level: int,
     device: torch.device | str = "cuda",
@@ -2218,36 +2388,19 @@ def tune_missing_configs(
 ) -> SweepResult:
     """Sweep and register every table key the given shapes need but lack.
 
-    For each ``(focus_dim, lmax, n_focus, n_head)`` shape, every sweep group
-    relevant at the given ``DP_TRITON_INFER`` level (the table-configured
-    kernels at level 2, plus the fp16x3 stack at level 3) is checked against
-    :func:`~.tile_configs.has_tile_config` and run only when its sentinel
-    key is absent from both the built-in tables and the current process
-    registrations.  Results -- including "the default won" conclusions --
-    are registered for the current process, so a subsequent trace bakes
-    them and a subsequent call skips them.
-
-    Parameters
-    ----------
-    shape_keys : list[tuple[int, int, int, int]]
-        Shapes as returned by :func:`collect_model_shape_keys`.
-    level : int
-        The active Triton inference level; levels below 2 tune nothing.
-    device : torch.device or str
-        CUDA device to sweep on.
-    n_edge : int or None
-        Edge count of the synthetic sweep tensors; ``None`` selects a
-        width-scaled saturating count per kernel family.
-
-    Returns
-    -------
-    SweepResult
-        All newly registered entries, empty when every key was covered.
+    Accepts either 5-tuples ``(focus_dim, lmax, n_focus, n_head, parity)`` from
+    :func:`collect_model_shape_keys` or 7-tuples from
+    :func:`collect_model_sweep_specs` carrying ``(rank, mixing_layers)``.
     """
     registered: SweepResult = {}
     if level < 2:
         return registered
-    for cf, lmax, n_focus, n_head in shape_keys:
+    for entry in shape_keys:
+        if len(entry) == 7:
+            cf, lmax, n_focus, n_head, parity, rank, n_layers = entry
+        else:
+            cf, lmax, n_focus, n_head, parity = entry
+            rank, n_layers = 1, None
         c_wide = n_focus * cf
         pending: list[tuple[str, _SweepSpec]] = []
         for group, spec in _SWEEP_SPECS.items():
@@ -2257,7 +2410,15 @@ def tune_missing_configs(
                 continue
             if level < spec.min_level:
                 continue
-            key = (cf, lmax) if spec.key_kind == "focus" else (c_wide, lmax)
+            if spec.parity is not None and spec.parity != parity:
+                continue
+            if (
+                spec.sentinel_family == "rotate_mix_bwd_block"
+                and rank > ROTATE_MIX_BWD_BLOCK_MAX_RANK
+            ):
+                key: tuple[int, ...] = (c_wide, lmax, rank)
+            else:
+                key = (cf, lmax) if spec.key_kind == "focus" else (c_wide, lmax)
             if has_tile_config(spec.sentinel_family, key):
                 continue
             pending.append((group, spec))
@@ -2265,13 +2426,14 @@ def tune_missing_configs(
             continue
         log.info(
             "Tuning SeZM Triton launch configurations for shape "
-            "(focus_dim=%d, lmax=%d, n_focus=%d) on %s: groups %s. "
+            "(focus_dim=%d, lmax=%d, n_focus=%d, rank=%d) on %s: groups %s. "
             "This runs once per uncovered shape; expect minutes on narrow "
             "widths and up to tens of minutes on wide channels at high lmax "
             "(kernel compilation dominates).",
             cf,
             lmax,
             n_focus,
+            rank,
             torch.cuda.get_device_name(torch.device(device)),
             [group for group, _spec in pending],
         )
@@ -2284,6 +2446,8 @@ def tune_missing_configs(
                 n_head=n_head,
                 n_edge=n_edge,
                 device=device,
+                n_layers=n_layers,
+                rank=rank,
             )
             for family, entries in result.items():
                 register_tile_configs(family, entries)
@@ -2328,6 +2492,15 @@ def main() -> None:
     parser.add_argument("--focus", type=int, default=2, help="focus count F")
     parser.add_argument("--heads", type=int, default=1, help="attention head count")
     parser.add_argument(
+        "--layers",
+        type=int,
+        default=None,
+        help=(
+            "mixing-stack depth of the fp32 stack sweeps, counting the final "
+            "identity layer (with --cf/--lmax; default: the sweep's own 3)"
+        ),
+    )
+    parser.add_argument(
         "--edges",
         type=int,
         default=None,
@@ -2361,10 +2534,10 @@ def main() -> None:
         )
         shape_keys = []
         for branch in branch_params:
-            for key in collect_model_shape_keys(get_model(branch)):
+            for key in collect_model_sweep_specs(get_model(branch)):
                 if key not in shape_keys:
                     shape_keys.append(key)
-        print(f"model shape keys (cf, lmax, F, H): {shape_keys}")
+        print(f"model shape specs (cf, lmax, F, H, parity, rank, layers): {shape_keys}")
         registered = tune_missing_configs(
             shape_keys, level=args.level, device=device, n_edge=args.edges
         )
@@ -2377,7 +2550,7 @@ def main() -> None:
             parser.error(f"unknown sweep groups: {unknown}")
         print(
             f"cf={args.cf} lmax={args.lmax} focus={args.focus} heads={args.heads} "
-            f"edges={args.edges}"
+            f"layers={args.layers} edges={args.edges}"
         )
         registered = {}
         for name in groups:
@@ -2390,6 +2563,7 @@ def main() -> None:
                 n_head=args.heads,
                 n_edge=args.edges,
                 device=device,
+                n_layers=args.layers,
             )
             for family, entries in result.items():
                 register_tile_configs(family, entries)

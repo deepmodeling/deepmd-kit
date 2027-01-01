@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from deepmd.utils.data import (
+from deepmd.data.reader import (
     DeepmdData,
 )
 

@@ -12,4 +12,4 @@ from .base_descriptor import (
 @BaseDescriptor.register("hybrid")
 @tf2_module
 class DescrptHybrid(DescrptHybridDP):
-    pass
+    _descriptor_base = BaseDescriptor

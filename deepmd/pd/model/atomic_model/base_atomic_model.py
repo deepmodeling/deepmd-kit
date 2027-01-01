@@ -11,6 +11,18 @@ from typing import (
 
 import paddle
 
+from deepmd.config.output_bias import (
+    check_preset_out_bias,
+    normalize_preset_out_bias,
+    preset_out_bias_rows,
+    recover_nonfinite_preset_bias,
+    remap_preset_out_bias,
+)
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_atom_exclude_types,
+    map_pair_exclude_types,
+)
 from deepmd.dpmodel.atomic_model import (
     make_base_atomic_model,
 )
@@ -18,7 +30,7 @@ from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils.stat import (
+from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
 )
 from deepmd.pd.utils import (
@@ -36,20 +48,8 @@ from deepmd.pd.utils.utils import (
     to_numpy_array,
     to_paddle_tensor,
 )
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_atom_exclude_types,
-    map_pair_exclude_types,
-)
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.preset_out_bias import (
-    check_preset_out_bias,
-    normalize_preset_out_bias,
-    preset_out_bias_rows,
-    recover_nonfinite_preset_bias,
-    remap_preset_out_bias,
 )
 
 log = logging.getLogger(__name__)
@@ -596,6 +596,7 @@ class BaseAtomicModel(paddle.nn.Layer, BaseAtomicModel_):
             rcond=self.rcond,
             stats_distinguish_types=distinguish_types,
             intensive=self.get_intensive(),
+            atom_exclude_types=self.atom_exclude_types,
         )
         self._store_out_stat(out_bias, out_std, add=change)
 

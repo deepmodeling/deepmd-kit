@@ -5,14 +5,14 @@ from typing import (
 
 import torch
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.pt.model.atomic_model import (
     DPZBLLinearEnergyAtomicModel,
 )
 from deepmd.pt.model.model.model import (
     BaseModel,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 from .dp_model import (

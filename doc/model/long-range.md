@@ -40,9 +40,10 @@ composition of models.
 
 ## Configuration
 
-The module is a `long_range` section of a standard energy model, beside the
-descriptor and the fitting. It is currently available with the
-[DPA4C](./dpa4c.md) descriptor:
+The module is a `long_range` section of an energy model, beside the
+descriptor and the fitting. It is available in the pt-expt backend with the
+[DPA4](./dpa4.md) descriptor, whose model section sets `"type": "dpa4"`, and
+with the [DPA4C](./dpa4c.md) descriptor:
 
 ```json
 "model": {
@@ -185,11 +186,13 @@ constrained.
 
 ### Exclusions
 
-Pairs of the types in `pair_exclude_types` see each other neither in the
-descriptor nor in the long-range interaction, while the `exclude_types` of
-the descriptor act on the descriptor alone. In a `linear_ener` composition,
-`pair_exclude_types` belongs to the composition, whose sub-models share its
-neighbor graph and pair topology. The reciprocal-space sum of a periodic
+Pairs in `pair_exclude_types` interact neither through the descriptor nor
+through the long-range module. Use `descriptor.exclude_types` to exclude pairs
+only from the neural network and retain ZBL and long-range interactions.
+To preserve whole-model exclusions from older DPA4/SeZM configurations,
+move these pairs to `pair_exclude_types`. In an explicit `linear_ener` composition, put
+`pair_exclude_types` on the composition: its children share one neighbor
+graph and one long-range pair topology. The reciprocal-space sum of a periodic
 system is global and excludes no pair, so `pair_exclude_types` is not
 supported with a module that serves periodic systems, nor
 `atom_exclude_types` with any long-range module.
@@ -212,6 +215,11 @@ evaluates, whose mesh the operator transforms.
 A trained checkpoint (`.pt`) and the frozen model are evaluated by `dp test`
 and the Python inference interface; the C++ interface and LAMMPS, with
 `pair_style deepmd` and `pair_style deepmd/kk`, read the `.pt2` archive.
+A DPA4 model keeps the long-range module on its graph lower. The archive
+records the required topology names and parameters. The Python and C++
+inference interfaces use this metadata to build the topology inputs for each
+frame before calling the graph lower. A DPA4 descriptor is not compressed,
+so the compressed deployment and its dedicated operator do not apply.
 Since the sum covers the complete system, LAMMPS runs a model whose module
 serves no periodic system with non-periodic boundaries (`f`, `s` or `m`) in
 every dimension, and a model with `periodic: true` with boundaries periodic in
@@ -226,6 +234,10 @@ mesh of a periodic system whole. This requires DeePMD-kit built with MPI. Any
 other model, like an uncompressed one, runs on a single rank;
 `pair_style deepmd/kk` evaluates an uncompressed model on non-periodic systems
 only.
+For `deepmd/kk` and for
+periodic DPA4 with `deepmd`, enable the atom map with `atom_modify map yes`
+so the model can map ghost images to their owners. The C++ neighbor-list
+interface takes the same mapping in `InputNlist.mapping`.
 
 Compressing a descriptor conditioned on `charge_spin` specializes the model
 to one charge state at a time, and a constraint that reads its total charge
@@ -234,23 +246,29 @@ charge state: the Python interface applies the state of each call, and LAMMPS
 the one given by the `charge_spin` keyword of `pair_style deepmd`.
 
 A compressed DPA4C model frozen for a CUDA device evaluates the long-range
-term with a dedicated operator, which reads the positions of the atoms and
-the cell. It enumerates the pairs of a non-periodic system itself, so that its
-memory grows linearly with the number of atoms and its cost with their
-square, and evaluates a periodic system on the mesh of its cell. The operator
-serves the `les` kernel and the `sog` kernel of up to 32 Gaussians, with up to
-8 charge channels, B-splines of order up to 12, a charge network without
-frame or atomic parameters, and no `pair_exclude_types`. A model the
-operator does not serve, like an uncompressed one, receives the pairs or the
-mesh of each frame from the interface, so the memory of a non-periodic
-evaluation grows with the square of the number of atoms. The operator
-evaluates the long-range term together with the descriptor and both networks,
-which is faster, when the module has one charge channel and a charge network
-in `float32` with `tanh` or `silu` hidden layers whose widths are multiples of
-four and without `resnet_dt`; the defaults give such a module in a compressed
-model.
+term on the GPU: a non-periodic system with memory that grows linearly with
+the number of atoms and time that grows with their square, and a periodic
+system on the mesh of its cell. This covers the `les` kernel and the `sog`
+kernel of up to 32 Gaussians, with up to 8 charge channels, B-splines of order
+up to 12, a charge network without frame or atomic parameters, and no
+`pair_exclude_types`. Any other model, like an uncompressed one, evaluates a
+non-periodic system with memory that grows with the square of the number of
+atoms. For the fused single-channel calculation, use a `float32` charge
+network with `tanh` or `silu` hidden layers of widths divisible by four and
+`resnet_dt: false`. Avoid residual connections that double the input width,
+including in the first hidden layer.
+For a bridged DPA4C model, this single-channel operator also evaluates the
+analytical pair potential in the descriptor's edge scan. A single-block
+bridged model with an incompatible charge network uses the graph lower on
+one rank. A DPA4C model with several message-passing blocks requires the fused
+operator for compressed CUDA deployment; otherwise freeze it uncompressed.
 
 The following are not supported for a model with a long-range module:
 multi-rank (domain-decomposed) inference of a model that the dedicated
-operator does not evaluate, such as an uncompressed one, spin models, the
-tabulated ZBL potential, and short-range bridging.
+operator does not evaluate, such as an uncompressed one, spin models, and the
+tabulated ZBL potential.
+
+Short-range bridging (`bridging_method`) combines with the module. The
+composition uses the neighbor graph for the local energy and the analytical
+pair term, while the long-range module still includes interactions beyond the
+descriptor cutoff.

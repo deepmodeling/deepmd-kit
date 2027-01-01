@@ -17,11 +17,11 @@ from deepmd.tf2.fitting.base_fitting import (
 from deepmd.tf2.model.base_model import (
     BaseModel,
 )
-from deepmd.tf2.model.dp_zbl_model import (
+from deepmd.tf2.model.dp_model import (
     DPZBLModel,
 )
 
-_model_factory = BackendModelFactory(
+get_model = BackendModelFactory(
     descriptor_base=BaseDescriptor,
     fitting_base=BaseFitting,
     model_base=BaseModel,
@@ -29,7 +29,4 @@ _model_factory = BackendModelFactory(
     atomic_model=DPAtomicModel,
     pairtab_model=PairTabAtomicModel,
     zbl_model=DPZBLModel,
-)
-get_standard_model = _model_factory.get_standard_model
-get_zbl_model = _model_factory.get_zbl_model
-get_model = _model_factory.get_model
+).get_model

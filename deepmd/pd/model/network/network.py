@@ -3,7 +3,10 @@
 import paddle
 import paddle.nn as nn
 
-from deepmd.dpmodel.utils.type_embed import (
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+)
+from deepmd.dpmodel.nn.type_embed import (
     get_econf_tebd,
 )
 from deepmd.pd.model.network.mlp import (
@@ -14,9 +17,6 @@ from deepmd.pd.utils import (
 )
 from deepmd.pd.utils.utils import (
     to_paddle_tensor,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

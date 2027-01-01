@@ -59,10 +59,17 @@ Fallback behaviour on an unresolved key depends on the family:
   separation matters on devices whose IEEE-fp32 throughput balance differs
   from H20.  Every swept tuple is checked through the whole stack against the
   fallback before registration because changing ``BLOCK_K`` may regroup fp32
-  partial sums.
+  partial sums.  ``stack_fp32_parity`` holds the same three launches for the
+  reflection-preserving (parity) weights, whose ``|m| = 1`` blocks are half as
+  wide and therefore favor other tiles; a parity convolution resolves its key
+  there first and otherwise through ``stack_fp32``.
 - ``stack_fp16x3`` is a validated win list: every entry passed the fp64
   exactness sweep for the exact kernel binary it launches, and an
-  unresolved key keeps the fp32 mixing stack.  These entries are
+  unresolved key keeps the fp32 mixing stack.  ``stack_fp16x3_parity`` is
+  the same list for the reflection-preserving (parity) weights, whose
+  ``|m| = 1`` blocks launch over two sign tiles and therefore form a
+  different kernel binary; a parity convolution resolves its key there only
+  and never through ``stack_fp16x3``.  These entries are
   load-bearing for correctness -- some ``(num_warps, num_stages)``
   combinations of the three-``tl.dot`` k-loop are miscompiled by the Triton
   software pipeliner into silent NaN rows at production edge counts, and
@@ -103,6 +110,7 @@ from .tile_config_data import (
 
 __all__ = [
     "GATE_BMM_MIN_FOCUS_DIM",
+    "ROTATE_MIX_BWD_BLOCK_MAX_RANK",
     "TILE_CONFIG_FAMILIES",
     "flash_bwd_block_config",
     "flash_bwd_edge_config",
@@ -125,6 +133,11 @@ __all__ = [
 # the gate-logit contraction are delegated to cuBLAS batched matmuls.
 GATE_BMM_MIN_FOCUS_DIM = 96
 
+# Highest mixer rank the shape-keyed ``rotate_mix_bwd_block`` entries cover.
+# The sweep of that family ran at rank one and re-judged the recorded entries
+# at rank two; a wider mixer is looked up under its own rank-bearing key.
+ROTATE_MIX_BWD_BLOCK_MAX_RANK = 2
+
 TILE_CONFIG_FAMILIES = (
     "gate",
     "recompute",
@@ -137,8 +150,10 @@ TILE_CONFIG_FAMILIES = (
     "flash_bwd_edge",
     "rotate_mix_bwd_block",
     "stack_fp32",
+    "stack_fp32_parity",
     "stack_m0_gate",
     "stack_fp16x3",
+    "stack_fp16x3_parity",
 )
 
 _POINTWISE_FALLBACK = (16, 8, 2)
@@ -148,43 +163,46 @@ _STACK_FP32_DEFAULT = (_STACK_GEMM_DEFAULT,) * 3
 
 # Runtime registrations, highest lookup precedence.  Populated by the freeze
 # auto-tuner and by manual sweep runs in the same process.
-_RUNTIME: dict[str, dict[tuple[int, int], tuple | None]] = {
+_RUNTIME: dict[str, dict[tuple[int, ...], tuple | None]] = {
     family: {} for family in TILE_CONFIG_FAMILIES
 }
 
 
+def _names_model(device_name: str, model_name: str) -> bool:
+    """Whether a GPU name is ``model_name`` exactly or extends it by a token."""
+    return device_name == model_name or device_name.startswith(f"{model_name} ")
+
+
 def _match_builtin_tables(
     device_name: str,
-) -> dict[str, dict[tuple[int, int], tuple | None]]:
+) -> dict[str, dict[tuple[int, ...], tuple | None]]:
     """Return the exact or longest whole-token-prefix table for a GPU name."""
-    if device_name in BUILTIN_TILE_CONFIGS:
-        return BUILTIN_TILE_CONFIGS[device_name]
-    prefixes = [
+    matches = [
         model_name
         for model_name in BUILTIN_TILE_CONFIGS
-        if device_name.startswith(f"{model_name} ")
+        if _names_model(device_name, model_name)
     ]
-    if not prefixes:
+    if not matches:
         return {}
-    return BUILTIN_TILE_CONFIGS[max(prefixes, key=len)]
+    return BUILTIN_TILE_CONFIGS[max(matches, key=len)]
 
 
 @functools.cache
 def _builtin_tables_for_device(
     device_index: int,
-) -> dict[str, dict[tuple[int, int], tuple | None]]:
+) -> dict[str, dict[tuple[int, ...], tuple | None]]:
     """Resolve and cache the built-in tables for one CUDA device index."""
     return _match_builtin_tables(torch.cuda.get_device_name(device_index))
 
 
-def _builtin_tables() -> dict[str, dict[tuple[int, int], tuple | None]]:
+def _builtin_tables() -> dict[str, dict[tuple[int, ...], tuple | None]]:
     """Return the built-in tables of the running GPU (empty when untuned)."""
     if not torch.cuda.is_available():
         return {}
     return _builtin_tables_for_device(torch.cuda.current_device())
 
 
-def _lookup(family: str, key: tuple[int, int]) -> tuple | None:
+def _lookup(family: str, key: tuple[int, ...]) -> tuple | None:
     """Resolve ``key`` through the runtime and built-in layers.
 
     A ``None`` result folds together an explicit ``None`` entry (the sweep
@@ -197,7 +215,7 @@ def _lookup(family: str, key: tuple[int, int]) -> tuple | None:
     return _builtin_tables().get(family, {}).get(key)
 
 
-def _runtime_tile_configs(family: str) -> dict[tuple[int, int], tuple | None]:
+def _runtime_tile_configs(family: str) -> dict[tuple[int, ...], tuple | None]:
     """Return the mutable runtime table of ``family``.
 
     Internal accessor for the sweep (which must restore pre-sweep entries
@@ -213,7 +231,7 @@ def _runtime_tile_configs(family: str) -> dict[tuple[int, int], tuple | None]:
 
 
 def register_tile_configs(
-    family: str, entries: dict[tuple[int, int], tuple | None]
+    family: str, entries: dict[tuple[int, ...], tuple | None]
 ) -> None:
     """Register swept launch configurations for the current process.
 
@@ -226,7 +244,7 @@ def register_tile_configs(
     ----------
     family : str
         One of :data:`TILE_CONFIG_FAMILIES`.
-    entries : dict[tuple[int, int], tuple or None]
+    entries : dict[tuple[int, ...], tuple or None]
         Shape keys mapped to the winning configuration, or to ``None`` to
         record that the sweep ran and the family default is the measured
         optimum for that key.
@@ -244,7 +262,7 @@ def register_tile_configs(
     _RUNTIME[family].update(entries)
 
 
-def has_tile_config(family: str, key: tuple[int, int]) -> bool:
+def has_tile_config(family: str, key: tuple[int, ...]) -> bool:
     """Return whether ``key`` has been swept on this GPU.
 
     An explicit ``None`` entry counts as swept because it records a measured
@@ -442,7 +460,9 @@ def flash_bwd_edge_config(c_wide: int, lmax: int) -> tuple[int, int] | None:
     return _lookup("flash_bwd_edge", (c_wide, lmax))
 
 
-def rotate_mix_bwd_block_config(c_wide: int, lmax: int) -> tuple[int, int, int] | None:
+def rotate_mix_bwd_block_config(
+    c_wide: int, lmax: int, rank: int | None = None
+) -> tuple[int, int, int] | None:
     """Return the edge-block rotate+mix backward config, or ``None``.
 
     Parameters
@@ -451,6 +471,13 @@ def rotate_mix_bwd_block_config(c_wide: int, lmax: int) -> tuple[int, int, int] 
         Full hidden width ``n_focus * focus_dim``.
     lmax : int
         Maximum spherical harmonic degree.
+    rank : int or None
+        Channel-basis rank of the mixer that reaches the key. Entries of the
+        shape key ``(c_wide, lmax)`` were swept at every rank up to
+        :data:`ROTATE_MIX_BWD_BLOCK_MAX_RANK`; a wider mixer changes both the
+        reduction count of a slot and the register footprint of a program, so
+        it is looked up under its own ``(c_wide, lmax, rank)`` key instead and
+        keeps the per-edge kernel when that key is absent.
 
     Returns
     -------
@@ -458,11 +485,16 @@ def rotate_mix_bwd_block_config(c_wide: int, lmax: int) -> tuple[int, int, int] 
         ``(BLOCK_E, num_warps, num_stages)`` when the edge-block schedule won
         the sweep for this key; ``None`` keeps the per-edge kernel.
     """
-    return _lookup("rotate_mix_bwd_block", (c_wide, lmax))
+    key = (
+        (c_wide, lmax)
+        if rank is None or int(rank) <= ROTATE_MIX_BWD_BLOCK_MAX_RANK
+        else (c_wide, lmax, int(rank))
+    )
+    return _lookup("rotate_mix_bwd_block", key)
 
 
 def stack_fp32_configs(
-    focus_dim: int, lmax: int
+    focus_dim: int, lmax: int, parity: bool = False
 ) -> tuple[
     tuple[int, int, int, int, int],
     tuple[int, int, int, int, int],
@@ -476,20 +508,27 @@ def stack_fp32_configs(
         Per-focus channel width ``Cf``.
     lmax : int
         Maximum spherical harmonic degree.
+    parity : bool
+        Whether the convolution uses reflection-preserving weights, whose
+        ``|m| = 1`` blocks are half as wide.
 
     Returns
     -------
     tuple
         Three ``(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages)``
         configurations in the order (forward ``m = 0``, forward
-        ``|m| = 1``, combined backward).  Unresolved keys use the
-        conservative configuration measured on H20.
+        ``|m| = 1``, combined backward).  Parity weights use the
+        ``stack_fp32_parity`` entry of the key when it exists.  Unresolved keys
+        use the conservative default configuration.
     """
-    return _lookup("stack_fp32", (focus_dim, lmax)) or _STACK_FP32_DEFAULT
+    key = (focus_dim, lmax)
+    if parity and has_tile_config("stack_fp32_parity", key):
+        return _lookup("stack_fp32_parity", key) or _STACK_FP32_DEFAULT
+    return _lookup("stack_fp32", key) or _STACK_FP32_DEFAULT
 
 
 def stack_fp16x3_configs(
-    focus_dim: int, lmax: int
+    focus_dim: int, lmax: int, parity: bool = False
 ) -> (
     tuple[
         tuple[int, int, int, int, int],
@@ -507,6 +546,12 @@ def stack_fp16x3_configs(
         Per-focus channel width ``Cf``.
     lmax : int
         Maximum spherical harmonic degree.
+    parity : bool
+        Whether the convolution uses reflection-preserving weights, whose
+        ``|m| = 1`` blocks are half as wide and launch over two sign tiles.
+        Their configurations come from the ``stack_fp16x3_parity`` family
+        only: the validation of a plain-layout configuration does not cover
+        that launch.
 
     Returns
     -------
@@ -518,7 +563,8 @@ def stack_fp16x3_configs(
         fallback configuration: an unvalidated configuration may be
         miscompiled into silent NaN (see the module docstring).
     """
-    return _lookup("stack_fp16x3", (focus_dim, lmax))
+    family = "stack_fp16x3_parity" if parity else "stack_fp16x3"
+    return _lookup(family, (focus_dim, lmax))
 
 
 def stack_m0_gate_config(focus_dim: int, lmax: int) -> tuple[int, int, int, int] | None:

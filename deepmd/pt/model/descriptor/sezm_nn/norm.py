@@ -17,10 +17,10 @@ from typing import (
 import torch
 import torch.nn as nn
 
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
     RESERVED_PRECISION_DICT,
 )

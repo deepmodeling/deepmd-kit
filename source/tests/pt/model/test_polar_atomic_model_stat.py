@@ -27,6 +27,8 @@ from deepmd.pt.utils import (
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 from deepmd.utils.path import (

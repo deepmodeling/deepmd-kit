@@ -18,7 +18,7 @@ from typing import (
 import tensorflow as tf
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.exclude_mask import (
+    from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
     )
 
@@ -114,7 +114,7 @@ def model_call_from_call_lower(
         # config, so it traces cleanly under SavedModel export and does not
         # need a hand-written TF twin.
         from deepmd._vendors import ndtensorflow as ndtf
-        from deepmd.dpmodel.utils.nlist import (
+        from deepmd.dpmodel.neighbor.nlist import (
             apply_pair_exclusion_nlist,
         )
 

@@ -9,15 +9,17 @@ from torch.utils.data import (
     Dataset,
 )
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.reader import (
+    DeepmdData,
+)
 from deepmd.pt.modifier import (
     BaseModifier,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     NUM_WORKERS,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-    DeepmdData,
 )
 
 
@@ -62,21 +64,7 @@ class DeepmdDataSetForLoader(Dataset):
 
     def add_data_requirement(self, data_requirement: list[DataRequirementItem]) -> None:
         """Add data requirement for this data system."""
-        for data_item in data_requirement:
-            self._data_system.add(
-                data_item["key"],
-                data_item["ndof"],
-                atomic=data_item["atomic"],
-                must=data_item["must"],
-                high_prec=data_item["high_prec"],
-                type_sel=data_item["type_sel"],
-                repeat=data_item["repeat"],
-                default=data_item["default"],
-                dtype=data_item["dtype"],
-                output_natoms_for_type_sel=data_item["output_natoms_for_type_sel"],
-                special_shape=getattr(data_item, "special_shape", None),
-                length_scale=data_item["length_scale"],
-            )
+        self._data_system.add_data_requirements(data_requirement)
 
     def preload_and_modify_all_data_torch(self) -> None:
         self._data_system.preload_and_modify_all_data_torch(max(1, NUM_WORKERS))

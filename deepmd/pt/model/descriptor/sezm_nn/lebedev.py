@@ -7,10 +7,10 @@ from __future__ import (
 
 import torch
 
-from deepmd.dpmodel.utils.lebedev import (
+from deepmd.dpmodel.math.lebedev import (
     LEBEDEV_PRECISION_TO_NPOINTS,
 )
-from deepmd.dpmodel.utils.lebedev import load_lebedev_rule as load_lebedev_rule_np
+from deepmd.dpmodel.math.lebedev import load_lebedev_rule as load_lebedev_rule_np
 
 __all__ = [
     "LEBEDEV_PRECISION_TO_NPOINTS",

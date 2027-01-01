@@ -30,13 +30,9 @@ from .common import (
 if INSTALLED_PT:
     from deepmd.pt.loss.property import PropertyLoss as PropertyLossPT
     from deepmd.pt.utils.utils import to_numpy_array as torch_to_numpy
-    from deepmd.pt.utils.utils import to_torch_tensor as numpy_to_torch
+    from deepmd.pt_expt.runtime.tensor import to_torch_tensor as numpy_to_torch
 else:
     PropertyLossPT = None
-if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.loss.property import PropertyLoss as PropertyLossPTExpt
-else:
-    PropertyLossPTExpt = None
 if INSTALLED_JAX:
     from deepmd.jax.env import (
         jnp,
@@ -74,7 +70,7 @@ class TestProperty(CommonTest, LossTest, unittest.TestCase):
     dp_class = PropertyLossDP
     tf2_class = PropertyLossDP
     pt_class = PropertyLossPT
-    pt_expt_class = PropertyLossPTExpt
+    pt_expt_class = PropertyLossDP
     jax_class = PropertyLossDP
     array_api_strict_class = PropertyLossDP
     args = loss_property()

@@ -16,13 +16,21 @@ from typing import (
 )
 
 import h5py
-import numpy as np
 
 from deepmd.common import (
     j_loader,
 )
-from deepmd.dpmodel.utils import (
+from deepmd.data.sampling import (
     compute_total_numb_batch,
+)
+from deepmd.data.system import (
+    get_data,
+)
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
+from deepmd.dpmodel.train.schedule import (
+    resolve_step_schedule,
 )
 from deepmd.tf.env import (
     GLOBAL_ENER_FLOAT_PRECISION,
@@ -50,9 +58,6 @@ from deepmd.tf.utils.compat import (
 )
 from deepmd.tf.utils.finetune import (
     replace_model_params_with_pretrained_model,
-)
-from deepmd.utils.data_system import (
-    get_data,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -131,6 +136,7 @@ def train(
 
     # load json database
     jdata = j_loader(INPUT)
+    validate_training_backend(jdata.get("training", {}), "tf")
 
     origin_type_map = None
     if run_opt.finetune is not None:
@@ -174,7 +180,7 @@ def train(
         jdata["model"] = json.loads(t_training_script)["model"]
 
     jdata = update_deepmd_input(jdata, warning=True, dump="input_v2_compat.json")
-    jdata = normalize(jdata)
+    jdata = normalize(jdata, backend="tf")
 
     if not is_compress and not skip_neighbor_stat:
         jdata = update_sel(jdata)
@@ -279,31 +285,19 @@ def _do_work(
 
     # get training info
     training_params = jdata["training"]
-    stop_batch = training_params.get("numb_steps")
-    num_epoch = training_params.get("numb_epoch")
-    if stop_batch is None:
-        if num_epoch is None:
-            raise ValueError(
-                "Either training.numb_steps or training.num_epoch must be set."
-            )
-        if num_epoch <= 0:
-            raise ValueError("training.num_epoch must be positive.")
+
+    def epoch_length(_: str) -> int:
         if train_data is None:
-            raise ValueError(
-                "training.num_epoch requires training data to compute total_numb_batch."
-            )
-        total_numb_batch = compute_total_numb_batch(
-            train_data.nbatches, train_data.sys_probs
-        )
-        if total_numb_batch <= 0:
-            raise ValueError("Total number of training batches must be positive.")
-        stop_batch = int(np.ceil(num_epoch * total_numb_batch))
-        log.info(
-            "Computed numb_steps=%d from num_epoch=%s and total_numb_batch=%d.",
-            stop_batch,
-            num_epoch,
-            total_numb_batch,
-        )
+            raise ValueError("training.numb_epoch requires training data.")
+        return compute_total_numb_batch(train_data.nbatches, train_data.sys_probs)
+
+    stop_batch = resolve_step_schedule(
+        training_params,
+        multi_task=False,
+        model_keys=["Default"],
+        training_data={},
+        epoch_length=epoch_length,
+    ).num_steps
     origin_type_map = jdata["model"].get("origin_type_map", None)
     if (
         origin_type_map is not None and not origin_type_map

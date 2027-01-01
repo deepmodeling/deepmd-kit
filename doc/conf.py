@@ -102,6 +102,7 @@ exhale_projects_args = {
     "cc": {
         "containmentFolder": "./API_CC",
         "exhaleDoxygenStdin": """INPUT = ../source/api_cc/include/
+                                 INCLUDE_PATH += ../source/api_c/include/
                                  PREDEFINED += BUILD_TENSORFLOW
                                                BUILD_PYTORCH
         """,
@@ -117,6 +118,8 @@ exhale_projects_args = {
     "core": {
         "containmentFolder": "./api_core",
         "exhaleDoxygenStdin": """INPUT = ../source/lib/include/
+                                 INPUT += ../source/op/pt/runtime/cuda_execution_stream.h
+                                 INPUT += ../source/op/pt/runtime/graph_replay.h
                                  PREDEFINED += GOOGLE_CUDA
                                               TENSORFLOW_USE_ROCM
         """,

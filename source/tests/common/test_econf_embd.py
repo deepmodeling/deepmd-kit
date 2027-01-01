@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
 
-from deepmd.utils.econf_embd import (
+from deepmd.dpmodel.elements.configuration import (
     electronic_configuration_embedding,
     make_econf_embedding,
     normalized_electronic_configuration_embedding,

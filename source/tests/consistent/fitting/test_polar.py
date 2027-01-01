@@ -32,14 +32,14 @@ if INSTALLED_PT:
     import torch
 
     from deepmd.pt.model.task.polarizability import PolarFittingNet as PolarFittingPT
-    from deepmd.pt.utils.env import DEVICE as PT_DEVICE
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_DEVICE
 else:
     PolarFittingPT = object
 if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.fitting.polarizability_fitting import (
         PolarFitting as PolarFittingPTExpt,
     )
-    from deepmd.pt_expt.utils.env import DEVICE as PT_EXPT_DEVICE
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_EXPT_DEVICE
 else:
     PolarFittingPTExpt = None
 if INSTALLED_TF:

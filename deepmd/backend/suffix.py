@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import functools
-import operator
 from pathlib import (
     Path,
 )
 
 from deepmd.backend.backend import (
     Backend,
+)
+from deepmd.pretrained.registry import (
+    pretrained_name,
 )
 
 
@@ -50,6 +51,12 @@ def format_model_suffix(
         raise ValueError("strict_prefer must be given when preferred_backend is given.")
     if isinstance(preferred_backend, str):
         preferred_backend = Backend.get_backend(preferred_backend)
+    if (
+        not strict_prefer
+        and (feature is None or feature & Backend.Feature.DEEP_EVAL)
+        and pretrained_name(str(filename)) is not None
+    ):
+        return filename
     if preferred_backend is not None and strict_prefer:
         all_backends = [preferred_backend]
     elif feature is None:
@@ -57,20 +64,10 @@ def format_model_suffix(
     else:
         all_backends = list(Backend.get_backends_by_feature(feature).values())
 
-    all_suffixes = set(
-        functools.reduce(
-            operator.iconcat, [backend.suffixes for backend in all_backends], []
-        )
-    )
-    pp = Path(filename)
-    # Match on a case-insensitive endswith, consistent with
-    # Backend.match_filename / detect_backend_by_model. This recognizes both
-    # ordinary dotted suffixes (e.g. ".pth") and whole-name aliases registered
-    # as suffixes by PretrainedBackend (e.g. "dpa-3.2-5m"), which Path().suffix
-    # would miss (Path("DPA-3.2-5M").suffix == ".2-5M").
-    fname = str(pp).lower()
-    if not any(fname.endswith(suffix) for suffix in all_suffixes):
-        if preferred_backend is not None:
-            return str(pp) + preferred_backend.suffixes[0]
-        raise ValueError(f"Unsupported model file format: {filename}")
-    return filename
+    name = str(Path(filename))
+    suffixes = tuple(suffix for backend in all_backends for suffix in backend.suffixes)
+    if name.lower().endswith(suffixes):
+        return filename
+    if preferred_backend is not None:
+        return name + preferred_backend.suffixes[0]
+    raise ValueError(f"Unsupported model file format: {filename}")

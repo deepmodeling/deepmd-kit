@@ -11,7 +11,7 @@ from deepmd.pt_expt.common import (
     to_torch_array,
     torch_module,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 

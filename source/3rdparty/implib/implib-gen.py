@@ -372,9 +372,7 @@ Examples:
                       help="Don't bind weak symbols", dest='no_weak_symbols',
                       action='store_true', default=False)
   parser.add_argument('--target',
-                      help="Target platform triple e.g. x86_64-unknown-linux-gnu or arm-none-eabi "
-                           "(atm x86_64, i[0-9]86, arm/armhf/armeabi, aarch64/armv8, "
-                           "mips/mipsel, mips64/mip64el and e2k are supported)",
+                      help="CUDA host architecture (x86_64, aarch64 or arm)",
                       default=os.uname()[-1])
   parser.add_argument('--symbol-list',
                       help="Path to file with symbols that should be present in wrapper "
@@ -398,16 +396,7 @@ Examples:
   dlsym_callback = args.dlsym_callback
   dlopen = args.dlopen
   lazy_load = args.lazy_load
-  if args.target.startswith('arm'):
-    target = 'arm'  # Handle armhf-..., armel-...
-  elif re.match(r'^i[0-9]86', args.target):
-    target = 'i386'
-  elif args.target.startswith('mips64'):
-    target = 'mips64'  # Handle mips64-..., mips64el-..., mips64le-...
-  elif args.target.startswith('mips'):
-    target = 'mips'  # Handle mips-..., mipsel-..., mipsle-...
-  else:
-    target = args.target.split('-')[0]
+  target = args.target
   quiet = args.quiet
   outdir = args.outdir
 

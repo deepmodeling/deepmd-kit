@@ -11,8 +11,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
   cancel-in-progress: true
 name: Test Python
+env:
+  CI_SPLITS: "12"
 jobs:
+  changes:
+    uses: ./.github/workflows/docs_only.yml
+    permissions:
+      contents: read
+
   testpython:
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     name: Test Python
     runs-on: ubuntu-22.04
     strategy:
@@ -33,7 +42,8 @@ jobs:
           source/install/uv_with_retry.sh pip install --system openmpi --group pin_tensorflow_cpu --group pin_pytorch_cpu --torch-backend cpu
           export TENSORFLOW_ROOT=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("tensorflow").origin).parent)')
           export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
-          source/install/uv_with_retry.sh pip install --system -e .[test,jax,torch] mpi4py --group pin_jax_cpu
+          . source/install/build_parallel.sh
+          source/install/uv_with_retry.sh pip install --system -e .[test,jax,torch] mpi4py tensorboard --group pin_jax_cpu
           source/install/uv_with_retry.sh pip install --system --find-links "https://www.paddlepaddle.org.cn/packages/nightly/cpu/paddlepaddle/" --index-url https://pypi.org/simple --trusted-host www.paddlepaddle.org.cn --trusted-host paddlepaddle.org.cn paddlepaddle==3.4.0.dev20260310
         env:
           # Please note that uv has some issues with finding
@@ -49,83 +59,59 @@ jobs:
           CMAKE_POLICY_VERSION_MINIMUM: 3.5
           UV_HTTP_TIMEOUT: 120
       - run: dp --version
-      - name: Get durations from cache
-        uses: actions/cache@v6
+      - name: Restore durations for each test environment
+        uses: actions/cache/restore@v6.1.0
         with:
           path: .test_durations
-          # the key must never match, even when restarting workflows, as that
-          # will cause durations to get out of sync between groups, the
-          # combined durations will be loaded if available
-          key: test4-durations-split-${{ github.run_id }}-${{ github.run_number }}-${{ github.run_attempt }}-${{ matrix.python }}-${{ matrix.group }}
-          restore-keys: |
-            test4-durations-combined-${{ matrix.python }}-${{ github.sha }}
-            test4-durations-combined-${{ matrix.python }}
-      - name: Prepare independent duration inputs
+          key: test5-durations-${{ matrix.python }}-${{ github.sha }}
+          restore-keys: test5-durations-${{ matrix.python }}-
+      # Graph and eager modes share some test IDs but execute different backends.
+      - name: Test Python
         run: |
-          for output in main tf2 jax2tf consistent_tf2; do
-            if [ -f .test_durations ]; then
-              cp .test_durations ".test_durations_${output}"
-            fi
-          done
-      # Keep fixture-sharing classes/modules together, then balance those
-      # indivisible units by their recorded durations.
-      - run: python -m pytest -p source.tests.ci_split --cov=deepmd source/tests --ignore=source/tests/tf2 --ci-splits 12 --ci-group ${{ matrix.group }} --store-durations --clean-durations --durations-path=.test_durations_main
+          mkdir -p .test_durations
+          python -m pytest -p source.tests.ci_split --cov=deepmd \
+            source/tests --ignore=source/tests/tf2 \
+            --ci-splits "$CI_SPLITS" --ci-group ${{ matrix.group }} \
+            --store-durations --clean-durations --durations-path=.test_durations/main.json
         env:
           NUM_WORKERS: 0
           DP_CI_IMPORT_PADDLE_BEFORE_TF: 1
           FLAGS_use_stride_compute_kernel: 0
       - name: Test TF2 eager mode
-        run: |
-          run_pytest_allow_no_tests() {
-            local durations_path=$1
-            shift
-            set +e
-            pytest "$@" \
-              --store-durations \
-              --clean-durations \
-              --durations-path="$durations_path"
-            local status=$?
-            set -e
-            if [ "$status" -eq 5 ]; then
-              # pytest-split may leave an individual shard with no selected
-              # tests after path/-k filtering. Other shards still cover the
-              # selected tests, so do not fail the whole matrix for exit 5.
-              printf '{}\n' > "$durations_path"
-              return 0
-            fi
-            return "$status"
-          }
-
-          run_pytest_allow_no_tests .test_durations_tf2 \
-            --cov=deepmd --cov-append \
-            source/tests/tf2 \
-            --splits 12 \
-            --group ${{ matrix.group }}
-          run_pytest_allow_no_tests .test_durations_jax2tf \
-            --cov=deepmd --cov-append \
-            source/tests/consistent/io/test_io.py \
-            source/jax2tf_tests \
-            --splits 12 \
-            --group ${{ matrix.group }}
-          run_pytest_allow_no_tests .test_durations_consistent_tf2 \
-            --cov=deepmd --cov-append \
-            source/tests/consistent \
-            -k tf2 \
-            --splits 12 \
-            --group ${{ matrix.group }}
+        run: >-
+          python -m pytest -p source.tests.ci_split --cov=deepmd --cov-append
+          source/tests/tf2 source/jax2tf_tests source/tests/consistent
+          -k 'tf2 or jax2tf_tests or test_io.py'
+          --ci-splits "$CI_SPLITS" --ci-group ${{ matrix.group }}
+          --store-durations --clean-durations --durations-path=.test_durations/eager.json
         env:
           NUM_WORKERS: 0
           DP_TEST_TF2_ONLY: 1
           DP_DTYPE_PROMOTION_STRICT: 1
           DP_CI_IMPORT_PADDLE_BEFORE_TF: 1
-      - name: Combine shard durations
-        run: jq -s 'reduce .[] as $durations ({}; . * $durations)' .test_durations_main .test_durations_tf2 .test_durations_jax2tf .test_durations_consistent_tf2 > .test_durations_${{ matrix.group }}
+      - name: Test sharded JAX training on two logical CPU devices
+        if: matrix.python == '3.13' && matrix.group == 1
+        env:
+          JAX_PLATFORMS: cpu
+          XLA_FLAGS: --xla_force_host_platform_device_count=2
+          DP_CI_IMPORT_PADDLE_BEFORE_TF: 1
+          NUM_WORKERS: 0
+        run: |
+          python -m pytest --cov=deepmd --cov-append --junitxml=jax-cpu.xml \
+            source/tests/jax/test_distributed_training.py source/tests/jax/test_grouped_loss.py
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse("jax-cpu.xml").find(".//testsuite")
+          assert suite.get("skipped") == "0", suite.attrib
+          PY
       - name: Upload partial durations
         uses: actions/upload-artifact@v7
         with:
           name: split-${{ matrix.python }}-${{ matrix.group }}
-          path: .test_durations_${{ matrix.group }}
+          path: .test_durations
           include-hidden-files: true
+          if-no-files-found: error
       - name: Upload coverage to Codecov (non-blocking)
         uses: codecov/codecov-action@v7
         continue-on-error: true
@@ -144,25 +130,33 @@ jobs:
         python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.10"]' || '["3.10", "3.13"]') }}
     needs: testpython
     steps:
-      - name: Get durations from cache
-        uses: actions/cache@v6
-        with:
-          path: .test_durations
-          # key won't match during the first run for the given commit, but
-          # restore-key will if there's a previous stored durations file,
-          # so cache will both be loaded and stored
-          key: test4-durations-combined-${{ matrix.python }}-${{ github.sha }}
-          restore-keys: test4-durations-combined-${{ matrix.python }}
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
           pattern: split-${{ matrix.python }}-*
-          merge-multiple: true
-      - name: Combine test durations
-        run: jq -s 'reduce .[] as $durations ({}; . * $durations)' .test_durations_* > .test_durations
+          path: shards
+      - name: Combine disjoint shards for each environment
+        run: |
+          mkdir -p .test_durations
+          for mode in main eager; do
+            jq -s --argjson count "$CI_SPLITS" '
+              if length != $count then error("missing duration shard")
+              elif (map(.assignment // error("missing shard assignment")) | unique | length) != 1
+              then error("inconsistent shard assignments, rerun all jobs")
+              else map(.durations // error("missing shard timings")) end |
+              add as $all |
+              if ($all | length) != (map(length) | add) then error("duplicate test ID across shards")
+              else $all end
+            ' shards/*/"$mode.json" > ".test_durations/$mode.json"
+          done
+      - name: Cache combined durations
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .test_durations
+          key: test5-durations-${{ matrix.python }}-${{ github.sha }}
   pass:
     name: Pass testing Python
-    needs: [testpython, update_durations]
+    needs: [changes, testpython, update_durations]
     runs-on: ubuntu-slim
     if: always()
     steps:
@@ -170,3 +164,4 @@ jobs:
         uses: re-actors/alls-green@release/v1
         with:
           jobs: ${{ toJSON(needs) }}
+          allowed-skips: ${{ needs.changes.outputs.docs_only == 'true' && 'testpython, update_durations' || '' }}

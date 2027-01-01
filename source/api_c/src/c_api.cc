@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "c_api.h"
 
+#include <algorithm>
 #include <limits>
 #include <numeric>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "DataModifier.h"
@@ -239,6 +241,82 @@ void DP_DeleteDipoleChargeModifier(DP_DipoleChargeModifier* dcm) { delete dcm; }
 
 }  // extern "C"
 
+namespace {
+template <typename T>
+std::vector<T> input_values(const T* values, std::size_t count) {
+  return values && count ? std::vector<T>(values, values + count)
+                         : std::vector<T>{};
+}
+
+template <typename T>
+struct FrameInputs {
+  std::vector<T> coord, spin, cell, fparam, aparam;
+  std::vector<int> types;
+  std::vector<double> charge_spin;
+
+  template <class Model>
+  void read(Model& model,
+            int nframes,
+            int natoms,
+            int nghost,
+            const T* positions,
+            const T* moments,
+            const int* atype,
+            const T* box,
+            const T* fp,
+            const T* ap,
+            const T* state,
+            bool mixed = false) {
+    if (nframes <= 0 || natoms < 0 || nghost < 0 || nghost > natoms) {
+      throw deepmd::deepmd_exception(
+          "Expected nframes > 0 and 0 <= nghost <= natoms.");
+    }
+    const auto frames = static_cast<std::size_t>(nframes);
+    const auto rows = frames * natoms;
+    if (rows && (!positions || !atype)) {
+      throw deepmd::deepmd_exception(
+          "Each atom requires coordinates and a type.");
+    }
+    constexpr bool magnetic = std::is_same<Model, DP_DeepSpin>::value ||
+                              std::is_same<Model, DP_DeepSpinModelDevi>::value;
+    if (magnetic && rows && !moments) {
+      throw deepmd::deepmd_exception("Each atom requires a spin.");
+    }
+    coord = input_values(positions, rows * 3);
+    spin = input_values(moments, rows * 3);
+    types = input_values(atype, mixed ? rows : natoms);
+    cell = input_values(box, frames * 9);
+    fparam = input_values(fp, frames * model.dfparam);
+    const auto sites = model.aparam_nall ? natoms : natoms - nghost;
+    if (ap && model.daparam) {
+      if (frames * sites > aparam.max_size() / model.daparam) {
+        throw deepmd::deepmd_exception("Atomic parameter array is too large.");
+      }
+      aparam = input_values(ap, frames * sites * model.daparam);
+    }
+    if (state) {
+      charge_spin.assign(state, state + frames * model.dp.dim_chg_spin());
+    }
+  }
+};
+
+template <class T>
+void copy_result(T* destination, const std::vector<T>& values) {
+  if (destination) {
+    std::copy(values.begin(), values.end(), destination);
+  }
+}
+
+template <class T>
+void copy_result(T* destination, const std::vector<std::vector<T>>& models) {
+  if (destination) {
+    for (const auto& values : models) {
+      destination = std::copy(values.begin(), values.end(), destination);
+    }
+  }
+}
+}  // namespace
+
 template <typename VALUETYPE>
 inline void DP_DeepPotCompute_variant(DP_DeepPot* dp,
                                       const int nframes,
@@ -254,55 +332,26 @@ inline void DP_DeepPotCompute_variant(DP_DeepPot* dp,
                                       VALUETYPE* atomic_energy,
                                       VALUETYPE* atomic_virial,
                                       const VALUETYPE* charge_spin = nullptr) {
-  // init C++ vectors from C arrays
-  std::vector<VALUETYPE> coord_(coord, coord + nframes * natoms * 3);
-  std::vector<int> atype_(atype, atype + natoms);
-  std::vector<VALUETYPE> cell_;
-  if (cell) {
-    // pbc
-    cell_.assign(cell, cell + nframes * 9);
-  }
-  std::vector<VALUETYPE> fparam_;
-  if (fparam) {
-    fparam_.assign(fparam, fparam + nframes * dp->dfparam);
-  }
-  std::vector<VALUETYPE> aparam_;
-  if (aparam) {
-    aparam_.assign(aparam, aparam + nframes * natoms * dp->daparam);
-  }
-  // charge_spin is converted to double for the api_cc::DeepPot interface
-  // (the compute backend stores/uses charge_spin as float64).
-  std::vector<double> charge_spin_;
-  if (charge_spin) {
-    charge_spin_.assign(charge_spin,
-                        charge_spin + nframes * dp->dp.dim_chg_spin());
-  }
+  FrameInputs<VALUETYPE> input;
+  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, 0, coord, nullptr, atype,
+                                cell, fparam, aparam, charge_spin));
   std::vector<double> e;
   std::vector<VALUETYPE> f, v, ae, av;
 
   if (atomic_energy || atomic_virial) {
-    DP_REQUIRES_OK(dp, dp->dp.compute(e, f, v, ae, av, coord_, atype_, cell_,
-                                      fparam_, aparam_, charge_spin_));
+    DP_REQUIRES_OK(dp, dp->dp.compute(e, f, v, ae, av, input.coord, input.types,
+                                      input.cell, input.fparam, input.aparam,
+                                      input.charge_spin));
   } else {
-    DP_REQUIRES_OK(dp, dp->dp.compute(e, f, v, coord_, atype_, cell_, fparam_,
-                                      aparam_, charge_spin_));
+    DP_REQUIRES_OK(
+        dp, dp->dp.compute(e, f, v, input.coord, input.types, input.cell,
+                           input.fparam, input.aparam, input.charge_spin));
   }
-  // copy from C++ vectors to C arrays, if not NULL pointer
-  if (energy) {
-    std::copy(e.begin(), e.end(), energy);
-  }
-  if (force) {
-    std::copy(f.begin(), f.end(), force);
-  }
-  if (virial) {
-    std::copy(v.begin(), v.end(), virial);
-  }
-  if (atomic_energy) {
-    std::copy(ae.begin(), ae.end(), atomic_energy);
-  }
-  if (atomic_virial) {
-    std::copy(av.begin(), av.end(), atomic_virial);
-  }
+  copy_result(energy, e);
+  copy_result(force, f);
+  copy_result(virial, v);
+  copy_result(atomic_energy, ae);
+  copy_result(atomic_virial, av);
 }
 
 template void DP_DeepPotCompute_variant<double>(DP_DeepPot* dp,
@@ -352,54 +401,28 @@ inline void DP_DeepSpinCompute_variant(DP_DeepSpin* dp,
                                        VALUETYPE* atomic_energy,
                                        VALUETYPE* atomic_virial,
                                        const VALUETYPE* charge_spin = nullptr) {
-  // init C++ vectors from C arrays
-  std::vector<VALUETYPE> coord_(coord, coord + nframes * natoms * 3);
-  std::vector<VALUETYPE> spin_(spin, spin + nframes * natoms * 3);
-  std::vector<int> atype_(atype, atype + natoms);
-  std::vector<VALUETYPE> cell_;
-  if (cell) {
-    // pbc
-    cell_.assign(cell, cell + nframes * 9);
-  }
-  std::vector<VALUETYPE> fparam_;
-  if (fparam) {
-    fparam_.assign(fparam, fparam + nframes * dp->dfparam);
-  }
-  std::vector<VALUETYPE> aparam_;
-  if (aparam) {
-    aparam_.assign(aparam, aparam + nframes * natoms * dp->daparam);
-  }
-  // charge_spin is converted to double for the api_cc::DeepSpin interface
-  // (the compute backend stores/uses charge_spin as float64).
-  std::vector<double> charge_spin_;
-  if (charge_spin) {
-    charge_spin_.assign(charge_spin,
-                        charge_spin + nframes * dp->dp.dim_chg_spin());
-  }
+  FrameInputs<VALUETYPE> input;
+  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, 0, coord, spin, atype,
+                                cell, fparam, aparam, charge_spin));
   std::vector<double> e;
   std::vector<VALUETYPE> f, fm, v, ae, av;
 
-  DP_REQUIRES_OK(dp, dp->dp.compute(e, f, fm, v, ae, av, coord_, spin_, atype_,
-                                    cell_, fparam_, aparam_, charge_spin_));
-  // copy from C++ vectors to C arrays, if not NULL pointer
-  if (energy) {
-    std::copy(e.begin(), e.end(), energy);
+  if (atomic_energy || atomic_virial) {
+    DP_REQUIRES_OK(
+        dp, dp->dp.compute(e, f, fm, v, ae, av, input.coord, input.spin,
+                           input.types, input.cell, input.fparam, input.aparam,
+                           input.charge_spin));
+  } else {
+    DP_REQUIRES_OK(dp, dp->dp.compute(e, f, fm, v, input.coord, input.spin,
+                                      input.types, input.cell, input.fparam,
+                                      input.aparam, input.charge_spin));
   }
-  if (force) {
-    std::copy(f.begin(), f.end(), force);
-  }
-  if (force_mag) {
-    std::copy(fm.begin(), fm.end(), force_mag);
-  }
-  if (virial) {
-    std::copy(v.begin(), v.end(), virial);
-  }
-  if (atomic_energy) {
-    std::copy(ae.begin(), ae.end(), atomic_energy);
-  }
-  if (atomic_virial) {
-    std::copy(av.begin(), av.end(), atomic_virial);
-  }
+  copy_result(energy, e);
+  copy_result(force, f);
+  copy_result(force_mag, fm);
+  copy_result(virial, v);
+  copy_result(atomic_energy, ae);
+  copy_result(atomic_virial, av);
 }
 
 template void DP_DeepSpinCompute_variant<double>(DP_DeepSpin* dp,
@@ -455,60 +478,28 @@ inline void DP_DeepPotComputeNList_variant(
     VALUETYPE* atomic_energy,
     VALUETYPE* atomic_virial,
     const VALUETYPE* charge_spin = nullptr) {
-  // init C++ vectors from C arrays
-  std::vector<VALUETYPE> coord_(coord, coord + nframes * natoms * 3);
-  std::vector<int> atype_(atype, atype + natoms);
-  std::vector<VALUETYPE> cell_;
-  if (cell) {
-    // pbc
-    cell_.assign(cell, cell + nframes * 9);
-  }
-  std::vector<VALUETYPE> fparam_;
-  if (fparam) {
-    fparam_.assign(fparam, fparam + nframes * dp->dfparam);
-  }
-  std::vector<VALUETYPE> aparam_;
-  if (aparam) {
-    aparam_.assign(aparam,
-                   aparam + nframes *
-                                (dp->aparam_nall ? natoms : (natoms - nghost)) *
-                                dp->daparam);
-  }
-  // charge_spin is converted to double for the api_cc::DeepPot interface
-  // (the compute backend stores/uses charge_spin as float64).
-  std::vector<double> charge_spin_;
-  if (charge_spin) {
-    charge_spin_.assign(charge_spin,
-                        charge_spin + nframes * dp->dp.dim_chg_spin());
-  }
+  FrameInputs<VALUETYPE> input;
+  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, nghost, coord, nullptr,
+                                atype, cell, fparam, aparam, charge_spin));
   std::vector<double> e;
   std::vector<VALUETYPE> f, v, ae, av;
 
   if (atomic_energy || atomic_virial) {
     DP_REQUIRES_OK(
-        dp, dp->dp.compute(e, f, v, ae, av, coord_, atype_, cell_, nghost,
-                           nlist->nl, ago, fparam_, aparam_, charge_spin_));
+        dp, dp->dp.compute(e, f, v, ae, av, input.coord, input.types,
+                           input.cell, nghost, nlist->nl, ago, input.fparam,
+                           input.aparam, input.charge_spin));
   } else {
     DP_REQUIRES_OK(
-        dp, dp->dp.compute(e, f, v, coord_, atype_, cell_, nghost, nlist->nl,
-                           ago, fparam_, aparam_, charge_spin_));
+        dp, dp->dp.compute(e, f, v, input.coord, input.types, input.cell,
+                           nghost, nlist->nl, ago, input.fparam, input.aparam,
+                           input.charge_spin));
   }
-  // copy from C++ vectors to C arrays, if not NULL pointer
-  if (energy) {
-    std::copy(e.begin(), e.end(), energy);
-  }
-  if (force) {
-    std::copy(f.begin(), f.end(), force);
-  }
-  if (virial) {
-    std::copy(v.begin(), v.end(), virial);
-  }
-  if (atomic_energy) {
-    std::copy(ae.begin(), ae.end(), atomic_energy);
-  }
-  if (atomic_virial) {
-    std::copy(av.begin(), av.end(), atomic_virial);
-  }
+  copy_result(energy, e);
+  copy_result(force, f);
+  copy_result(virial, v);
+  copy_result(atomic_energy, ae);
+  copy_result(atomic_virial, av);
 }
 
 template void DP_DeepPotComputeNList_variant<double>(DP_DeepPot* dp,
@@ -569,57 +560,29 @@ inline void DP_DeepSpinComputeNList_variant(
     VALUETYPE* atomic_energy,
     VALUETYPE* atomic_virial,
     const VALUETYPE* charge_spin = nullptr) {
-  // init C++ vectors from C arrays
-  std::vector<VALUETYPE> coord_(coord, coord + nframes * natoms * 3);
-  std::vector<VALUETYPE> spin_(spin, spin + nframes * natoms * 3);
-  std::vector<int> atype_(atype, atype + natoms);
-  std::vector<VALUETYPE> cell_;
-  if (cell) {
-    // pbc
-    cell_.assign(cell, cell + nframes * 9);
-  }
-  std::vector<VALUETYPE> fparam_;
-  if (fparam) {
-    fparam_.assign(fparam, fparam + nframes * dp->dfparam);
-  }
-  std::vector<VALUETYPE> aparam_;
-  if (aparam) {
-    aparam_.assign(aparam,
-                   aparam + nframes *
-                                (dp->aparam_nall ? natoms : (natoms - nghost)) *
-                                dp->daparam);
-  }
-  // charge_spin is converted to double for the api_cc::DeepSpin interface
-  // (the compute backend stores/uses charge_spin as float64).
-  std::vector<double> charge_spin_;
-  if (charge_spin) {
-    charge_spin_.assign(charge_spin,
-                        charge_spin + nframes * dp->dp.dim_chg_spin());
-  }
+  FrameInputs<VALUETYPE> input;
+  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, nghost, coord, spin,
+                                atype, cell, fparam, aparam, charge_spin));
   std::vector<double> e;
   std::vector<VALUETYPE> f, fm, v, ae, av;
-  DP_REQUIRES_OK(dp, dp->dp.compute(e, f, fm, v, ae, av, coord_, spin_, atype_,
-                                    cell_, nghost, nlist->nl, ago, fparam_,
-                                    aparam_, charge_spin_));
-  // copy from C++ vectors to C arrays, if not NULL pointer
-  if (energy) {
-    std::copy(e.begin(), e.end(), energy);
+
+  if (atomic_energy || atomic_virial) {
+    DP_REQUIRES_OK(
+        dp, dp->dp.compute(e, f, fm, v, ae, av, input.coord, input.spin,
+                           input.types, input.cell, nghost, nlist->nl, ago,
+                           input.fparam, input.aparam, input.charge_spin));
+  } else {
+    DP_REQUIRES_OK(
+        dp, dp->dp.compute(e, f, fm, v, input.coord, input.spin, input.types,
+                           input.cell, nghost, nlist->nl, ago, input.fparam,
+                           input.aparam, input.charge_spin));
   }
-  if (force) {
-    std::copy(f.begin(), f.end(), force);
-  }
-  if (force_mag) {
-    std::copy(fm.begin(), fm.end(), force_mag);
-  }
-  if (virial) {
-    std::copy(v.begin(), v.end(), virial);
-  }
-  if (atomic_energy) {
-    std::copy(ae.begin(), ae.end(), atomic_energy);
-  }
-  if (atomic_virial) {
-    std::copy(av.begin(), av.end(), atomic_virial);
-  }
+  copy_result(energy, e);
+  copy_result(force, f);
+  copy_result(force_mag, fm);
+  copy_result(virial, v);
+  copy_result(atomic_energy, ae);
+  copy_result(atomic_virial, av);
 }
 template void DP_DeepSpinComputeNList_variant<double>(
     DP_DeepSpin* dp,
@@ -675,44 +638,26 @@ inline void DP_DeepPotComputeMixedType_variant(DP_DeepPot* dp,
                                                VALUETYPE* virial,
                                                VALUETYPE* atomic_energy,
                                                VALUETYPE* atomic_virial) {
-  // init C++ vectors from C arrays
-  std::vector<VALUETYPE> coord_(coord, coord + nframes * natoms * 3);
-  std::vector<int> atype_(atype, atype + nframes * natoms);
-  std::vector<VALUETYPE> cell_;
-  if (cell) {
-    // pbc
-    cell_.assign(cell, cell + nframes * 9);
-  }
-  std::vector<VALUETYPE> fparam_;
-  if (fparam) {
-    fparam_.assign(fparam, fparam + nframes * dp->dfparam);
-  }
-  std::vector<VALUETYPE> aparam_;
-  if (aparam) {
-    aparam_.assign(aparam, aparam + nframes * natoms * dp->daparam);
-  }
+  FrameInputs<VALUETYPE> input;
+  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, 0, coord, nullptr, atype,
+                                cell, fparam, aparam, nullptr, true));
   std::vector<double> e;
   std::vector<VALUETYPE> f, v, ae, av;
 
-  DP_REQUIRES_OK(
-      dp, dp->dp.compute_mixed_type(e, f, v, ae, av, nframes, coord_, atype_,
-                                    cell_, fparam_, aparam_));
-  // copy from C++ vectors to C arrays, if not NULL pointer
-  if (energy) {
-    std::copy(e.begin(), e.end(), energy);
+  if (atomic_energy || atomic_virial) {
+    DP_REQUIRES_OK(dp, dp->dp.compute_mixed_type(
+                           e, f, v, ae, av, nframes, input.coord, input.types,
+                           input.cell, input.fparam, input.aparam));
+  } else {
+    DP_REQUIRES_OK(dp, dp->dp.compute_mixed_type(e, f, v, nframes, input.coord,
+                                                 input.types, input.cell,
+                                                 input.fparam, input.aparam));
   }
-  if (force) {
-    std::copy(f.begin(), f.end(), force);
-  }
-  if (virial) {
-    std::copy(v.begin(), v.end(), virial);
-  }
-  if (atomic_energy) {
-    std::copy(ae.begin(), ae.end(), atomic_energy);
-  }
-  if (atomic_virial) {
-    std::copy(av.begin(), av.end(), atomic_virial);
-  }
+  copy_result(energy, e);
+  copy_result(force, f);
+  copy_result(virial, v);
+  copy_result(atomic_energy, ae);
+  copy_result(atomic_virial, av);
 }
 
 template void DP_DeepPotComputeMixedType_variant<double>(DP_DeepPot* dp,
@@ -742,15 +687,6 @@ template void DP_DeepPotComputeMixedType_variant<float>(DP_DeepPot* dp,
                                                         float* virial,
                                                         float* atomic_energy,
                                                         float* atomic_virial);
-
-template <typename VALUETYPE>
-inline void flatten_vector(std::vector<VALUETYPE>& onedv,
-                           const std::vector<std::vector<VALUETYPE>>& twodv) {
-  onedv.clear();
-  for (size_t ii = 0; ii < twodv.size(); ++ii) {
-    onedv.insert(onedv.end(), twodv[ii].begin(), twodv[ii].end());
-  }
-}
 
 namespace {
 
@@ -825,64 +761,26 @@ void DP_DeepPotModelDeviCompute_variant(
   if (!validate_model_devi_nframes(dp, nframes)) {
     return;
   }
-  // init C++ vectors from C arrays
-  std::vector<VALUETYPE> coord_(coord, coord + natoms * 3);
-  std::vector<int> atype_(atype, atype + natoms);
-  std::vector<VALUETYPE> cell_;
-  if (cell) {
-    // pbc
-    cell_.assign(cell, cell + 9);
-  }
-  std::vector<VALUETYPE> fparam_;
-  if (fparam) {
-    fparam_.assign(fparam, fparam + dp->dfparam);
-  }
-  std::vector<VALUETYPE> aparam_;
-  if (aparam) {
-    aparam_.assign(aparam, aparam + nframes * natoms * dp->daparam);
-  }
-  // charge_spin is converted to double for the api_cc::DeepPot interface
-  // (the compute backend stores/uses charge_spin as float64).
-  std::vector<double> charge_spin_;
-  if (charge_spin) {
-    charge_spin_.assign(charge_spin,
-                        charge_spin + nframes * dp->dp.dim_chg_spin());
-  }
-  // different from DeepPot
+  FrameInputs<VALUETYPE> input;
+  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, 0, coord, nullptr, atype,
+                                cell, fparam, aparam, charge_spin));
   std::vector<double> e;
   std::vector<std::vector<VALUETYPE>> f, v, ae, av;
 
   if (atomic_energy || atomic_virial) {
-    DP_REQUIRES_OK(dp, dp->dp.compute(e, f, v, ae, av, coord_, atype_, cell_,
-                                      fparam_, aparam_, charge_spin_));
+    DP_REQUIRES_OK(dp, dp->dp.compute(e, f, v, ae, av, input.coord, input.types,
+                                      input.cell, input.fparam, input.aparam,
+                                      input.charge_spin));
   } else {
-    DP_REQUIRES_OK(dp, dp->dp.compute(e, f, v, coord_, atype_, cell_, fparam_,
-                                      aparam_, charge_spin_));
+    DP_REQUIRES_OK(
+        dp, dp->dp.compute(e, f, v, input.coord, input.types, input.cell,
+                           input.fparam, input.aparam, input.charge_spin));
   }
-  // 2D vector to 2D array, flatten first
-  if (energy) {
-    std::copy(e.begin(), e.end(), energy);
-  }
-  if (force) {
-    std::vector<VALUETYPE> f_flat;
-    flatten_vector(f_flat, f);
-    std::copy(f_flat.begin(), f_flat.end(), force);
-  }
-  if (virial) {
-    std::vector<VALUETYPE> v_flat;
-    flatten_vector(v_flat, v);
-    std::copy(v_flat.begin(), v_flat.end(), virial);
-  }
-  if (atomic_energy) {
-    std::vector<VALUETYPE> ae_flat;
-    flatten_vector(ae_flat, ae);
-    std::copy(ae_flat.begin(), ae_flat.end(), atomic_energy);
-  }
-  if (atomic_virial) {
-    std::vector<VALUETYPE> av_flat;
-    flatten_vector(av_flat, av);
-    std::copy(av_flat.begin(), av_flat.end(), atomic_virial);
-  }
+  copy_result(energy, e);
+  copy_result(force, f);
+  copy_result(virial, v);
+  copy_result(atomic_energy, ae);
+  copy_result(atomic_virial, av);
 }
 
 template void DP_DeepPotModelDeviCompute_variant<double>(
@@ -938,71 +836,28 @@ void DP_DeepSpinModelDeviCompute_variant(
   if (!validate_model_devi_nframes(dp, nframes)) {
     return;
   }
-  // init C++ vectors from C arrays
-  std::vector<VALUETYPE> coord_(coord, coord + natoms * 3);
-  std::vector<VALUETYPE> spin_(spin, spin + natoms * 3);
-  std::vector<int> atype_(atype, atype + natoms);
-  std::vector<VALUETYPE> cell_;
-  if (cell) {
-    // pbc
-    cell_.assign(cell, cell + 9);
-  }
-  std::vector<VALUETYPE> fparam_;
-  if (fparam) {
-    fparam_.assign(fparam, fparam + dp->dfparam);
-  }
-  std::vector<VALUETYPE> aparam_;
-  if (aparam) {
-    aparam_.assign(aparam, aparam + nframes * natoms * dp->daparam);
-  }
-  // charge_spin is converted to double for the api_cc::DeepSpinModelDevi
-  // interface (the compute backend stores/uses charge_spin as float64).
-  std::vector<double> charge_spin_;
-  if (charge_spin) {
-    charge_spin_.assign(charge_spin,
-                        charge_spin + nframes * dp->dp.dim_chg_spin());
-  }
-  // different from DeepPot
+  FrameInputs<VALUETYPE> input;
+  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, 0, coord, spin, atype,
+                                cell, fparam, aparam, charge_spin));
   std::vector<double> e;
   std::vector<std::vector<VALUETYPE>> f, fm, v, ae, av;
 
   if (atomic_energy || atomic_virial) {
     DP_REQUIRES_OK(
-        dp, dp->dp.compute(e, f, fm, v, ae, av, coord_, spin_, atype_, cell_,
-                           fparam_, aparam_, charge_spin_));
+        dp, dp->dp.compute(e, f, fm, v, ae, av, input.coord, input.spin,
+                           input.types, input.cell, input.fparam, input.aparam,
+                           input.charge_spin));
   } else {
-    DP_REQUIRES_OK(dp, dp->dp.compute(e, f, fm, v, coord_, spin_, atype_, cell_,
-                                      fparam_, aparam_, charge_spin_));
+    DP_REQUIRES_OK(dp, dp->dp.compute(e, f, fm, v, input.coord, input.spin,
+                                      input.types, input.cell, input.fparam,
+                                      input.aparam, input.charge_spin));
   }
-  // 2D vector to 2D array, flatten first
-  if (energy) {
-    std::copy(e.begin(), e.end(), energy);
-  }
-  if (force) {
-    std::vector<VALUETYPE> f_flat;
-    flatten_vector(f_flat, f);
-    std::copy(f_flat.begin(), f_flat.end(), force);
-  }
-  if (force_mag) {
-    std::vector<VALUETYPE> fm_flat;
-    flatten_vector(fm_flat, fm);
-    std::copy(fm_flat.begin(), fm_flat.end(), force_mag);
-  }
-  if (virial) {
-    std::vector<VALUETYPE> v_flat;
-    flatten_vector(v_flat, v);
-    std::copy(v_flat.begin(), v_flat.end(), virial);
-  }
-  if (atomic_energy) {
-    std::vector<VALUETYPE> ae_flat;
-    flatten_vector(ae_flat, ae);
-    std::copy(ae_flat.begin(), ae_flat.end(), atomic_energy);
-  }
-  if (atomic_virial) {
-    std::vector<VALUETYPE> av_flat;
-    flatten_vector(av_flat, av);
-    std::copy(av_flat.begin(), av_flat.end(), atomic_virial);
-  }
+  copy_result(energy, e);
+  copy_result(force, f);
+  copy_result(force_mag, fm);
+  copy_result(virial, v);
+  copy_result(atomic_energy, ae);
+  copy_result(atomic_virial, av);
 }
 
 template void DP_DeepSpinModelDeviCompute_variant<double>(
@@ -1063,68 +918,28 @@ void DP_DeepPotModelDeviComputeNList_variant(
   if (!validate_model_devi_nframes(dp, nframes)) {
     return;
   }
-  // init C++ vectors from C arrays
-  std::vector<VALUETYPE> coord_(coord, coord + natoms * 3);
-  std::vector<int> atype_(atype, atype + natoms);
-  std::vector<VALUETYPE> cell_;
-  if (cell) {
-    // pbc
-    cell_.assign(cell, cell + 9);
-  }
-  std::vector<VALUETYPE> fparam_;
-  if (fparam) {
-    fparam_.assign(fparam, fparam + dp->dfparam);
-  }
-  std::vector<VALUETYPE> aparam_;
-  if (aparam) {
-    aparam_.assign(
-        aparam,
-        aparam + (dp->aparam_nall ? natoms : (natoms - nghost)) * dp->daparam);
-  }
-  // charge_spin is converted to double for the api_cc::DeepPot interface
-  // (the compute backend stores/uses charge_spin as float64).
-  std::vector<double> charge_spin_;
-  if (charge_spin) {
-    charge_spin_.assign(charge_spin,
-                        charge_spin + nframes * dp->dp.dim_chg_spin());
-  }
-  // different from DeepPot
+  FrameInputs<VALUETYPE> input;
+  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, nghost, coord, nullptr,
+                                atype, cell, fparam, aparam, charge_spin));
   std::vector<double> e;
   std::vector<std::vector<VALUETYPE>> f, v, ae, av;
 
   if (atomic_energy || atomic_virial) {
     DP_REQUIRES_OK(
-        dp, dp->dp.compute(e, f, v, ae, av, coord_, atype_, cell_, nghost,
-                           nlist->nl, ago, fparam_, aparam_, charge_spin_));
+        dp, dp->dp.compute(e, f, v, ae, av, input.coord, input.types,
+                           input.cell, nghost, nlist->nl, ago, input.fparam,
+                           input.aparam, input.charge_spin));
   } else {
     DP_REQUIRES_OK(
-        dp, dp->dp.compute(e, f, v, coord_, atype_, cell_, nghost, nlist->nl,
-                           ago, fparam_, aparam_, charge_spin_));
+        dp, dp->dp.compute(e, f, v, input.coord, input.types, input.cell,
+                           nghost, nlist->nl, ago, input.fparam, input.aparam,
+                           input.charge_spin));
   }
-  // 2D vector to 2D array, flatten first
-  if (energy) {
-    std::copy(e.begin(), e.end(), energy);
-  }
-  if (force) {
-    std::vector<VALUETYPE> f_flat;
-    flatten_vector(f_flat, f);
-    std::copy(f_flat.begin(), f_flat.end(), force);
-  }
-  if (virial) {
-    std::vector<VALUETYPE> v_flat;
-    flatten_vector(v_flat, v);
-    std::copy(v_flat.begin(), v_flat.end(), virial);
-  }
-  if (atomic_energy) {
-    std::vector<VALUETYPE> ae_flat;
-    flatten_vector(ae_flat, ae);
-    std::copy(ae_flat.begin(), ae_flat.end(), atomic_energy);
-  }
-  if (atomic_virial) {
-    std::vector<VALUETYPE> av_flat;
-    flatten_vector(av_flat, av);
-    std::copy(av_flat.begin(), av_flat.end(), atomic_virial);
-  }
+  copy_result(energy, e);
+  copy_result(force, f);
+  copy_result(virial, v);
+  copy_result(atomic_energy, ae);
+  copy_result(atomic_virial, av);
 }
 
 template void DP_DeepPotModelDeviComputeNList_variant<double>(
@@ -1190,73 +1005,28 @@ void DP_DeepSpinModelDeviComputeNList_variant(
   if (!validate_model_devi_nframes(dp, nframes)) {
     return;
   }
-  // init C++ vectors from C arrays
-  std::vector<VALUETYPE> coord_(coord, coord + natoms * 3);
-  std::vector<VALUETYPE> spin_(spin, spin + natoms * 3);
-  std::vector<int> atype_(atype, atype + natoms);
-  std::vector<VALUETYPE> cell_;
-  if (cell) {
-    // pbc
-    cell_.assign(cell, cell + 9);
-  }
-  std::vector<VALUETYPE> fparam_;
-  if (fparam) {
-    fparam_.assign(fparam, fparam + dp->dfparam);
-  }
-  std::vector<VALUETYPE> aparam_;
-  if (aparam) {
-    aparam_.assign(
-        aparam,
-        aparam + (dp->aparam_nall ? natoms : (natoms - nghost)) * dp->daparam);
-  }
-  // charge_spin is converted to double for the api_cc::DeepSpinModelDevi
-  // interface (the compute backend stores/uses charge_spin as float64).
-  std::vector<double> charge_spin_;
-  if (charge_spin) {
-    charge_spin_.assign(charge_spin,
-                        charge_spin + nframes * dp->dp.dim_chg_spin());
-  }
-  // different from DeepPot
+  FrameInputs<VALUETYPE> input;
+  DP_REQUIRES_OK(dp, input.read(*dp, nframes, natoms, nghost, coord, spin,
+                                atype, cell, fparam, aparam, charge_spin));
   std::vector<double> e;
   std::vector<std::vector<VALUETYPE>> f, fm, v, ae, av;
   if (atomic_energy || atomic_virial) {
-    DP_REQUIRES_OK(dp, dp->dp.compute(e, f, fm, v, ae, av, coord_, spin_,
-                                      atype_, cell_, nghost, nlist->nl, ago,
-                                      fparam_, aparam_, charge_spin_));
+    DP_REQUIRES_OK(
+        dp, dp->dp.compute(e, f, fm, v, ae, av, input.coord, input.spin,
+                           input.types, input.cell, nghost, nlist->nl, ago,
+                           input.fparam, input.aparam, input.charge_spin));
   } else {
     DP_REQUIRES_OK(
-        dp, dp->dp.compute(e, f, fm, v, coord_, spin_, atype_, cell_, nghost,
-                           nlist->nl, ago, fparam_, aparam_, charge_spin_));
+        dp, dp->dp.compute(e, f, fm, v, input.coord, input.spin, input.types,
+                           input.cell, nghost, nlist->nl, ago, input.fparam,
+                           input.aparam, input.charge_spin));
   }
-  // 2D vector to 2D array, flatten first
-  if (energy) {
-    std::copy(e.begin(), e.end(), energy);
-  }
-  if (force) {
-    std::vector<VALUETYPE> f_flat;
-    flatten_vector(f_flat, f);
-    std::copy(f_flat.begin(), f_flat.end(), force);
-  }
-  if (force_mag) {
-    std::vector<VALUETYPE> f_mag_flat;
-    flatten_vector(f_mag_flat, fm);
-    std::copy(f_mag_flat.begin(), f_mag_flat.end(), force_mag);
-  }
-  if (virial) {
-    std::vector<VALUETYPE> v_flat;
-    flatten_vector(v_flat, v);
-    std::copy(v_flat.begin(), v_flat.end(), virial);
-  }
-  if (atomic_energy) {
-    std::vector<VALUETYPE> ae_flat;
-    flatten_vector(ae_flat, ae);
-    std::copy(ae_flat.begin(), ae_flat.end(), atomic_energy);
-  }
-  if (atomic_virial) {
-    std::vector<VALUETYPE> av_flat;
-    flatten_vector(av_flat, av);
-    std::copy(av_flat.begin(), av_flat.end(), atomic_virial);
-  }
+  copy_result(energy, e);
+  copy_result(force, f);
+  copy_result(force_mag, fm);
+  copy_result(virial, v);
+  copy_result(atomic_energy, ae);
+  copy_result(atomic_virial, av);
 }
 template void DP_DeepSpinModelDeviComputeNList_variant<double>(
     DP_DeepSpinModelDevi* dp,
@@ -1832,16 +1602,87 @@ void DP_DPA4ComputeCanonicalGraphGPU(DP_DeepPot* dp,
                                      const double* d_coord,
                                      void* world,
                                      const double* box,
-                                     const int64_t nloc,
-                                     const int64_t nall_nodes,
-                                     const int64_t edge_storage,
+                                     int64_t nloc,
+                                     int64_t nall_nodes,
+                                     int64_t edge_storage,
                                      void* stream) {
+  DP_DPA4ComputeCanonicalGraphGPU2(
+      dp, d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
+      index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,
+      d_source_order, d_coord, world, nullptr, box, nloc, nall_nodes,
+      edge_storage, stream);
+}
+
+// API 32 accepts only the original seven swap fields.
+static DP_HaloExchange original_halo(const DP_HaloExchange* halo) {
+  DP_HaloExchange swaps{};
+  if (halo) {
+    swaps.nswap = halo->nswap;
+    swaps.sendproc = halo->sendproc;
+    swaps.recvproc = halo->recvproc;
+    swaps.sendnum = halo->sendnum;
+    swaps.recvnum = halo->recvnum;
+    swaps.firstrecv = halo->firstrecv;
+    swaps.d_sendlist = halo->d_sendlist;
+  }
+  return swaps;
+}
+
+void DP_DPA4ComputeCanonicalGraphGPU2(DP_DeepPot* dp,
+                                      double* d_atom_energy,
+                                      double* d_force,
+                                      double* d_virial,
+                                      double* d_atom_virial,
+                                      const int64_t* d_atype,
+                                      const void* d_source,
+                                      DP_CanonicalIndexWidth index_width,
+                                      const float* d_edge_vec,
+                                      const int64_t* d_destination_row_ptr,
+                                      const int64_t* d_source_row_ptr,
+                                      const int64_t* d_source_order,
+                                      const double* d_coord,
+                                      void* world,
+                                      const DP_HaloExchange* halo,
+                                      const double* box,
+                                      const int64_t nloc,
+                                      const int64_t nall_nodes,
+                                      const int64_t edge_storage,
+                                      void* stream) {
+  auto swaps = original_halo(halo);
+  DP_DPA4ComputeCanonicalGraphGPUStep(
+      dp, d_atom_energy, d_force, d_virial, d_atom_virial, d_atype, d_source,
+      index_width, d_edge_vec, d_destination_row_ptr, d_source_row_ptr,
+      d_source_order, d_coord, world, halo ? &swaps : nullptr, box, nloc,
+      nall_nodes, edge_storage, stream, nullptr);
+}
+
+void DP_DPA4ComputeCanonicalGraphGPUStep(DP_DeepPot* dp,
+                                         double* d_atom_energy,
+                                         double* d_force,
+                                         double* d_virial,
+                                         double* d_atom_virial,
+                                         const int64_t* d_atype,
+                                         const void* d_source,
+                                         DP_CanonicalIndexWidth index_width,
+                                         const float* d_edge_vec,
+                                         const int64_t* d_destination_row_ptr,
+                                         const int64_t* d_source_row_ptr,
+                                         const int64_t* d_source_order,
+                                         const double* d_coord,
+                                         void* world,
+                                         const DP_HaloExchange* halo,
+                                         const double* box,
+                                         const int64_t nloc,
+                                         const int64_t nall_nodes,
+                                         const int64_t edge_storage,
+                                         void* stream,
+                                         const DP_CanonicalStep* step) {
   DP_REQUIRES_OK(
       dp, dp->dp.compute_canonical_graph_gpu(
               d_atom_energy, d_force, d_virial, d_atom_virial, d_atype,
               d_source, index_width, d_edge_vec, d_destination_row_ptr,
-              d_source_row_ptr, d_source_order, d_coord, world, box, nloc,
-              nall_nodes, edge_storage, stream));
+              d_source_row_ptr, d_source_order, d_coord, world, halo, box, nloc,
+              nall_nodes, edge_storage, stream, step));
 }
 
 bool DP_DeepPotSupportsDeviceEdgeInference(DP_DeepPot* dp) {
@@ -1874,6 +1715,15 @@ bool DP_DeepPotUsesCanonicalGraphInference(DP_DeepPot* dp) {
 bool DP_DeepPotCanonicalGraphRequiresSourceCSR(DP_DeepPot* dp) {
   try {
     return dp->dp.canonical_graph_requires_source_csr();
+  } catch (deepmd::deepmd_exception& ex) {
+    dp->exception = std::string(ex.what());
+    return false;
+  }
+}
+
+bool DP_DeepPotCanonicalGraphRequiresHalo(DP_DeepPot* dp) {
+  try {
+    return dp->dp.canonical_graph_requires_halo();
   } catch (deepmd::deepmd_exception& ex) {
     dp->exception = std::string(ex.what());
     return false;
@@ -2245,21 +2095,96 @@ void DP_DPA4SpinComputeCanonicalGraphGPU(DP_DeepSpin* dp,
                                          const int64_t* d_source_row_ptr,
                                          const int64_t* d_source_order,
                                          const float* d_spin,
-                                         const int64_t nloc,
-                                         const int64_t nall_nodes,
-                                         const int64_t edge_storage,
+                                         int64_t nloc,
+                                         int64_t nall_nodes,
+                                         int64_t edge_storage,
                                          void* stream) {
+  DP_DPA4SpinComputeCanonicalGraphGPU2(
+      dp, d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial, d_atype,
+      d_source, index_width, d_edge_vec, d_destination_row_ptr,
+      d_source_row_ptr, d_source_order, d_spin, nullptr, nullptr, nloc,
+      nall_nodes, edge_storage, stream);
+}
+
+void DP_DPA4SpinComputeCanonicalGraphGPU2(DP_DeepSpin* dp,
+                                          double* d_atom_energy,
+                                          double* d_force,
+                                          double* d_force_mag,
+                                          double* d_virial,
+                                          double* d_atom_virial,
+                                          const int64_t* d_atype,
+                                          const void* d_source,
+                                          DP_CanonicalIndexWidth index_width,
+                                          const float* d_edge_vec,
+                                          const int64_t* d_destination_row_ptr,
+                                          const int64_t* d_source_row_ptr,
+                                          const int64_t* d_source_order,
+                                          const float* d_spin,
+                                          void* world,
+                                          const DP_HaloExchange* halo,
+                                          const int64_t nloc,
+                                          const int64_t nall_nodes,
+                                          const int64_t edge_storage,
+                                          void* stream) {
+  auto swaps = original_halo(halo);
+  DP_DPA4SpinComputeCanonicalGraphGPUStep(
+      dp, d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial, d_atype,
+      d_source, index_width, d_edge_vec, d_destination_row_ptr,
+      d_source_row_ptr, d_source_order, d_spin, world, halo ? &swaps : nullptr,
+      nloc, nall_nodes, edge_storage, stream, nullptr);
+}
+
+void DP_DPA4SpinComputeCanonicalGraphGPUStep(
+    DP_DeepSpin* dp,
+    double* d_atom_energy,
+    double* d_force,
+    double* d_force_mag,
+    double* d_virial,
+    double* d_atom_virial,
+    const int64_t* d_atype,
+    const void* d_source,
+    DP_CanonicalIndexWidth index_width,
+    const float* d_edge_vec,
+    const int64_t* d_destination_row_ptr,
+    const int64_t* d_source_row_ptr,
+    const int64_t* d_source_order,
+    const float* d_spin,
+    void* world,
+    const DP_HaloExchange* halo,
+    const int64_t nloc,
+    const int64_t nall_nodes,
+    const int64_t edge_storage,
+    void* stream,
+    const DP_CanonicalStep* step) {
   DP_REQUIRES_OK(
       dp, dp->dp.compute_canonical_graph_gpu(
               d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial,
               d_atype, d_source, index_width, d_edge_vec, d_destination_row_ptr,
-              d_source_row_ptr, d_source_order, d_spin, nloc, nall_nodes,
-              edge_storage, stream));
+              d_source_row_ptr, d_source_order, d_spin, world, halo, nloc,
+              nall_nodes, edge_storage, stream, step));
 }
 
 bool DP_DeepSpinUsesCanonicalGraphInference(DP_DeepSpin* dp) {
   try {
     return dp->dp.uses_canonical_graph_inference();
+  } catch (deepmd::deepmd_exception& ex) {
+    dp->exception = std::string(ex.what());
+    return false;
+  }
+}
+
+bool DP_DeepSpinCanonicalGraphRequiresSourceCSR(DP_DeepSpin* dp) {
+  try {
+    return dp->dp.canonical_graph_requires_source_csr();
+  } catch (deepmd::deepmd_exception& ex) {
+    dp->exception = std::string(ex.what());
+    return false;
+  }
+}
+
+bool DP_DeepSpinCanonicalGraphRequiresHalo(DP_DeepSpin* dp) {
+  try {
+    return dp->dp.canonical_graph_requires_halo();
   } catch (deepmd::deepmd_exception& ex) {
     dp->exception = std::string(ex.what());
     return false;
@@ -2728,6 +2653,12 @@ const char* DP_DeepBaseModelGetTypeMap(DP_DeepBaseModel* dpbase) {
   return string_to_char(type_map);
 }
 
+const char* DP_DeepBaseModelGetCitationKey(const DP_DeepBaseModel* dpbase,
+                                           size_t index) {
+  const auto& keys = dpbase->dpbase.get_citation_keys();
+  return index < keys.size() ? keys[index].c_str() : nullptr;
+}
+
 double DP_DeepBaseModelGetCutoff(DP_DeepBaseModel* dpbase) {
   return dpbase->dpbase.cutoff();
 }
@@ -2754,6 +2685,14 @@ bool DP_DeepBaseModelIsAParamNAll(DP_DeepBaseModel* dpbase) {
 
 bool DP_DeepBaseModelHasDefaultFParam(DP_DeepBaseModel* dpbase) {
   return dpbase->has_default_fparam;
+}
+
+bool DP_DeepBaseModelRequiresGlobalNatoms(DP_DeepBaseModel* dpbase) {
+  return dpbase->dpbase.requires_global_natoms();
+}
+
+void DP_DeepBaseModelSetGlobalNatoms(DP_DeepBaseModel* dpbase, int64_t count) {
+  DP_REQUIRES_OK(dpbase, dpbase->dpbase.set_global_natoms(count));
 }
 
 const char* DP_DeepBaseModelCheckOK(DP_DeepBaseModel* dpbase) {
@@ -2923,6 +2862,22 @@ int DP_DeepSpinGetNumbTypes(DP_DeepSpin* dp) {
 
 int DP_DeepSpinGetNumbTypesSpin(DP_DeepSpin* dp) {
   return DP_DeepBaseModelGetNumbTypesSpin(static_cast<DP_DeepBaseModel*>(dp));
+}
+
+int DP_DeepSpinGetUseSpin(DP_DeepSpin* dp, int* flags, int capacity) {
+  try {
+    const auto values = dp->dp.get_use_spin();
+    if (capacity < 0 || values.size() > static_cast<size_t>(capacity) ||
+        (!flags && !values.empty())) {
+      throw deepmd::deepmd_exception(
+          "Output buffer too short for magnetic-type flags");
+    }
+    std::copy(values.begin(), values.end(), flags);
+    return static_cast<int>(values.size());
+  } catch (const deepmd::deepmd_exception& ex) {
+    dp->exception = ex.what();
+    return -1;
+  }
 }
 
 int DP_DeepSpinGetDimFParam(DP_DeepSpin* dp) {

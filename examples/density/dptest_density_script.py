@@ -16,11 +16,11 @@ import sys
 
 import numpy as np
 
+from deepmd.data.reader import (
+    DeepmdData,
+)
 from deepmd.infer import (
     DeepEval,
-)
-from deepmd.utils.data import (
-    DeepmdData,
 )
 
 

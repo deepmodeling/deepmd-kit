@@ -1,8 +1,8 @@
 #!/bin/bash
 set -ex
 
-# With no arguments, build, generate every fixture, and run CTest as before.
-# The independent Kokkos job needs the installation and only long-range models.
+# With no arguments, build, generate all fixtures, and run CTest.
+# The independent Kokkos job needs the installation and its graph fixtures.
 MODE=${1:-all}
 if [ "$#" -gt 1 ]; then
 	echo "Usage: $0 [--build-only | --models-only=kokkos]" >&2
@@ -22,72 +22,30 @@ if [ "$MODE" = "--models-only=kokkos" ]; then
 	fi
 fi
 
-if [ "$DP_VARIANT" = "cuda" ]; then
-	CUDA_ARGS="-DUSE_CUDA_TOOLKIT=TRUE"
-elif [ "$DP_VARIANT" = "rocm" ]; then
-	CUDA_ARGS="-DUSE_ROCM_TOOLKIT=TRUE"
-fi
-
-#------------------
-
-SCRIPT_PATH=$(dirname $(realpath -s $0))
-NPROC=$(nproc --all)
-
-#------------------
-
-echo "try to find tensorflow in the Python environment"
+SCRIPT_PATH=$(dirname "$(realpath -s "$0")")
+. "${SCRIPT_PATH}/build_native.sh"
 INSTALL_PREFIX=${SCRIPT_PATH}/../../dp_test
 BUILD_TMP_DIR=${SCRIPT_PATH}/../build_tests
-PADDLE_INFERENCE_DIR=${BUILD_TMP_DIR}/paddle_inference_install_dir
-mkdir -p ${BUILD_TMP_DIR}
-cd ${BUILD_TMP_DIR}
+mkdir -p "${BUILD_TMP_DIR}"
+cd "${BUILD_TMP_DIR}"
 if [ "$MODE" != "--models-only=kokkos" ]; then
 	BUILD_TESTING=TRUE
 	if [ "$MODE" = "--build-only" ]; then
 		BUILD_TESTING=FALSE
 	fi
-	cmake \
+	build_native_sdk -ULAMMPS_SOURCE_ROOT \
 		-D ENABLE_TENSORFLOW=${ENABLE_TENSORFLOW:-TRUE} \
 		-D ENABLE_PYTORCH=${ENABLE_PYTORCH:-TRUE} \
 		-D ENABLE_PADDLE=${ENABLE_PADDLE:-TRUE} \
 		-D INSTALL_TENSORFLOW=FALSE \
 		-D USE_TF_PYTHON_LIBS=${ENABLE_TENSORFLOW:-TRUE} \
 		-D USE_PT_PYTHON_LIBS=${ENABLE_PYTORCH:-TRUE} \
-		-D CMAKE_INSTALL_PREFIX=${INSTALL_PREFIX} \
 		-D BUILD_TESTING:BOOL=${BUILD_TESTING} \
-		-D LAMMPS_VERSION=stable_22Jul2025_update2 \
-		${CUDA_ARGS} ..
-	cmake --build . -j${NPROC}
-	cmake --install .
-else
-	# Never let a missing installation fall back to an unrelated Python build.
-	test -f "${INSTALL_PREFIX}/lib/libdeepmd_c.so"
+		-D LAMMPS_VERSION="${LAMMPS_VERSION:-stable_22Jul2025_update2}"
 fi
-# Generate PT/PT2 model files for C++ tests.
-# Must run after cmake --build so that libdeepmd_op_pt.so (custom ops) is available.
+test -f "${INSTALL_PREFIX}/lib/libdeepmd_c.so"
 if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
-	# Install the custom op .so to SHARED_LIB_DIR so that `import deepmd.pt`
-	# loads it via cxx_op.py.  The .so depends on libdeepmd.so (compute
-	# kernels) in the install prefix, so add that to LD_LIBRARY_PATH too.
-	export LD_LIBRARY_PATH=${INSTALL_PREFIX}/lib:${LD_LIBRARY_PATH}
-	if [ "$MODE" != "all" ]; then
-		test -f "${BUILD_TMP_DIR}/op/pt/libdeepmd_op_pt.so"
-	fi
-	python -c '
-import shutil, sys
-from pathlib import Path
-from deepmd.env import SHARED_LIB_DIR
-so = Path("'"${BUILD_TMP_DIR}"'") / "op" / "pt" / "libdeepmd_op_pt.so"
-dst = SHARED_LIB_DIR / so.name
-if not so.exists():
-    print(f"WARNING: {so} not found, custom ops will not be available", file=sys.stderr)
-elif dst.exists() and dst.resolve() == so.resolve():
-    print(f"Already linked: {dst} -> {so}")
-else:
-    SHARED_LIB_DIR.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(str(so), str(dst))
-    print(f"Installed {so} -> {dst}")
-'
+	test -f "${INSTALL_PREFIX}/lib/libdeepmd_op_pt.so"
 fi
 if [ "$MODE" = "--build-only" ]; then
 	exit 0
@@ -101,7 +59,7 @@ if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
 		local name=$1
 		shift
 		local start=$SECONDS status=0
-		if env ${_GEN_ENV} python -u "$@"; then
+		if env "${generator_env[@]}" python -u "$@"; then
 			status=0
 		else
 			status=$?
@@ -113,11 +71,11 @@ if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
 	run_generator() {
 		run_generator_named "$(basename "${1%.py}")" "$@"
 	}
-	# When the build uses -fsanitize=leak, the custom op .so requires the LSAN
-	# runtime to be preloaded (otherwise dlopen fails).  We disable leak detection
-	# in the gen scripts to avoid false reports from torch/paddle internals.
+	# Python owns a complete runtime. Resolve its dependencies there even
+	# when the invoking shell puts a different SDK on LD_LIBRARY_PATH.
 	INFER_SCRIPT_PATH=${SCRIPT_PATH}/../tests/infer
-	_GEN_ENV=""
+	python_lib=$(python -c 'from deepmd.env import SHARED_LIB_DIR; print(SHARED_LIB_DIR)')
+	generator_env=("LD_LIBRARY_PATH=${python_lib}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}")
 	if echo "${CXXFLAGS:-}" | grep -q fsanitize=leak; then
 		_LSAN_LIB=$(gcc -print-file-name=liblsan.so 2>/dev/null || true)
 		if [ -n "${_LSAN_LIB}" ] && [ -f "${_LSAN_LIB}" ]; then
@@ -127,9 +85,14 @@ if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
 			# runtime). Sniffing LD_PRELOAD inside the gen script is NOT
 			# reliable: the sanitizer runtime removes its own entry from the
 			# process environment during startup.
-			_GEN_ENV="LD_PRELOAD=${_LSAN_LIB} LSAN_OPTIONS=detect_leaks=0 DP_GEN_UNDER_SANITIZER=lsan"
+			generator_env+=("LD_PRELOAD=${_LSAN_LIB}" LSAN_OPTIONS=detect_leaks=0 DP_GEN_UNDER_SANITIZER=lsan)
 		fi
 	fi
+	env "${generator_env[@]}" python -c '
+from deepmd.pt_expt.runtime.cxx_op import has_op
+if not has_op("border_op"):
+    raise RuntimeError("C++ fixtures require a Python installation with the PyTorch operators")
+'
 	if [ "$MODE" = "--models-only=kokkos" ]; then
 		# Targeted regeneration invalidates the previous full fixture manifest.
 		rm -f "${INFER_SCRIPT_PATH}/.pt-fixture-cache-manifest"
@@ -138,6 +101,8 @@ if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
 			${INFER_SCRIPT_PATH}/deeppot_dpa4c_long_range*.pte \
 			${INFER_SCRIPT_PATH}/deeppot_dpa4c_long_range*.expected
 		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4c_long_range.py --compressed-only
+		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4.py
+		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4c_canonical.py
 		exit 0
 	fi
 	_FIXTURE_MANIFEST="${INFER_SCRIPT_PATH}/.pt-fixture-cache-manifest"
@@ -215,8 +180,8 @@ if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
 
 		# Native-spin DPA4 graph archives (baseline + model-level pair
 		# exclusion). Without this the whole native-spin graph C++ suite
-		# GTEST_SKIPs on the missing fixture, which is how a dead
-		# applyPairExclusion seam in DeepSpinPTExpt went unnoticed.
+		# GTEST_SKIPs on the missing fixture, and a dead applyPairExclusion
+		# seam of the native-spin backend goes unnoticed.
 		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4_spin.py &
 		PID11=$!
 		# DPA4 + analytical ZBL bridging: a linear COMPOSITION on the graph
@@ -230,7 +195,7 @@ if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
 		PID13=$!
 		# Native-spin DPA4 + ZBL bridging COMBINED: spin reaching a linear
 		# composition, including the source-freeze gate's cross-rank exchange
-		# through the nested with-comm artifact.
+		# through the border plan of the graph lower.
 		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4_spin_zbl.py &
 		PID14=$!
 		# Minimal native-spin DPA4C for LAMMPS pair_style dpa4spin (no
@@ -238,13 +203,11 @@ if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
 		# convention behavioral tests.
 		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4c_spin_lmp.py &
 		PID14B=$!
-		# Native-spin DPA4C: the archives above all ship a with-comm artifact
-		# and are therefore served by DeepSpinPTExpt, which leaves
-		# NativeSpinPTExpt -- the class the dispatch selects for a native-spin
-		# archive without one -- uncovered. DPA4C keeps its messaging local and
-		# so reaches it. The compiled graph calls CUDA-only operators, so the
-		# fixture is generated only where the C++ suite has a GPU; the tests
-		# built on it skip when it is absent.
+		# Native-spin DPA4C with frame and atomic parameters and a charge
+		# state, served by NativeSpinPTExpt like every native-spin archive.
+		# The compiled graph calls CUDA-only operators, so the fixture is
+		# generated only where the C++ suite has a GPU; the tests built on it
+		# skip when it is absent.
 		if [ "${DP_VARIANT}" = "cuda" ]; then
 			run_generator ${INFER_SCRIPT_PATH}/gen_dpa4c_spin.py &
 			PID15=$!
@@ -281,6 +244,8 @@ if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
 		fi
 	fi
 fi
+# CTest exercises the SDK, including its coverage and sanitizer settings.
+export LD_LIBRARY_PATH="${INSTALL_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 if [ "${ENABLE_PADDLE:-TRUE}" == "TRUE" ]; then
 	PADDLE_INFERENCE_DIR=${BUILD_TMP_DIR}/paddle_inference_install_dir
 	export LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:${PADDLE_INFERENCE_DIR}/third_party/install/onednn/lib:${PADDLE_INFERENCE_DIR}/third_party/install/mklml/lib

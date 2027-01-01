@@ -1,0 +1,100 @@
+name: Detect documentation-only changes
+
+on:
+  workflow_call:
+    outputs:
+      docs_only:
+        description: Whether the tested commit only changes allowlisted documentation
+        value: ${{ jobs.classify.outputs.docs_only }}
+
+permissions:
+  contents: read
+
+jobs:
+  classify:
+    runs-on: ubuntu-slim
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - name: Classify the tested Git trees
+        id: classify
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+
+
+          def docs_only():
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+                  event = json.load(f)
+              head = os.environ["GITHUB_SHA"]
+              is_pr = os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+              if is_pr:
+                  base = event["pull_request"]["base"]["sha"]
+                  expected_head = event["pull_request"]["head"]["sha"]
+              else:
+                  base = event["merge_group"]["base_sha"]
+                  expected_head = event["merge_group"]["head_sha"]
+                  if head != expected_head:
+                      return False
+
+              if not all(re.fullmatch(r"[0-9a-f]{40}", s) for s in (base, head, expected_head)):
+                  return False
+
+              # No worktree checkout, PR code execution, or API changed-file limit.
+              with tempfile.TemporaryDirectory() as repo:
+                  def git(*args):
+                      return subprocess.check_output(("git", "-C", repo, *args))
+
+                  git("init", "--quiet")
+                  git("remote", "add", "origin",
+                      f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}')
+                  git("fetch", "--quiet", "--no-tags", "--depth=64", "--filter=blob:none",
+                      "origin", base, head)
+                  if is_pr:
+                      # Test workflows use the PR merge commit, not the unmerged head.
+                      commit = git("cat-file", "commit", head).split(b"\n\n", 1)[0]
+                      parents = [line[7:] for line in commit.splitlines()
+                                 if line.startswith(b"parent ")]
+                      if parents != [base.encode(), expected_head.encode()]:
+                          return False
+                  else:
+                      # Compare the whole queue group. If the bounded fetch cannot
+                      # prove ancestry, keep the normal CI path.
+                      git("merge-base", "--is-ancestor", base, head)
+
+                  diff = git("diff", "--raw", "-z", "--no-renames", "--no-abbrev", base, head)
+
+              if not diff or not diff.endswith(b"\0"):
+                  return False
+              entries = diff[:-1].split(b"\0")
+              if len(entries) % 2:
+                  return False
+              for info, path in zip(entries[::2], entries[1::2]):
+                  old_mode, new_mode, _, _, status = info.split()
+                  if (
+                      old_mode not in (b":000000", b":100644")
+                      or new_mode not in (b"000000", b"100644")
+                      or status not in (b"A", b"D", b"M")
+                      or not path.startswith(b"doc/")
+                      or not path.endswith((b".md", b".rst", b".png", b".jpg", b".jpeg", b".svg", b".webp"))
+                  ):
+                      return False
+              return True
+
+
+          try:
+              result = docs_only()
+          except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+              print("Could not classify the full change set; running normal CI.")
+              result = False
+
+          print(f"Documentation-only change: {result}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              print(f"docs_only={str(result).lower()}", file=f)
+          PY

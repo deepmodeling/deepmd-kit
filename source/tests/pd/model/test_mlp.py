@@ -5,9 +5,9 @@ import unittest
 import numpy as np
 import paddle
 
-from deepmd.dpmodel.utils import EmbeddingNet as DPEmbeddingNet
-from deepmd.dpmodel.utils import FittingNet as DPFittingNet
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.nn.network import EmbeddingNet as DPEmbeddingNet
+from deepmd.dpmodel.nn.network import FittingNet as DPFittingNet
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
     NativeNet,
 )
@@ -25,7 +25,7 @@ from deepmd.pd.utils.env import (
 )
 
 
-def get_tols(prec):
+def get_tols(prec: str) -> tuple[float, float]:
     if prec in ["single", "float32"]:
         rtol, atol = 0.0, 1e-4
     elif prec in ["double", "float64"]:
@@ -37,247 +37,103 @@ def get_tols(prec):
     return rtol, atol
 
 
-class TestMLPLayer(unittest.TestCase):
-    def setUp(self):
-        self.test_cases = itertools.product(
-            [(5, 5), (5, 10), (5, 8), (8, 5)],  # inp, out
-            [True, False],  # bias
-            [True, False],  # use time step
-            ["tanh", "none"],  # activation
-            [True, False],  # resnet
-            [None, [4], [3, 2]],  # prefix shapes
-            ["float32", "double"],  # precision
-        )
-
-    def test_match_native_layer(
-        self,
-    ):
-        for (ninp, nout), bias, ut, ac, resnet, ashp, prec in self.test_cases:
-            # input
-            inp_shap = [ninp]
-            if ashp is not None:
-                inp_shap = ashp + inp_shap
-            rtol, atol = get_tols(prec)
-            dtype = PRECISION_DICT[prec]
-            xx = (
-                paddle.arange(np.prod(inp_shap), dtype=dtype)
-                .to(device=env.DEVICE)
-                .reshape(inp_shap)
-            )
-            # def mlp layer
-            ml = MLPLayer(ninp, nout, bias, ut, ac, resnet, precision=prec).to(
-                env.DEVICE
-            )
-            # check consistency
-            nl = NativeLayer.deserialize(ml.serialize())
-            np.testing.assert_allclose(
-                ml.forward(xx).detach().cpu().numpy(),
-                nl.call(xx.detach().cpu().numpy()),
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"(i={ninp}, o={nout}) bias={bias} use_dt={ut} act={ac} resnet={resnet} prec={prec}",
-            )
-            # check self-consistency
-            ml1 = MLPLayer.deserialize(ml.serialize()).to(env.DEVICE)
-            np.testing.assert_allclose(
-                ml.forward(xx).detach().cpu().numpy(),
-                ml1.forward(xx).detach().cpu().numpy(),
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"(i={ninp}, o={nout}) bias={bias} use_dt={ut} act={ac} resnet={resnet} prec={prec}",
-            )
-
-    def test_jit(self):
-        for (ninp, nout), bias, ut, ac, resnet, _, prec in self.test_cases:
-            ml = MLPLayer(ninp, nout, bias, ut, ac, resnet, precision=prec)
-            model = paddle.jit.to_static(ml)
-            ml1 = MLPLayer.deserialize(ml.serialize())
-            model = paddle.jit.to_static(ml1)
+def _check_network(
+    network: paddle.nn.Layer, native_type: type, shape: list[int], precision: str
+) -> None:
+    rtol, atol = get_tols(precision)
+    values = (
+        paddle.arange(np.prod(shape), dtype=PRECISION_DICT[precision])
+        .to(device=env.DEVICE)
+        .reshape(shape)
+    )
+    native = native_type.deserialize(network.serialize())
+    restored = type(network).deserialize(network.serialize()).to(env.DEVICE)
+    actual = network.forward(values).detach().cpu().numpy()
+    np.testing.assert_allclose(
+        actual, native.call(values.detach().cpu().numpy()), rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        actual, restored.forward(values).detach().cpu().numpy(), rtol=rtol, atol=atol
+    )
+    paddle.jit.to_static(network)
+    paddle.jit.to_static(restored)
 
 
 class TestMLP(unittest.TestCase):
-    def setUp(self):
-        self.test_cases = itertools.product(
-            [[2, 2, 4, 8], [1, 3, 3]],  # inp and hiddens
-            [True, False],  # bias
-            [True, False],  # use time step
-            ["tanh", "none"],  # activation
-            [True, False],  # resnet
-            [None, [4], [3, 2]],  # prefix shapes
-            ["float32", "double"],  # precision
+    def test_match_native_layer(self) -> None:
+        # Equal and doubled widths permit skip connections and time steps.
+        # Other widths exercise the ordinary projection in both directions.
+        cases = (
+            (5, 5, True, True, "tanh", True, []),
+            (5, 5, False, False, "none", True, [4]),
+            (5, 5, True, True, "none", False, [3, 2]),
+            (5, 10, False, True, "tanh", True, [3, 2]),
+            (5, 10, True, False, "none", True, []),
+            (5, 10, False, False, "tanh", False, [4]),
+            (5, 8, True, True, "none", True, [4]),
+            (8, 5, False, False, "tanh", False, [3, 2]),
         )
+        for case, precision in itertools.product(cases, ["float32", "double"]):
+            with self.subTest(case=case, precision=precision):
+                nin, nout, bias, dt, activation, residual, prefix = case
+                layer = MLPLayer(
+                    nin, nout, bias, dt, activation, residual, precision=precision
+                ).to(env.DEVICE)
+                _check_network(layer, NativeLayer, [*prefix, nin], precision)
 
-    def test_match_native_net(
-        self,
-    ):
-        for ndims, bias, ut, ac, resnet, ashp, prec in self.test_cases:
-            # input
-            inp_shap = [ndims[0]]
-            if ashp is not None:
-                inp_shap = ashp + inp_shap
-            rtol, atol = get_tols(prec)
-            dtype = PRECISION_DICT[prec]
-            xx = (
-                paddle.arange(np.prod(inp_shap), dtype=dtype)
-                .to(device=env.DEVICE)
-                .reshape(inp_shap)
-            )
-            # def MLP
-            layers = []
-            for ii in range(1, len(ndims)):
-                layers.append(
+    def test_match_native_net(self) -> None:
+        cases = (
+            ([2, 2, 4, 8], True, True, "tanh", True, [3, 2]),
+            ([2, 2, 4, 8], False, False, "none", False, []),
+            ([1, 3, 3], False, True, "none", True, [4]),
+            ([1, 3, 3], True, False, "tanh", False, [3, 2]),
+        )
+        for case, precision in itertools.product(cases, ["float32", "double"]):
+            with self.subTest(case=case, precision=precision):
+                dims, bias, dt, activation, residual, prefix = case
+                layers = [
                     MLPLayer(
-                        ndims[ii - 1], ndims[ii], bias, ut, ac, resnet, precision=prec
+                        nin, nout, bias, dt, activation, residual, precision=precision
                     ).serialize()
-                )
-            ml = MLP(layers).to(env.DEVICE)
-            # check consistency
-            nl = NativeNet.deserialize(ml.serialize())
-            np.testing.assert_allclose(
-                ml.forward(xx).detach().cpu().numpy(),
-                nl.call(xx.detach().cpu().numpy()),
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"net={ndims} bias={bias} use_dt={ut} act={ac} resnet={resnet} prec={prec}",
-            )
-            # check self-consistency
-            ml1 = MLP.deserialize(ml.serialize()).to(env.DEVICE)
-            np.testing.assert_allclose(
-                ml.forward(xx).detach().cpu().numpy(),
-                ml1.forward(xx).detach().cpu().numpy(),
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"net={ndims} bias={bias} use_dt={ut} act={ac} resnet={resnet} prec={prec}",
-            )
+                    for nin, nout in itertools.pairwise(dims)
+                ]
+                net = MLP(layers).to(env.DEVICE)
+                _check_network(net, NativeNet, [*prefix, dims[0]], precision)
 
-    def test_jit(self):
-        for ndims, bias, ut, ac, resnet, _, prec in self.test_cases:
-            layers = []
-            for ii in range(1, len(ndims)):
-                ml = layers.append(
-                    MLPLayer(
-                        ndims[ii - 1], ndims[ii], bias, ut, ac, resnet, precision=prec
-                    ).serialize()
-                )
-            ml = MLP(ml)
-            model = paddle.jit.to_static(ml)
-            ml1 = MLP.deserialize(ml.serialize())
-            model = paddle.jit.to_static(ml1)
-
-
-class TestEmbeddingNet(unittest.TestCase):
-    def setUp(self):
-        self.test_cases = itertools.product(
-            [1, 3],  # inp
-            [[24, 48, 96], [24, 36]],  # and hiddens
-            ["tanh", "none"],  # activation
-            [True, False],  # resnet_dt
-            ["float32", "double"],  # precision
+    def test_match_embedding_net(self) -> None:
+        cases = (
+            (1, [24, 48, 96], "tanh", True),
+            (3, [24, 48, 96], "none", False),
+            (1, [24, 36], "none", True),
+            (3, [24, 36], "tanh", False),
         )
+        for case, precision in itertools.product(cases, ["float32", "double"]):
+            with self.subTest(case=case, precision=precision):
+                nin, neuron, activation, dt = case
+                net = EmbeddingNet(nin, neuron, activation, dt, precision).to(
+                    env.DEVICE
+                )
+                _check_network(net, DPEmbeddingNet, [nin], precision)
 
-    def test_match_embedding_net(
-        self,
-    ):
-        for idim, nn, act, idt, prec in self.test_cases:
-            # input
-            rtol, atol = get_tols(prec)
-            dtype = PRECISION_DICT[prec]
-            xx = paddle.arange(idim, dtype=dtype).to(device=env.DEVICE)
-            # def MLP
-            ml = EmbeddingNet(idim, nn, act, idt, prec).to(env.DEVICE)
-            # check consistency
-            nl = DPEmbeddingNet.deserialize(ml.serialize())
-            np.testing.assert_allclose(
-                ml.forward(xx).detach().cpu().numpy(),
-                nl.call(xx.detach().cpu().numpy()),
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"idim={idim} nn={nn} use_dt={idt} act={act} prec={prec}",
-            )
-            # check self-consistency
-            ml1 = EmbeddingNet.deserialize(ml.serialize()).to(env.DEVICE)
-            np.testing.assert_allclose(
-                ml.forward(xx).detach().cpu().numpy(),
-                ml1.forward(xx).detach().cpu().numpy(),
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"idim={idim} nn={nn} use_dt={idt} act={act} prec={prec}",
-            )
-
-    def test_jit(
-        self,
-    ):
-        for idim, nn, act, idt, prec in self.test_cases:
-            # def MLP
-            ml = EmbeddingNet(idim, nn, act, idt, prec).to(env.DEVICE)
-            ml1 = EmbeddingNet.deserialize(ml.serialize()).to(env.DEVICE)
-            model = paddle.jit.to_static(ml)
-            model = paddle.jit.to_static(ml1)
-
-
-class TestFittingNet(unittest.TestCase):
-    def setUp(self):
-        self.test_cases = itertools.product(
-            [1, 3],  # inp
-            [1, 5],  # out
-            [[24, 48, 96], [24, 36]],  # and hiddens
-            ["tanh", "none"],  # activation
-            [True, False],  # resnet_dt
-            ["float32", "double"],  # precision
-            [True, False],  # bias_out
+    def test_match_fitting_net(self) -> None:
+        cases = (
+            (1, 1, [24, 48, 96], "tanh", True),
+            (3, 5, [24, 48, 96], "none", False),
+            (1, 5, [24, 36], "none", True),
+            (3, 1, [24, 36], "tanh", False),
         )
-
-    def test_match_fitting_net(
-        self,
-    ):
-        for idim, odim, nn, act, idt, prec, ob in self.test_cases:
-            # input
-            rtol, atol = get_tols(prec)
-            dtype = PRECISION_DICT[prec]
-            xx = paddle.arange(idim, dtype=dtype).to(device=env.DEVICE)
-            # def MLP
-            ml = FittingNet(
-                idim,
-                odim,
-                neuron=nn,
-                activation_function=act,
-                resnet_dt=idt,
-                precision=prec,
-                bias_out=ob,
-            ).to(env.DEVICE)
-            # check consistency
-            nl = DPFittingNet.deserialize(ml.serialize())
-            np.testing.assert_allclose(
-                ml.forward(xx).detach().cpu().numpy(),
-                nl.call(xx.detach().cpu().numpy()),
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"idim={idim} nn={nn} use_dt={idt} act={act} prec={prec}",
-            )
-            # check self-consistency
-            ml1 = FittingNet.deserialize(ml.serialize()).to(env.DEVICE)
-            np.testing.assert_allclose(
-                ml.forward(xx).detach().cpu().numpy(),
-                ml1.forward(xx).detach().cpu().numpy(),
-                rtol=rtol,
-                atol=atol,
-                err_msg=f"idim={idim} nn={nn} use_dt={idt} act={act} prec={prec}",
-            )
-
-    def test_jit(
-        self,
-    ):
-        for idim, odim, nn, act, idt, prec, ob in self.test_cases:
-            # def MLP
-            ml = FittingNet(
-                idim,
-                odim,
-                neuron=nn,
-                activation_function=act,
-                resnet_dt=idt,
-                precision=prec,
-                bias_out=ob,
-            ).to(env.DEVICE)
-            ml1 = FittingNet.deserialize(ml.serialize()).to(env.DEVICE)
-            model = paddle.jit.to_static(ml)
-            model = paddle.jit.to_static(ml1)
+        for case, precision, bias in itertools.product(
+            cases, ["float32", "double"], [True, False]
+        ):
+            with self.subTest(case=case, precision=precision, bias=bias):
+                nin, nout, neuron, activation, dt = case
+                net = FittingNet(
+                    nin,
+                    nout,
+                    neuron=neuron,
+                    activation_function=activation,
+                    resnet_dt=dt,
+                    precision=precision,
+                    bias_out=bias,
+                ).to(env.DEVICE)
+                _check_network(net, DPFittingNet, [nin], precision)

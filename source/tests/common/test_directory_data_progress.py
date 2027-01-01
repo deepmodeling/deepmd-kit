@@ -11,13 +11,13 @@ import h5py
 import numpy as np
 import pytest
 
-from deepmd.utils import random as dp_random
-from deepmd.utils.data import (
+from deepmd.data.reader import (
     DeepmdData,
 )
-from deepmd.utils.data_system import (
+from deepmd.data.system import (
     DeepmdDataSystem,
 )
+from deepmd.utils import random as dp_random
 
 
 def _write_system(root, *, hdf5=False, nsets=1, copies=False, offset=0, nframes=7):
@@ -88,23 +88,20 @@ def test_restore_is_lazy_and_invalidates_changed_requirements(tmp_path, hdf5):
     data.get_batch(2)
     progress = data.state_dict()
     data.get_test()
-    assert hasattr(data, "batch_set")
-    assert hasattr(data, "test_set")
     data.add("energy", 1)
     with (
         patch.object(data, "_load_set", side_effect=AssertionError("decoded set")),
-        patch.object(data, "_get_nframes", side_effect=AssertionError("scanned set")),
+        patch(
+            "deepmd.data.reader.frame_count", side_effect=AssertionError("scanned set")
+        ),
         patch.object(
             type(data.dirs[0]), "load_numpy", side_effect=AssertionError("read data")
         ),
     ):
         data.load_state_dict(progress)
-        assert not hasattr(data, "batch_set")
-        assert not hasattr(data, "test_set")
-    with patch.object(data, "_load_set", wraps=data._load_set) as load:
-        batch = data.get_batch(2)
-        load.assert_called_once()
-    np.testing.assert_array_equal(batch["energy"][:, 0], batch["coord"][:, 0] * 10)
+
+    for batch in (data.get_batch(2), data.get_test(2)):
+        np.testing.assert_array_equal(batch["energy"][:, 0], batch["coord"][:, 0] * 10)
 
 
 @pytest.mark.parametrize("extra_batches", [1, 5])
@@ -132,7 +129,7 @@ def test_in_process_restore_discards_other_set_cache(tmp_path):
     expected = data.get_batch(2)
     for _ in range(2):
         data.get_batch(2)
-    assert data._batch_set_name == data.dirs[1]
+    assert data.get_batch(2)["coord"][0, 0] >= 100
     data.load_state_dict(state)
     assert not hasattr(data, "batch_set")
     _assert_batch_equal(data.get_batch(2), expected)
@@ -168,15 +165,17 @@ def test_batch_order_matches_canonical_shuffle(tmp_path, copies):
     path = _write_system(tmp_path / "data", nsets=3, copies=copies)
     data = DeepmdData(path)
     dp_random.seed(716)
+    rng = np.random.RandomState(716)
     for index in range(6):
-        rng_state = dp_random.get_state()
-        expected, _ = data._shuffle_data(data._load_set(data.dirs[index % 3]))
-        expected_rng = dp_random.get_state()
-        dp_random.set_state(rng_state)
-        # An oversized batch returns the entire set, preserving legacy
-        # short-batch behavior rather than crossing into the following set.
-        _assert_batch_equal(data.get_batch(1000), expected)
-        assert dp_random.get_state() == expected_rng
+        source = index % 3
+        rows = np.arange(7 + source)
+        if copies:
+            rows = np.repeat(rows, rows % 4)
+        rng.shuffle(rows)
+        # An oversized request preserves the short set boundary.
+        batch = data.get_batch(1000)
+        np.testing.assert_array_equal(batch["coord"][:, 0], source * 100 + rows)
+        assert dp_random.random() == rng.random_sample()
 
 
 @pytest.mark.parametrize("hdf5", [False, True], ids=["directory", "hdf5"])

@@ -23,9 +23,28 @@ from deepmd.common import (
     expand_sys_str,
     j_loader,
 )
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.config.presets import (
+    expand_model_preset,
+)
+from deepmd.data.group import (
+    GroupedDataset,
+)
+from deepmd.data.paths import (
+    process_systems,
+)
+from deepmd.data.system import (
+    get_data,
+)
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
 from deepmd.loggers.loggers import (
     set_log_handles,
 )
+from deepmd.loggers.summary import SummaryPrinter as BaseSummaryPrinter
 from deepmd.main import (
     parse_args,
 )
@@ -64,25 +83,15 @@ from deepmd.pd.utils.utils import (
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.compat import (
-    update_deepmd_input,
+from deepmd.utils.bibliography import (
+    log_citations,
 )
-from deepmd.utils.data_group import (
-    GroupedDataset,
-)
-from deepmd.utils.data_path import (
-    process_systems,
-)
-from deepmd.utils.data_system import (
-    get_data,
-)
-from deepmd.utils.model_preset import (
-    expand_model_preset,
+from deepmd.utils.citation import (
+    model_citation_keys,
 )
 from deepmd.utils.path import (
     DPPath,
 )
-from deepmd.utils.summary import SummaryPrinter as BaseSummaryPrinter
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +106,7 @@ def get_trainer(
     shared_links: dict[str, Any] | None = None,
     finetune_links: dict[str, Any] | None = None,
 ) -> training.Trainer:
+    validate_training_backend(config.get("training", {}), "pd")
     multi_task = "model_dict" in config.get("model", {})
 
     # Initialize DDP
@@ -254,6 +264,7 @@ def train(
     if LOCAL_RANK == 0:
         SummaryPrinter()()
     config = j_loader(input_file)
+    validate_training_backend(config.get("training", {}), "pd")
     config["model"] = expand_model_preset(config["model"])
     # ensure suffix, as in the command line help, we say "path prefix of checkpoint files"
     if init_model is not None and not init_model.endswith(".pd"):
@@ -292,7 +303,7 @@ def train(
 
     # argcheck
     config = update_deepmd_input(config, warning=True, dump="input_v2_compat.json")
-    config = normalize(config, multi_task=multi_task)
+    config = normalize(config, multi_task=multi_task, backend="pd")
 
     # do neighbor stat
     min_nbor_dist = None
@@ -369,7 +380,8 @@ def freeze(
             "FLAGS_enable_pir_api": 1,
         }
     )
-    model = inference.Tester(model, head=head).model
+    tester = inference.Tester(model, head=head)
+    model = tester.model
     model.eval()
     from paddle.static import (
         InputSpec,
@@ -458,6 +470,7 @@ def freeze(
     log.info(
         f"Paddle inference model has been exported to: {output}.json and {output}.pdiparams"
     )
+    log_citations(model_citation_keys(tester.model_params))
 
 
 def change_bias(

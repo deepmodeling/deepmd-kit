@@ -12,13 +12,14 @@ backed by an AOTInductor `.pt2` archive.
 
 ## Usage
 
-Train (configuration in `../input.json`) and freeze to a `.pt2` archive. The
-freeze CLI detects DPA4 / SeZM and rewrites the suffix to `.pt2`; the archive is
-target-specific and is not shipped, so freeze locally:
+From this directory, train the native-spin model with PyTorch Exportable.
+Freeze it on the device type that will run LAMMPS, CPU or CUDA.
 
 ```bash
-dp --pt train ../input.json --skip-neighbor-stat
-dp --pt freeze -c model.ckpt.pt -o frozen_model
+cd ..
+dp --pt-expt train input.json --skip-neighbor-stat
+dp --pt-expt freeze -c model.ckpt.pt -o lmp/frozen_model.pt2
+cd lmp
 ```
 
 Run:

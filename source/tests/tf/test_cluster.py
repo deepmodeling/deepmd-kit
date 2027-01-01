@@ -49,9 +49,8 @@ class TestGPU(unittest.TestCase):
             stderr=b"!", returncode=1
         )
         mock_is_built_with_cuda.return_value = True
-        with self.assertRaises(RuntimeError) as cm:
-            _ = local.get_gpus()
-            self.assertIn("Failed to detect", str(cm.exception))
+        with self.assertRaisesRegex(RuntimeError, "Failed to detect"):
+            local.get_gpus()
 
     @mock.patch("tensorflow.compat.v1.test.is_built_with_rocm", create=True)
     @mock.patch("tensorflow.compat.v1.test.is_built_with_cuda")
@@ -66,6 +65,5 @@ class TestLocal(unittest.TestCase):
     @mock.patch("socket.gethostname")
     def test_resource(self, mock_gethostname) -> None:
         mock_gethostname.return_value = kHostName
-        nodename, nodelist, _ = local.get_resource()
-        self.assertEqual(nodename, kHostName)
-        self.assertEqual(nodelist, [kHostName])
+        with mock.patch.object(local, "get_gpus", return_value=[0, 1]):
+            self.assertEqual(local.get_resource(), (kHostName, [kHostName], [0, 1]))

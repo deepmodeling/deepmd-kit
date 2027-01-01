@@ -5,6 +5,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
     GLOBAL_TF_FLOAT_PRECISION,
@@ -17,9 +20,6 @@ from deepmd.tf.utils.graph import (
 )
 from deepmd.tf.utils.sess import (
     run_sess,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 from .descriptor import (

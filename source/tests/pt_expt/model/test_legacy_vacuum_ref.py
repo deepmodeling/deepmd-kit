@@ -7,13 +7,13 @@ import torch
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     graph_from_dense_quartet,
 )
 from deepmd.pt_expt.common import (
     auto_wrapped_class,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
@@ -44,7 +44,7 @@ def test_graph_vacuum_reference_preserves_parameter_gradients(kind) -> None:
     graph, atype = graph_from_dense_quartet(coord, atype, nlist, None)
     gg = descriptor.call_graph(
         graph, atype, type_embedding=descriptor.graph_type_embedding_table()
-    )[0]
+    ).invariant
     reference = model.vacuum_descriptor()
     parameters = tuple(p for p in model.parameters() if p.requires_grad)
     reference_grad = torch.autograd.grad(

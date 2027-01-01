@@ -2,9 +2,6 @@
 from .adamuon import (
     AdaMuonOptimizer,
 )
-from .hybrid_muon import (
-    HybridMuonOptimizer,
-)
 from .KFWrapper import (
     KFOptimizerWrapper,
 )
@@ -14,7 +11,6 @@ from .LKF import (
 
 __all__ = [
     "AdaMuonOptimizer",
-    "HybridMuonOptimizer",
     "KFOptimizerWrapper",
     "LKFOptimizer",
 ]

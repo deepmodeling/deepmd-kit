@@ -12,6 +12,13 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_atom_exclude_types,
+)
+from deepmd.data.stat_file import (
+    load_required_items,
+)
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
@@ -24,32 +31,37 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.output_def import (
-    OutputVariableDef,
-)
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.neighbor.exclusions import (
     AtomExcludeMask,
+)
+from deepmd.dpmodel.nn.expert_route import (
+    ExpertComponent,
+    ExpertCondition,
+    UnitRoute,
+    element_slots,
+)
+from deepmd.dpmodel.nn.network import (
+    ExpertFittingNet,
     FittingNet,
     NetworkCollection,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
+)
+from deepmd.dpmodel.nn.type_embed import (
+    remap_type_rows,
+)
+from deepmd.dpmodel.output_def import (
+    OutputVariableDef,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-from deepmd.utils.env_mat_stat import (
-    StatItem,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_atom_exclude_types,
-)
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.stat_file import (
-    load_required_items,
 )
 
 from .base_fitting import (
@@ -57,7 +69,19 @@ from .base_fitting import (
 )
 
 
-class GeneralFitting(NativeOP, BaseFitting):
+def require_rotation_matrix(gr: Array | None, descriptor: Array, width: int) -> Array:
+    """Validate the descriptor basis and match the fitting precision."""
+    expected = (*descriptor.shape[:-1], width, 3)
+    if gr is None or gr.shape != expected:
+        raise ValueError(
+            f"Expected a descriptor rotation matrix with shape {expected}, "
+            f"got {None if gr is None else gr.shape}."
+        )
+    xp = array_api_compat.array_namespace(descriptor)
+    return xp.astype(gr, descriptor.dtype, copy=False)
+
+
+class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
     r"""General fitting class.
 
     Parameters
@@ -121,12 +145,26 @@ class GeneralFitting(NativeOP, BaseFitting):
     default_fparam: list[float], optional
         The default frame parameter. If set, when `fparam.npy` files are not included in the data system,
         this value will be used as the default value for the frame parameter in the fitting net.
+    moe: dict, optional
+        Mixture of experts (MoE) of the fitting network (see
+        :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`), as
+        ``{"n_experts": K, "element": ..., "mat_prob": p, "router":
+        {...}}`` with the defaults of
+        :func:`~deepmd.dpmodel.nn.expert_route.normalize_moe`. Every layer
+        computes the atom ``i`` with the weight
+        ``W + V_task + U_element(i) + sum_k c_k A_k``: the shared weight, the
+        increment of the task of the model, the increment of the element of
+        the atom and ``K`` experts mixed by a router that reads the task and
+        the element of the atom. The increments of the task and the task
+        embedding of the router belong to the fitting of a model, so that
+        models sharing the network are tasks of it. MoE requires
+        ``mixed_types`` and excludes the case embedding.
     """
 
     # Deployment constants kept out of checkpoints; see
     # :meth:`fold_vacuum_reference`. A subclass extends this tuple rather than
     # replacing it.
-    CONFIG_DERIVED_ARRAYS = ("vacuum_table", "folded_reference")
+    CONFIG_DERIVED_ARRAYS = ("vacuum_table",)
 
     def __init__(
         self,
@@ -154,6 +192,7 @@ class GeneralFitting(NativeOP, BaseFitting):
         type_map: list[str] | None = None,
         seed: int | list[int] | None = None,
         default_fparam: list[float] | None = None,
+        moe: dict[str, Any] | None = None,
     ) -> None:
         self.var_name = var_name
         self.ntypes = ntypes
@@ -190,6 +229,18 @@ class GeneralFitting(NativeOP, BaseFitting):
         self.remove_vaccum_contribution = remove_vaccum_contribution
         self.vacuum_ref = vacuum_ref
         self.eval_return_middle_output = False
+        # === Mixture of experts of the fitting network ===
+        self._init_moe(moe, charge_spin=False)
+        if self.moe is not None and not self.mixed_types:
+            raise ValueError(
+                "MoE selects the weights of an atom by its element, so the "
+                "fitting takes one network for all types (`mixed_types` true)"
+            )
+        if self.moe is not None and self.dim_case_embd:
+            raise ValueError(
+                "the task of an MoE fitting is its task increment; the "
+                "fitting takes no case embedding (`dim_case_embd` 0)"
+            )
 
         net_dim_out = self._net_out_dim()
         # init constants
@@ -215,7 +266,6 @@ class GeneralFitting(NativeOP, BaseFitting):
         else:
             self.case_embd = None
         self.vacuum_table = None
-        self.folded_reference = None
 
         if self.default_fparam is not None:
             if self.numb_fparam > 0:
@@ -232,12 +282,24 @@ class GeneralFitting(NativeOP, BaseFitting):
             + (0 if self.use_aparam_as_mask else self.numb_aparam)
             + self.dim_case_embd
         )
-        self.nets = NetworkCollection(
+        self.nets = self._make_networks(in_dim, net_dim_out, seed)
+        self._init_experts(seed)
+
+    _network_collection = NetworkCollection
+
+    def _make_networks(
+        self, in_dim: int, net_dim_out: int, seed: int | list[int] | None
+    ) -> NetworkCollection:
+        """Build the readout networks for the conditioned input width."""
+        net_kwargs = {} if self.moe is None else {"experts": self._expert_counts()}
+        return self._network_collection(
             1 if not self.mixed_types else 0,
             self.ntypes,
-            network_type="fitting_network",
+            network_type=(
+                "fitting_network" if self.moe is None else "expert_fitting_network"
+            ),
             networks=[
-                FittingNet(
+                (FittingNet if self.moe is None else ExpertFittingNet)(
                     in_dim,
                     net_dim_out,
                     self.neuron,
@@ -246,11 +308,130 @@ class GeneralFitting(NativeOP, BaseFitting):
                     self.precision,
                     bias_out=True,
                     seed=child_seed(seed, ii),
-                    trainable=trainable,
+                    trainable=self.trainable,
+                    **net_kwargs,
                 )
                 for ii in range(self.ntypes if not self.mixed_types else 1)
             ],
         )
+
+    def _expert_units(self) -> list[Any]:
+        """The fitting network, which is the one unit of the fitting."""
+        return [] if self.moe is None else [self.nets[()]]
+
+    def _init_experts(self, seed: int | list[int] | None) -> None:
+        """
+        Build the task increments and the router of the MoE.
+
+        The router of a fitting reads no charge/spin state.
+        """
+        self._init_task_and_router(
+            chg_spin_dim=0,
+            precision=self.precision,
+            seed=child_seed(seed, self.ntypes),
+            trainable=all(self.trainable),
+        )
+
+    def _finish_merge(self, charge_spin: list[float] | None) -> None:
+        """Hold plain fitting networks after a merge that keeps no element."""
+        if self.moe is None and issubclass(self.nets.network_type, ExpertFittingNet):
+            self.nets.network_type = self.nets.NETWORK_TYPE_MAP["fitting_network"]
+
+    def _run_expert_net(
+        self, x: Array, route: UnitRoute, *, return_middle: bool = False
+    ) -> tuple[Array | None, Array]:
+        """
+        Evaluate the expert network on the rows of a route.
+
+        The network is one unit of the route: the rows enter the layout of
+        the route once and every layer works on that layout.
+
+        Parameters
+        ----------
+        x
+            Network input with shape (R, in_dim).
+        route
+            Route of the rows.
+        return_middle
+            Whether the activation before the output layer is returned.
+
+        Returns
+        -------
+        middle : Array or None
+            The activation before the output layer with shape (R, width), or
+            None when not requested.
+        out : Array
+            The network output with shape (R, dim_out).
+        """
+        net = self.nets[()]
+        hidden = net.call_until_last(route.enter(x), route=route)
+        out = route.leave(net.call_last(hidden, route=route))
+        return (route.leave(hidden) if return_middle else None), out
+
+    def _call_experts(
+        self,
+        xx: Array,
+        xx_zeros: Array | None,
+        xx_vac: Array | None,
+        atype: Array,
+        condition: ExpertCondition | None,
+        return_middle: bool,
+    ) -> tuple[Array | None, Array]:
+        """
+        Evaluate the expert network on the atoms and on their references.
+
+        A reference of an atom, the zero descriptor or the isolated atom of
+        its type, is evaluated with the weights of the atom itself.
+
+        Parameters
+        ----------
+        xx
+            Fitting input of the atoms with shape (nf, nloc, in_dim).
+        xx_zeros
+            Fitting input of the zero-descriptor references with the shape of
+            ``xx``, or None.
+        xx_vac
+            Fitting input of the vacuum references with shape
+            (ntypes, in_dim) per type or (nf, nloc, in_dim) per atom, or None.
+        atype
+            Atom types with shape (nf, nloc).
+        condition
+            Conditions of the frames of the atoms, or None.
+        return_middle
+            Whether the activation before the output layer is returned.
+
+        Returns
+        -------
+        middle : Array or None
+            The activation before the output layer with shape
+            (nf, nloc, width), or None when not requested.
+        outs : Array
+            The referenced network output with shape (nf, nloc, dim_out).
+        """
+        xp = array_api_compat.array_namespace(xx, atype)
+        nf, nloc, _ = xx.shape
+        atype_flat = xp.reshape(atype, (nf * nloc,))
+        (route,) = self._unit_routes(self._expert_route(atype_flat, condition))
+
+        def flat(inputs: Array) -> Array:
+            return xp.reshape(inputs, (nf * nloc, inputs.shape[-1]))
+
+        middle, outs = self._run_expert_net(
+            flat(xx), route, return_middle=return_middle
+        )
+        if xx_zeros is not None:
+            outs = outs - self._run_expert_net(flat(xx_zeros), route)[1]
+        if xx_vac is not None:
+            # One reference row per type becomes the reference of every atom.
+            reference = (
+                xp.take(xx_vac, atype_flat, axis=0)
+                if xx_vac.ndim == 2
+                else flat(xx_vac)
+            )
+            outs = outs - self._run_expert_net(reference, route)[1]
+        if middle is not None:
+            middle = xp.reshape(middle, (nf, nloc, middle.shape[-1]))
+        return middle, xp.reshape(outs, (nf, nloc, outs.shape[-1]))
 
     def compute_input_stats(
         self,
@@ -514,6 +695,14 @@ class GeneralFitting(NativeOP, BaseFitting):
         )
         assert self.mixed_types, "Only models in mixed types can perform type changing!"
         remap_index, has_new_type = get_index_between_two_maps(self.type_map, type_map)
+        if self.moe is not None:
+            # The element increments stay with their elements, which are
+            # named before the types change.
+            if self.moe["element"] is True:
+                self.moe = {**self.moe, "element": list(self.type_map)}
+            self.element_slot = element_slots(
+                self.moe["element"], len(type_map), type_map
+            )
         self.type_map = type_map
         self.ntypes = len(type_map)
         self.reinit_exclude(map_atom_exclude_types(self.exclude_types, remap_index))
@@ -526,10 +715,9 @@ class GeneralFitting(NativeOP, BaseFitting):
                 device=array_api_compat.device(self.bias_atom_e),
             )
             self.bias_atom_e = xp.concat([self.bias_atom_e, extend_bias_atom_e], axis=0)
-        self.bias_atom_e = self.bias_atom_e[remap_index]
+        self.bias_atom_e = remap_type_rows(self.bias_atom_e, remap_index)
         # the stored references belong to the old type map
         self.vacuum_table = None
-        self.folded_reference = None
 
     def __setitem__(self, key: str, value: Any) -> None:
         if key in ["bias_atom_e"]:
@@ -581,6 +769,7 @@ class GeneralFitting(NativeOP, BaseFitting):
     def serialize(self) -> dict:
         """Serialize the fitting to dict."""
         return {
+            **({} if self.moe is None else {"moe": self.moe}),
             "@class": "Fitting",
             "@version": 5,
             "var_name": self.var_name,
@@ -606,6 +795,7 @@ class GeneralFitting(NativeOP, BaseFitting):
                 "fparam_inv_std": to_numpy_array(self.fparam_inv_std),
                 "aparam_avg": to_numpy_array(self.aparam_avg),
                 "aparam_inv_std": to_numpy_array(self.aparam_inv_std),
+                **self._task_and_router_variables(),
             },
             "type_map": self.type_map,
             # not supported
@@ -624,9 +814,10 @@ class GeneralFitting(NativeOP, BaseFitting):
         variables = data.pop("@variables")
         nets = data.pop("nets")
         obj = cls(**data)
+        obj.nets = cls._network_collection.deserialize(nets)
+        variables = obj._load_task_and_router(variables)
         for kk in variables.keys():
             obj[kk] = variables[kk]
-        obj.nets = NetworkCollection.deserialize(nets)
         return obj
 
     def needs_vacuum_descriptor(self) -> bool:
@@ -652,6 +843,8 @@ class GeneralFitting(NativeOP, BaseFitting):
         descriptor: Array,
         fparam: Array | None,
         aparam: Array | None,
+        *,
+        include_case_embedding: bool = True,
     ) -> Array | None:
         """Normalized conditioning columns appended to the descriptor of every atom.
 
@@ -665,6 +858,9 @@ class GeneralFitting(NativeOP, BaseFitting):
             parameter is used when omitted.
         aparam : Array, optional
             Atomic parameters with shape (nf, nloc, numb_aparam).
+        include_case_embedding : bool, default=True
+            Append the case code as input columns. Feature-modulation
+            fittings consume the case code separately.
 
         Returns
         -------
@@ -722,7 +918,7 @@ class GeneralFitting(NativeOP, BaseFitting):
                 self.aparam_inv_std, dtype=aparam.dtype, device=aparam_device
             )
             columns.append((aparam - aparam_avg) * aparam_inv_std)
-        if self.dim_case_embd > 0:
+        if include_case_embedding and self.dim_case_embd > 0:
             assert self.case_embd is not None
             case_embd = xp.asarray(
                 self.case_embd, dtype=descriptor.dtype, device=device
@@ -741,26 +937,33 @@ class GeneralFitting(NativeOP, BaseFitting):
         vacuum_descriptor: Array | None,
         atype: Array,
         cond: Array | None,
+        *,
+        include_case_embedding: bool = True,
     ) -> Array | None:
         """Fitting input rows of the vacuum references.
 
         The vacuum reference of an atom is an isolated atom of its type under
         the conditioning of the atom itself. With frame or atomic parameters
         the conditioning differs between atoms and the rows follow the atoms,
-        with shape (nf, nloc, in_dim). Otherwise one row per type suffices,
-        with shape (ntypes, in_dim), and :meth:`vacuum_output` gathers the
-        network output by type.
+        with shape (nf, nloc, in_dim); so do they when the reference
+        descriptor is given per atom rather than per type. Otherwise one row
+        per type
+        suffices, with shape (ntypes, in_dim), and :meth:`vacuum_output`
+        gathers the network output by type.
 
         Parameters
         ----------
         vacuum_descriptor : Array, optional
             Descriptor of an isolated atom of every type with shape
-            (ntypes, dim_descrpt); None takes the table stored by
+            (ntypes, dim_descrpt), or of the reference of every atom with
+            shape (nf, nloc, dim_descrpt); None takes the table stored by
             :meth:`fold_vacuum_reference`.
         atype : Array
             Atom types with shape (nf, nloc).
         cond : Array, optional
             Conditioning columns of the atoms with shape (nf, nloc, ncond).
+        include_case_embedding : bool, default=True
+            Append the case code to uniformly conditioned reference rows.
 
         Returns
         -------
@@ -786,6 +989,17 @@ class GeneralFitting(NativeOP, BaseFitting):
                 dtype=get_xp_precision(xp, self.precision),
                 device=array_api_compat.device(atype),
             )
+        if vacuum_descriptor.ndim == 3:
+            # One reference row per atom, which carries no case embedding.
+            expected = (*tuple(atype.shape), self.dim_descrpt)
+            if tuple(vacuum_descriptor.shape) != expected:
+                raise ValueError(
+                    f"vacuum descriptor of shape {tuple(vacuum_descriptor.shape)} "
+                    f"does not match {expected}"
+                )
+            if cond is None:
+                return vacuum_descriptor
+            return xp.concat([vacuum_descriptor, cond], axis=-1)
         if tuple(vacuum_descriptor.shape) != (self.ntypes, self.dim_descrpt):
             raise ValueError(
                 f"vacuum descriptor of shape {tuple(vacuum_descriptor.shape)} "
@@ -799,7 +1013,7 @@ class GeneralFitting(NativeOP, BaseFitting):
                 (nf, nloc, self.dim_descrpt),
             )
             return xp.concat([x_vac, cond], axis=-1)
-        if self.dim_case_embd == 0:
+        if not include_case_embedding or self.dim_case_embd == 0:
             return vacuum_descriptor
         assert self.case_embd is not None
         case_embd = xp.asarray(
@@ -832,7 +1046,7 @@ class GeneralFitting(NativeOP, BaseFitting):
         Array
             The reference output of every atom with shape (nf, nloc, dim_out).
         """
-        if not self.uniform_conditioning():
+        if vacuum_property.ndim == 3:
             return vacuum_property
         xp = array_api_compat.array_namespace(vacuum_property, atype)
         nf, nloc = atype.shape
@@ -876,7 +1090,10 @@ class GeneralFitting(NativeOP, BaseFitting):
             atype,
             None,
         )
-        if self.mixed_types:
+        if self.moe is not None:
+            (route,) = self._unit_routes(self._expert_route(atype, None))
+            out = self._run_expert_net(xx_vac, route)[1]
+        elif self.mixed_types:
             out = self.nets[()](xx_vac)
         else:
             out = xp.concat(
@@ -894,14 +1111,12 @@ class GeneralFitting(NativeOP, BaseFitting):
         Under uniform conditioning the reference output of an atom is a
         constant of its type, so subtracting it from ``bias_atom_e`` yields
         the same outputs as the referenced call and the option is switched
-        off; the subtracted outputs are kept as ``folded_reference`` so that
-        :meth:`readout_reference` still knows the bias the fold moved. With
-        frame or atomic parameters the reference output varies between atoms,
-        so the vacuum descriptor is stored instead and the call evaluates the
-        references from the stored table. Both are deployment constants: an
-        exported model bakes them, checkpoints leave them out, and a fitting
-        loaded from a checkpoint takes the reference from the descriptor
-        again.
+        off. With frame or atomic parameters the reference output varies
+        between atoms, so the vacuum descriptor is stored instead and the call
+        evaluates the references from the stored table. Both are deployment
+        constants: an exported model bakes them, checkpoints leave them out,
+        and a fitting loaded from a checkpoint takes the reference from the
+        descriptor again.
 
         Parameters
         ----------
@@ -917,32 +1132,8 @@ class GeneralFitting(NativeOP, BaseFitting):
         reference = to_numpy_array(self.vacuum_property(vacuum_descriptor)).astype(
             GLOBAL_NP_FLOAT_PRECISION
         )
-        self.folded_reference = reference
         self["bias_atom_e"] = to_numpy_array(self.bias_atom_e) - reference
         self.vacuum_ref = False
-
-    def readout_reference(self) -> Array:
-        """Per-type constant the readout gate of a bridging window fades to.
-
-        It is the fitting bias ``bias_atom_e`` of every type, which under the
-        vacuum reference is the output of an isolated atom of that type. A
-        fold under uniform conditioning moves the reference outputs out of the
-        bias; the stored copy restores the bias the gate reads, so the gate
-        is the same function of the atom before and after the fold.
-
-        Returns
-        -------
-        Array
-            The reference of every type with shape (ntypes, dim_out).
-        """
-        if self.folded_reference is None:
-            return self.bias_atom_e
-        xp = array_api_compat.array_namespace(self.bias_atom_e)
-        return self.bias_atom_e + xp.asarray(
-            self.folded_reference,
-            dtype=self.bias_atom_e.dtype,
-            device=array_api_compat.device(self.bias_atom_e),
-        )
 
     def fold_case_embedding(self) -> None:
         """Fold the case embedding into the first layer so the call needs no case columns.
@@ -987,6 +1178,10 @@ class GeneralFitting(NativeOP, BaseFitting):
         self.dim_case_embd = 0
         self.case_embd = None
 
+    def _output_bias(self, bias: Array) -> Array:
+        """Map stored per-type biases to output units."""
+        return bias
+
     def _call_common(
         self,
         descriptor: Array,
@@ -997,8 +1192,8 @@ class GeneralFitting(NativeOP, BaseFitting):
         fparam: Array | None = None,
         aparam: Array | None = None,
         vacuum_descriptor: Array | None = None,
-        node_gate: Array | None = None,
         return_middle_output: bool = False,
+        condition: ExpertCondition | None = None,
     ) -> dict[str, Array]:
         """Calculate the fitting.
 
@@ -1023,16 +1218,17 @@ class GeneralFitting(NativeOP, BaseFitting):
             The atomic parameter. shape: nf x nloc x nap. nap being `numb_aparam`
         vacuum_descriptor
             The descriptor of an isolated atom of every type, required by
-            ``vacuum_ref``. shape: ntypes x nd
-        node_gate
-            Per-atom source gate of a bridged descriptor; the learned part of
-            the output fades with it. shape: nf x nloc x 1
+            ``vacuum_ref``. shape: ntypes x nd, or nf x nloc x nd for
+            references that follow the atoms
         return_middle_output
             Whether this call also returns the input of the output layer under
             the ``middle_output`` key: the activation after the last hidden
             layer, or the fitting input for a fitting without hidden layers.
             The key is declared by the output definition only when
             :meth:`set_return_middle_output` requests it for every call.
+        condition
+            Conditions of the frames of the atoms, by which an MoE fitting
+            finds the frames of the merge-aware training (MAT).
 
         """
         xp = array_api_compat.array_namespace(descriptor, atype)
@@ -1099,9 +1295,7 @@ class GeneralFitting(NativeOP, BaseFitting):
                     # the references are per type, and on the per-atom rows
                     # otherwise.
                     reference = (
-                        xx_vac[type_i : type_i + 1]
-                        if self.uniform_conditioning()
-                        else xx_vac
+                        xx_vac if xx_vac.ndim == 3 else xx_vac[type_i : type_i + 1]
                     )
                     atom_property = atom_property - self.nets[(type_i,)](reference)
                 atom_property = xp.where(
@@ -1116,6 +1310,10 @@ class GeneralFitting(NativeOP, BaseFitting):
                     middle_outs = middle_outs + xp.where(
                         mid_mask, hidden, xp.zeros_like(hidden)
                     )
+        elif self.moe is not None:
+            middle_outs, outs = self._call_experts(
+                xx, xx_zeros, xx_vac, atype, condition, return_middle_output
+            )
         else:
             middle_outs = self.nets[()].call_until_last(xx)
             outs = self.nets[()].call_last(middle_outs)
@@ -1130,33 +1328,12 @@ class GeneralFitting(NativeOP, BaseFitting):
         )
         outs += xp.reshape(
             xp.take(
-                bias_atom_e,
+                self._output_bias(bias_atom_e),
                 xp.reshape(atype, (-1,)),
                 axis=0,
             ),
             (nf, nloc, net_dim_out),
         )
-        # === Step 3. Readout gate of a bridging window ===
-        # The learned part of the output is its deviation from the bias of
-        # the type (see :meth:`readout_reference`), which is the output of an
-        # isolated atom whenever the fitting references its atoms. A bridged
-        # descriptor hands over the per-atom source gate, and the learned part
-        # fades with it: an atom of a frozen pair keeps only the bias of its
-        # type.
-        if node_gate is not None:
-            reference = xp.reshape(
-                xp.take(
-                    xp.asarray(
-                        self.readout_reference(),
-                        dtype=outs.dtype,
-                        device=array_api_compat.device(outs),
-                    ),
-                    xp.reshape(atype, (-1,)),
-                    axis=0,
-                ),
-                (nf, nloc, net_dim_out),
-            )
-            outs = reference + xp.astype(node_gate, outs.dtype) * (outs - reference)
         # nf x nloc
         exclude_mask = self.emask.build_type_exclude_mask(atype)
         exclude_mask = xp.astype(exclude_mask, xp.bool)
@@ -1177,89 +1354,78 @@ class GeneralFitting(NativeOP, BaseFitting):
         fparam: Array | None = None,
         aparam: Array | None = None,
         vacuum_descriptor: Array | None = None,
-        node_gate: Array | None = None,
         return_middle_output: bool = False,
+        condition: ExpertCondition | None = None,
     ) -> dict[str, Array]:
-        """Graph-native (flat node axis) fitting forward.
+        """Evaluate the fitting on flat nodes with node-aligned conditions.
 
-        The node axis is flat ``(N,)``. This reuses the dense forward by treating
-        the node axis as ``nf'=N`` single-atom frames (``nloc'=1``) -- an internal,
-        encapsulated workaround, verified bit-identical to the dense call.
+        Each node is evaluated independently. A singleton atom axis lets
+        both layouts share conditioning, reference subtraction and output
+        projections.
 
         Parameters
         ----------
         descriptor
-            input descriptor. N x nd
+            Node features with shape (N, nd).
         atype
-            the atom type. N
+            Atom types with shape (N,).
         gr
-            equivariant single-particle representation. N x ng x 3
+            Descriptor rotation matrices with shape (N, ng, 3).
         g2
-            the rotationally invariant pair-partical representation.
-            unused by this fitting; passed through to the dense call.
+            Invariant pair features passed through to the fitting.
         h2
-            the rotationally equivariant pair-partical representation.
-            unused by this fitting; passed through to the dense call.
+            Equivariant pair features passed through to the fitting.
         fparam
-            NODE-level frame parameter (already gathered by frame_id). N x nfp
+            Frame parameters gathered by node with shape (N, nfp).
         aparam
-            atomic parameter. N x nap
+            Atomic parameters with shape (N, nap).
         vacuum_descriptor
-            the descriptor of an isolated atom of every type, required by
-            ``vacuum_ref``. ntypes x nd
-        node_gate
-            per-atom source gate of a bridged descriptor; the learned part of
-            the output fades with it. N
+            Isolated-atom descriptors with shape (ntypes, nd) for a shared
+            table or (N, 1, nd) for node-specific references.
         return_middle_output
-            whether this call also returns the input of the output layer under
-            the ``middle_output`` key: the activation after the last hidden
-            layer, or the fitting input for a fitting without hidden layers.
+            Whether to return the input of the output layer under
+            ``middle_output``. With no hidden layers this is the fitting input.
+        condition
+            Frame conditions used by a mixture of experts during merge-aware
+            training.
 
         Returns
         -------
-        result_dict
-            the fitting result on the flat node axis. each value N x *shape
-
+        dict[str, Array]
+            Each output has shape (N, *shape) on the flat node axis.
         """
-        import array_api_compat
-
         xp = array_api_compat.array_namespace(descriptor, atype)
-        n, nd = descriptor.shape
-        d1 = xp.reshape(descriptor, (n, 1, nd))
-        a1 = xp.reshape(atype, (n, 1))
-        g1 = None if gr is None else xp.reshape(gr, (n, 1, gr.shape[-2], 3))
-        if aparam is not None and len(aparam.shape) != 2:
-            # enforce the flat contract loudly: a rectangular (nf, nloc, nda)
-            # aparam with nf*nloc == N would silently reshape into the right
-            # element order here but hand torch.export an unprovable
-            # N == nf*nloc relation (and misalign rows for any other layout).
+        if aparam is not None and aparam.ndim != 2:
             raise ValueError(
                 "graph-route aparam must be flat (N, nda) on the node axis; "
-                f"got a rank-{len(aparam.shape)} array of shape {aparam.shape}"
+                f"got a rank-{aparam.ndim} array of shape {aparam.shape}"
             )
-        ap1 = None if aparam is None else xp.reshape(aparam, (n, 1, aparam.shape[-1]))
-        # fparam: dense API expects (nf, nfp); here nf'=N single-atom frames, so the
-        # node-level (N, nfp) IS the per-(pseudo)frame param -- tiled over nloc'=1.
-        # Only referencing fittings take the keyword; it travels with a table.
-        vacuum_kwargs = (
-            {}
-            if vacuum_descriptor is None
-            else {"vacuum_descriptor": vacuum_descriptor}
-        )
-        gate_kwargs = (
-            {} if node_gate is None else {"node_gate": xp.reshape(node_gate, (n, 1, 1))}
-        )
-        middle_kwargs = {"return_middle_output": True} if return_middle_output else {}
-        ret = self.__call__(
-            d1,
-            a1,
-            gr=g1,
+        # Graph features can retain the descriptor precision independently
+        # of the interface precision. Project both predictions and embeddings
+        # with the same network inputs, including the isolated-atom reference.
+        dtype = get_xp_precision(xp, self.precision)
+        descriptor = xp.astype(descriptor, dtype, copy=False)
+        if fparam is not None:
+            fparam = xp.astype(fparam, dtype, copy=False)
+        if aparam is not None:
+            aparam = xp.astype(aparam, dtype, copy=False)
+        kwargs: dict[str, Any] = {}
+        if vacuum_descriptor is not None:
+            kwargs["vacuum_descriptor"] = xp.astype(
+                vacuum_descriptor, dtype, copy=False
+            )
+        if return_middle_output:
+            kwargs["return_middle_output"] = True
+        if condition is not None:
+            kwargs["condition"] = condition
+        ret = self(
+            xp.expand_dims(descriptor, axis=1),
+            xp.expand_dims(atype, axis=1),
+            gr=None if gr is None else xp.expand_dims(gr, axis=1),
             g2=g2,
             h2=h2,
             fparam=fparam,
-            aparam=ap1,
-            **vacuum_kwargs,
-            **gate_kwargs,
-            **middle_kwargs,
+            aparam=None if aparam is None else xp.expand_dims(aparam, axis=1),
+            **kwargs,
         )
-        return {kk: xp.reshape(vv, (n, *vv.shape[2:])) for kk, vv in ret.items()}
+        return {name: xp.squeeze(value, axis=1) for name, value in ret.items()}

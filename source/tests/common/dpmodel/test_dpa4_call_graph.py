@@ -16,122 +16,51 @@ from deepmd.dpmodel.descriptor.dpa4 import (
 from deepmd.dpmodel.fitting.dpa4_ener import (
     SeZMEnergyFittingNet,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 
 from ...dpa4_fixtures import (
     jitter_zero_arrays,
 )
+from .case_dpa4 import (
+    build_neighbor_list_np,
+    make_inputs,
+)
 
 
-def build_neighbor_list_np(coord, rcut, nnei):
-    """Build a padded, distance-sorted gas-phase neighbor list (no PBC).
+def make_descriptor(**overrides: object) -> DescrptDPA4:
+    config = {
+        "ntypes": 3,
+        "sel": 8,
+        "rcut": 4.0,
+        "channels": 16,
+        "n_radial": 8,
+        "lmax": 2,
+        "mmax": 1,
+        "n_blocks": 2,
+        "precision": "float64",
+        "seed": 7,
+        "random_gamma": False,
+    }
+    config.update(overrides)
+    return DescrptDPA4(**config)
 
-    Parameters
-    ----------
-    coord
-        Coordinates with shape (nf, nloc, 3).
-    rcut
-        Cutoff radius.
-    nnei
-        Number of neighbor slots; pads with -1.
 
-    Returns
-    -------
-    np.ndarray
-        Neighbor list with shape (nf, nloc, nnei) holding local indices.
-    """
+def make_graph_from_nlist(coord: np.ndarray, nlist: np.ndarray) -> NeighborGraph:
+    """Pack real neighbors in frame, center and slot order with local node offsets."""
     nf, nloc, _ = coord.shape
-    nlist = -np.ones((nf, nloc, nnei), dtype=np.int64)
-    for f in range(nf):
-        dist = np.linalg.norm(coord[f][:, None, :] - coord[f][None, :, :], axis=-1)
-        for i in range(nloc):
-            neighbors = [
-                (dist[i, j], j) for j in range(nloc) if j != i and dist[i, j] < rcut
-            ]
-            neighbors.sort()
-            for slot, (_, j) in enumerate(neighbors[:nnei]):
-                nlist[f, i, slot] = j
-    return nlist
-
-
-def build_sparse_edges_from_nlist(coord, nlist):
-    """Extract the valid physical edges of a padded neighbor list.
-
-    The padded layout keeps one slot per neighbor (``-1`` marks padding). The
-    graph-route edge contract -- edges packed into a :class:`NeighborGraph`
-    and consumed by ``call_graph`` -- is one explicit edge per kept slot,
-    indexing the flattened frame-major node axis (``node = f * nloc + i``).
-    The edge vector points from the center toward the neighbor, matching the
-    padded path's ``r_j - r_i``.
-
-    Parameters
-    ----------
-    coord
-        Coordinates with shape (nf, nloc, 3).
-    nlist
-        Neighbor list with shape (nf, nloc, nnei); -1 marks padding.
-
-    Returns
-    -------
-    tuple[np.ndarray, np.ndarray]
-        ``edge_index`` with shape (2, E) (rows are src, dst) and ``edge_vec``
-        with shape (E, 3), aligned on the same edge axis in row-major
-        ``(frame, center, slot)`` order.
-    """
-    nf, nloc, nnei = nlist.shape
-    src, dst, vec = [], [], []
-    for f in range(nf):
-        for i in range(nloc):
-            for s in range(nnei):
-                j = int(nlist[f, i, s])
-                if j < 0:
-                    continue
-                src.append(f * nloc + j)
-                dst.append(f * nloc + i)
-                vec.append(coord[f, j] - coord[f, i])
-    edge_index = np.asarray([src, dst], dtype=np.int64)  # (2, E)
-    edge_vec = np.asarray(vec, dtype=np.float64)  # (E, 3)
-    return edge_index, edge_vec
-
-
-def make_descriptor() -> DescrptDPA4:
-    return DescrptDPA4(
-        ntypes=3,
-        sel=8,
-        rcut=4.0,
-        channels=16,
-        n_radial=8,
-        lmax=2,
-        mmax=1,
-        n_blocks=2,
-        precision="float64",
-        seed=7,
-        random_gamma=False,
-    )
-
-
-def make_inputs(seed=7, nf=2, nloc=6, rcut=4.0, nnei=8, ntypes=3):
-    rng = np.random.default_rng(seed)
-    coord = rng.uniform(0.0, 3.5, size=(nf, nloc, 3))
-    atype = rng.integers(0, ntypes, size=(nf, nloc))
-    nlist = build_neighbor_list_np(coord, rcut, nnei)
-    return coord, atype, nlist
-
-
-def make_graph_from_nlist(coord, nlist):
-    """Build a ghost-free NeighborGraph from a gas-phase local nlist."""
-    nf, nloc, _ = nlist.shape
-    edge_index, edge_vec = build_sparse_edges_from_nlist(coord, nlist)
+    frame, center, slot = np.nonzero(nlist >= 0)
+    neighbor = nlist[frame, center, slot]
+    offset = frame * nloc
     return NeighborGraph(
         n_node=np.full((nf,), nloc, dtype=np.int64),
-        edge_index=edge_index,
-        edge_vec=edge_vec,
-        edge_mask=np.ones(edge_index.shape[1], dtype=bool),
+        edge_index=np.stack((neighbor + offset, center + offset)),
+        edge_vec=coord[frame, neighbor] - coord[frame, center],
+        edge_mask=np.ones(len(frame), dtype=bool),
     )
 
 
@@ -147,71 +76,35 @@ def _run_graph(dd, coord, atype, nlist, permute_seed=None):
             edge_vec=graph.edge_vec[perm],
             edge_mask=graph.edge_mask[perm],
         )
-    out, rot_mat, node_gate = dd.call_graph(graph, atype.reshape(-1))
+    features = dd.call_graph(graph, atype.reshape(-1))
+    out, rot_mat = features.invariant, features.rot_mat
     assert rot_mat is None
-    assert node_gate is None
     return np.asarray(out)
 
 
-def make_message_sensitive_descriptor(seed: int = 99) -> DescrptDPA4:
-    """A ``make_descriptor()`` variant with its zero-init residuals jittered.
-
-    Two calls with the same ``seed`` are bit-identical (deserialize is
-    deterministic given the jittered parameter tree), so a pair of
-    independently constructed descriptors used to isolate the effect of
-    ``exclude_types`` still share every other weight.
-    """
-    data = make_descriptor().serialize()
-    data = jitter_zero_arrays(data, np.random.default_rng(seed))
-    return DescrptDPA4.deserialize(data)
-
-
-def make_spin_descriptor(seed: int = 99) -> DescrptDPA4:
-    """A ``use_spin`` variant of ``make_message_sensitive_descriptor()``.
-
-    Native spin (``use_spin`` on type 0) is enabled on top of the same
-    zero-init-residual jitter used by ``make_message_sensitive_descriptor``,
-    so the descriptor is sensitive to both edges/messages AND spin -- a bare
-    ``make_descriptor()`` variant would be architecturally spin-independent
-    for the same reason it is edge-independent (see that helper's
-    docstring), which would make a spin-sensitivity check vacuous.
-    """
-    dd = DescrptDPA4(
-        ntypes=3,
-        sel=8,
-        rcut=4.0,
-        channels=16,
-        n_radial=8,
-        lmax=2,
-        mmax=1,
-        n_blocks=2,
-        precision="float64",
-        seed=7,
-        random_gamma=False,
-        use_spin=[True, False, False],
-    )
-    data = dd.serialize()
-    data = jitter_zero_arrays(data, np.random.default_rng(seed))
-    return DescrptDPA4.deserialize(data)
+def make_message_sensitive_descriptor(**overrides: object) -> DescrptDPA4:
+    """Perturb zero projections deterministically so the output depends on edges."""
+    data = make_descriptor(**overrides).serialize()
+    return DescrptDPA4.deserialize(jitter_zero_arrays(data, np.random.default_rng(99)))
 
 
 def test_call_graph_spin_sensitivity() -> None:
     """call_graph(spin=...) must change the output (teeth: spin reaches the trunk)."""
-    dd = make_spin_descriptor()
-    coord, atype, nlist = make_inputs()
+    dd = make_message_sensitive_descriptor(use_spin=[True, False, False])
+    coord, atype, nlist = make_inputs(seed=7)
     graph = make_graph_from_nlist(coord, nlist)
     atype_flat = atype.reshape(-1)
     rng = np.random.default_rng(3)
     spin = rng.normal(size=(atype_flat.shape[0], 3))
-    out0, _, _ = dd.call_graph(graph, atype_flat)
-    out1, _, _ = dd.call_graph(graph, atype_flat, spin=spin)
+    out0 = dd.call_graph(graph, atype_flat).invariant
+    out1 = dd.call_graph(graph, atype_flat, spin=spin).invariant
     assert not np.allclose(np.asarray(out0), np.asarray(out1))
 
 
 def test_call_graph_spin_matches_dense_adapter() -> None:
     """Graph-lower spin path == dense adapter spin path (shared trunk, 1e-12)."""
-    dd = make_spin_descriptor()
-    coord, atype, nlist = make_inputs()
+    dd = make_message_sensitive_descriptor(use_spin=[True, False, False])
+    coord, atype, nlist = make_inputs(seed=7)
     nf, nloc = atype.shape
     rng = np.random.default_rng(3)
     spin = rng.normal(size=(nf * nloc, 3))
@@ -219,7 +112,7 @@ def test_call_graph_spin_matches_dense_adapter() -> None:
         coord.reshape(nf, -1), atype, nlist, spin=spin.reshape(nf, nloc, 3)
     )
     graph, atype_flat = _graph_from_padded_nlist(coord, atype, nlist, None)
-    out, _, _ = dd.call_graph(graph, atype_flat, spin=spin)
+    out = dd.call_graph(graph, atype_flat, spin=spin).invariant
     np.testing.assert_allclose(
         np.asarray(out).reshape(nf, nloc, -1),
         np.asarray(ref),
@@ -228,48 +121,17 @@ def test_call_graph_spin_matches_dense_adapter() -> None:
     )
 
 
-def make_charge_spin_descriptor(seed: int = 99) -> DescrptDPA4:
-    """An ``add_chg_spin_ebd`` variant of ``make_message_sensitive_descriptor()``.
-
-    Charge/spin FiLM conditions the type embedding directly (see
-    ``_apply_charge_spin_embedding``), which -- per
-    ``jitter_zero_arrays``'s docstring -- IS the fresh descriptor's scalar
-    read-out (zero-init residuals make the blocks near-identity), so even a
-    bare ``make_descriptor(add_chg_spin_ebd=True)`` would already be
-    charge_spin-sensitive. Jittered anyway for consistency with every other
-    graph-route fixture in this module (project convention: all
-    sensitivity/parity fixtures jitter).
-    """
-    dd = DescrptDPA4(
-        ntypes=3,
-        sel=8,
-        rcut=4.0,
-        channels=16,
-        n_radial=8,
-        lmax=2,
-        mmax=1,
-        n_blocks=2,
-        precision="float64",
-        seed=7,
-        random_gamma=False,
-        add_chg_spin_ebd=True,
-    )
-    data = dd.serialize()
-    data = jitter_zero_arrays(data, np.random.default_rng(seed))
-    return DescrptDPA4.deserialize(data)
-
-
 def test_call_graph_charge_spin_sensitivity() -> None:
     """call_graph(charge_spin=...) must change the output (teeth: charge_spin reaches the trunk)."""
-    dd = make_charge_spin_descriptor()
-    coord, atype, nlist = make_inputs()
+    dd = make_message_sensitive_descriptor(add_chg_spin_ebd=True)
+    coord, atype, nlist = make_inputs(seed=7)
     graph = make_graph_from_nlist(coord, nlist)
     atype_flat = atype.reshape(-1)
     nf = atype.shape[0]
     cs0 = np.tile(np.array([[0.0, 1.0]]), (nf, 1))
     cs1 = np.tile(np.array([[1.0, 1.0]]), (nf, 1))
-    out0, _, _ = dd.call_graph(graph, atype_flat, charge_spin=cs0)
-    out1, _, _ = dd.call_graph(graph, atype_flat, charge_spin=cs1)
+    out0 = dd.call_graph(graph, atype_flat, charge_spin=cs0).invariant
+    out1 = dd.call_graph(graph, atype_flat, charge_spin=cs1).invariant
     assert not np.allclose(np.asarray(out0), np.asarray(out1))
 
 
@@ -281,13 +143,13 @@ def test_call_graph_charge_spin_matches_dense_adapter() -> None:
     ``_apply_charge_spin_embedding`` would either shape-error or silently mix
     the two frames' conditioning.
     """
-    dd = make_charge_spin_descriptor()
-    coord, atype, nlist = make_inputs()
+    dd = make_message_sensitive_descriptor(add_chg_spin_ebd=True)
+    coord, atype, nlist = make_inputs(seed=7)
     nf, nloc = atype.shape
     cs = np.array([[0.3, -0.7], [1.0, 0.2]])
     ref, *_ = dd.call(coord.reshape(nf, -1), atype, nlist, charge_spin=cs)
     graph, atype_flat = _graph_from_padded_nlist(coord, atype, nlist, None)
-    out, _, _ = dd.call_graph(graph, atype_flat, charge_spin=cs)
+    out = dd.call_graph(graph, atype_flat, charge_spin=cs).invariant
     np.testing.assert_allclose(
         np.asarray(out).reshape(nf, nloc, -1),
         np.asarray(ref),
@@ -297,84 +159,28 @@ def test_call_graph_charge_spin_matches_dense_adapter() -> None:
 
 
 def test_call_graph_matches_dense() -> None:
-    # Same physical edges (non-binding sel) => same descriptor within fp64
-    # scatter-reassociation tolerance; output is flat (N, C).
-    #
-    # NOTE: uses make_message_sensitive_descriptor(), not the plain
-    # make_descriptor() fixture -- see that helper's docstring. A bare
-    # make_descriptor() is architecturally edge-independent (multiple
-    # zero-init residual output projections), so this parity check would
-    # pass trivially (0.0 == 0.0) regardless of whether call_graph's edge
-    # handling is correct.
+    """The flat graph result matches dense values independently of edge order."""
     dd = make_message_sensitive_descriptor()
-    coord, atype, nlist = make_inputs()
+    coord, atype, nlist = make_inputs(seed=7)
     nf, nloc = atype.shape
-    out_dense = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
-    out_graph = _run_graph(dd, coord, atype, nlist)
-    assert out_graph.shape == (nf * nloc, dd.get_dim_out())
-    np.testing.assert_allclose(
-        out_graph.reshape(nf, nloc, -1), out_dense, rtol=1e-10, atol=1e-12
-    )
+    expected = dd.call(coord.reshape(nf, -1), atype, nlist)[0]
+    for seed in (None, 31):
+        actual = _run_graph(dd, coord, atype, nlist, permute_seed=seed)
+        assert actual.shape == (nf * nloc, dd.get_dim_out())
+        np.testing.assert_allclose(
+            actual.reshape(nf, nloc, -1), expected, rtol=1e-10, atol=1e-12
+        )
 
-
-def test_call_graph_matches_dense_permuted_edges() -> None:
-    # Arbitrary edge order (the graph contract) must not change the result.
-    #
-    # NOTE: uses make_message_sensitive_descriptor() -- see
-    # test_call_graph_matches_dense's NOTE above; a bare make_descriptor()
-    # is edge-independent, so permuting its (irrelevant) edges is vacuous.
-    dd = make_message_sensitive_descriptor()
-    coord, atype, nlist = make_inputs()
-    nf, nloc = atype.shape
-    out_dense = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
-    out_graph = _run_graph(dd, coord, atype, nlist, permute_seed=31)
-    np.testing.assert_allclose(
-        out_graph.reshape(nf, nloc, -1), out_dense, rtol=1e-10, atol=1e-12
-    )
-
-
-def test_message_sensitive_fixture_is_edge_dependent() -> None:
-    """Pin that make_message_sensitive_descriptor() is edge-dependent.
-
-    The two parity tests above (and the exclude_types test below) are only
-    meaningful because make_message_sensitive_descriptor() jitters DPA4's
-    zero-init residual projections so the output actually depends on
-    edges/messages -- a bare make_descriptor() does not (see
-    jitter_zero_arrays's docstring in dpa4_fixtures.py). This test durably
-    pins that edge-sensitivity: it runs call_graph once as-is and once with every
-    edge masked out, and asserts the outputs differ by a non-trivial
-    margin. If a future change to the fixture (or to DPA4's zero-init
-    scheme) silently made it edge-independent again, this test fails loud
-    instead of the parity tests above going quietly vacuous.
-    """
-    dd = make_message_sensitive_descriptor()
-    coord, atype, nlist = make_inputs()
     graph = make_graph_from_nlist(coord, nlist)
-    graph_no_edges = dataclasses.replace(
-        graph, edge_mask=np.zeros_like(graph.edge_mask)
-    )
-    out_with_edges, _, _ = dd.call_graph(graph, atype.reshape(-1))
-    out_no_edges, _, _ = dd.call_graph(graph_no_edges, atype.reshape(-1))
-    out_with_edges = np.asarray(out_with_edges)
-    out_no_edges = np.asarray(out_no_edges)
-    assert np.max(np.abs(out_with_edges - out_no_edges)) > 1e-6
+    masked = dataclasses.replace(graph, edge_mask=np.zeros_like(graph.edge_mask))
+    isolated = dd.call_graph(masked, atype.reshape(-1)).invariant
+    assert np.max(np.abs(expected.reshape(isolated.shape) - isolated)) > 1e-6
 
 
 def test_call_graph_exclude_types_matches_dense() -> None:
-    # Pair exclusion: canonical apply_pair_exclusion on the graph must equal
-    # the dense build_type_exclude_mask route. Also pins the empty-exclusion
-    # branch via the tests above.
-    #
-    # NOTE: uses make_message_sensitive_descriptor(), not the plain
-    # make_descriptor() fixture, so the anti-vacuity assertion below is
-    # meaningful -- see that helper's docstring. A bare make_descriptor()
-    # is architecturally edge-independent (multiple zero-init residual
-    # output projections), so exclude_types provably cannot change its
-    # output; asserting non-vacuity against it would always fail regardless
-    # of whether exclusion is correctly wired.
     dd = make_message_sensitive_descriptor()
     dd.reinit_exclude([(0, 1)])
-    coord, atype, nlist = make_inputs()
+    coord, atype, nlist = make_inputs(seed=7)
     nf, nloc = atype.shape
     out_dense = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
     out_graph = _run_graph(dd, coord, atype, nlist)
@@ -387,21 +193,15 @@ def test_call_graph_exclude_types_matches_dense() -> None:
     assert not np.allclose(out_dense, out_noexcl, rtol=1e-6, atol=1e-8)
 
 
-def test_call_graph_comm_dict_raises() -> None:
-    dd = make_descriptor()
-    coord, atype, nlist = make_inputs()
-    graph = make_graph_from_nlist(coord, nlist)
-    with pytest.raises(NotImplementedError, match="comm_dict"):
-        dd.call_graph(graph, atype.reshape(-1), comm_dict={"dummy": None})
-
-
 def test_capability_flags() -> None:
     dd = make_descriptor()
+    assert dd.requires_full_neighbor_list()
     assert dd.uses_graph_lower() is True
     assert dd.uses_compact_edge_pairs() is False
     assert dd.graph_type_embedding_table() is None
-    dd.disable_graph_lower()
-    assert dd.uses_graph_lower() is False
+    with pytest.raises(NotImplementedError, match="full neighbor list"):
+        dd.disable_graph_lower()
+    assert dd.uses_graph_lower()
 
 
 def test_supports_native_spin_capability_gate() -> None:
@@ -429,28 +229,9 @@ def test_supports_native_spin_capability_gate() -> None:
     assert dpa4_model.supports_charge_spin is True
 
 
-def test_uses_graph_lower_feature_gates() -> None:
-    # Every conditioning input DPA4 supports now rides the graph lower: native
-    # spin, charge/spin FiLM, and SFPG bridging. Only the explicit escape
-    # hatch (disable_graph_lower / _graph_lower_disabled) gates it off.
-    for attr in ("charge_spin_embedding", "bridging_switch", "spin_embedding"):
-        dd = make_descriptor()
-        assert dd.uses_graph_lower() is True
-        setattr(dd, attr, object())  # any non-None sentinel
-        assert dd.uses_graph_lower() is True, attr
-    dd = make_descriptor()
-    assert dd.uses_graph_lower() is True
-    dd.disable_graph_lower()
-    assert dd.uses_graph_lower() is False
-
-
 def test_dpa4_ener_fitting_call_graph_matches_dense() -> None:
     # The inherited flat-N call_graph must be bit-identical to the dense
     # call for the custom GLU fitting nets.
-    from deepmd.dpmodel.fitting.dpa4_ener import (
-        SeZMEnergyFittingNet,
-    )
-
     rng = np.random.default_rng(11)
     ntypes, nf, nloc, nd = 3, 2, 6, 16
     ft = SeZMEnergyFittingNet(
@@ -481,7 +262,7 @@ def test_output_stat_graph_wrapper_flattens_aparam() -> None:
         seed=5,
     )
     model = DPAtomicModel(descriptor, fitting, type_map=["A", "B", "C"])
-    coord, atype, _ = make_inputs()
+    coord, atype, _ = make_inputs(seed=7)
     aparam = np.random.default_rng(17).normal(size=(*atype.shape, 2))
 
     output = model._get_forward_wrapper_func()(
@@ -494,126 +275,97 @@ def test_output_stat_graph_wrapper_flattens_aparam() -> None:
     assert output["energy"].shape == (*atype.shape, 1)
 
 
-def make_bridging_descriptor(seed: int = 99) -> DescrptDPA4:
-    """A SFPG-bridging variant of ``make_message_sensitive_descriptor()``.
-
-    ``inner_clamp_f_inner``/``inner_clamp_f_outer`` build ``InnerClamp`` (edge
-    distance freeze) and ``BridgingSwitch`` (per-source edge gate) -- see
-    ``test_message_passing_semantics`` in ``test_descrpt_dpa4.py`` for the
-    same construction. The absolute scale gives every pair the unit length
-    scale, so the two fractions are the window radii in Å. Jittered for the
-    same message-sensitivity reason as ``make_message_sensitive_descriptor``.
-    """
-    dd = DescrptDPA4(
-        ntypes=2,
-        sel=8,
-        rcut=4.0,
-        channels=16,
-        n_radial=8,
-        lmax=2,
-        mmax=1,
-        n_blocks=2,
-        precision="float64",
-        seed=7,
-        random_gamma=False,
-        inner_clamp_f_inner=0.8,
-        inner_clamp_f_outer=1.2,
-        inner_clamp_scale="absolute",
+def make_bridging_descriptor() -> DescrptDPA4:
+    return make_message_sensitive_descriptor(
+        ntypes=2, type_map=["Ni", "O"], contact_clamp=0.75
     )
-    data = dd.serialize()
-    data = jitter_zero_arrays(data, np.random.default_rng(seed))
-    return DescrptDPA4.deserialize(data)
 
 
-def _sphere_points(n_points: int, radius: float) -> np.ndarray:
-    """Deterministic Fibonacci-like sphere sampling around the origin."""
-    idx = np.arange(n_points, dtype=np.float64)
-    phi = np.pi * (3.0 - np.sqrt(5.0))  # golden-angle step
-    z = 1.0 - 2.0 * (idx + 0.5) / float(n_points)
-    rho = np.sqrt(np.clip(1.0 - z * z, 0.0, None))
-    theta = phi * idx
-    return np.stack(
-        [radius * rho * np.cos(theta), radius * rho * np.sin(theta), radius * z],
-        axis=-1,
-    )  # (n_points, 3)
+def _closing_pair_descriptor_outputs(
+    dd: DescrptDPA4, separations: np.ndarray
+) -> np.ndarray:
+    """3-atom probe (A, B, C) with the A-B pair closing along a fixed axis.
 
-
-def _frozen_sphere_descriptor_outputs(
-    dd: DescrptDPA4, near_distance: float, n_points: int = 12
-) -> tuple[np.ndarray, np.ndarray | None]:
-    """3-atom probe (A, B, C): A fixed at the origin, B rigidly slides on a
-    sphere of radius ``near_distance`` around A (inside the frozen zone), C
-    anchored well outside the bridging window as an ordinary GNN neighbor of
-    both. Returns the flat call_graph descriptor reshaped to
-    ``(n_points, 3, channels)`` and the per-node source gate reshaped to
-    ``(n_points, 3)`` (``None`` for an unbridged descriptor).
-
-    Mirrors pt's ``TestSourceFreezePropagationGate._build_three_atom_box`` /
-    ``_evaluate_frozen_sphere_atom_energies`` at the descriptor level. The
-    gate leaves the two edges of the frozen pair alive, so the descriptors of
-    A and B keep following each other; what leaves the graph are the four
-    edges the frozen pair emits into C, which is where the invariance lands.
-    An invariant descriptor of C carries over to any per-atom fitting net,
-    itself a function of C's descriptor and type alone.
+    A sits at the origin, B on the x axis at each separation, and C is an
+    ordinary neighbor of both. Returns the flat call_graph descriptor reshaped
+    to ``(len(separations), 3, channels)``.
     """
-    directions = _sphere_points(n_points, near_distance)
+    n_points = separations.shape[0]
     coord = np.zeros((n_points, 3, 3), dtype=np.float64)
-    coord[:, 1, :] = directions  # B rotates around A, radius fixed
-    coord[:, 2, :] = np.array([2.4, 0.0, 0.0])  # C: ordinary neighbor, static
+    coord[:, 1, 0] = separations
+    coord[:, 2, :] = np.array([0.3, 2.4, 0.2])
     atype = np.tile(np.array([[0, 1, 0]], dtype=np.int64), (n_points, 1))
     nlist = build_neighbor_list_np(coord, dd.get_rcut(), nnei=4)
     graph = make_graph_from_nlist(coord, nlist)
-    out, _, node_gate = dd.call_graph(graph, atype.reshape(-1))
-    return (
-        np.asarray(out).reshape(n_points, 3, -1),
-        None if node_gate is None else np.asarray(node_gate).reshape(n_points, 3),
+    out = dd.call_graph(graph, atype.reshape(-1)).invariant
+    return np.asarray(out).reshape(n_points, 3, -1)
+
+
+def test_call_graph_clamp_freezes_every_descriptor_below_the_freeze() -> None:
+    """Below the frozen read separation, no descriptor depends on the pair.
+
+    Only the two edges of the A-B pair are shortened, along their own
+    directions, while every other edge of the graph stays as it is. The clamp
+    freezes what every message reads of that separation, so the descriptors of
+    the pair and of the third atom, which hears of it only through messages,
+    stop changing with it; above the freeze they still follow it.
+    """
+    dd = make_bridging_descriptor()
+    edge = float(np.asarray(dd.contact_clamp.edges)[0, 1])
+    coord = np.array([[[0.0, 0.0, 0.0], [edge, 0.0, 0.0], [0.3, 2.4, 0.2]]])
+    atype = np.array([0, 1, 0], dtype=np.int64)
+    nlist = build_neighbor_list_np(coord, dd.get_rcut(), nnei=4)
+    graph = make_graph_from_nlist(coord, nlist)
+    src, dst = np.asarray(graph.edge_index)
+    pair = ((src == 0) & (dst == 1)) | ((src == 1) & (dst == 0))
+    assert pair.sum() == 2
+
+    def descriptor_at(separation: float) -> np.ndarray:
+        edge_vec = np.asarray(graph.edge_vec).copy()
+        edge_vec[pair] *= separation / edge
+        out = dd.call_graph(
+            dataclasses.replace(graph, edge_vec=edge_vec), atype
+        ).invariant
+        return np.asarray(out)
+
+    frozen = [descriptor_at(f * edge) for f in (0.2, 0.4, 0.6, 0.75)]
+    span = max(np.max(np.abs(out - frozen[0])) for out in frozen)
+    assert span < 1e-12, span
+    assert np.max(np.abs(descriptor_at(0.9 * edge) - frozen[0])) > 1e-8
+
+
+def test_call_graph_clamp_is_the_identity_above_the_edge() -> None:
+    """At and above the data edge the bridged descriptor is the unbridged one."""
+    bridged = make_bridging_descriptor()
+    plain_data = bridged.serialize()
+    plain_data["config"]["contact_clamp"] = None
+    plain_data["@variables"].pop("contact_clamp.edges")
+    plain = DescrptDPA4.deserialize(plain_data)
+    edge = float(np.asarray(bridged.contact_clamp.edges)[0, 1])
+    separations = edge * np.array([1.0, 1.2, 1.6])
+    np.testing.assert_array_equal(
+        _closing_pair_descriptor_outputs(bridged, separations),
+        _closing_pair_descriptor_outputs(plain, separations),
+    )
+    # Inside the ramp the two differ.
+    inside = edge * np.array([0.85])
+    assert not np.allclose(
+        _closing_pair_descriptor_outputs(bridged, inside),
+        _closing_pair_descriptor_outputs(plain, inside),
     )
 
 
-def test_call_graph_bridging_frozen_sphere_invariance() -> None:
-    """SFPG bridging on the graph route: the frozen pair (A, B) must vanish
-    from the environment of the third atom C, so C's descriptor is invariant
-    to their rigid motion inside the frozen zone (below r_inner=0.8).
-
-    The pair itself stays connected -- the leave-one-out gate keeps the two
-    edges between A and B -- so A's descriptor still follows the direction of
-    B; what makes that harmless is the per-node gate, which is exactly zero on
-    both frozen atoms and one on C.
-    """
-    dd = make_bridging_descriptor()
-    out, node_gate = _frozen_sphere_descriptor_outputs(dd, near_distance=0.5)
-    span_c = np.max(np.abs(out[:, 2, :] - out[0:1, 2, :]))
-    assert span_c < 1e-10, span_c
-    span_a = np.max(np.abs(out[:, 0, :] - out[0:1, 0, :]))
-    assert span_a > 1e-6, span_a
-    np.testing.assert_array_equal(node_gate[:, :2], np.zeros((out.shape[0], 2)))
-    np.testing.assert_array_equal(node_gate[:, 2], np.ones(out.shape[0]))
-
-
-def test_call_graph_bridging_leak_reopens_when_gate_disabled() -> None:
-    """Ablation: clearing bridging_switch (InnerClamp stays active) must
-    reopen the direction/multi-hop leak on the graph route -- pins that SFPG,
-    not InnerClamp alone, owns the invariance above.
-    """
-    dd = make_bridging_descriptor()
-    dd.bridging_switch = None
-    out, node_gate = _frozen_sphere_descriptor_outputs(dd, near_distance=0.5)
-    assert node_gate is None
-    span_c = np.max(np.abs(out[:, 2, :] - out[0:1, 2, :]))
-    assert span_c > 1e-6, span_c
-
-
 def test_charge_spin_model_routes_through_graph_lower() -> None:
-    """A native charge_spin DPA4 model must reach ``call_graph`` (not the old
-    ``cs -> dense`` gate) when a graph ``neighbor_graph_method`` is requested,
-    and the output must still be charge_spin-sensitive.
-    """
+    """The graph lower evaluates DPA4 once and responds to the frame charge."""
     from unittest.mock import (
         patch,
     )
 
     from deepmd.dpmodel.model.model import (
         get_model,
+    )
+    from deepmd.dpmodel.neighbor.default import (
+        DefaultNeighborList,
     )
 
     config = {
@@ -646,6 +398,12 @@ def test_charge_spin_model_routes_through_graph_lower() -> None:
     box = 8.0 * np.eye(3, dtype=np.float64)[None]
     cs0 = np.array([[0.0, 1.0]])
     cs1 = np.array([[1.0, 1.0]])
+    reference = model.call_common(
+        coord, atype, box, charge_spin=cs0, neighbor_graph_method="dense"
+    )
+    data["descriptor"]["config"]["sel"] = [1]
+    model = type(model).deserialize(data)
+    assert model.get_sel() == [1]
 
     # Spy on the INSTANCE's bound method (wrapping the bound method), not the
     # class with autospec: ``autospec=True`` + ``wraps=<unbound>`` mis-binds
@@ -658,16 +416,21 @@ def test_charge_spin_model_routes_through_graph_lower() -> None:
         "call_graph",
         wraps=descriptor.call_graph,
     ) as spy:
-        out0 = model.call_common(
-            coord, atype, box, charge_spin=cs0, neighbor_graph_method="dense"
-        )
-        assert spy.call_count >= 1, (
+        out0 = model.call_common(coord, atype, box, charge_spin=cs0)
+        assert spy.call_count == 1, (
             "charge_spin must not force the model back onto the dense lower"
         )
-    out1 = model.call_common(
-        coord, atype, box, charge_spin=cs1, neighbor_graph_method="dense"
+    np.testing.assert_allclose(
+        out0["energy"], reference["energy"], rtol=1e-12, atol=1e-12
     )
+    out1 = model.call_common(coord, atype, box, charge_spin=cs1)
     assert not np.allclose(out0["energy_redu"], out1["energy_redu"])
+    with pytest.raises(NotImplementedError, match="legacy"):
+        model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    with pytest.raises(NotImplementedError, match="neighbor_list"):
+        model(coord, atype, box, neighbor_list=DefaultNeighborList())
+    with pytest.raises(NotImplementedError, match="nlist"):
+        model.call_lower(coord, atype, build_neighbor_list_np(coord, 4.0, 1))
 
 
 # Golden values pinned at the pre-reroute dense ``call`` (Task 7 controller
@@ -944,23 +707,10 @@ _GOLDEN_CALL_DENSE_B = np.array(
 
 
 def test_call_dense_golden() -> None:
-    """Pin the dense ``call`` outputs across the Task 7 graph-adapter reroute.
-
-    Two fixtures exercise the two dense entry contracts on an edge-sensitive
-    (jittered zero-init) descriptor so the pin is not vacuous:
-
-    * Fixture A -- ``mapping=None`` gas-phase local indices (``nall == nloc``).
-    * Fixture B -- a real periodic ~4-atom box with ghosts folded through an
-      explicit extended->local ``mapping`` (``nall > nloc``), so the
-      ghost-source scatter is actually exercised.
-
-    The reroute (dense ``call`` -> ``graph_from_dense_quartet`` ->
-    ``_run_graph``) must preserve these values bit-for-bit within fp64
-    scatter-reassociation tolerance.
-    """
+    """Check dense local and periodic calls and the masking of invalid owners."""
     # Fixture A: mapping=None local indices
     ddA = make_message_sensitive_descriptor()
-    coord, atype, nlist = make_inputs()
+    coord, atype, nlist = make_inputs(seed=7)
     nf, nloc = atype.shape
     outA = np.asarray(ddA.call(coord.reshape(nf, -1), atype, nlist)[0])
     np.testing.assert_allclose(outA, _GOLDEN_CALL_DENSE_A, rtol=1e-10, atol=1e-12)
@@ -979,33 +729,42 @@ def test_call_dense_golden() -> None:
         mixed_types=ddB.mixed_types(),
         box=box,
     )
-    assert ext_atype.shape[1] > coord_b.shape[1]  # ghosts present
+    nloc = nlist_b.shape[1]
+    ghost = nlist_b >= nloc
+    assert ghost.any()
     outB = np.asarray(ddB.call(ext_coord, ext_atype, nlist_b, mapping=mapping)[0])
     np.testing.assert_allclose(outB, _GOLDEN_CALL_DENSE_B, rtol=1e-10, atol=1e-12)
+
+    # Invalid owners must have exactly the same effect as padding the
+    # corresponding neighbors. The valid periodic images affect the output.
+    padded = np.where(ghost, -1, nlist_b)
+    reference = ddB.call(ext_coord, ext_atype, padded, mapping=mapping)[0]
+    assert np.max(np.abs(reference - outB)) > 1e-6
+    for owner in (-1, nloc):
+        broken = mapping.copy()
+        broken[:, nloc:] = owner
+        result = ddB.call(ext_coord, ext_atype, nlist_b, mapping=broken)[0]
+        np.testing.assert_array_equal(result, reference)
+
+    # Without a mapping only local indices can identify an owner.
+    local = ddB.call(ext_coord, ext_atype, nlist_b)[0]
+    np.testing.assert_array_equal(local, reference)
 
 
 def test_dense_call_comm_dict_raises() -> None:
     # The dense lower has no comm implementation; the dense adapter is the
     # one owner of that rejection.
     dd = make_descriptor()
-    coord, atype, nlist = make_inputs()
+    coord, atype, nlist = make_inputs(seed=7)
     nf, nloc = atype.shape
     with pytest.raises(NotImplementedError, match="dense"):
         dd.call(coord.reshape(nf, -1), atype, nlist, comm_dict={"dummy": None})
 
 
 def test_call_graph_comm_dict_reaches_leaf_stub() -> None:
-    # The graph trunk now threads comm_dict; in the pure-dpmodel backend the
-    # per-block exchange leaf is the guard (mirrors dpa2's
-    # _exchange_ghosts_graph base). ``make_descriptor()`` leaves
-    # ``use_env_seed`` at its class default (True), so ``_block_comm``
-    # forwards comm_dict starting at block 0 already (block 0 is only
-    # skipped when ``use_env_seed=False``) -- the leaf raise fires on the
-    # first block regardless of ``n_blocks``. ``n_blocks=2`` is not load
-    # bearing for reaching the leaf here; it just matches the shared
-    # ``make_descriptor()`` fixture used across this file.
+    """The graph backend rejects communication at the block exchange."""
     dd = make_descriptor()
-    coord, atype, nlist = make_inputs()
+    coord, atype, nlist = make_inputs(seed=7)
     graph = make_graph_from_nlist(coord, nlist)
     fake_comm = dict.fromkeys(
         (

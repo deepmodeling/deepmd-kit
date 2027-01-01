@@ -3,11 +3,13 @@ import os
 import unittest
 
 import numpy as np
+import pytest
 
-from deepmd.utils.spin import (
+from deepmd.dpmodel.spin import (
     Spin,
     env_protection_descriptors,
     normalize_spin_use_spin,
+    parse_spin_scheme,
 )
 
 CUR_DIR = os.path.dirname(__file__)
@@ -78,6 +80,19 @@ class NormalizeUseSpinTest(unittest.TestCase):
     def test_unknown_symbol_raises(self) -> None:
         with self.assertRaisesRegex(ValueError, "absent from type_map"):
             normalize_spin_use_spin(["Fe"], self.type_map)
+
+    def test_invalid_masks(self) -> None:
+        for entries in (
+            [-1],
+            [3],
+            [True, False],
+            [1, False],
+            [True, 0, True],
+            ["Ni", 1],
+            [0.5],
+        ):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                normalize_spin_use_spin(entries, self.type_map)
 
     def test_pure_no_input_mutation(self) -> None:
         use_spin = ["Ni"]
@@ -244,3 +259,24 @@ class SpinTest(unittest.TestCase):
             self.spin_3.get_pair_exclude_types(),
             self.spin_3_float.get_pair_exclude_types(),
         )
+
+
+@pytest.mark.parametrize(
+    "scheme,mode",
+    [
+        ("deepspin", None),
+        ("native:soc", "orbit"),
+        ("native:nonsoc", "exchange"),
+        ("native", "orbit"),
+        ("native:orbit", "orbit"),
+        ("native:exchange", "exchange"),
+    ],
+)
+def test_native_spin_scheme_mode(scheme: str, mode: str | None) -> None:
+    assert parse_spin_scheme(scheme) == mode
+
+
+@pytest.mark.parametrize("scheme", ["native:", "native:unknown", "native:orbit:extra"])
+def test_invalid_native_spin_scheme(scheme: str) -> None:
+    with pytest.raises(ValueError, match="Unknown spin scheme"):
+        parse_spin_scheme(scheme)

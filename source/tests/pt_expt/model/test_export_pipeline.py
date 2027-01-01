@@ -1,35 +1,29 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Full export pipeline tests mirroring _trace_and_export in serialization.py.
+"""Dense export parity for dynamic batches, atom counts and frame parameters."""
 
-Each test case exercises the complete dp freeze pipeline:
-  1. Build model via get_model
-  2. Serialize → deserialize round-trip
-  3. Eager reference
-  4. make_fx tracing with tracing_mode="symbolic"
-  5. torch.export.export with dynamic shapes
-  6. .pte save → load round-trip
-  7. Verify loaded matches eager (same shapes)
-  8. Verify loaded matches eager (different shapes)
-  9. Verify fparam actually affects output (when with_fparam=True)
-"""
+import copy
+from pathlib import (
+    Path,
+)
 
-import tempfile
-
-import numpy as np
 import pytest
 import torch
 
-import deepmd.pt_expt.utils.env as _env
+from deepmd.pt_expt.export.archive import (
+    load_pte,
+)
+from deepmd.pt_expt.export.inputs import (
+    TraceInputs,
+    nlist_sample,
+)
+from deepmd.pt_expt.export.serialization import (
+    deserialize_to_file,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
-from deepmd.pt_expt.model.model import (
-    BaseModel,
-)
-from deepmd.pt_expt.utils.serialization import (
-    _build_dynamic_shapes,
-    _collect_metadata,
-    _make_sample_inputs,
+from deepmd.pt_expt.runtime.env import (
+    DEVICE,
 )
 
 CONFIGS = {
@@ -87,209 +81,73 @@ CONFIGS = {
 }
 
 
-def _get_config(descriptor_type: str, with_fparam: bool) -> dict:
-    """Return a deep copy of the config with optional fparam."""
-    import copy
-
-    config = copy.deepcopy(CONFIGS[descriptor_type])
-    if with_fparam:
-        config["fitting_net"]["numb_fparam"] = 2
-    return config
-
-
 class TestExportPipeline:
-    @pytest.mark.parametrize("descriptor_type", ["se_e2_a", "dpa1", "dpa2"])
-    @pytest.mark.parametrize("with_fparam", [False, True])  # frame parameter
-    def test_export_pipeline(self, descriptor_type, with_fparam) -> None:
-        config = _get_config(descriptor_type, with_fparam)
+    @pytest.mark.parametrize(
+        ("descriptor_type", "dim_fparam", "sel"),
+        [
+            ("se_e2_a", 0, None),
+            ("dpa1", 0, None),
+            ("dpa2", 2, None),
+            # A parameter width can match the local or halo-inclusive count.
+            ("se_e2_a", 7, 6),
+            ("se_e2_a", 27 * 7, 6),
+            # A single neighbor is a valid runtime width for a dynamic axis.
+            ("se_e2_a", 0, 1),
+        ],
+    )
+    def test_export_pipeline(
+        self,
+        descriptor_type: str,
+        dim_fparam: int,
+        sel: int | None,
+        tmp_path: Path,
+    ) -> None:
+        config = copy.deepcopy(CONFIGS[descriptor_type])
+        if sel is not None:
+            config["type_map"] = ["O"]
+            config["descriptor"]["sel"] = [sel]
+        config["fitting_net"]["numb_fparam"] = dim_fparam
+        model = get_model(config).to(DEVICE).eval()
+        path = str(tmp_path / "model.pte")
+        deserialize_to_file(path, {"model": model.serialize()}, do_atomic_virial=True)
+        program, records = load_pte(path)
+        loaded = program.module()
 
-        # 1. Build model via get_model (same as dp freeze)
-        model = get_model(config)
-        model.to("cpu")
-        model.eval()
+        metadata = records.metadata
+        assert metadata["type_map"] == config["type_map"]
+        assert metadata["dim_fparam"] == dim_fparam
+        assert metadata["rcut"] == model.get_rcut()
+        assert metadata["sel"] == model.get_sel()
+        assert metadata["mixed_types"] == model.mixed_types()
+        assert metadata["do_atomic_virial"] is True
 
-        # 2. Serialize → deserialize round-trip (same as dp freeze)
-        model_data = model.serialize()
-        model2 = BaseModel.deserialize(model_data)
-        model2.to("cpu")
-        model2.eval()
+        def check_output(
+            inputs: TraceInputs, traced: torch.nn.Module | None = None
+        ) -> torch.Tensor:
+            values = inputs.named()
+            values["extended_coord"] = (
+                values["extended_coord"].detach().requires_grad_()
+            )
+            eager = model.forward_common_lower(**values, do_atomic_virial=True)
+            if traced is not None:
+                torch.testing.assert_close(
+                    traced(*inputs.args), eager, rtol=1e-10, atol=1e-10
+                )
+            actual = loaded(*inputs.args)
+            torch.testing.assert_close(actual, eager, rtol=1e-10, atol=1e-10)
+            return actual["energy"]
 
-        # 3. Create sample inputs on CPU for tracing (nframes=5 as in _trace_and_export)
-        orig_device = _env.DEVICE
-        _env.DEVICE = torch.device("cpu")
-        try:
-            inputs_trace = _make_sample_inputs(model2, nframes=5, nloc=7)
-        finally:
-            _env.DEVICE = orig_device
-        ext_coord, ext_atype, nlist_t, mapping_t, fparam, aparam, charge_spin = (
-            inputs_trace
-        )
-
-        # 4. Eager reference
-        eager_out = model2.forward_common_lower(
-            ext_coord.detach().requires_grad_(True),
-            ext_atype,
-            nlist_t,
-            mapping_t,
-            fparam=fparam,
-            aparam=aparam,
-            do_atomic_virial=True,
-            charge_spin=charge_spin,
-        )
-
-        # 5. Trace with symbolic mode (same as dp freeze)
-        traced = model2.forward_common_lower_exportable(
-            ext_coord,
-            ext_atype,
-            nlist_t,
-            mapping_t,
-            fparam=fparam,
-            aparam=aparam,
-            charge_spin=charge_spin,
+        # Compare the symbolic derivative trace before export and the archived
+        # program on the same frame and neighbor dimensions.
+        sample = nlist_sample(model, nframes=5, nloc=11, device=DEVICE)
+        traced = model.forward_common_lower_exportable(
+            **sample.named(),
             do_atomic_virial=True,
             tracing_mode="symbolic",
             _allow_non_fake_inputs=True,
         )
-
-        # 6. Export with dynamic shapes (same as dp freeze)
-        dynamic_shapes = _build_dynamic_shapes(
-            ext_coord,
-            ext_atype,
-            nlist_t,
-            mapping_t,
-            fparam,
-            aparam,
-            charge_spin,
-            model_nnei=sum(model2.get_sel()),
-        )
-        exported = torch.export.export(
-            traced,
-            (ext_coord, ext_atype, nlist_t, mapping_t, fparam, aparam, charge_spin),
-            dynamic_shapes=dynamic_shapes,
-            strict=False,
-            prefer_deferred_runtime_asserts_over_guards=True,
-        )
-
-        # 7. .pte save → load round-trip
-        with tempfile.NamedTemporaryFile(suffix=".pte") as tmp:
-            torch.export.save(exported, tmp.name)
-            loaded = torch.export.load(tmp.name).module()
-
-        # 8. Verify: traced output matches eager (same shapes as trace)
-        traced_out = traced(
-            ext_coord, ext_atype, nlist_t, mapping_t, fparam, aparam, charge_spin
-        )
-        for key in eager_out:
-            np.testing.assert_allclose(
-                eager_out[key].detach().cpu().numpy(),
-                traced_out[key].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"traced vs eager (same shape): {key}",
-            )
-
-        # 9. Verify: loaded (.pte) output matches eager (same shapes)
-        loaded_out = loaded(
-            ext_coord, ext_atype, nlist_t, mapping_t, fparam, aparam, charge_spin
-        )
-        for key in eager_out:
-            np.testing.assert_allclose(
-                eager_out[key].detach().cpu().numpy(),
-                loaded_out[key].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"loaded (.pte) vs eager (same shape): {key}",
-            )
-
-        # 10. Verify: loaded output matches eager with DIFFERENT shapes
-        #     (tests that dynamic shapes work)
-        _env.DEVICE = torch.device("cpu")
-        try:
-            inputs_infer = _make_sample_inputs(model2, nframes=3, nloc=11)
-        finally:
-            _env.DEVICE = orig_device
-        (
-            ext_coord2,
-            ext_atype2,
-            nlist_t2,
-            mapping_t2,
-            fparam2,
-            aparam2,
-            charge_spin2,
-        ) = inputs_infer
-
-        eager_out2 = model2.forward_common_lower(
-            ext_coord2.detach().requires_grad_(True),
-            ext_atype2,
-            nlist_t2,
-            mapping_t2,
-            fparam=fparam2,
-            aparam=aparam2,
-            do_atomic_virial=True,
-            charge_spin=charge_spin2,
-        )
-        loaded_out2 = loaded(
-            ext_coord2,
-            ext_atype2,
-            nlist_t2,
-            mapping_t2,
-            fparam2,
-            aparam2,
-            charge_spin2,
-        )
-        for key in eager_out2:
-            np.testing.assert_allclose(
-                eager_out2[key].detach().cpu().numpy(),
-                loaded_out2[key].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"loaded (.pte) vs eager (different shape): {key}",
-            )
-
-        # 11. Verify: metadata correctness
-        metadata = _collect_metadata(model2)
-        assert metadata["type_map"] == config["type_map"]
-        assert metadata["dim_fparam"] == (2 if with_fparam else 0)
-        assert metadata["rcut"] == model2.get_rcut()
-        assert metadata["sel"] == model2.get_sel()
-        assert metadata["mixed_types"] == model2.mixed_types()
-
-        # 12. Verify: fparam actually affects output (when with_fparam=True)
-        if with_fparam:
-            fparam_ones = torch.ones_like(fparam)
-            eager_out_fp1 = model2.forward_common_lower(
-                ext_coord.detach().requires_grad_(True),
-                ext_atype,
-                nlist_t,
-                mapping_t,
-                fparam=fparam_ones,
-                aparam=aparam,
-                do_atomic_virial=True,
-                charge_spin=charge_spin,
-            )
-            loaded_out_fp1 = loaded(
-                ext_coord,
-                ext_atype,
-                nlist_t,
-                mapping_t,
-                fparam_ones,
-                aparam,
-                charge_spin,
-            )
-            # Loaded with fparam=1 should match eager with fparam=1
-            for key in eager_out_fp1:
-                np.testing.assert_allclose(
-                    eager_out_fp1[key].detach().cpu().numpy(),
-                    loaded_out_fp1[key].detach().cpu().numpy(),
-                    rtol=1e-10,
-                    atol=1e-10,
-                    err_msg=f"loaded (.pte) vs eager (modified fparam): {key}",
-                )
-            # Output with fparam=0 should differ from fparam=1
-            assert not np.allclose(
-                eager_out["energy"].detach().cpu().numpy(),
-                eager_out_fp1["energy"].detach().cpu().numpy(),
-            ), (
-                "Changing fparam did not change output — "
-                "fparam may be baked in as a constant"
-            )
+        energy = check_output(sample, traced)
+        check_output(nlist_sample(model, nframes=3, nloc=13, device=DEVICE))
+        if dim_fparam:
+            sample.named()["fparam"].fill_(1.0)
+            assert not torch.allclose(energy, check_output(sample))

@@ -24,10 +24,7 @@ from deepmd.utils.plugin import (
 def check_long_range_support(descriptor: Any) -> None:
     """Admit only the descriptors whose combination with long-range modules is validated.
 
-    A long-range module reads nothing but the invariant node features every
-    graph descriptor returns, so this gate is a statement of validation, not
-    of implementation: a further descriptor is admitted by adding it here once
-    its combination has been tested.
+    Each module declares which graph features it requires from the descriptor.
 
     Parameters
     ----------
@@ -39,14 +36,17 @@ def check_long_range_support(descriptor: Any) -> None:
     NotImplementedError
         If the descriptor is not among the validated ones.
     """
+    from deepmd.dpmodel.descriptor.dpa4 import (
+        DescrptDPA4,
+    )
     from deepmd.dpmodel.descriptor.dpa4c import (
         DescrptDPA4C,
     )
 
-    if not isinstance(descriptor, DescrptDPA4C):
+    if not isinstance(descriptor, (DescrptDPA4, DescrptDPA4C)):
         raise NotImplementedError(
-            "long-range modules are currently validated with the DPA4C "
-            f"descriptor only, got {type(descriptor).__name__}"
+            "long-range modules are currently validated with the DPA4 and "
+            f"DPA4C descriptors only, got {type(descriptor).__name__}"
         )
 
 
@@ -65,8 +65,8 @@ def make_base_long_range(t_tensor: Any) -> type:
     class BLR(ABC, PluginVariant, make_plugin_registry("long range")):
         """Long-range contribution to the atomic energy of a descriptor-fitting model.
 
-        A long-range module reads the invariant node features of the
-        descriptor and the topologies it declares, and returns an energy per
+        A long-range module reads the requested descriptor features and
+        the topologies it declares, and returns an energy per
         node in eV. The atomic model adds it to the output of its energy
         fitting before the output statistics and masks, so every consumer of
         the atomic model sees one complete potential. The module owns the
@@ -81,6 +81,10 @@ def make_base_long_range(t_tensor: Any) -> type:
         def topology_params(self) -> dict[str, dict[str, Any]]:
             """The build parameters of the topologies, by name; none by default."""
             return {}
+
+        def requires_l1(self) -> bool:
+            """Whether the interaction reads Cartesian features of shape (N, 3, C)."""
+            return False
 
         @abstractmethod
         def uses_charge_spin(self) -> bool:
@@ -97,6 +101,7 @@ def make_base_long_range(t_tensor: Any) -> type:
             fparam: t_tensor | None = None,
             aparam: t_tensor | None = None,
             charge_spin: t_tensor | None = None,
+            l1: t_tensor | None = None,
         ) -> t_tensor:
             """Evaluate the atomic energy of the module on the flat node axis.
 
@@ -122,6 +127,8 @@ def make_base_long_range(t_tensor: Any) -> type:
             charge_spin
                 Frame charge/spin condition with shape ``(nf, 2)``, defaults
                 resolved, when the model takes one.
+            l1
+                Requested Cartesian features with shape ``(N, 3, C1)``.
 
             Returns
             -------

@@ -39,13 +39,12 @@ dp embed -m model.ckpt.pt -s /path/to/system -o embedding.hdf5
 
 where `-m` gives the model, `-s` the path to the system directory (or `-f` for a
 datafile listing system directories, one per line), and `-o` the output HDF5
-file. The model is a training checkpoint (`.pt`) or a frozen model: a `.pth`
-written by `dp --pt freeze`, or a `.pt2` or `.pte` written by
-`dp --pt-expt freeze`. The `.pt2` that `dp --pt freeze` writes for DPA4/SeZM is
-not supported; read the training checkpoint of such a model instead. Use
-`--dtype` to choose the output precision (`fp32`, `fp64`, or `native`; default
-`fp32`). Reading from a multi-task model additionally accepts `--head` to select
-the model branch.
+file. Use a training checkpoint (`.pt`) or a frozen model (`.pth`, `.pt2`
+or `.pte`). For DPA4/SeZM energy models without spin, `dp embed` accepts
+`.pt2` files from both `dp --pt freeze` and `dp --pt-expt freeze`.
+Use `--dtype` to choose the output precision (`fp32`, `fp64`, or `native`; default
+`fp32`). Reading from a multi-task model additionally accepts `--task`
+(aliases: `--head`, `--model-branch`) to select the model branch.
 
 A model that takes frame parameters, atomic parameters, or the total charge and
 spin multiplicity of each frame reads them from the `fparam.npy`, `aparam.npy`,

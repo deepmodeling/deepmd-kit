@@ -2,16 +2,10 @@
 """Compress a JAX model by tabulating embedding networks."""
 
 import logging
-from pathlib import (
-    Path,
-)
 
 from deepmd.dpmodel.entrypoints.compress_common import (
     enable_model_compression,
     resolve_min_nbor_dist,
-)
-from deepmd.dpmodel.utils.serialization import (
-    load_dp_model,
 )
 from deepmd.jax.model.base_model import (
     BaseModel,
@@ -36,15 +30,12 @@ def enable_compression(
     training_script: str | None = None,
 ) -> None:
     """Compress a JAX ``.jax``/``.hlo`` model."""
-    data = serialize_from_file(input_file)
+    data = serialize_from_file(input_file, training=False)
     model = BaseModel.deserialize(data["model"])
 
-    metadata_sources = [data]
-    if Path(input_file).suffix == ".hlo":
-        metadata_sources.append(load_dp_model(input_file))
     min_nbor_dist = resolve_min_nbor_dist(
         model,
-        metadata_sources,
+        [data],
         training_script,
         UpdateSel,
     )

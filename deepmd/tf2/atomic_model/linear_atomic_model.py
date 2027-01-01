@@ -22,8 +22,8 @@ from deepmd.tf2.env import (
 class DPZBLLinearEnergyAtomicModel(DPZBLLinearEnergyAtomicModelDP):
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "zbl_weight":
-            # discard since it's only used in tests
-            # to fix TensorFlow tracing mutation error: Cannot mutate 'FlaxModule' from different trace level
+            # Switching weights depend on the current coordinates. Retaining
+            # them on the module would leak tensors across graph traces.
             return None
         return super().__setattr__(name, value)
 

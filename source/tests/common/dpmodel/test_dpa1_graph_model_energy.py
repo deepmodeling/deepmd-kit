@@ -1,19 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Carry-all graph energy forward via ``neighbor_graph_method`` (Option B).
+"""DPA1 energy with full cutoff graphs and bounded neighbor lists.
 
-``CM.call_common`` routes a graph-eligible dpa1(``attn_layer == 0``) ENERGY
-forward through the carry-all graph builder + ``call_lower_graph``. Per the
-default-flip (decision #17) this is now the DEFAULT for eligible models;
-``neighbor_graph_method="legacy"`` opts out to the truncating dense nlist path,
-and ``"dense"``/``"ase"`` force the carry-all graph with that builder.
-
-Option-B behavior (decision #17 / spec_unified_edge_nlist):
-
-* non-binding ``sel`` -- the carry-all graph and the legacy dense path see the
-  SAME neighbors, so ``energy``/``atom_energy`` are EXACTLY equal;
-* binding ``sel`` -- the carry-all graph keeps neighbors the legacy dense path
-  truncates, so energy DIFFERS (intended).
+For attention-free models the two routes agree when all neighbors fit in
+the selection. A binding selection distinguishes their inference semantics.
 """
+
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import pytest
@@ -22,14 +16,20 @@ from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
 )
 from deepmd.dpmodel.fitting import (
-    InvarFitting,
+    EnergyFittingNet,
 )
 from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
+from deepmd.dpmodel.serialization import (
+    save_dp_model,
+)
+from deepmd.infer import (
+    DeepPot,
+)
 
 
-def _make_model(sel):
+def _make_model(sel: list[int]) -> EnergyModel:
     ds = DescrptDPA1(
         rcut=4.0,
         rcut_smth=0.5,
@@ -38,13 +38,13 @@ def _make_model(sel):
         attn_layer=0,
         axis_neuron=2,
         neuron=[6, 12],
+        seed=1,
     )
-    ft = InvarFitting(
-        "energy",
+    ft = EnergyFittingNet(
         2,
         ds.get_dim_out(),
-        1,
         mixed_types=ds.mixed_types(),
+        seed=2,
     )
     return EnergyModel(ds, ft, type_map=["foo", "bar"])
 
@@ -156,10 +156,8 @@ def test_virtual_atom_masked() -> None:
     np.testing.assert_array_equal(graph["mask"], expected_mask)
 
 
-def test_binding_sel_carries_more_than_dense() -> None:
-    """At binding sel the carry-all graph includes neighbors the dense path
-    truncates, so energy DIFFERS (intended, decision #17 / Option B).
-    """
+def test_binding_sel_preserves_neighbor_selection(tmp_path: Path) -> None:
+    """A portable graph model keeps every neighbor even when sel is binding."""
     rng = np.random.default_rng(1)
     nloc = 14
     # a dense cluster: many atoms well within rcut=4.0 of each other
@@ -169,17 +167,28 @@ def test_binding_sel_carries_more_than_dense() -> None:
     # binding sel -> dense path truncates to 4 neighbors per atom
     model = _make_model([4])
 
-    dense = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
-    graph = model.call_common(coord, atype, box, neighbor_graph_method="dense")
+    bounded = model.call_common(coord, atype, box, neighbor_graph_method="legacy")
+    full = model.call_common(coord, atype, box, neighbor_graph_method="dense")
+    assert not np.allclose(full["energy_redu"], bounded["energy_redu"])
 
-    assert not np.allclose(graph["energy_redu"], dense["energy_redu"])
+    for kind, expected in ((None, bounded), ("nlist", bounded), ("graph", full)):
+        path = str(tmp_path / f"{kind}.dp")
+        record: dict = {"model": model.serialize()}
+        if kind is not None:
+            record["lower_input_kind"] = kind
+        save_dp_model(path, record)
+        energy, _, _, atomic_energy, _ = DeepPot(path).eval(
+            coord, box, atype[0], atomic=True
+        )
+        np.testing.assert_allclose(energy, expected["energy_redu"])
+        np.testing.assert_allclose(atomic_energy, expected["energy"])
 
 
 def test_neighbor_list_conflicts_with_graph_method() -> None:
     """An explicit ``neighbor_list`` (a dense-nlist strategy) cannot be combined
     with an explicit graph ``neighbor_graph_method``; passing both raises.
     """
-    from deepmd.dpmodel.utils.default_neighbor_list import (
+    from deepmd.dpmodel.neighbor.default import (
         DefaultNeighborList,
     )
 
@@ -204,7 +213,7 @@ def test_neighbor_list_takes_dense_route() -> None:
     dense route -- it is NOT silently ignored by the graph path. With the
     default builder the result matches the legacy dense path exactly.
     """
-    from deepmd.dpmodel.utils.default_neighbor_list import (
+    from deepmd.dpmodel.neighbor.default import (
         DefaultNeighborList,
     )
 
@@ -234,7 +243,7 @@ def test_graph_lower_invariant_to_charge_spin() -> None:
     (:func:`test_energy_parity_non_binding_sel`), this gives the full claim:
     ``graph(charge_spin) == graph(None) == dense``.
     """
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_neighbor_graph,
     )
 

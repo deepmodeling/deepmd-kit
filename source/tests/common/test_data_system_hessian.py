@@ -15,12 +15,16 @@ import unittest
 from pathlib import (
     Path,
 )
+from unittest.mock import (
+    patch,
+)
 
 import numpy as np
 
-from deepmd.utils.data_system import (
+from deepmd.data.system import (
     DeepmdDataSystem,
 )
+from deepmd.utils import random as dp_random
 
 NATOMS = (2, 3)
 NFRAMES = 2
@@ -53,54 +57,37 @@ class TestMixedBatchHessian(unittest.TestCase):
         for natoms, value in zip(NATOMS, HESSIAN_VALUES, strict=True):
             path = self.tmpdir / f"sys_{natoms}"
             _write_system(path, natoms, value)
+            if natoms == NATOMS[0]:
+                np.save(path / "set.000/force.npy", np.ones((NFRAMES, natoms * 3)))
             systems.append(str(path))
         self.ds = DeepmdDataSystem(systems, "mixed:2", 1, 2.0)
         self.ds.add("energy", 1, atomic=False, must=True, high_prec=True)
         self.ds.add("hessian", 1, atomic=False, must=True, special_shape="hessian")
+        self.ds.add("force", 3, atomic=True)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _ragged_batch(self) -> dict:
-        """Merge exactly one frame from each system.
-
-        ``get_batch_mixed`` picks systems at random, so it does not reliably
-        produce the ragged case this covers.
-        """
-        batch_data = []
-        for sys_idx in range(self.ds.nsystems):
-            bb_data = self.ds.data_systems[sys_idx].get_batch(1)
-            bb_data["natoms_vec"] = self.ds.natoms_vec[sys_idx]
-            bb_data["default_mesh"] = self.ds.default_mesh[sys_idx]
-            batch_data.append(bb_data)
-        return self.ds._merge_batch_data(batch_data)
-
     def test_mixed_batch_embeds_each_hessian_block(self) -> None:
-        """Each frame's block sits in the top-left of the padded square."""
-        batch = self._ragged_batch()
-        max_natoms = int(batch["natoms_vec"][0])
-        self.assertEqual(max_natoms, max(NATOMS))
-        padded_dof = max_natoms * 3
-
-        self.assertEqual(batch["hessian"].shape, (len(NATOMS), padded_dof * padded_dof))
-        hessian = batch["hessian"].reshape(-1, padded_dof, padded_dof)
-
-        for frame, (natoms, value) in enumerate(
-            zip(NATOMS, HESSIAN_VALUES, strict=True)
-        ):
-            frame_dof = natoms * 3
-            self.assertEqual(int(batch["real_natoms_vec"][frame, 0]), natoms)
-            np.testing.assert_array_equal(hessian[frame, :frame_dof, :frame_dof], value)
-            # Everything outside the block is padding and must stay zero.
-            np.testing.assert_array_equal(hessian[frame, frame_dof:, :], 0.0)
-            np.testing.assert_array_equal(hessian[frame, :, frame_dof:], 0.0)
-
-    def test_get_batch_accepts_a_mixed_hessian_batch(self) -> None:
-        """The public entry point must not raise for any sampled combination."""
-        for _ in range(20):
-            batch = self.ds.get_batch()
-            padded_dof = int(batch["natoms_vec"][0]) * 3
-            self.assertEqual(batch["hessian"].shape[1], padded_dof * padded_dof)
+        """Square padding and label availability follow the sampled order."""
+        for order in ((0, 1), (1, 0), (0, 0), (1, 1)):
+            with (
+                self.subTest(order=order),
+                patch.object(dp_random, "choice", side_effect=order),
+            ):
+                batch = self.ds.get_batch()
+                sizes = np.asarray(NATOMS)[list(order)]
+                valid = sizes == NATOMS[0]
+                np.testing.assert_array_equal(batch["find_force"], valid)
+                if order[0] == order[1]:
+                    self.assertIsInstance(batch["find_force"], np.float32)
+                np.testing.assert_array_equal(batch["real_natoms_vec"][:, 0], sizes)
+                dof = 3 * sizes.max()
+                expected = np.zeros((len(order), dof, dof))
+                for frame, source in enumerate(order):
+                    size = 3 * NATOMS[source]
+                    expected[frame, :size, :size] = HESSIAN_VALUES[source]
+                np.testing.assert_array_equal(batch["hessian"], expected.reshape(2, -1))
 
 
 if __name__ == "__main__":

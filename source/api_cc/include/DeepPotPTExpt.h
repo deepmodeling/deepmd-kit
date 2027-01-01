@@ -22,13 +22,18 @@
 #include "DeepPot.h"
 #include "graph_assembly.h"
 
-// Forward-declare to keep these out of the public header. Defined in
-// commonPTExpt.h, and PinnedCell in longRangePTExpt.h.
+// Backend implementation types remain private to the plugin.
 namespace deepmd::ptexpt {
+class ModelPackage;
+struct CanonicalInputs;
+struct CanonicalRequest;
 class TempFile;
 class ChargeStateFold;
-class GraphReplay;
+class GlobalAtomCount;
+class CanonicalExecution;
+class CanonicalPlanner;
 class PinnedCell;
+struct HaloTensors;
 }  // namespace deepmd::ptexpt
 
 namespace torch::inductor {
@@ -40,7 +45,7 @@ namespace deepmd {
  * @brief PyTorch Exportable (AOTInductor .pt2) implementation for Deep
  *Potential.
  **/
-class DeepPotPTExpt : public DeepPotBackend {
+class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
  public:
   /**
    * @brief DP constructor without initialization.
@@ -51,8 +56,7 @@ class DeepPotPTExpt : public DeepPotBackend {
    * @brief DP constructor with initialization.
    * @param[in] model The name of the .pt2 model file.
    * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content The content of the model file. If it is not empty,
-   *DP will read from the string instead of the file.
+   * @param[in] file_content Unsupported for .pt2 files. Must be empty.
    **/
   DeepPotPTExpt(const std::string& model,
                 const int& gpu_rank = 0,
@@ -61,14 +65,17 @@ class DeepPotPTExpt : public DeepPotBackend {
    * @brief Initialize the DP.
    * @param[in] model The name of the .pt2 model file.
    * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content The content of the model file. If it is not empty,
-   *DP will read from the string instead of the file.
+   * @param[in] file_content Unsupported for .pt2 files. Must be empty.
    **/
   void init(const std::string& model,
             const int& gpu_rank = 0,
             const std::string& file_content = "");
 
  private:
+  friend class ptexpt::ModelPackage;
+  friend struct ptexpt::CanonicalInputs;
+  friend struct ptexpt::CanonicalRequest;
+
   /**
    * @brief Evaluate with nlist (LAMMPS path — extended forces).
    **/
@@ -157,6 +164,9 @@ class DeepPotPTExpt : public DeepPotBackend {
    * @param[in] charge_spin The condition, of length ``dim_chg_spin()``.
    **/
   void set_charge_spin(const std::vector<double>& charge_spin) override;
+
+  bool requires_global_natoms() const override;
+  void set_global_natoms(std::int64_t count) override;
   void get_type_map(std::string& type_map);
   bool is_aparam_nall() const {
     assert(inited);
@@ -338,10 +348,9 @@ class DeepPotPTExpt : public DeepPotBackend {
                          const int nedge) override;
 
   /**
-   * @brief Fully device-resident inference for exported edge-input or
-   * graph-input .pt2 models.
+   * @brief Fully device-resident inference for graph-input .pt2 models.
    *
-   * Runs the exported model directly on a GPU-built compact edge schema,
+   * Runs the exported model directly on a GPU-built neighbor graph,
    * keeping coordinates, the edge graph and the outputs on the device.  All
    * pointers reference GPU memory on the model's device.  ``edge_index`` is the
    * flattened [2, nedge] edge graph (row 0 = neighbor/source, row 1 =
@@ -380,24 +389,27 @@ class DeepPotPTExpt : public DeepPotBackend {
                          const std::vector<double>& aparam,
                          const int nall_nodes,
                          const InputNlist* comm_nlist) override;
-  void compute_canonical_graph_gpu(double* d_atom_energy,
-                                   double* d_force,
-                                   double* d_virial,
-                                   double* d_atom_virial,
-                                   const std::int64_t* d_atype,
-                                   const void* d_source,
-                                   DP_CanonicalIndexWidth index_width,
-                                   const float* d_edge_vec,
-                                   const std::int64_t* d_destination_row_ptr,
-                                   const std::int64_t* d_source_row_ptr,
-                                   const std::int64_t* d_source_order,
-                                   const double* d_coord,
-                                   void* world,
-                                   const double* box,
-                                   const std::int64_t nloc,
-                                   const std::int64_t nall_nodes,
-                                   const std::int64_t edge_storage,
-                                   void* stream) override;
+  void compute_canonical_graph_gpu(
+      double* d_atom_energy,
+      double* d_force,
+      double* d_virial,
+      double* d_atom_virial,
+      const std::int64_t* d_atype,
+      const void* d_source,
+      DP_CanonicalIndexWidth index_width,
+      const float* d_edge_vec,
+      const std::int64_t* d_destination_row_ptr,
+      const std::int64_t* d_source_row_ptr,
+      const std::int64_t* d_source_order,
+      const double* d_coord,
+      void* world,
+      const DP_HaloExchange* halo,
+      const double* box,
+      const std::int64_t nloc,
+      const std::int64_t nall_nodes,
+      const std::int64_t edge_storage,
+      void* stream,
+      const DP_CanonicalStep* step = nullptr) override;
   /**
    * @brief FP32 edge-vector overload for compressed graph artifacts.
    *
@@ -427,6 +439,7 @@ class DeepPotPTExpt : public DeepPotBackend {
   bool uses_fp32_edge_vectors() const override;
   bool uses_canonical_graph_inference() const override;
   bool canonical_graph_requires_source_csr() const override;
+  bool canonical_graph_requires_halo() const override;
   bool has_long_range() const override;
 
  private:
@@ -444,25 +457,6 @@ class DeepPotPTExpt : public DeepPotBackend {
                               const std::vector<double>& aparam,
                               const int nall_nodes,
                               const InputNlist* comm_nlist);
-  void compute_canonical_graph_gpu_impl(
-      double* d_atom_energy,
-      double* d_force,
-      double* d_virial,
-      double* d_atom_virial,
-      const std::int64_t* d_atype,
-      const void* d_source,
-      DP_CanonicalIndexWidth index_width,
-      const float* d_edge_vec,
-      const std::int64_t* d_destination_row_ptr,
-      const std::int64_t* d_source_row_ptr,
-      const std::int64_t* d_source_order,
-      const double* d_coord,
-      void* world,
-      const double* box,
-      const std::int64_t nloc,
-      const std::int64_t nall_nodes,
-      const std::int64_t edge_storage,
-      void* stream);
   bool inited;
   // Every width below is a property of the loaded archive.  They read as zero
   // until ``init`` has run, so that a query on an uninitialised backend
@@ -481,6 +475,7 @@ class DeepPotPTExpt : public DeepPotBackend {
   bool has_default_fparam_;
   std::vector<double> default_fparam_;
   std::vector<double> default_chg_spin_;
+  std::unique_ptr<ptexpt::GlobalAtomCount> global_count_;
   /** Half-open row range of each charge-state value, from the archive. */
   std::vector<std::pair<double, double> > chg_spin_table_ranges_;
   double rcut;
@@ -490,13 +485,18 @@ class DeepPotPTExpt : public DeepPotBackend {
   std::vector<std::string> output_keys;  // sorted internal output key names
   bool do_atomic_virial;  // whether model was exported with atomic virial corr
   int nnei;               // expected nlist nnei dimension (= sum(sel))
-  bool lower_input_is_edge_ = false;
+  // Preserve the offsets of graph fields in the installed plugin ABI.
+  bool reserved_ = false;
   bool lower_input_is_graph_ = false;
   bool lower_input_is_canonical_ = false;
   // Whether the canonical force assembly groups edges by source, which makes
   // the source CSR an input of every evaluation rather than of the per-atom
   // virial alone.
   bool canonical_requires_source_csr_ = false;
+  bool canonical_replicated_domain_ = false;
+  // Whether the compact lower reads the reverse of every edge, which a
+  // single-domain neighbor list then has to hold.
+  bool canonical_requires_reciprocal_ = false;
   // Two-entry source CSR placeholders that decline the per-atom virial.
   at::Tensor source_row_placeholder_;
   at::Tensor source_order_placeholder_;
@@ -520,64 +520,52 @@ class DeepPotPTExpt : public DeepPotBackend {
   // The cell input of the device-resident evaluations of a model with a
   // long-range module, in pinned memory that a replay reads again.
   std::unique_ptr<deepmd::ptexpt::PinnedCell> long_range_cell_;
+  // The charge/spin condition of the device-resident evaluations of a compact
+  // lower that reads it as an input, on the model device, which a replay reads
+  // again and ``set_charge_spin`` rewrites in place; undefined otherwise.
+  torch::Tensor canonical_charge_spin_;
   // The mesh size of the cell of the last device-resident evaluation of a
   // model with a long-range module, zero for a non-periodic frame, and the
   // evaluations since it last changed, counted up to the number of calls for
   // which a changed mesh is evaluated eagerly before it is captured again.
   std::optional<std::array<std::int64_t, 3> > long_range_mesh_;
   std::int64_t long_range_mesh_calls_ = 0;
+  std::unique_ptr<ptexpt::CanonicalPlanner> planner_;
+  std::int64_t condition_generation_ = 0;
   // CUDA-graph replay of repeated device-resident canonical evaluations,
-  // declared after the loader and the cell so that the graph is released
-  // before the constants and the cell it reads.
-  std::unique_ptr<deepmd::ptexpt::GraphReplay> canonical_replay_;
+  // declared after the loader, the cell and the condition so that the graph
+  // is released before the constants, the cell and the condition it reads.
+  std::unique_ptr<deepmd::ptexpt::CanonicalExecution> canonical_execution_;
   // Serializes the runs of the model, which runs on a single-threaded runner,
   // the device-resident entry points, whose replay of canonical evaluations
   // keeps its graph across calls, and the replacement of the constants. The
   // mutex is recursive because a replayed evaluation enters the runner again.
-  std::recursive_mutex evaluation_mutex_;
+  mutable std::recursive_mutex evaluation_mutex_;
   // Optional AOTInductor artifact for multi-rank message-passing inference,
   // loaded only when the .pt2 metadata declares ``has_comm_artifact``. It is
   // required when ghost features must be exchanged across ranks inside the
   // forward pass.  ``with_comm_tempfile_`` owns the extracted nested .pt2 for
   // the lifetime of ``with_comm_loader``.
   bool has_comm_artifact_ = false;
-  // Whether the regular .pt2 graph consumes the mapping tensor to gather ghost
-  // features, i.e. the descriptor performs message passing.  Read from the
-  // ``has_message_passing`` metadata field; archives without it default to
-  // non-message-passing.
+  // Whether the descriptor performs message passing.
   bool has_message_passing_ = false;
-  // Whether the collective empty-rank preflight (allreduce of the minimum
-  // owned+ghost node count over the LAMMPS communicator, graph with-comm
-  // route) has PASSED for the current neighbor topology.  The preflight
-  // re-runs whenever the with-comm graph branch is entered with
-  // ``ago == 0`` (every topology rebuild) or before its first success:
-  // the node count shares the lifetime of the cached nlist/mapping/edge
-  // topology, so re-running the collective on cache-hit (``ago > 0``)
-  // force calls added a global synchronization per MD step without any
-  // added protection.
+  // All ranks agree on nonempty node sets at each synchronized rebuild.
+  // The result remains valid while the host reuses the neighbor list.
   bool graph_comm_preflight_done_ = false;
-  // Device-resident (ntypes+1)^2 model-level pair-type keep table, uploaded
-  // ONCE in ``init`` from the ``pair_exclude_types`` metadata field (see
-  // ``deepmd::buildPairExcludeTable``).  An UNDEFINED tensor => no model-level
-  // exclusion (identity).  The device is fixed at ``init`` (``gpu_id`` /
-  // ``gpu_enabled``), so the seam helpers ``index_select`` it directly with no
-  // per-step CPU clone / H2D upload.  Exclusion is a BUILD-time transform
-  // (decision #18/A4): the C++ ingestion seam is the single application site
-  // (``applyPairExclusion`` graph / ``applyPairExclusionNlist`` dense); the
-  // exported .pt2 lowers consume pre-excluded inputs and never re-apply it.
+  // Whether the primary graph program reads the halo send list and swaps.
+  bool graph_main_halo_ = false;
+  // A defined table filters pairs once during graph or dense-list
+  // assembly. The model device is fixed for the lifetime of the table.
   torch::Tensor pair_exclude_table_;
   // Host copy of the same table. The graph route folds the exclusion into the
   // per-edge assembly predicate, so an excluded edge is never allocated; that
   // predicate runs on the host, before the payload reaches the model device.
   std::vector<int> pair_exclude_host_;
   // Destination-grouped skin topology, rebuilt only when the host rebuilds its
-  // neighbor list, and the row-pointer scratch the per-step assembly reuses.
+  // neighbor list.
   deepmd::SkinTopology skin_topology_;
-  deepmd::GraphAssemblyScratch graph_scratch_;
   // Whether the compiled graph lower reads the source-major permutation.
-  // Recorded by the artifact (``graph_source_csr``); absent metadata means the
-  // permutation is built, which is always correct.
-  bool graph_reads_source_csr_ = true;
+  bool graph_reads_source_csr_ = false;
   std::unique_ptr<deepmd::ptexpt::TempFile> with_comm_tempfile_;
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> with_comm_loader;
   // The charge/spin condition a compressed descriptor folded into the
@@ -622,113 +610,21 @@ class DeepPotPTExpt : public DeepPotBackend {
                                const std::vector<double>& charge_spin,
                                const bool atomic);
 
-  /**
-   * @brief Run the .pt2 model and return flat output tensors.
-   * @param[in] coord Extended coordinates tensor.
-   * @param[in] atype Extended atom types tensor.
-   * @param[in] nlist Neighbor list tensor.
-   * @param[in] mapping Mapping tensor.
-   * @param[in] fparam Frame parameter tensor (or empty).
-   * @param[in] aparam Atomic parameter tensor (or empty).
-   * @param[in] charge_spin Charge/spin tensor (or empty).
-   * @return Vector of output tensors in sorted key order.
-   */
-  std::vector<torch::Tensor> run_model(const torch::Tensor& coord,
-                                       const torch::Tensor& atype,
-                                       const torch::Tensor& nlist,
-                                       const torch::Tensor& mapping,
-                                       const torch::Tensor& fparam,
-                                       const torch::Tensor& aparam,
-                                       const torch::Tensor& charge_spin);
-
-  std::vector<torch::Tensor> run_model_edges(
-      const torch::Tensor& coord,
-      const torch::Tensor& atype,
-      const torch::Tensor& edge_index,
-      const torch::Tensor& edge_vec,
-      const torch::Tensor& edge_scatter_index,
-      const torch::Tensor& edge_mask,
-      const torch::Tensor& fparam,
-      const torch::Tensor& aparam,
-      const torch::Tensor& charge_spin);
-
-  /**
-   * @brief Run a graph-input ``.pt2`` artifact (lower_input_kind="graph").
-   *
-   * Positional AOTI input order matches the Python export ABI:
-   * ``(atype, n_node, n_local, edge_index, edge_vec, edge_mask,
-   * destination_order, destination_row_ptr, source_order, source_row_ptr,
-   * [fparam], [aparam], [charge_spin])``.
-   *
-   * @param[in] atype Per-node local-plus-halo types, shape ``(N,)`` int64.
-   * @param[in] n_node Per-frame total node count, shape ``(nf,)`` int64.
-   * @param[in] n_local Per-frame owned node count, shape ``(nf,)`` int64.
-   * @param[in] edge_index Folded edge graph ``(2, E)`` int64 [src, dst].
-   * @param[in] edge_vec Edge vectors ``(E, 3)`` (neighbour - center).
-   * @param[in] edge_mask Physical-edge mask ``(E,)`` bool.
-   * @param[in] destination_order Destination-grouped edge permutation ``(E,)``.
-   * @param[in] destination_row_ptr Destination CSR offsets ``(N + 1,)``.
-   * @param[in] source_order Source-grouped edge permutation ``(E,)``.
-   * @param[in] source_row_ptr Source CSR offsets ``(N + 1,)``.
-   * @param[in] coord Positions of the nodes of the single frame, shape
-   * ``(N, 3)`` float64, from which the topologies of a model with a
-   * long-range module are built; read only for such a model.
-   * @param[in] box The row-major cell of a periodic frame, nine values, or
-   * empty for a non-periodic one; read only for such a model.
-   */
+  // Graph programs share the topology and condition prefix. A distributed
+  // message-passing program also reads the host communication tensors.
   std::vector<torch::Tensor> run_model_graph(
-      const torch::Tensor& atype,
-      const torch::Tensor& n_node,
-      const torch::Tensor& n_local,
-      const torch::Tensor& edge_index,
-      const torch::Tensor& edge_vec,
-      const torch::Tensor& edge_mask,
-      const torch::Tensor& destination_order,
-      const torch::Tensor& destination_row_ptr,
-      const torch::Tensor& source_order,
-      const torch::Tensor& source_row_ptr,
+      const GraphTensorPack& graph,
       const torch::Tensor& fparam,
       const torch::Tensor& aparam,
       const torch::Tensor& charge_spin,
       const torch::Tensor& coord,
-      const std::vector<double>& box);
+      const std::vector<double>& box,
+      const std::vector<at::Tensor>& comm = {});
 
-  /**
-   * @brief Run a compact canonical ``.pt2`` artifact.
-   *
-   * @param[in] coord Node positions, shape ``(N, 3)`` float64, appended for a
-   * model with a long-range module and ignored otherwise.
-   * @param[in] world The MPI communicator (a pointer to an ``MPI_Comm``) of the
-   * ranks a decomposed system spans, or NULL for a system that one rank holds
-   * whole; a model with a long-range module receives it after the positions.
-   * @param[in] cell The cell, a float64 CPU tensor of shape ``(1, 9)``: the
-   * row-major cell of a periodic frame, or zero for a non-periodic one; a
-   * model with a long-range module receives it after the communicator, and
-   * every other model ignores it.
-   */
-  std::vector<torch::Tensor> run_model_canonical_graph(
-      const torch::Tensor& atype,
-      const torch::Tensor& n_node,
-      const torch::Tensor& n_local,
-      const torch::Tensor& source,
-      const torch::Tensor& edge_vec,
-      const torch::Tensor& destination_row_ptr,
-      const torch::Tensor& source_row_ptr,
-      const torch::Tensor& source_order,
-      const torch::Tensor& coord,
-      const void* world,
-      const torch::Tensor& cell);
-
-  /**
-   * @brief Evaluate the long-range module on a rank that holds no node.
-   *
-   * The compact lower runs on one halo node without edges, which carries no
-   * charge and contributes nothing, so that the rank joins the exchanges of
-   * the module with the other ranks of ``world``, in the cell ``box`` of the
-   * system, empty for a non-periodic one.
-   */
-  void join_long_range_exchange(const void* world,
-                                const std::vector<double>& box);
+  // Whole-frame models constrain the cell and the partition of the frame.
+  void check_frame_domain(const std::vector<double>& box,
+                          int ghosts = 0,
+                          int ranks = 1) const;
 
   /**
    * @brief Check the cell given to a model with a long-range module.
@@ -738,113 +634,6 @@ class DeepPotPTExpt : public DeepPotBackend {
    * cell requires a module that serves periodic systems.
    */
   void check_long_range_box(const std::vector<double>& box) const;
-
-  /**
-   * @brief Run the with-comm .pt2 artifact with comm tensors appended.
-   *
-   * @param[in] base 4-6 base inputs (coord, atype, nlist, mapping,
-   *            fparam?, aparam?) — same as ``run_model``.
-   * @param[in] charge_spin Charge/spin tensor (or empty).
-   * @param[in] comm_tensors 8 comm tensors in canonical positional
-   *            order: send_list, send_proc, recv_proc, send_num,
-   *            recv_num, communicator, nlocal, nghost.
-   */
-  std::vector<torch::Tensor> run_model_with_comm(
-      const torch::Tensor& coord,
-      const torch::Tensor& atype,
-      const torch::Tensor& nlist,
-      const torch::Tensor& mapping,
-      const torch::Tensor& fparam,
-      const torch::Tensor& aparam,
-      const torch::Tensor& charge_spin,
-      const std::vector<at::Tensor>& comm_tensors);
-
-  /**
-   * @brief Run the with-comm edge-input ``.pt2`` artifact with comm tensors.
-   *
-   * The edge schema indexes the extended node set, so ``edge_index`` and
-   * ``edge_scatter_index`` coincide. ``atype`` carries owned atoms (fitting,
-   * energy read-out) while ``extended_atype`` embeds ghost neighbours.
-   *
-   * @param[in] comm_tensors 8 comm tensors in canonical positional order:
-   *            send_list, send_proc, recv_proc, send_num, recv_num,
-   *            communicator, nlocal, nghost.
-   */
-  std::vector<torch::Tensor> run_model_edges_with_comm(
-      const torch::Tensor& coord,
-      const torch::Tensor& atype,
-      const torch::Tensor& extended_atype,
-      const torch::Tensor& edge_index,
-      const torch::Tensor& edge_vec,
-      const torch::Tensor& edge_scatter_index,
-      const torch::Tensor& edge_mask,
-      const torch::Tensor& fparam,
-      const torch::Tensor& aparam,
-      const torch::Tensor& charge_spin,
-      const std::vector<at::Tensor>& comm_tensors);
-
-  /**
-   * @brief Run the with-comm NeighborGraph (message-passing, e.g. DPA2/DPA3)
-   *        ``.pt2`` artifact with comm tensors appended.
-   *
-   * Positional AOTI input order mirrors ``run_model_graph``: ``(atype,
-   * n_node, n_local, edge_index, edge_vec, edge_mask, destination_order,
-   * destination_row_ptr, source_order, source_row_ptr, [fparam], [aparam],
-   * [charge_spin], comm_tensors...)``.  The graph is built on the
-   * EXTENDED region (``fold_to_local=false``): ghost nodes are distinct and
-   * their embeddings are filled in-place by ``border_op`` inside the
-   * exported artifact, exactly as the with-comm dense/edge artifacts do.
-   *
-   * @param[in] atype Per-node extended-region types, shape ``(N,)`` int64,
-   *            N == nall_real (owned prefix first, then ghost).
-   * @param[in] n_node Per-frame node count, shape ``(nf,)`` int64.
-   * @param[in] edge_index Extended-region edge graph ``(2, E)`` int64
-   *            [src, dst]; ghost-node indices retained (NOT folded to
-   *            owners -- ``fold_to_local=false``).
-   * @param[in] edge_vec Edge vectors ``(E, 3)`` (neighbour - center).
-   * @param[in] edge_mask Physical-edge mask ``(E,)`` bool.
-   * @param[in] aparam Atomic parameters on the flat EXTENDED node axis,
-   *            shape ``(N, dim_aparam)`` (owned prefix filled, ghost rows
-   *            zero-padded -- ghost fitting outputs are masked inside the
-   *            artifact), or an empty tensor when ``dim_aparam == 0``.
-   * @param[in] comm_tensors 8 comm tensors in canonical positional order:
-   *            send_list, send_proc, recv_proc, send_num, recv_num,
-   *            communicator, nlocal, nghost.  All 8 stay on CPU (host
-   *            control metadata for the opaque ``border_op``, symmetric
-   *            with the dense with-comm artifact).
-   * @param[in] n_local (1,) int64 owned-node count consumed IN-GRAPH by the
-   *            owned-node energy mask; moved to the model device here (its
-   *            consumer is a device kernel after ``move_to_device_pass``).
-   *            Same value as the ``nlocal`` comm tensor -- the two inputs
-   *            separate the device-compute role from the host-MPI-control
-   *            role, so ``border_op`` never pulls device scalars.
-   */
-  std::vector<torch::Tensor> run_model_graph_with_comm(
-      const torch::Tensor& atype,
-      const torch::Tensor& n_node,
-      const torch::Tensor& n_local,
-      const torch::Tensor& edge_index,
-      const torch::Tensor& edge_vec,
-      const torch::Tensor& edge_mask,
-      const torch::Tensor& destination_order,
-      const torch::Tensor& destination_row_ptr,
-      const torch::Tensor& source_order,
-      const torch::Tensor& source_row_ptr,
-      const torch::Tensor& fparam,
-      const torch::Tensor& aparam,
-      const torch::Tensor& charge_spin,
-      const std::vector<at::Tensor>& comm_tensors);
-
-  /**
-   * @brief Extract outputs from flat tensor list using output_keys.
-   */
-  void extract_outputs(std::map<std::string, torch::Tensor>& output_map,
-                       const std::vector<torch::Tensor>& flat_outputs);
-
-  /**
-   * @brief Translate PyTorch exceptions to DeePMD-kit exceptions.
-   */
-  void translate_error(std::function<void()> f);
 };
 
 }  // namespace deepmd

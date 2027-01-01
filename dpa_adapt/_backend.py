@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Single chokepoint for all ``deepmd`` internal API and ``torch`` calls.
 
-Every import from ``deepmd.pt.*``, ``deepmd.utils.model_branch_dict``, or
+Every import from ``deepmd.pt.*``, ``deepmd.config.branches``, or
 ``torch`` that is needed by the rest of ``dpa_adapt`` must go through
 this module.  No other file in ``dpa_adapt`` may import those packages directly.
 
@@ -19,7 +19,7 @@ from typing import (
 )
 
 # ``get_model_dict`` is backend-agnostic and lightweight — safe at module level.
-from deepmd.utils.model_branch_dict import get_model_dict as _get_model_dict
+from deepmd.config.branches import get_model_dict as _get_model_dict
 
 _LOG = logging.getLogger("dpa_adapt")
 

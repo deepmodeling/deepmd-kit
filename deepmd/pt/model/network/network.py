@@ -9,21 +9,23 @@ import torch
 import torch.nn as nn
 import torch.utils.checkpoint
 
-from deepmd.dpmodel.utils.type_embed import (
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+)
+from deepmd.dpmodel.nn.type_embed import (
     get_econf_tebd,
 )
 from deepmd.pt.model.network.mlp import (
     EmbeddingNet,
 )
-from deepmd.pt.utils import (
-    env,
-)
 from deepmd.pt.utils.utils import (
     ActivationFn,
-    to_torch_tensor,
 )
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.tensor import (
+    to_torch_tensor,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

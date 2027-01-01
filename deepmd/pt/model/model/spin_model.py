@@ -12,8 +12,18 @@ from typing import (
 
 import torch
 
+from deepmd.config.output_bias import (
+    normalize_preset_out_bias,
+    remap_preset_out_bias,
+)
 from deepmd.dpmodel import (
     ModelOutputDef,
+)
+from deepmd.dpmodel.spin import (
+    Spin,
+)
+from deepmd.dpmodel.stats.output import (
+    get_redu_stat_scanner,
 )
 from deepmd.pt.model.atomic_model import (
     DPAtomicModel,
@@ -21,21 +31,15 @@ from deepmd.pt.model.atomic_model import (
 from deepmd.pt.model.descriptor.sezm import (
     DescrptSeZM,
 )
-from deepmd.pt.utils.spin import (
+from deepmd.pt_expt.neighbor.virtual import (
     concat_switch_virtual,
+    split_virtual,
 )
-from deepmd.pt.utils.utils import (
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.preset_out_bias import (
-    normalize_preset_out_bias,
-    remap_preset_out_bias,
-)
-from deepmd.utils.spin import (
-    Spin,
 )
 
 from .make_model import (
@@ -105,7 +109,7 @@ def _lookup_type_values(values: torch.Tensor, atype: torch.Tensor) -> torch.Tens
     ``index.Tensor`` shim even for a CPU ``.pt2`` package. ``index_select``
     keeps the exported spin graph device stable.
 
-    Padding slots carry ``atype == -1``: ``deepmd/utils/data.py`` appends it as
+    Padding slots carry ``atype == -1``: ``deepmd/data/reader.py`` appends it as
     the virtual-atom padding for mixed-type systems, and batched extended
     regions are padded to a uniform ``nall``. Those are placeholders, not
     Python-style indices from the end of the type table, so they get zero
@@ -215,7 +219,10 @@ class SpinModel(torch.nn.Module):
             self.virtual_scale_mask,
             extended_atype,
         ).reshape([nframes, nall, 1])
-        virtual_extended_coord = extended_coord + extended_spin_dist
+        # The real coordinates define the output precision even for higher-precision spin scales.
+        virtual_extended_coord = (extended_coord + extended_spin_dist).to(
+            extended_coord.dtype
+        )
         virtual_extended_atype = torch.where(
             extended_atype >= 0,
             extended_atype + self.ntypes_real,
@@ -226,7 +233,9 @@ class SpinModel(torch.nn.Module):
         )
         # for spin virial corr
         extended_coord_corr = concat_switch_virtual(
-            torch.zeros_like(extended_coord), -extended_spin_dist, nloc
+            torch.zeros_like(extended_coord),
+            (-extended_spin_dist).to(extended_coord.dtype),
+            nloc,
         )
         extended_atype_updated = concat_switch_virtual(
             extended_atype, virtual_extended_atype, nloc
@@ -305,20 +314,7 @@ class SpinModel(torch.nn.Module):
             virtual_scale_mask,
             extended_atype,
         ).reshape([nframes, nall, 1])
-        extended_out_real = torch.cat(
-            [
-                extended_out_tensor[:, :nloc],
-                extended_out_tensor[:, nloc + nloc : nloc + nall],
-            ],
-            dim=1,
-        )
-        extended_out_mag = torch.cat(
-            [
-                extended_out_tensor[:, nloc : nloc + nloc],
-                extended_out_tensor[:, nloc + nall :],
-            ],
-            dim=1,
-        )
+        extended_out_real, extended_out_mag = split_virtual(extended_out_tensor, nloc)
         if add_mag:
             extended_out_real = extended_out_real + extended_out_mag
         shape2 = 1
@@ -388,6 +384,12 @@ class SpinModel(torch.nn.Module):
         """Prefix the backbone's AdamW patterns with its parameter path."""
         return [
             f"backbone_model.{p}" for p in self.backbone_model.adam_route_patterns()
+        ]
+
+    def adamw_route_patterns(self) -> list[str]:
+        """Prefix the backbone's explicit AdamW override patterns with its parameter path."""
+        return [
+            f"backbone_model.{p}" for p in self.backbone_model.adamw_route_patterns()
         ]
 
     @torch.jit.export
@@ -518,11 +520,27 @@ class SpinModel(torch.nn.Module):
     def _get_spin_sampled_func(
         self, sampled_func: Callable[[], list[dict]]
     ) -> Callable[[], list[dict]]:
+        return self.backbone_model.atomic_model._make_wrapped_sampler(
+            self._spin_stat_sampler(sampled_func)
+        )
+
+    def _spin_stat_sampler(
+        self, sampled_func: Callable[[], list[dict]]
+    ) -> Callable[[], list[dict]]:
+        self.validate_stat_sampler(sampled_func)
+
         @functools.lru_cache
         def spin_sampled_func() -> list[dict]:
             return [_pack_spin_stat_sample(self, sys) for sys in sampled_func()]
 
-        return self.backbone_model.atomic_model._make_wrapped_sampler(spin_sampled_func)
+        return spin_sampled_func
+
+    @staticmethod
+    def validate_stat_sampler(sampled_func: Callable[[], list[dict]]) -> None:
+        if get_redu_stat_scanner(sampled_func) is not None:
+            raise ValueError(
+                "data_stat_full is unsupported for virtual-atom spin models; set data_stat_full=false to use sampled statistics"
+            )
 
     def change_out_bias(
         self,
@@ -600,13 +618,8 @@ class SpinModel(torch.nn.Module):
         preset_observed_type
             Atom types known to occur in the sampled data, if already computed.
         """
-
-        @functools.lru_cache
-        def spin_sampled_func() -> list[dict[str, Any]]:
-            return [_pack_spin_stat_sample(self, sys) for sys in sampled_func()]
-
         self.backbone_model.compute_or_load_stat(
-            spin_sampled_func,
+            self._spin_stat_sampler(sampled_func),
             stat_file_path,
             preset_observed_type=preset_observed_type,
         )

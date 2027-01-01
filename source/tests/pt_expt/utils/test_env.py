@@ -84,7 +84,7 @@ def test_env_threads_guard_handles_runtimeerror(monkeypatch) -> None:
         return original_warning(self, msg, *args, **kwargs)
 
     monkeypatch.setattr(logging.Logger, "warning", capture_warning)
-    import deepmd.pt_expt.utils.env as env
+    import deepmd.pt_expt.runtime.env as env
 
     importlib.reload(env)
 
