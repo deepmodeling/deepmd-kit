@@ -124,7 +124,6 @@ def _slot_prediction(
         delta,
         owners.flatten(),
         atype.shape,
-        differentiate_moment=not model.atomic_model.uses_multihop_geometry(),
     )
     return prediction, (invariant, rotation)
 
@@ -136,25 +135,17 @@ def _image_derivatives(
     delta: torch.Tensor,
     owners: torch.Tensor,
     shape: torch.Size,
-    *,
-    differentiate_moment: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Fold image forces and site-centered virials onto the physical atoms."""
     count = len(atomic)
     force = -torch.autograd.grad(atomic.sum(), delta, create_graph=True)[0]
 
-    # Each image contributes its force times its position relative to the
-    # center of each differentiated atomic energy. Multihop models hold the
-    # first energy moment constant for parameter VJPs; single-hop models need
-    # no redistribution and retain the exact site-centered virial gradient.
+    # For image j, sum -dE_i/dx_j (x_j - x_i)^T over energy centers i.
+    # The centers are fixed under image displacements, but both terms
+    # retain the dependence of each image force on the model parameters.
     moment = (atomic * centers).sum(dim=0)
     correction = torch.stack(
-        [
-            torch.autograd.grad(
-                x, delta, create_graph=differentiate_moment, retain_graph=True
-            )[0]
-            for x in moment
-        ],
+        [torch.autograd.grad(x, delta, create_graph=True)[0] for x in moment],
         dim=-1,
     )
     virial = force[:, :, None] * points[:, None, :] + correction

@@ -6,6 +6,9 @@ import dataclasses
 import pytest
 import torch
 
+from deepmd import (
+    execution,
+)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -44,6 +47,9 @@ from deepmd.execution.runtime import (
 )
 from deepmd.export.graph import (
     trace_graph,
+)
+from deepmd.structures import (
+    AtomicFrames,
 )
 
 from ....cases.data.periodic import (
@@ -202,6 +208,38 @@ class TestDpa2GraphLower:
             torch.testing.assert_close(
                 ranked["atom_virial"], expected["atom_virial"], rtol=1e-10, atol=1e-10
             )
+
+    def test_bound_virial_gradients(self) -> None:
+        """The sum of site virials and its gradients match the strain response."""
+        model = self._make_model(repinit_nsel=12, repformer_nsel=8)
+        model.get_descriptor().select_ranked_neighbors()
+        fields = ("atom_virial", "virial")
+        request = execution.Request(fields, parameter_gradients=fields)
+        frames = AtomicFrames(self.coord, self.atype, cell=self.cell, pbc=True)
+        result = execution.bind(model, request, self.device)(frames)
+        slots, _ = _slot_prediction(model, self.coord, self.atype, self.cell)
+        sites = result["atom_virial"]
+        expected = slots["atom_virial"].unflatten(-1, (3, 3))
+        parameters = tuple(p for p in model.parameters() if p.requires_grad)
+        # A site can have an asymmetric virial even when the frame is symmetric.
+        components = torch.arange(1, 10, device=self.device).reshape(3, 3)
+        atoms = torch.arange(1, self.natoms + 1, device=self.device)[:, None, None]
+        tol = {"rtol": 1e-12, "atol": 1e-12}
+        for actual, reference, weights in (
+            (sites, expected, atoms * components),
+            (sites.sum(1), result["virial"], components),
+        ):
+            torch.testing.assert_close(actual, reference, **tol)
+            gradients = [
+                torch.autograd.grad(
+                    (value * weights).mean(),
+                    parameters,
+                    allow_unused=True,
+                    retain_graph=True,
+                )
+                for value in (actual, reference)
+            ]
+            torch.testing.assert_close(*gradients, **tol)
 
     def test_hessian_model_rejects_a_ragged_axis(self) -> None:
         """A flat node axis cannot encode per-frame Hessian pair dimensions."""
