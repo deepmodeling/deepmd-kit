@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Real training checkpoint writers with controllable live and averaged weights."""
 
+from contextlib import (
+    ExitStack,
+)
 from pathlib import (
     Path,
 )
@@ -13,7 +16,11 @@ from deepmd.metrics.reduction import (
 from deepmd.train.loop import (
     Trainer,
 )
+from deepmd.train.progress.storage import (
+    checkpoint_files,
+)
 from deepmd.train.reporting.selection import (
+    FullValidationResult,
     FullValidator,
 )
 from deepmd.train.workflow import (
@@ -67,11 +74,31 @@ def validate_candidate(
         else MetricTotal(metric, 1.0, "mean")
     )
     validator.batches = [{validator.metric_key: total}]
-    trainer.run_full_validation(display_step=step)
+    trainer._finish_step(step)
     return next(
         validator.store.directory.glob(f"{validator.store.prefix}.*-{step}.t-1.pt"),
         None,
     )
+
+
+def publish_validation(
+    validator: FullValidator, step: int, content: str = ""
+) -> FullValidationResult:
+    """Exercise the real ranking and log commit with controlled checkpoint bytes."""
+    with ExitStack() as workspace:
+        report = validator.propose(step, workspace)
+        assert report is not None and report.result is not None
+        with checkpoint_files((), step, reports=(report,)):
+            if report.path is not None:
+                torch.save(
+                    {
+                        "model": {"_extra_state": {"train_infos": report.state}},
+                        "payload": content,
+                    },
+                    report.path,
+                )
+        report.commit()
+        return report.result
 
 
 def record_recovered_gradients(trainer: Trainer) -> None:

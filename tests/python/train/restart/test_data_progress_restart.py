@@ -700,7 +700,7 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
         trainer, "_collect_data_progress", wraps=trainer._collect_data_progress
     ) as collect:
         for step in (1, 2, 4):
-            trainer.run_full_validation(display_step=step)
+            trainer._finish_step(step)
             assert collect.call_count == int(save_best and step >= 2)
             assert sampling_rng.get_state() == before["rng"]
     assert len(evaluations) == 4
@@ -843,7 +843,10 @@ def test_restart_validates_padded_frames(
     prior_log = "# step E F\n3 500 1\n"
     log.write_text(prior_log)
     config["training"]["numb_steps"] = 5
-    _resume(config, best).run()
+    source_bytes = best.read_bytes()
+    continued = _resume(config, best)
+    continued.run()
+    assert best.read_bytes() == source_bytes
 
     text = log.read_text()
     assert text.startswith(prior_log)
@@ -854,8 +857,9 @@ def test_restart_validates_padded_frames(
         if (parts := line.split()) and parts[0].isdigit()
     }
     assert set(resumed_rows) == {4, 5}
-    (selected,) = tmp_path.glob("best.ckpt.*.pt")
-    selected_step = int(selected.name.split("-")[1].split(".")[0])
+    (record,) = continued.full_validator.topk_records
+    (selected,) = tmp_path.glob(f"best.ckpt.{record.file_id}-*.pt")
+    selected_step = record.step
     candidates = {**initial_rows, **resumed_rows}
     row = candidates[selected_step]
     assert float(row[3]) == min(float(cols[3]) for cols in candidates.values())
@@ -918,7 +922,8 @@ def test_restart_preserves_best_directory(
     assert resumed.start_step == 3
     assert resumed.full_validator.store.directory.resolve() == directory.resolve()
     resumed.run()
-    assert len(list(directory.glob("best.ckpt.*.pt"))) == 1
+    (record,) = resumed.full_validator.topk_records
+    (selected,) = directory.glob(f"best.ckpt.{record.file_id}-*.pt")
+    assert set(directory.glob("best.ckpt.*.pt")) == {best, selected}
     assert not (directory / "model.ckpt.best").exists()
-    if not nested:
-        assert best.read_bytes() == saved
+    assert best.read_bytes() == saved

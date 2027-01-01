@@ -74,8 +74,11 @@ def test_skipped_display_step(
             step_applied=step == 1,
         )
 
-    def validate(*, display_step: int, **kwargs: Any) -> None:
-        events.append(("validate", display_step))
+    finish = trainer._finish_step
+
+    def finish_step(step: int) -> None:
+        events.append(("finish", step))
+        finish(step)
 
     with (
         patch.object(trainer, "train_step", side_effect=train_step) as steps,
@@ -84,7 +87,7 @@ def test_skipped_display_step(
             "evaluate_validation",
             side_effect=[{"rmse": (i, 1.0)} for i in (1, 2, 3)],
         ),
-        patch.object(trainer, "run_full_validation", side_effect=validate),
+        patch.object(trainer, "_finish_step", side_effect=finish_step),
         patch.object(
             trainer, "save_checkpoint", side_effect=lambda i: events.append(("save", i))
         ),
@@ -99,14 +102,14 @@ def test_skipped_display_step(
     assert [float(row[1]) for row in rows] == [1.0, 2.0, 3.0]
     assert steps.call_count == 6
     assert events == [
-        ("validate", 1),
-        ("validate", 2),
+        ("finish", 1),
+        ("finish", 2),
         ("save", 2),
-        ("validate", 3),
-        ("validate", 4),
+        ("finish", 3),
+        ("finish", 4),
         ("save", 4),
-        ("validate", 5),
-        ("validate", 6),
+        ("finish", 5),
+        ("finish", 6),
         ("save", 6),
     ]
     first, middle, last = (float(row[2]) for row in rows)

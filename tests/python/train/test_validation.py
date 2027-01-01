@@ -60,6 +60,9 @@ from ...cases.data.lmdb import (
 from ...cases.models.dpa4c import (
     _config,
 )
+from ...cases.training.checkpoint_guard import (
+    publish_validation,
+)
 from ...cases.training.checkpoints import (
     model_params,
 )
@@ -146,7 +149,7 @@ def test_full_validation_inherits_comparison_and_records_it(
     ):
         monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", str(budget))
         validator.restore()
-        result = validator.run(display_step=1)
+        result = publish_validation(validator, 1)
         assert result.selected_metric_value == 4.0
         assert result.metrics["rmse_e_per_atom"] == energy
         assert oxygen.item() == 2.0
@@ -212,7 +215,7 @@ def test_full_validation_checks_charge_before_ranking(tmp_path: Path) -> None:
     for validator in validators:
         validator.restore()
         with pytest.raises(RuntimeError, match="charge must be an integer"):
-            validator.run(display_step=1)
+            publish_validation(validator, 1)
         assert not validator.topk_records
 
 
@@ -254,10 +257,7 @@ def test_energy_ranking_with_exclusions(
         bias = energy_model.get_out_bias()
         for step, offsets in enumerate(([4, 0, 0], [0, 3, 0]), 1):
             bias[0, :, 0] = bias.new_tensor(offsets)
-            result = live.run(
-                display_step=step,
-                prepare_checkpoint=lambda _: lambda path: path.touch(),
-            )
+            result = publish_validation(live, step)
             assert result.selected_metric_value == pytest.approx((2.0, 1.5)[step - 1])
         assert live.topk_records[0].step == 2
 
@@ -407,9 +407,6 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
         validation.restore()
         return validation
 
-    def save_ckpt(_state: dict[str, object]) -> object:
-        return lambda path: path.write_bytes(b"ckpt")
-
     # Mixed missing labels, real zeros in batch 1 and nonzero errors in batch 2.
     b1_mixed = make_batch(
         b1, e=((4.0, 99.0), (4.0, math.nan), (True, False)), f=(0.0, (False, True))
@@ -428,13 +425,13 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
     assert full["mae_f"] == pytest.approx((0.5, 12.0))
     assert math.isnan(sampled["rmse_v"][0]) and sampled["rmse_v"][1] == 0.0
     assert "rmse_v_per_atom" not in full
-    selected = validator(mixed, "E:RMSE", "mixed", save_best=True).run(
-        display_step=1, prepare_checkpoint=save_ckpt
+    selected = publish_validation(
+        validator(mixed, "E:RMSE", "mixed", save_best=True), 1, "ckpt"
     )
     assert selected is not None and selected.saved_best_path is not None
     assert selected.selected_metric_value == pytest.approx(math.sqrt(2.0))
     with pytest.raises(RuntimeError, match="unavailable on the validation dataset"):
-        validator(mixed, "V:RMSE", "missing_v").run(display_step=1)
+        publish_validation(validator(mixed, "V:RMSE", "missing_v"), 1)
 
     # All-missing labels keep zero counts and no observed metrics.
     all_missing = run_sampled([make_batch(b1), make_batch(b2)])
@@ -455,8 +452,8 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
         (0.0, 6.0),
     )
     assert observed_metrics(zero_res) == {"rmse": 0.0, "rmse_e": 0.0, "rmse_f": 0.0}
-    zero_sel = validator(zeros, "E:RMSE", "zero", save_best=True).run(
-        display_step=1, prepare_checkpoint=save_ckpt
+    zero_sel = publish_validation(
+        validator(zeros, "E:RMSE", "zero", save_best=True), 1, "ckpt"
     )
     assert zero_sel is not None and zero_sel.saved_best_path is not None
     assert zero_sel.selected_metric_value == 0.0
@@ -474,4 +471,4 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
             assert math.isnan(value) if math.isnan(nonfinite) else math.isinf(value)
         assert math.isnan(bad_res["rmse_f"][0]) and bad_res["rmse_f"][1] == 0.0
         with pytest.raises(RuntimeError, match="Non-finite full validation metric"):
-            validator(bad, "E:RMSE", f"bad_{tag}").run(display_step=1)
+            publish_validation(validator(bad, "E:RMSE", f"bad_{tag}"), 1)

@@ -566,7 +566,7 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
         *resolve_training(config, TrainingSource.load(restart_model=str(live_path)))
     )
     assert ema_path.read_bytes() == saved_ema
-    assert resumed.wrapper.train_infos[records] == [live_record]
+    assert resumed.wrapper.train_infos[records] == [{**live_record, "protected": True}]
     assert resumed.model_ema.validation_state[records] == []
     for validator in (resumed.full_validator, resumed.ema_full_validator):
         validator.batches = Batches(3.0)
@@ -913,6 +913,12 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
         for key, value in deployment.items()
         if isinstance(value, torch.Tensor) and torch.is_floating_point(value)
     )
+    # A replacement under a recorded name belongs to a different writer.
+    replaced = directory / "model.ckpt-2.pt"
+    identical = replaced.read_bytes()
+    replacement = directory / "other.pt"
+    replacement.write_bytes(identical)
+    replacement.replace(replaced)
     config["training"]["numb_steps"] = 4
     resumed = Trainer(
         *resolve_training(
@@ -928,6 +934,10 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
     )
     resumed.run()
     assert _logged_steps() == [1, 2, 3, 4]
+    assert replaced.read_bytes() == identical
+    assert saved.is_file()
+    assert not (directory / "model_ema.ckpt-2.pt").exists()
+    assert (directory / "model_ema.ckpt-3.pt").is_file()
 
     config["training"].update(numb_steps=1, max_ckpt_keep=1, ckpt_keep_ratio=None)
     with pytest.raises(ValueError, match="conflicts with a checkpoint"):

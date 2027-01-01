@@ -7,9 +7,6 @@ from __future__ import (
 
 import logging
 import traceback
-from contextlib import (
-    ExitStack,
-)
 from dataclasses import (
     dataclass,
     field,
@@ -36,14 +33,15 @@ from deepmd.train.progress.storage import (
     BEST_CKPT_PREFIX,
     BestCheckpointRecord,
     BestCheckpointStore,
-    write_validation_log,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
         Iterable,
         Mapping,
+    )
+    from contextlib import (
+        ExitStack,
     )
     from types import (
         TracebackType,
@@ -55,8 +53,9 @@ if TYPE_CHECKING:
     from deepmd.metrics.validation import (
         ValidationReport,
     )
-
-    PrepareCheckpoint = Callable[[dict[str, Any]], Callable[[Path], None]]
+    from deepmd.train.progress.storage import (
+        CheckpointTransaction,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -86,15 +85,9 @@ class FullValidationResult:
 
 @dataclass
 class ValidationStage:
-    """Exchange a chief decision or collect failures before the next operation.
-
-    The chief shares the restored ranking at startup and the proposed ranking
-    and staging path after evaluation. A failed rank must still participate in
-    the exchange before any peer enters the next collective.
-    """
+    """Exchange the chief's proposed ranking or its error before collection."""
 
     action: str
-    collective: bool = False
     records: list[BestCheckpointRecord] = field(default_factory=list)
     path: Path | None = None
 
@@ -170,13 +163,11 @@ class FullValidator:
         save_best: bool = True,
         max_best_ckpt: int = 1,
         stage: type[ValidationStage] = ValidationStage,
-        collective_checkpoint: bool = False,
         checkpoint_dir: Path | None = None,
         best_checkpoint_prefix: str = BEST_CKPT_PREFIX,
         emit_best_save_log: bool = True,
     ) -> None:
         self.stage = stage
-        self.collective_checkpoint = collective_checkpoint
         self.batches = batches
         self.report = report
         record_virial_convention(state_store, report.symm_virial, restart_training)
@@ -203,7 +194,7 @@ class FullValidator:
         self._append = restart_training
         self._header = report.format_header(self.step_column_width)
 
-    def restore(self) -> None:
+    def restore(self, source: Path | None = None) -> None:
         """Reconcile retained files only after all training paths are validated."""
         self.topk_records: list[BestCheckpointRecord] = []
         if not self.save_best:
@@ -211,7 +202,9 @@ class FullValidator:
         with self.stage("while restoring best checkpoints") as restored:
             if self.rank == 0:
                 history = self._load_topk_records() if self._resume_ranking else []
-                restored.records = self.store.restore(history, self.max_best_ckpt)
+                restored.records = self.store.restore(
+                    history, self.max_best_ckpt, source
+                )
         self.topk_records = restored.records
         for key in STALE_FULL_VALIDATION_INFO_KEYS:
             self.state_store.pop(key, None)
@@ -225,78 +218,20 @@ class FullValidator:
             return False
         return (display_step - self.start_step) % self.validation_freq == 0
 
-    def run(
-        self,
-        *,
-        display_step: int,
-        prepare_checkpoint: PrepareCheckpoint | None = None,
-    ) -> FullValidationResult | None:
-        """Evaluate on the chief and publish only a successfully written candidate.
-
-        For a selected checkpoint, each rank prepares a writer bound to the
-        proposed ranking. Live ranking state advances only after publication.
-        """
-        if not self.should_run(display_step):
-            return None
-
+    def propose(self, display_step: int, workspace: ExitStack) -> ValidationProposal:
+        """Agree on the candidate without changing the published ranking."""
         result = None
-        with ExitStack() as workspace:
-            with self.stage("during evaluation") as selection:
-                if self.rank == 0:
-                    result = self._evaluate(display_step)
-                    if self.save_best:
-                        self._select_checkpoint(result, selection, workspace)
-                    if selection.path is None:
-                        self._log_result(result)
-
-            if selection.path is None:
-                return result
-
-            proposed = self._ranking_state(selection.records)
-            return self._save_selected_checkpoint(
-                selection.path,
-                result=result,
-                validation_state=proposed,
-                records=selection.records,
-                prepare_checkpoint=prepare_checkpoint,
-            )
-
-    def _save_selected_checkpoint(
-        self,
-        staged: Path,
-        *,
-        validation_state: dict[str, Any],
-        result: FullValidationResult | None,
-        records: list[BestCheckpointRecord],
-        prepare_checkpoint: PrepareCheckpoint | None,
-    ) -> FullValidationResult | None:
-        """Synchronize preparation, shard collection and publication separately."""
-        with self.stage("while preparing the best checkpoint", collective=True):
-            if prepare_checkpoint is None:
-                raise ValueError("Saving a best checkpoint requires a writer.")
-            write = prepare_checkpoint(validation_state)
-        with self.stage(
-            "while saving the best checkpoint", collective=self.collective_checkpoint
-        ):
-            if self.rank == 0 or self.collective_checkpoint:
-                write(staged)
-        score = None
-        with self.stage("while publishing the best checkpoint"):
-            if result is not None:
-                with self.store.publish(
-                    staged, self.topk_records, records
-                ) as destination:
-                    result = replace(result, saved_best_path=str(destination))
-                    score = self._log_result(result)
-        self.topk_records = records
-        self.state_store.update(validation_state)
-        if self.emit_best_save_log:
-            with self.stage("while announcing the published checkpoint"):
-                if result is not None:
-                    log.info(
-                        "Saved best model to %s with %s", result.saved_best_path, score
+        with self.stage("during evaluation") as selection:
+            if self.rank == 0:
+                result = self._evaluate(display_step)
+                if self.save_best:
+                    self._select_checkpoint(result, selection, workspace)
+                if selection.path is not None:
+                    result = replace(
+                        result,
+                        saved_best_path=str(self.store.directory / selection.path.name),
                     )
-        return result
+        return ValidationProposal(self, result, selection.path, selection.records)
 
     def _evaluate(self, display_step: int) -> FullValidationResult:
         """Rank a model only by a finite score from observed validation labels."""
@@ -340,10 +275,11 @@ class FullValidator:
         records = records[: self.max_best_ckpt]
         if candidate not in records:
             return
-        selection.records = records
-        selection.path = workspace.enter_context(
-            self.store.stage(candidate, records.index(candidate) + 1)
+        rank = records.index(candidate)
+        selection.path, records[rank] = workspace.enter_context(
+            self.store.stage(candidate, rank + 1)
         )
+        selection.records = records
 
     def _ranking_state(self, records: list[BestCheckpointRecord]) -> dict[str, Any]:
         """Encode the ranking fields shared by the writer and the live state."""
@@ -351,7 +287,13 @@ class FullValidator:
             BEST_METRIC_NAME_INFO_KEY: self.metric_name,
             RANKING_ID_INFO_KEY: self.ranking_id,
             TOPK_RECORDS_INFO_KEY: [
-                {"metric": r.metric, "step": r.step, "file_id": r.file_id}
+                {
+                    "metric": r.metric,
+                    "step": r.step,
+                    "file_id": r.file_id,
+                    "origin": r.origin,
+                    "protected": r.protected,
+                }
                 for r in records
             ],
         }
@@ -371,6 +313,8 @@ class FullValidator:
                 metric=float(raw_record["metric"]),
                 step=int(raw_record["step"]),
                 file_id=raw_record["file_id"],
+                origin=raw_record["origin"],
+                protected=raw_record["protected"],
             )
             if not np.isfinite(record.metric):
                 raise ValueError(f"Non-finite validation score at step {record.step}.")
@@ -381,20 +325,51 @@ class FullValidator:
         records.sort()
         return records
 
-    def _log_result(self, result: FullValidationResult) -> str | None:
-        """Write one validation entry and return the score of a saved candidate."""
-        line = self.report.format_row(
-            result.display_step,
-            result.metrics,
-            step_width=self.step_column_width,
+
+@dataclass(frozen=True)
+class ValidationProposal:
+    """One validation result and its candidate for the current checkpoint."""
+
+    validator: FullValidator
+    result: FullValidationResult | None
+    path: Path | None
+    records: list[BestCheckpointRecord]
+
+    @property
+    def state(self) -> dict[str, Any]:
+        """Return the ranking to serialize with this step's weights."""
+        return self.validator._ranking_state(self.records) if self.path else {}
+
+    def publish(self, transaction: CheckpointTransaction) -> None:
+        """Stage a recoverable change to the chief's ranking and log."""
+        owner = self.validator
+        result = self.result
+        assert result is not None
+        line = owner.report.format_row(
+            result.display_step, result.metrics, step_width=owner.step_column_width
         )
-        score = None
-        if result.saved_best_path is not None:
-            score = self.report.format_score(result.selected_metric_value)
+        if self.path is not None:
+            owner.store.publish(
+                self.path, owner.topk_records, self.records, transaction
+            )
+            score = owner.report.format_score(result.selected_metric_value)
             line += f"# saved best checkpoint: {result.saved_best_path} ({score})\n"
-        write_validation_log(
-            self.full_val_file, self._header + line, append=self._append
+        transaction.write_log(
+            owner.full_val_file, owner._header + line, append=owner._append
         )
-        self._header = ""
-        self._append = True
-        return score
+
+    def commit(self) -> None:
+        """Adopt a result only after every publication at this step succeeded."""
+        owner = self.validator
+        owner._header = ""
+        owner._append = True
+        if self.path is None:
+            return
+        owner.topk_records = self.records
+        owner.state_store.update(self.state)
+        if owner.emit_best_save_log and self.result is not None:
+            log.info(
+                "Saved best model to %s with %s",
+                self.result.saved_best_path,
+                owner.report.format_score(self.result.selected_metric_value),
+            )

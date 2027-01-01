@@ -28,6 +28,9 @@ import torch
 from deepmd.execution.bindings.state import (
     ModelState,
 )
+from deepmd.metrics.reduction import (
+    MetricTotal,
+)
 from deepmd.train.loop import (
     Trainer,
 )
@@ -186,7 +189,7 @@ def test_failed_best_write_keeps_previous_ranking(
         previous_ranking = list(validator.topk_records)
         with (
             patch.object(Path, "open", fail_on_close),
-            pytest.raises(RuntimeError, match="validation log close failed"),
+            pytest.raises(OSError, match="validation log close failed"),
         ):
             validate_candidate(trainer, validator, step=step, metric=metric)
         assert log.read_bytes() == previous_log
@@ -206,7 +209,7 @@ def test_failed_best_write_keeps_previous_ranking(
 
     with (
         patch("torch.save", side_effect=fail_after_partial_write),
-        pytest.raises(RuntimeError, match="checkpoint write failed"),
+        pytest.raises(OSError, match="checkpoint write failed"),
     ):
         validate_candidate(trainer, validator, step=2, metric=1.0)
     assert validator.state_store == old_state
@@ -310,6 +313,81 @@ def test_corrupt_staged_snapshot_keeps_previous_checkpoint(
     assert not (tmp_path / "model.ckpt-2.pt").exists()
     result = run(training_config, restart="model.ckpt.pt")
     assert result.batches_consumed == result.updates_applied == 2
+
+
+def test_joint_final_checkpoint_rolls_back_both_rankings(
+    training_config: dict,
+) -> None:
+    """The last pointer switch fails after both new winners and logs are visible."""
+    training_config["training"].update(
+        numb_steps=2, save_freq=1, max_ckpt_keep=1, enable_ema=True, disp_training=False
+    )
+    training_config["validating"] = {
+        "full_validation": True,
+        "ema_full_validation": True,
+        "full_val_start": 0.0,
+        "validation_freq": 1,
+        "save_best": True,
+        "max_best_ckpt": 1,
+    }
+    trainer = Trainer(training_config)
+    validators = trainer.full_validator, trainer.ema_full_validator
+    previous = {}
+    replace = Path.replace
+
+    def inventory() -> dict[str, bytes]:
+        return {
+            file.name: file.read_bytes()
+            for file in Path.cwd().iterdir()
+            if file.is_file()
+        }
+
+    def reject_pointer(path: Path, destination: Path) -> Path:
+        if destination.name == "checkpoint" and path.read_text().endswith("-2.pt"):
+            assert all(
+                list(Path.cwd().glob(f"{v.store.prefix}.*-2.t-1.pt"))
+                for v in validators
+            )
+            raise OSError("failed final pointer")
+        return replace(path, destination)
+
+    with closing(trainer):
+        trainer.on_train_begin()
+        for step in (1, 2):
+            for validator in validators:
+                validator.batches = [
+                    {validator.metric_key: MetricTotal(float(3 - step), 1.0)}
+                ]
+            trainer.train_step(trainer.tasks["Default"], step - 1)
+            with patch.object(
+                trainer.checkpoints, "collect", wraps=trainer.checkpoints.collect
+            ) as collect:
+                if step == 1:
+                    trainer._finish_step(step)
+                    previous = inventory()
+                else:
+                    with (
+                        patch.object(Path, "replace", reject_pointer),
+                        pytest.raises(OSError, match="failed final"),
+                    ):
+                        trainer._finish_step(step)
+                collect.assert_called_once()
+        assert inventory() == previous
+        for validator in validators:
+            assert [item.step for item in validator.topk_records] == [1]
+            assert validator.state_store[TOPK_RECORDS_INFO_KEY][0]["step"] == 1
+        result = trainer._finish_step(2)
+    with result.open() as stream:
+        snapshot = torch.load(stream, map_location="cpu", weights_only=True)
+    live = snapshot["model"]["_extra_state"]["train_infos"]
+    averaged = snapshot["ema"]["validation_state"]
+    for record, prefix in ((live, "model"), (averaged, "model_ema")):
+        (winner,) = record[TOPK_RECORDS_INFO_KEY]
+        assert winner["step"] == 2
+        (ranked,) = Path.cwd().glob(f"*.{winner['file_id']}-2.t-1.pt")
+        numbered = Path(f"{prefix}.ckpt-2.pt")
+        assert ranked.read_bytes() == numbered.read_bytes()
+        assert not ranked.samefile(numbered)
 
 
 def test_checkpoint_rejects_nonfinite_update(trainer: Trainer) -> None:

@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import stat
+import zipfile
 from contextlib import (
     ExitStack,
     contextmanager,
@@ -22,6 +23,7 @@ from contextlib import (
 from dataclasses import (
     dataclass,
     field,
+    replace,
 )
 from fractions import (
     Fraction,
@@ -60,6 +62,10 @@ if TYPE_CHECKING:
         Sequence,
     )
 
+    from deepmd.train.reporting.selection import (
+        ValidationProposal,
+    )
+
 log = logging.getLogger(__name__)
 
 __all__ = [
@@ -68,6 +74,7 @@ __all__ = [
     "BestCheckpointRecord",
     "BestCheckpointStore",
     "CheckpointStore",
+    "CheckpointTransaction",
     "build_checkpoint_stores",
     "check_checkpoint_conflicts",
     "check_checkpoint_layout",
@@ -76,7 +83,6 @@ __all__ = [
     "ema_path",
     "publish_checkpoint",
     "resolve_keep_ckpt_count",
-    "write_validation_log",
 ]
 
 
@@ -95,6 +101,20 @@ def ema_path(path: str | Path) -> Path:
 def _entry_path(path: Path) -> Path:
     """Resolve the containing directory without following the entry being replaced."""
     return path.parent.resolve() / path.name
+
+
+def _revision(path: Path, directory: Path | None = None) -> tuple[int, ...]:
+    """Identify the destination directory, physical file and last written revision."""
+    parent = (path.parent if directory is None else directory).stat()
+    entry = path.lstat()
+    return (
+        parent.st_dev,
+        parent.st_ino,
+        entry.st_dev,
+        entry.st_ino,
+        entry.st_size,
+        entry.st_mtime_ns,
+    )
 
 
 class CheckpointStore:
@@ -121,7 +141,7 @@ class CheckpointStore:
             else self.prefix.parent
         )
         self.max_keep = int(max_keep)
-        self._published: dict[int, os.stat_result] = {}
+        self._published: dict[int, tuple[int, ...]] = {}
         self._numbered_name = re.compile(
             rf"{re.escape(self.prefix.name)}-({_STEP})\.pt"
         )
@@ -152,20 +172,37 @@ class CheckpointStore:
             and path.parent.resolve() == self.directory.resolve()
         )
 
+    def history(self) -> dict[int, tuple[int, ...]]:
+        """Record previously published files for a bounded retention window."""
+        return self._published.copy()
+
+    def restore(self, records: Mapping[int, tuple[int, ...]], source: Path) -> None:
+        """Only previously managed entries in the same directory may be retired."""
+        for step, previous in records.items():
+            if type(step) is not int or step < 0:
+                raise ValueError(
+                    f"Invalid checkpoint step in retention history: {step!r}"
+                )
+            path = self.path_for(step)
+            if (
+                _is_checkpoint(path)
+                and not path.samefile(source)
+                and _revision(path) == previous
+            ):
+                self._published[step] = previous
+
     def _owns(self, step: int) -> bool:
-        """Check the entry and revision before retiring a published file."""
-        saved = self._published.get(step)
-        if saved is None:
-            return False
-        try:
-            current = self.path_for(step).lstat()
-        except FileNotFoundError:
-            return False
+        """Recheck the published revision before replacing or removing a file."""
+        path = self.path_for(step)
         return (
-            os.path.samestat(current, saved)
-            and current.st_mtime_ns == saved.st_mtime_ns
-            and current.st_size == saved.st_size
+            step in self._published
+            and _is_checkpoint(path)
+            and _revision(path) == self._published[step]
         )
+
+    def staged_revision(self, path: Path) -> tuple[int, ...]:
+        """Bind a staged file to the directory where it will be installed."""
+        return _revision(path, self.directory)
 
     def check_targets(self, start: int, stop: int, frequency: int) -> None:
         """Reject occupied scheduled names before opening the run's outputs."""
@@ -200,7 +237,7 @@ class CheckpointStore:
         raise FileExistsError(f"Unrecognized checkpoint alias at {alias}.")
 
     def _stage_aliases(
-        self, transaction: _CheckpointTransaction, path: Path, source: Path
+        self, transaction: CheckpointTransaction, path: Path, source: Path
     ) -> None:
         """Stage the stable name and the restart pointer."""
         alias = self.alias
@@ -216,12 +253,12 @@ class CheckpointStore:
             pointer.write_text(str(path))
 
     def _retain(
-        self, step: int, transaction: _CheckpointTransaction
-    ) -> dict[int, os.stat_result]:
+        self, step: int, transaction: CheckpointTransaction
+    ) -> dict[int, tuple[int, ...]]:
         """Propose this family's retention window without adopting it on failure."""
         if self.max_keep < 1:
             return {}
-        retained = {**self._published, step: self.path_for(step).lstat()}
+        retained = {**self._published, step: _revision(self.path_for(step))}
         for expired in list(retained)[: -self.max_keep]:
             del retained[expired]
             if self._owns(expired):
@@ -236,6 +273,8 @@ class BestCheckpointRecord:
     metric: float
     step: int
     file_id: str = field(default_factory=lambda: uuid4().hex, compare=False)
+    origin: tuple[int, ...] = field(default=(), compare=False)
+    protected: bool = field(default=False, compare=False)
 
     def __post_init__(self) -> None:
         if not re.fullmatch(_FILE_ID, self.file_id):
@@ -259,90 +298,109 @@ class BestCheckpointStore:
     def __init__(self, directory: Path, prefix: str) -> None:
         self.directory = directory
         self.prefix = prefix
+        self._entries: dict[str, tuple[Path, tuple[int, ...]]] = {}
 
     def path_for(self, record: BestCheckpointRecord, rank: int) -> Path:
         """Return the name of a particular publication at its current rank."""
         name = f"{self.prefix}.{record.file_id}-{record.step}.t-{rank}.pt"
         return self.directory / name
 
-    def _ranked_paths(self, records: Sequence[BestCheckpointRecord]) -> dict[str, Path]:
-        return {
-            record.file_id: self.path_for(record, rank)
-            for rank, record in enumerate(records, start=1)
-        }
-
     def restore(
-        self, history: Sequence[BestCheckpointRecord], max_keep: int
+        self,
+        history: Sequence[BestCheckpointRecord],
+        max_keep: int,
+        source: Path | None,
     ) -> list[BestCheckpointRecord]:
-        """Find the recorded publications even if a later pass changed their ranks."""
-        self.directory.mkdir(parents=True, exist_ok=True)
-        if not history:
+        """Locate original publications without moving or retiring any entry."""
+        if not history or not self.directory.is_dir():
             return []
-        steps = {r.file_id: r.step for r in history}
-        if len(steps) != len(history):
+        records = {record.file_id: record for record in history}
+        if len(records) != len(history):
             raise ValueError("Duplicate publication in validation checkpoint ranking.")
         pattern = _ranked_pattern([self.prefix])
         available = {}
         for path in self.directory.iterdir():
             match = pattern.fullmatch(path.name)
-            if match is None or match["file_id"] not in steps:
+            if match is None or match["file_id"] not in records:
                 continue
             key = match["file_id"]
-            if steps[key] != int(match["step"]) or not _is_checkpoint(path):
+            record = records[key]
+            if int(match["step"]) != record.step or not _is_checkpoint(path):
+                continue
+            revision = _revision(path)
+            if revision[:4] != record.origin or not _has_record(path, key):
                 continue
             if key in available:
                 raise ValueError(f"Duplicate validation checkpoint {path}")
-            available[key] = path
-        kept = [record for record in history if record.file_id in available][:max_keep]
-        with _checkpoint_transaction() as transaction:
-            self._reconcile(available, kept, transaction)
+            available[key] = (path, revision)
+            if source is not None and path.samefile(source):
+                records[key] = replace(record, protected=True)
+        kept = [record for key, record in records.items() if key in available][
+            :max_keep
+        ]
+        self._entries = {record.file_id: available[record.file_id] for record in kept}
         return kept
 
     @contextmanager
-    def stage(self, candidate: BestCheckpointRecord, rank: int) -> Iterator[Path]:
-        """Reserve a private writer path with the candidate's final basename."""
+    def stage(
+        self, candidate: BestCheckpointRecord, rank: int
+    ) -> Iterator[tuple[Path, BestCheckpointRecord]]:
+        """Reserve the candidate's physical identity before serializing its own ranking."""
+        self.directory.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=self.directory, prefix=".validation-") as workspace:
-            yield Path(workspace) / self.path_for(candidate, rank).name
+            path = Path(workspace) / self.path_for(candidate, rank).name
+            path.touch(exist_ok=False)
+            yield path, replace(candidate, origin=_revision(path, self.directory)[:4])
 
-    @contextmanager
     def publish(
         self,
         staged: Path,
         previous: Sequence[BestCheckpointRecord],
         records: Sequence[BestCheckpointRecord],
-    ) -> Iterator[Path]:
-        """Publish the ranked files and commit when the validation log succeeds."""
-        destination = self.directory / staged.name
-        paths = self._ranked_paths(previous)
-        for path in paths.values():
-            if not _is_checkpoint(path):
-                raise FileNotFoundError(f"Ranked checkpoint disappeared: {path}")
-        if _mode(destination):
-            raise FileExistsError(f"Cannot publish checkpoint at {destination}")
-        with _checkpoint_transaction() as transaction:
-            transaction.replace(staged, destination)
-            self._reconcile(paths, records, transaction)
-            yield destination
-
-    def _reconcile(
-        self,
-        paths: Mapping[str, Path],
-        records: Sequence[BestCheckpointRecord],
-        transaction: _CheckpointTransaction,
+        transaction: CheckpointTransaction,
     ) -> None:
-        expected = self._ranked_paths(records)
-        # A rank change retains the publication identity. A different file
-        # at the target rank can belong to a separate continuation.
-        for key, path in paths.items():
-            destination = expected.get(key)
-            if destination == path:
+        """Install the selected weights and retain the previous ranking for rollback."""
+        destination = self.directory / staged.name
+        transaction.install(staged, destination)
+        expected = {
+            record.file_id: self.path_for(record, rank)
+            for rank, record in enumerate(records, start=1)
+        }
+        for record in previous:
+            key = record.file_id
+            path, saved = self._entries[key]
+            if not _is_checkpoint(path) or _revision(path) != saved:
+                raise FileExistsError(f"Ranked checkpoint changed at {path}.")
+            if record.protected:
+                if key in expected:
+                    expected[key] = path
                 continue
-            if destination is None:
+            if key not in expected:
                 transaction.remove(path)
-            elif _mode(destination):
-                raise FileExistsError(f"Cannot rank checkpoint at {destination}")
-            else:
-                transaction.move(path, destination)
+            elif path != expected[key]:
+                if _mode(expected[key]):
+                    raise FileExistsError(f"Cannot rank checkpoint at {expected[key]}")
+                transaction.move(path, expected[key])
+        transaction.rollback.callback(setattr, self, "_entries", self._entries)
+        self._entries = {key: (path, _revision(path)) for key, path in expected.items()}
+
+
+def _has_record(path: Path, file_id: str) -> bool:
+    """Require the archived publication ID as well as the original inode.
+
+    A winner records its own identity before its final size is known.
+    Loading metadata alone detects an unrelated in-place replacement.
+    """
+    import torch
+
+    if not zipfile.is_zipfile(path):
+        return False
+    payload = torch.load(path, weights_only=True, map_location="meta", mmap=True)
+    state = payload.get("model", {}).get("_extra_state", {}).get("train_infos", {})
+    return any(
+        record["file_id"] == file_id
+        for record in state.get("full_validation_topk_records", ())
+    )
 
 
 def _mode(path: Path) -> int:
@@ -494,7 +552,7 @@ def check_checkpoint_layout(stores: Sequence[CheckpointStore], step: int) -> set
 
 
 @dataclass
-class _CheckpointTransaction:
+class CheckpointTransaction:
     """Keep every displaced entry recoverable until the entire save succeeds."""
 
     workspace: ExitStack
@@ -511,6 +569,17 @@ class _CheckpointTransaction:
         source = self.temporary(target)
         self.pending.append((source, target))
         return source
+
+    def write_log(self, path: Path, text: str, *, append: bool) -> None:
+        """Keep the prior rows recoverable until all files have been published."""
+        if append and path.is_file():
+            with append_file(path) as stream:
+                handle = os.dup(stream.fileno())
+                self.workspace.callback(os.close, handle)
+                self.rollback.callback(os.ftruncate, handle, os.fstat(handle).st_size)
+                stream.write(text.encode())
+        else:
+            self.stage(path).write_text(text)
 
     def publish(self) -> None:
         for source, target in self.pending:
@@ -550,11 +619,11 @@ class _CheckpointTransaction:
 
 
 @contextmanager
-def _checkpoint_transaction() -> Iterator[_CheckpointTransaction]:
+def _checkpoint_transaction() -> Iterator[CheckpointTransaction]:
     workspace = ExitStack()
     rollback = ExitStack()
     try:
-        yield _CheckpointTransaction(workspace, rollback, [])
+        yield CheckpointTransaction(workspace, rollback, [])
         rollback.pop_all()
     finally:
         # If the filesystem also rejects restoration, retain the displaced
@@ -565,15 +634,22 @@ def _checkpoint_transaction() -> Iterator[_CheckpointTransaction]:
 
 @contextmanager
 def checkpoint_files(
-    stores: Sequence[CheckpointStore], step: int
+    stores: Sequence[CheckpointStore],
+    step: int,
+    *,
+    reports: Sequence[ValidationProposal] = (),
 ) -> Iterator[list[Path]]:
-    """Publish live and EMA checkpoints, stable names and retention together."""
-    check_checkpoint_layout(stores, step)
+    """Commit all weights, rankings, validation rows and pointers for one step."""
+    if stores:
+        check_checkpoint_layout(stores, step)
     paths = [store.path_for(step) for store in stores]
     with _checkpoint_transaction() as transaction:
         staged = [transaction.temporary(path) for path in paths]
         yield staged
-        _check_references(stores)
+        for report in reports:
+            report.publish(transaction)
+        if stores:
+            _check_references(stores)
         # The first family owns the restart pointer, published last.
         for index in reversed(range(len(stores))):
             stores[index]._stage_aliases(transaction, paths[index], staged[index])
@@ -586,17 +662,6 @@ def checkpoint_files(
         windows = [store._retain(step, transaction) for store in stores]
     for store, retained in zip(stores, windows, strict=True):
         store._published = retained
-
-
-def write_validation_log(path: Path, text: str, *, append: bool) -> None:
-    """Preserve prior rows if writing or closing a validation log fails."""
-    if append and path.is_file():
-        with append_file(path) as stream:
-            stream.write(text.encode())
-    else:
-        with _checkpoint_transaction() as transaction:
-            transaction.stage(path).write_text(text)
-            transaction.publish()
 
 
 def check_checkpoint_output(source: str, output: str) -> None:

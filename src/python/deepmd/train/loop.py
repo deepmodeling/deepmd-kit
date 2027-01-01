@@ -222,6 +222,9 @@ if TYPE_CHECKING:
     from deepmd.train.input import (
         TrainingTaskConfig,
     )
+    from deepmd.train.reporting.selection import (
+        ValidationProposal,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -519,7 +522,7 @@ class Trainer:
         activate_file_logging()
         for validator in (self.full_validator, self.ema_full_validator):
             if validator is not None:
-                validator.restore()
+                validator.restore(Path(source.path) if self.restart_training else None)
         if is_node_main_process(self.rank):
             log_parameter_counts(
                 {
@@ -531,8 +534,11 @@ class Trainer:
 
         # Statistics and setup can read batches. Resume the consumed stream
         # only after every speculative read has completed.
-        with self._restore_rank_data(data_progress):
-            restore_training_data_progress(training_readers(self.tasks), data_progress)
+        if data_progress is not None:
+            with self._rank_data_operation("restore"):
+                restore_training_data_progress(
+                    training_readers(self.tasks), data_progress
+                )
         restore_model_rng(model_rng, env.DEVICE)
         if (
             self.rank == 0
@@ -589,10 +595,15 @@ class Trainer:
                 if spec.mode == "update":
                     writable.append(path)
 
-        stores = [self.ckpt_store]
+        stores = self._periodic_stores
         enable_ema = self._config["training"].get("enable_ema", False)
-        if enable_ema:
-            stores.append(self.ema_ckpt_store)
+        if self.restart_training and source is not None:
+            if len(stores) != len(source.progress.recent):
+                raise ValueError(
+                    "Checkpoint retention history does not match training.enable_ema."
+                )
+            for store, history in zip(stores, source.progress.recent, strict=True):
+                store.restore(history, Path(source.path))
         folders = check_checkpoint_layout(stores, self.num_steps)
         reserved = [store.alias for store in stores]
         for store in stores:
@@ -681,7 +692,7 @@ class Trainer:
                 f"has already consumed {self.start_step}."
             )
         self.training_amp.bind_steps(self.num_steps)
-        with self._restore_rank_data(saved):
+        with self._rank_data_operation("bind") if saved is not None else nullcontext():
             self.select_task = bind_task_selection(
                 self.tasks,
                 schedule.model_prob,
@@ -706,6 +717,10 @@ class Trainer:
             num_steps=self.num_steps,
             rank=self.rank,
         )
+
+        self._periodic_stores = (self.ckpt_store,)
+        if training_params.get("enable_ema"):
+            self._periodic_stores += (self.ema_ckpt_store,)
 
         self.lr_schedule = make_learning_rate_schedule(
             self._config["learning_rate"], self.num_steps
@@ -864,6 +879,7 @@ class Trainer:
             amp=self.training_amp,
             scheduler=self.scheduler,
             plan=self._training_plan,
+            stores=self._periodic_stores,
             ema=self.model_ema,
             training_metrics=self.metric_accumulator,
             validation_readers=validation_readers,
@@ -901,7 +917,6 @@ class Trainer:
             restart_training=self.restart_training,
             checkpoint_dir=self._best_directory,
             model_ema=self.model_ema,
-            shard_optimizer=self.shard_optimizer,
         )
 
     def _configure_metrics(self) -> None:
@@ -982,11 +997,14 @@ class Trainer:
 
     def _collect_data_progress(self) -> dict[str, Any]:
         """Gather compact rank-local progress only at a checkpoint boundary."""
-        local_progress = collect_training_data_progress(training_readers(self.tasks))
-        local_progress["cursor_digest"] = progress_digest(local_progress["tasks"])
-        local_progress["model_rng"] = capture_model_rng(env.DEVICE)
         sampling = self.task_sampling
-        local_progress.update(task_rng_rank_state(sampling, self._task_rng))
+        with self._rank_data_operation("capture"):
+            local_progress = collect_training_data_progress(
+                training_readers(self.tasks)
+            )
+            local_progress["cursor_digest"] = progress_digest(local_progress["tasks"])
+            local_progress["model_rng"] = capture_model_rng(env.DEVICE)
+            local_progress.update(task_rng_rank_state(sampling, self._task_rng))
         ranks: list[Any] = [local_progress]
         if self.is_distributed:
             ranks = [None] * self.world_size
@@ -996,14 +1014,9 @@ class Trainer:
         )
 
     @contextmanager
-    def _restore_rank_data(self, progress: Mapping[str, Any] | None) -> Iterator[None]:
-        """Agree on rank-local resume checks before the next collective.
-
-        Reader cursors and sampling weights can fail on just one rank.
-        Keep its original exception and tell peers which rank rejected
-        the checkpoint. Only a distributed restart needs this agreement.
-        """
-        if progress is None or not self.is_distributed:
+    def _rank_data_operation(self, operation: str) -> Iterator[None]:
+        """Report rank-local cursor failures before the next collective."""
+        if not self.is_distributed:
             yield
             return
         completed = False
@@ -1018,7 +1031,7 @@ class Trainer:
             )
             dist.all_reduce(failed, op=dist.ReduceOp.MIN)
             if completed and (rank := int(failed)) < self.world_size:
-                raise ValueError(f"Rank {rank} failed to restore training data.")
+                raise ValueError(f"Rank {rank} failed to {operation} training data.")
 
     def _prepare_data_progress(
         self, progress: Mapping[str, Any] | None, *, reset: bool = False
@@ -1053,7 +1066,7 @@ class Trainer:
                     )
             return None, model_rng
         local_progress = ranks[self.rank]
-        with self._restore_rank_data(local_progress):
+        with self._rank_data_operation("restore"):
             prepare_training_data_schedule(training_readers(self.tasks), local_progress)
             if local_progress.get("cursor_digest") != progress_digest(
                 local_progress["tasks"]
@@ -1070,14 +1083,25 @@ class Trainer:
             self.wrapper.named_parameters, synchronize=self.is_distributed
         )
 
-    def save_checkpoint(self, step: int) -> PublishedCheckpoint | None:
-        self.ensure_finite_gradients_for_checkpoint()
+    def save_checkpoint(
+        self,
+        step: int,
+        *,
+        periodic: bool = True,
+        live: ValidationProposal | None = None,
+        averaged: ValidationProposal | None = None,
+    ) -> PublishedCheckpoint | None:
+        """Collect complete progress only for a selected online checkpoint."""
+        save_online = periodic or (live is not None and live.path is not None)
+        if save_online or (averaged is not None and averaged.path is not None):
+            self.ensure_finite_gradients_for_checkpoint()
         return self.checkpoints.publish(
             step,
-            self._collect_data_progress(),
-            self.ckpt_store,
-            self.ema_ckpt_store,
+            self._collect_data_progress() if save_online else None,
             self._run_on_chief,
+            periodic=periodic,
+            live=live,
+            averaged=averaged,
             final=step == self.num_steps,
         )
 
@@ -1264,22 +1288,29 @@ class Trainer:
 
     def run(self) -> TrainingResult:
         """Publish the resolved input and train."""
-        with self._readers:
-            if self._resolved_input_path is not None:
-                self._run_on_chief(
-                    lambda: Path(self._resolved_input_path).write_text(
-                        json.dumps(
-                            resolved_input(self._config, self._shared_links), indent=4
-                        )
-                    ),
-                    operation="writing the training configuration",
-                )
-            log.info(
-                "Training from step %d to step %d.", self.start_step, self.num_steps
+        with self._readers, self._step_resources:
+            consumed = self.start_step
+            published = None
+            if consumed < self.num_steps:
+                if self._resolved_input_path is not None:
+                    self._run_on_chief(
+                        lambda: Path(self._resolved_input_path).write_text(
+                            json.dumps(
+                                resolved_input(self._config, self._shared_links),
+                                indent=4,
+                            )
+                        ),
+                        operation="writing the training configuration",
+                    )
+                log.info("Training from step %d to step %d.", consumed, self.num_steps)
+                self._precompile_outside_collectives()
+                consumed, published = self._run_steps()
+            return TrainingResult(
+                batches_consumed=consumed,
+                updates_applied=self.scheduler.last_epoch,
+                final_checkpoint=self._broadcast_value_from_rank0(published),
+                tasks=tuple(self.tasks) if self.wrapper.multi_task else (None,),
             )
-            self._precompile_outside_collectives()
-            with self._step_resources:
-                return self._run_steps()
 
     def close(self) -> None:
         """Release resources of a trainer used outside the complete training loop."""
@@ -1295,31 +1326,26 @@ class Trainer:
             for task in self.tasks.values():
                 broadcast_model_stat(task.model)
 
-    def run_full_validation(self, *, display_step: int) -> None:
-        """Rank live and averaged weights at the same consumed-batch count."""
-        if self.full_validator is None and self.ema_full_validator is None:
-            return
-
-        def prepare_live(state: dict[str, Any]) -> Callable[[Path], None]:
-            self.ensure_finite_gradients_for_checkpoint()
-            return partial(
-                self.checkpoints.write_restart_checkpoint,
-                step=display_step,
-                data_progress=self._collect_data_progress(),
-                validation_state=state,
+    def _finish_step(self, step: int) -> PublishedCheckpoint | None:
+        """Evaluate due rankings before making any result of the step visible."""
+        periodic = self._should_save(step)
+        live = self.full_validator
+        averaged = self.ema_full_validator
+        if live is not None and not live.should_run(step):
+            live = None
+        if averaged is not None and not averaged.should_run(step):
+            averaged = None
+        if live is None and averaged is None:
+            return self.save_checkpoint(step) if periodic else None
+        with ExitStack() as workspace:
+            return self.save_checkpoint(
+                step,
+                periodic=periodic,
+                live=live.propose(step, workspace) if live is not None else None,
+                averaged=averaged.propose(step, workspace)
+                if averaged is not None
+                else None,
             )
-
-        def prepare_ema(state: dict[str, Any]) -> Callable[[Path], None]:
-            self.ensure_finite_gradients_for_checkpoint()
-            return partial(self.checkpoints.write_ema_weights, step=display_step)
-
-        # A restartable snapshot records both validation rankings for this step.
-        for validator, prepare in (
-            (self.ema_full_validator, prepare_ema),
-            (self.full_validator, prepare_live),
-        ):
-            if validator is not None:
-                validator.run(display_step=display_step, prepare_checkpoint=prepare)
 
     def on_train_begin(self) -> None:
         """Enter training mode and start optional profiling and batch prefetching."""
@@ -1490,7 +1516,7 @@ class Trainer:
         )
         return valid_results
 
-    def _run_steps(self) -> TrainingResult:
+    def _run_steps(self) -> tuple[int, PublishedCheckpoint | None]:
         """Advance the consumed-batch clock, including rejected AMP updates."""
         start_step, num_steps = self.start_step, self.num_steps
         display_step = start_step
@@ -1526,22 +1552,12 @@ class Trainer:
 
             # Release the scalar diagnostics before full validation.
             del step_result
-            self.run_full_validation(display_step=display_step)
-
-            # Each rank contributes its own consumed cursor, even in
-            # replicated training without optimizer sharding.
-            if self._should_save(display_step):
-                published = self.save_checkpoint(display_step)
+            published = self._finish_step(display_step)
             if self.profiler is not None:
                 self.profiler.step()
 
         self._log_average_step_time(timer)
-        return TrainingResult(
-            batches_consumed=display_step,
-            updates_applied=self.scheduler.last_epoch,
-            final_checkpoint=self._broadcast_value_from_rank0(published),
-            tasks=tuple(self.tasks) if self.wrapper.multi_task else (None,),
-        )
+        return display_step, published
 
     def _display(
         self,

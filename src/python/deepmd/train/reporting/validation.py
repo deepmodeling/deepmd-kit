@@ -99,13 +99,9 @@ if TYPE_CHECKING:
 
 
 class _DistributedStage(ValidationStage):
-    """Broadcast chief-only decisions and agree on collective failures."""
+    """Broadcast the chief's proposed ranking or evaluation failure."""
 
     def synchronize(self, error: str | None) -> str | None:
-        if self.collective:
-            errors: list[str | None] = [None] * dist.get_world_size()
-            dist.all_gather_object(errors, error)
-            return next((message for message in errors if message is not None), None)
         payload: list[Any] = [error, self.records, self.path]
         dist.broadcast_object_list(payload, src=0, device=env.DEVICE)
         error, self.records, self.path = payload
@@ -292,7 +288,6 @@ def build_full_validators(
     restart_training: bool,
     checkpoint_dir: Path,
     model_ema: ModelEMA | None = None,
-    shard_optimizer: bool = False,
 ) -> tuple[FullValidator | None, FullValidator | None]:
     """Bind both validation flows to the same model and execution resources."""
     start_step, live, ema = full_validation_schedule(
@@ -352,7 +347,6 @@ def build_full_validators(
             ),
             emit_best_save_log=not averaged,
             stage=_DistributedStage if distributed else ValidationStage,
-            collective_checkpoint=shard_optimizer and not averaged,
         )
 
     return (

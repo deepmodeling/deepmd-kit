@@ -21,6 +21,10 @@ from deepmd.train.progress.storage import (
     resolve_keep_ckpt_count,
 )
 
+from ....cases.training.checkpoint_guard import (
+    publish_validation,
+)
+
 
 def _write(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -192,10 +196,15 @@ def test_run_identifies_its_own_final_checkpoint(
     with DeepEval(str(earlier.final_checkpoint.path)) as model:
         assert not np.array_equal(energy, model.eval(coords, box, types)[0])
 
-    done = run(training_config, restart=final.path, launch_dir=tmp_path)
+    curve = tmp_path / "lcurve.out"
+    before = curve.read_bytes()
+    done = run(
+        training_config, restart=final.path, launch_dir=tmp_path, output="unused.json"
+    )
+    assert not (tmp_path / "unused.json").exists()
+    assert curve.read_bytes() == before
     assert done.final_checkpoint is None
     assert done.batches_consumed == done.updates_applied == 1
-    curve = tmp_path / "lcurve.out"
     curve.write_text("earlier result")
     training["stat_file"] = "cache"
     with pytest.raises(FileExistsError):
@@ -391,10 +400,7 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
         },
         True,
     )
-    result = resume().run(
-        display_step=2,
-        prepare_checkpoint=lambda state: lambda path: path.touch(),
-    )
+    result = publish_validation(resume(), 2)
     expected = 0.75 if metric == "e" else 1.5
     assert result.selected_metric_key == f"mae_{metric}_per_atom"
     assert result.selected_metric_value == pytest.approx(expected)
@@ -403,31 +409,26 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
     assert record.metric == pytest.approx(expected)
     first = Path(result.saved_best_path)
     first.write_bytes(b"water")
+    assert not resume().topk_records
     other = resume("nio")
     assert not other.topk_records
-    second = other.run(
-        display_step=3,
-        prepare_checkpoint=lambda state: lambda path: path.write_bytes(b"nio"),
-    )
+    second = publish_validation(other, 3, "nio")
     published = resume("nio").topk_records
     assert published[0].step == 3
     # A better score with saving disabled cannot replace a published candidate.
     scores = {result.selected_metric_key: MetricTotal(0.0, 1.0, "mean")}
-    paused = resume("nio", save_best=False).run(display_step=4)
+    paused = publish_validation(resume("nio", save_best=False), 4)
     assert paused.selected_metric_value == 0.0
     scores = {result.selected_metric_key: MetricTotal(expected * 2, 1.0, "mean")}
     resumed = resume("nio")
     assert resumed.topk_records == published
-    assert resumed.run(display_step=5).saved_best_path is None
+    assert publish_validation(resumed, 5).saved_best_path is None
     # Switching back to a metric cannot confer ownership of a preceding run.
     alternate = "v" if metric == "e" else "e"
     scores[f"mae_{alternate}_per_atom"] = MetricTotal(0.1, 1.0, "mean")
     for step, criterion in enumerate((alternate, metric), 6):
-        saved = resume("nio", criterion=criterion).run(
-            display_step=step,
-            prepare_checkpoint=lambda state: lambda path: path.touch(),
-        )
+        saved = publish_validation(resume("nio", criterion=criterion), step)
         assert Path(saved.saved_best_path).is_file()
     assert first.read_bytes() == b"water"
-    assert Path(second.saved_best_path).read_bytes() == b"nio"
+    assert torch.load(second.saved_best_path, weights_only=True)["payload"] == "nio"
     assert old.read_bytes() == b"original"

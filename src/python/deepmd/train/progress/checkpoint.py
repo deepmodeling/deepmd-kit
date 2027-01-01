@@ -5,11 +5,13 @@ from __future__ import (
     annotations,
 )
 
+import filecmp
 import hashlib
 import json
 import logging
 import math
 import os
+import shutil
 from collections.abc import (
     Mapping,
 )
@@ -98,6 +100,9 @@ if TYPE_CHECKING:
     )
     from deepmd.train.reporting.metrics import (
         TrainingMetricAccumulator,
+    )
+    from deepmd.train.reporting.selection import (
+        ValidationProposal,
     )
     from deepmd.train.update.amp import (
         TrainingAmpPolicy,
@@ -264,6 +269,7 @@ def _progress_digests(
         name: progress[name]
         for name in (
             "training_plan",
+            "recent",
             "grad_scaler",
             "training_metrics",
             "validation_progress",
@@ -304,6 +310,7 @@ class TrainingProgress:
     optimizer_parameters: list[tuple[list[str], bool]] | None = None
     scheduler_step: int = 0
     plan: dict[str, Any] | None = None
+    recent: tuple[dict[int, tuple[int, ...]], ...] = ()
     grad_scaler: dict[str, Any] | None = None
     ema: dict[str, Any] | None = None
     data_progress: dict[str, Any] | None = None
@@ -333,6 +340,7 @@ class TrainingProgress:
             "progress_digests",
             "optimizer_slots",
             "training_plan",
+            "recent",
             "scheduler_step",
             "grad_scaler",
             EMA_CHECKPOINT_KEY,
@@ -380,6 +388,13 @@ class TrainingProgress:
         for name, digest in _progress_digests(run, train_infos).items():
             if not isinstance(expected, dict) or expected.get(name) != digest:
                 raise ValueError(f"Incomplete or modified {name} in '{path}'.")
+        recent = run["recent"]
+        if (
+            not isinstance(recent, tuple)
+            or len(recent) != 1 + int(run[EMA_CHECKPOINT_KEY] is not None)
+            or not all(isinstance(records, dict) for records in recent)
+        ):
+            raise ValueError(f"Invalid checkpoint retention history in '{path}'.")
         plan = run["training_plan"]
         if (
             not isinstance(plan, dict)
@@ -400,6 +415,7 @@ class TrainingProgress:
         return cls(
             optimizer=optimizer,
             plan=plan,
+            recent=recent,
             optimizer_parameters=run["optimizer_parameters"],
             scheduler_step=scheduler_step,
             grad_scaler=run["grad_scaler"],
@@ -831,6 +847,7 @@ class CheckpointWriter:
     amp: TrainingAmpPolicy
     scheduler: torch.optim.lr_scheduler.LRScheduler
     plan: dict[str, Any]
+    stores: tuple[CheckpointStore, ...]
     ema: ModelEMA | None
     training_metrics: TrainingMetricAccumulator | None = None
     validation_readers: dict[str, tuple[Mapping[str, Any], Any]] = field(
@@ -899,6 +916,8 @@ class CheckpointWriter:
         step: int,
         data_progress: dict[str, Any],
         validation_state: dict[str, Any] | None = None,
+        ema_validation: dict[str, Any] | None = None,
+        periodic: bool = False,
         snapshot: tuple[dict[str, Any], dict[str, Any]] | None = None,
         ema_path: Path | None = None,
     ) -> None:
@@ -928,57 +947,112 @@ class CheckpointWriter:
                 for key, (params, reader) in self.validation_readers.items()
             },
         }
+        if ema_validation:
+            from deepmd.train.update.ema import (
+                EMA_VALIDATION_STATE_KEY,
+            )
+
+            progress[EMA_CHECKPOINT_KEY][EMA_VALIDATION_STATE_KEY].update(
+                ema_validation
+            )
+        # A continuation protects the online source while managing prior
+        # numbered entries and its paired EMA publication.
+        recent = tuple(store.history() for store in self.stores)
+        if ema_path is not None:
+            self.write_ema_weights(
+                ema_path,
+                step=step,
+                snapshot=progress[EMA_CHECKPOINT_KEY],
+                validation_state=ema_validation,
+            )
+            if periodic:
+                recent[1][step] = self.stores[1].staged_revision(ema_path)
+        progress["recent"] = recent
         self._write(
             path, step, model, progress=progress, validation_state=validation_state
         )
-        if ema_path is not None:
-            self.write_ema_weights(
-                ema_path, step=step, snapshot=progress[EMA_CHECKPOINT_KEY]
-            )
 
     def write_ema_weights(
-        self, path: Path, *, step: int, snapshot: dict[str, Any] | None = None
+        self,
+        path: Path,
+        *,
+        step: int,
+        snapshot: dict[str, Any] | None = None,
+        validation_state: dict[str, Any] | None = None,
     ) -> None:
         """Write replicated EMA weights without mutating the live model."""
         assert self.ema is not None
         model = self.ema.averaged_state(self.wrapper, snapshot)
-        self._write(path, step, model)
+        self._write(path, step, model, validation_state=validation_state)
 
     def publish(
         self,
         step: int,
-        data_progress: dict[str, Any],
-        store: CheckpointStore,
-        ema_store: CheckpointStore,
+        data_progress: dict[str, Any] | None,
         run_on_chief: Callable[..., None],
         *,
+        periodic: bool,
+        live: ValidationProposal | None,
+        averaged: ValidationProposal | None,
         final: bool,
     ) -> PublishedCheckpoint | None:
-        """Publish the live and EMA weights and identify the final online file."""
-        # Sharded collection is collective. Replicated models require a
-        # snapshot only on the writer, inside the publication transaction.
-        states = self.collect() if self.shard_optimizer else None
+        """Publish every selected file and validation record from one snapshot."""
+        reports = tuple(report for report in (live, averaged) if report is not None)
+        states = (
+            self.collect()
+            if self.shard_optimizer and data_progress is not None
+            else None
+        )
+        stores = self.stores if periodic else ()
 
         published = None
 
         def save() -> None:
             nonlocal published
-            stores = [store] if self.ema is None else [store, ema_store]
-            with checkpoint_files(stores, step) as files:
-                self.write_restart_checkpoint(
-                    files[0],
-                    step=step,
-                    data_progress=data_progress,
-                    snapshot=states,
-                    ema_path=files[1] if self.ema is not None else None,
-                )
-                if final:
+            with checkpoint_files(stores, step, reports=reports) as files:
+                live_path = live.path if live is not None else None
+                ema_path = averaged.path if averaged is not None else None
+                if files:
+                    live_path = files[0]
+                    if self.ema is not None:
+                        ema_path = files[1]
+                if live_path is not None:
+                    assert data_progress is not None
+                    self.write_restart_checkpoint(
+                        live_path,
+                        step=step,
+                        data_progress=data_progress,
+                        snapshot=states,
+                        periodic=periodic,
+                        ema_path=ema_path,
+                        validation_state=live.state if live is not None else None,
+                        ema_validation=averaged.state if averaged is not None else None,
+                    )
+                elif ema_path is not None:
+                    assert averaged is not None
+                    self.write_ema_weights(
+                        ema_path, step=step, validation_state=averaged.state
+                    )
+
+                # A periodic file and its ranked copy must be independent
+                # entries with identical contents, even on different mounts.
+                for source, report in zip(files, (live, averaged), strict=False):
+                    if report is None or report.path is None:
+                        continue
+                    shutil.copyfile(source, report.path)
+                    if not filecmp.cmp(source, report.path, shallow=False):
+                        raise OSError(f"Incomplete ranked checkpoint at {report.path}.")
+
+                if files and final:
                     with files[0].open("rb") as stream:
                         digest = hashlib.file_digest(stream, "sha256").hexdigest()
                     published = PublishedCheckpoint(
-                        store.path_for(step).absolute(), digest
+                        stores[0].path_for(step).absolute(), digest
                     )
-            log.info("Saved model to %s", store.path_for(step))
 
         run_on_chief(save, operation="checkpoint publication")
+        for report in reports:
+            report.commit()
+        if stores and self.rank == 0:
+            log.info("Saved model to %s", stores[0].path_for(step))
         return published
