@@ -24,6 +24,7 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_check_all,
     xp_scatter_sum,
     xp_take_along_axis,
     xp_take_rows,
@@ -446,10 +447,10 @@ class DescrptUniMol(BaseDescriptor):
 
         real_mask = atype_ext >= 0
         n_real = xp.sum(xp.astype(real_mask, xp.int64), axis=-1)
-        if bool(xp.any(n_real < self.min_frame_size())):
-            raise ValueError(
-                "the unimol descriptor needs at least two real atoms per frame"
-            )
+        xp_check_all(
+            n_real >= self.min_frame_size(),
+            "the unimol descriptor needs at least two real atoms per frame",
+        )
 
         positions = xp.arange(nloc + 2, dtype=xp.int64, device=dev)
         # Real atoms precede padding, each in input order. At a padded

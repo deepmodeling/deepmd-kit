@@ -25,6 +25,7 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_check_all,
 )
 from deepmd.dpmodel.fitting.base_fitting import (
     BaseFitting,
@@ -125,9 +126,6 @@ class UniMolPretrainFitting(BaseFitting):
         self.max_atoms = max_atoms
         self.activation_function = activation_function
         self.precision = precision
-        # Only a bound objective selects molecules before averaging. This
-        # reduction belongs to the task and is not part of the saved weights.
-        self.per_frame_norms = False
         if layer_records is not None:
             logits = layer_records["lm_head"]
             coord = layer_records["pair2coord_proj"]
@@ -200,10 +198,12 @@ class UniMolPretrainFitting(BaseFitting):
         if self.dist_head is not None:
             variables.append(OutputVariableDef("pair_dist", [self.max_atoms + 2]))
         for name in self._norm_fields:
-            variables.append(OutputVariableDef(name, [1]))
+            variables.append(OutputVariableDef(name, [1], atomic=False))
         return FittingOutputDef(variables)
 
-    def call(self, backbone: dict[str, Array]) -> dict[str, Array]:
+    def call(
+        self, backbone: dict[str, Array], *, outputs: tuple[str, ...] | None = None
+    ) -> dict[str, Array]:
         """Run the heads on the token-resolution backbone output.
 
         Parameters
@@ -211,61 +211,63 @@ class UniMolPretrainFitting(BaseFitting):
         backbone
             The dictionary returned by
             :meth:`deepmd.dpmodel.descriptor.unimol.DescrptUniMol.forward_tokens`.
+        outputs
+            Requested predictions and penalties. By default, return all
+            enabled heads and both penalties.
 
         Returns
         -------
         dict
             Each enabled head returns packed atom rows. ``pair_dist`` retains
             both virtual columns and pads its last axis to ``max_atoms + 2``.
-            Inference broadcasts each batch mean over the atom rows. A
-            pretraining objective retains each frame's penalties until it
-            applies the frame mask, including during validation.
+            Each norm penalty has shape (nf, 1). A molecule contributes
+            one value regardless of the number of its atoms.
         """
-        # cast_precision handles direct array arguments. The token features
-        # arrive in a dictionary and may use a different precision from the heads.
-        features = {
-            kk: safe_cast_array(vv, "global", self.precision)
-            for kk, vv in backbone.items()
-            if kk not in self._norm_fields
-        }
-        node = features["node_ebd"]
+        node = backbone["node_ebd"]
         xp = array_api_compat.array_namespace(node)
-        nf, nt = node.shape[0], node.shape[1]
+        nf, nt = node.shape[:2]
         nloc = nt - 2
+
+        def feature(name: str) -> Array:
+            return safe_cast_array(backbone[name], "global", self.precision)
+
         out = {}
         for name in self._norm_fields:
-            # The encoder computes both penalties in single precision.
-            value = xp.astype(backbone[name], xp.float32, copy=False)
-            if not self.per_frame_norms:
-                value = xp.mean(value)
-            rows = xp.broadcast_to(xp.reshape(value, (-1, 1, 1)), (nf, nloc, 1))
-            out[name] = xp.astype(rows, node.dtype)
-        if self.lm_head is not None:
-            logits = self.lm_head(node)
+            if outputs is None or name in outputs:
+                # Norm penalties are accumulated in single precision, even
+                # when the readout parameters use a narrower representation.
+                out[name] = xp.astype(xp.reshape(backbone[name], (nf, 1)), node.dtype)
+        if self.lm_head is not None and (outputs is None or "token_logits" in outputs):
+            logits = self.lm_head(feature("node_ebd"))
             out["token_logits"] = logits[:, 1 : nloc + 1, :]
-        if self.pair2coord_proj is not None:
+        if self.pair2coord_proj is not None and (
+            outputs is None or "coord_update" in outputs
+        ):
             updated = coord_update(
-                features["coord"],
-                features["delta_pair_rep"],
-                features["padding_mask"],
+                feature("coord"),
+                feature("delta_pair_rep"),
+                feature("padding_mask"),
                 self.pair2coord_proj,
             )
             out["coord_update"] = updated[:, 1 : nloc + 1, :]
-        if self.dist_head is not None:
-            dist = self.dist_head(features["pair_rep"])[:, 1 : nloc + 1, :]
+        if self.dist_head is not None and (outputs is None or "pair_dist" in outputs):
+            dist = self.dist_head(feature("pair_rep"))[:, 1 : nloc + 1, :]
             width = self.max_atoms + 2
             if dist.shape[-1] > width:
-                raise ValueError(
-                    f"Frame has {nloc} atom slots, exceeding "
-                    f"fitting_net.max_atoms={self.max_atoms}. "
-                    "Increase fitting_net.max_atoms or use smaller frames."
+                # Vacant input slots follow EOS in the compact token sequence.
+                xp_check_all(
+                    backbone["n_real"] <= self.max_atoms,
+                    f"Distance prediction requires at most {self.max_atoms} real atoms.",
                 )
-            pad = xp.zeros(
-                (nf, nloc, width - dist.shape[-1]),
-                dtype=dist.dtype,
-                device=array_api_compat.device(dist),
-            )
-            out["pair_dist"] = xp.concat([dist, pad], axis=-1)
+                dist = dist[..., :width]
+            elif dist.shape[-1] < width:
+                pad = xp.zeros(
+                    (nf, nloc, width - dist.shape[-1]),
+                    dtype=dist.dtype,
+                    device=array_api_compat.device(dist),
+                )
+                dist = xp.concat([dist, pad], axis=-1)
+            out["pair_dist"] = dist
         return {
             kk: safe_cast_array(vv, self.precision, "global") for kk, vv in out.items()
         }

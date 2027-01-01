@@ -22,6 +22,9 @@ from deepmd.dpmodel.model.ener_model import (
 from deepmd.dpmodel.model.native_spin_model import (
     NativeSpinModelBase,
 )
+from deepmd.dpmodel.model.unimol_pretrain_model import (
+    UniMolPretrainOutput,
+)
 from deepmd.execution.bindings.atomic_model import (
     BaseAtomicModel,
     DPAtomicModel,
@@ -152,10 +155,9 @@ class DPZBLModel(EnergyOutput, DPModel):
     atomic_model_cls = DPZBLLinearEnergyAtomicModel
 
 
-class UniMolPretrainModel(DPModel):
+class UniMolPretrainModel(UniMolPretrainOutput, DPModel):
     """Register the token backbone and its pretraining heads."""
 
-    output_kind = dp.UniMolPretrainModel.output_kind
     atomic_model_cls = DPUniMolAtomicModel
 
 

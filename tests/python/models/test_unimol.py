@@ -11,6 +11,10 @@ from copy import (
 import numpy as np
 import torch
 
+from deepmd.execution import (
+    Request,
+    bind,
+)
 from deepmd.execution.bindings.atomic_model import (
     BaseAtomicModel,
 )
@@ -41,10 +45,15 @@ from deepmd.execution.runtime.env import (
 from deepmd.export.serialization import (
     export_model_record,
 )
+from deepmd.structures import (
+    AtomicFrames,
+)
 from deepmd.train.input import (
     normalize,
 )
 from deepmd.train.loss.unimol import (
+    DIST_MEAN,
+    DIST_STD,
     UniMolLoss,
 )
 
@@ -208,32 +217,27 @@ class TestUniMolTorch(unittest.TestCase):
     def test_the_norm_regularisers_ignore_the_padding(self) -> None:
         """Only real rows contribute to the two norm penalties."""
         coord, atype = self.inputs()
-        nloc = coord.shape[1]
-        model = self.build_torch_model(nloc)
-        out = forward_graph(model, coord, atype)
-        mask = out["mask"]
-        torch.testing.assert_close(mask.bool(), atype >= 0)
-        assert torch.any(mask == 0)
-        for name in ("x_norm", "delta_pair_norm"):
-            rows = out[name].detach().reshape_as(mask)
-            assert not torch.count_nonzero(rows[mask == 0])
-            # Inference reports the same batch mean on every real row.
-            values = rows[mask.bool()]
-            torch.testing.assert_close(
-                values, values[0].expand_as(values), rtol=0, atol=0
-            )
+        model = self.build_torch_model(coord.shape[1])
+        names = ("x_norm", "delta_pair_norm")
+        evaluate = bind(model, Request(names), coord.device)
+        padded = evaluate(AtomicFrames(coord, atype))
+        for i, types in enumerate(atype):
+            real = types >= 0
+            single = evaluate(AtomicFrames(coord[i, real], types[real]))
+            for name in names:
+                self.assertEqual(padded[name].shape, (len(coord), 1))
+                torch.testing.assert_close(padded[name][i], single[name][0])
 
         objective = UniMolLoss(
             masked_token_loss=0, masked_coord_loss=0, masked_dist_loss=0
         )
-        mask = torch.tensor([[1, 0, 1], [1, 1, 0]])
-        x = torch.tensor([1.25, 3.0])
-        for values in (x, x[:, None, None] * mask[..., None]):
-            prediction = {"mask": mask, "x_norm": values, "delta_pair_norm": 2 * values}
-            labels = {"frame_mask": torch.tensor([True, False])}
-            _, terms = objective(1.0, 0, prediction, labels)
-            self.assertAlmostEqual(float(terms["x_norm_loss"]), 1.25)
-            self.assertAlmostEqual(float(terms["delta_pair_norm_loss"]), 2.5)
+        self.assertEqual(objective.required_outputs, set(names))
+        x = torch.tensor([[1.25], [torch.nan]])
+        prediction = {"x_norm": x, "delta_pair_norm": 2 * x}
+        labels = {"frame_mask": torch.tensor([True, False])}
+        _, terms = objective(1.0, 0, prediction, labels)
+        self.assertAlmostEqual(float(terms["x_norm_loss"]), 1.25)
+        self.assertAlmostEqual(float(terms["delta_pair_norm_loss"]), 2.5)
 
     def test_atomic_outputs_with_padding(self) -> None:
         """The molecular graph and complete token sequence retain the same rows."""
@@ -245,7 +249,10 @@ class TestUniMolTorch(unittest.TestCase):
         nloc = coord.shape[1]
         source = self.reference(nloc, single_precision_basis=False)
         model = BaseModel.deserialize(source.serialize()).cpu().eval()
-        ret = model(coord, atype)
+        names = tuple(model.output_specs)
+        evaluate = bind(model, Request(names, features=("descriptor",)), coord.device)
+        result = evaluate(AtomicFrames(coord, atype))
+        ret = result.outputs
         atomic = (
             BaseAtomicModel.deserialize(source.atomic_model.serialize()).cpu().eval()
         )
@@ -253,19 +260,24 @@ class TestUniMolTorch(unittest.TestCase):
         prediction = atomic.forward_common_atomic(
             coord, atype, atype.new_empty((*atype.shape, 0))
         )
-        for key, value in prediction.items():
-            torch.testing.assert_close(value, ret[key])
-        descriptor, fitting = source.get_descriptor(), source.get_fitting_net()
-        reference = fitting(descriptor.forward_tokens(coord, atype))
         real = atype >= 0
+        torch.testing.assert_close(prediction.pop("mask").bool(), real)
+        descriptor, fitting = source.get_descriptor(), source.get_fitting_net()
+        backbone = descriptor.forward_tokens(coord, atype)
+        reference = fitting(backbone)
+        torch.testing.assert_close(
+            result.features["descriptor"][real], backbone["node_ebd"][:, 1:-1][real]
+        )
         for key, values in reference.items():
             with self.subTest(output=key):
-                torch.testing.assert_close(
-                    ret[key],
-                    torch.where(real[..., None], values, 0.0),
-                    rtol=1e-12,
-                    atol=1e-12,
-                )
+                torch.testing.assert_close(ret[key], prediction[key])
+                if key in ("x_norm", "delta_pair_norm"):
+                    torch.testing.assert_close(ret[key], values)
+                else:
+                    torch.testing.assert_close(ret.valid(key), real)
+                    torch.testing.assert_close(
+                        ret[key], torch.where(real[..., None], values, 0.0)
+                    )
 
     def test_basis_precision_affects_token_logits(self) -> None:
         """Switching Gaussian basis precision changes logits within tolerance."""
@@ -318,6 +330,51 @@ class TestUniMolTorch(unittest.TestCase):
             rtol=1e-5,
             atol=1e-8,
         )
+
+    def test_kept_oxygen_has_a_complete_distance_target(self) -> None:
+        """The O row includes both markers, C and the diagonal despite a vacant slot."""
+        config = self.config(3)
+        config["model"]["type_map"] = ["C", "O", "[MASK]"]
+        config["model"]["descriptor"]["max_seq_len"] = 4
+        config["model"]["fitting_net"]["max_atoms"] = 2
+        model = get_model(normalize(config)["model"]).cpu().eval()
+        objective = UniMolLoss.from_config(
+            model, 1e-3, mask_prob=0.5, leave_unmasked_prob=1.0, random_token_prob=0.0
+        )
+        transform = objective.frame_transform(model.get_type_map())
+        clean = np.array([[0.0, 0.0, 0.0], [np.nan] * 3, [2.0, 0.0, 0.0]])
+        frame = transform({"coord": clean, "atype": [0, -1, 1]}, 0, draw=(0,))
+        np.testing.assert_array_equal(frame["atype"], [0, -1, 1])
+        np.testing.assert_array_equal(frame["unimol_token_target"], [0, 0, 6])
+        labels = {
+            key: torch.from_numpy(frame[key])[None]
+            for key in ("unimol_token_target", "unimol_coord_target")
+        }
+        names = tuple(model.output_specs)
+        evaluate = bind(
+            model, Request(names, parameter_gradients=names), torch.device("cpu")
+        )
+        outputs = evaluate(
+            AtomicFrames(
+                torch.from_numpy(frame["coord"]), torch.from_numpy(frame["atype"])
+            )
+        )
+        prediction = {**outputs, "mask": outputs.valid("pair_dist")}
+        total, metrics = objective(1e-3, 3, prediction, labels)
+        pair = outputs["pair_dist"]
+        distances = pair.new_tensor([1.0, 2.0, 0.0, 1.0])
+        expected = torch.nn.functional.smooth_l1_loss(
+            pair[0, 2], (distances - DIST_MEAN) / DIST_STD
+        )
+        torch.testing.assert_close(metrics["dist_loss"], expected)
+        grad = torch.autograd.grad(total, outputs["token_logits"])[0]
+        assert grad[0, 2, 6] < 0 and not torch.count_nonzero(grad[0, :2])
+
+        # The attention sequence must fit even without a distance target.
+        no_distance = UniMolLoss.from_config(model, 1e-3, masked_dist_loss=0)
+        transform = no_distance.frame_transform(model.get_type_map())
+        with self.assertRaisesRegex(ValueError, "max_seq_len"):
+            transform({"coord": np.zeros((3, 3)), "atype": [0, 1, 0]}, 1)
 
     def test_masked_frame_matches_single_molecule(self) -> None:
         """An excluded molecule contributes neither penalties nor gradients."""
@@ -432,7 +489,10 @@ class TestUniMolTorch(unittest.TestCase):
         torch.testing.assert_close(flat["n_node"], counts)
         for name, value in padded.items():
             with self.subTest(output=name):
-                torch.testing.assert_close(flat[name], value[valid])
+                reference = (
+                    value if name in ("x_norm", "delta_pair_norm") else value[valid]
+                )
+                torch.testing.assert_close(flat[name], reference)
 
     def test_molecular_export(self) -> None:
         """One program accepts padded batches and both sequence length limits."""
@@ -516,8 +576,14 @@ class TestUniMolTorch(unittest.TestCase):
     def test_gradients_flow(self) -> None:
         coord, atype = self.inputs()
         model = self.build_torch_model(coord.shape[1])
-        ret = forward_graph(model, coord, atype)
+        request = Request(
+            ("token_logits", "pair_dist"), parameter_gradients=("token_logits",)
+        )
+        evaluate = bind(model, request, coord.device)
+        ret = evaluate(AtomicFrames(coord, atype))
+        assert not ret["pair_dist"].requires_grad
         ret["token_logits"].sum().backward()
+        assert model.get_fitting_net().dist_head.dense.w.grad is None
         named = dict(model.named_parameters())
         for group in ("embed_tokens", "gbf", "encoder.layers.0"):
             prefix = f"atomic_model.descriptor.{group}."

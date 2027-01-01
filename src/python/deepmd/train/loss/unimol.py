@@ -58,23 +58,6 @@ DIST_MEAN = 6.312581655060595
 DIST_STD = 3.3899264663911888
 
 
-def _frame_penalty(value: Array, weights: Array | None, frames: Array | bool) -> Array:
-    """Reduce repeated atomic copies to one penalty per observed molecule."""
-    xp = array_api_compat.array_namespace(value)
-    value = work_precision(value)
-    if value.ndim == 0 or value.shape == (1,):
-        if weights is not None:
-            value = xp.broadcast_to(value, (weights.shape[0],))
-        elif getattr(frames, "ndim", 0):
-            value = xp.broadcast_to(value, frames.shape)
-        else:
-            value = xp.reshape(value, (1,))
-    rows = xp.reshape(value, (value.shape[0], -1))
-    if weights is None:
-        return xp.mean(mask_rows(rows, frames), axis=1)
-    return xp.sum(xp.where(weights > 0, rows, 0.0) * weights, axis=1)
-
-
 def _token_mask_from_atoms(mask: Array, ncol: int) -> Array:
     """Mark the non-padding token columns: BOS, the real atoms, then EOS."""
     xp = array_api_compat.array_namespace(mask)
@@ -166,12 +149,13 @@ class UniMolLoss(Loss):
 
     output_kind = "unimol_pretrain"
     _type_map_tokens: list[str] | None = None
+    _max_atoms: int | None = None
 
     @classmethod
     def from_config(cls, model: Any, start_lr: float, **params: Any) -> "UniMolLoss":
-        """Bind the token vocabulary and retain per-molecule norm penalties."""
+        """Check requested predictions and bind the encoder vocabulary and capacity."""
         cls._check_output_kind(model)
-        available = model.translated_output_def()
+        available = model.output_specs
         descriptor = model.get_descriptor()
         params["pad_idx"] = descriptor.pad_idx
         objective = cls(**params)
@@ -191,7 +175,7 @@ class UniMolLoss(Loss):
             elements = set(model.get_type_map()).difference(
                 UNIMOL_SPECIAL_TOKENS, [UNIMOL_MASK_TOKEN]
             )
-            width = available["token_logits"].shape[0]
+            width = available["token_logits"].axes[-1]
             for index, symbol in enumerate(descriptor.vocabulary):
                 if symbol in elements and index >= width:
                     raise ValueError(
@@ -199,7 +183,12 @@ class UniMolLoss(Loss):
                         f"fitting_net.n_token={width}. Increase the token head width."
                     )
         objective._type_map_tokens = descriptor.vocabulary
-        model.get_fitting_net().per_frame_norms = True
+        # Both sequence markers occupy a position in the attention input.
+        objective._max_atoms = min(descriptor.max_atoms, descriptor.max_seq_len - 2)
+        if "pair_dist" in objective.required_outputs:
+            objective._max_atoms = min(
+                objective._max_atoms, available["pair_dist"].axes[-1] - 2
+            )
         return objective
 
     def __init__(
@@ -240,7 +229,9 @@ class UniMolLoss(Loss):
             ("delta_pair_norm", "delta_pair_norm_loss", delta_pair_repr_norm_loss),
         )
         self._terms = [(key, name, weight) for key, name, weight in terms if weight > 0]
-        self.required_outputs = frozenset({"mask", *(key for key, _, _ in self._terms)})
+        self.required_outputs = frozenset(key for key, _, _ in self._terms)
+        if masked_token_loss > 0 or masked_coord_loss > 0 or masked_dist_loss > 0:
+            self.required_outputs |= {"mask"}
         units = {
             "token_logits": "token",
             "coord_update": "coordinate",
@@ -290,11 +281,9 @@ class UniMolLoss(Loss):
 
         Training uses rectangular batches. ``token_logits`` has shape
         ``(nf, nloc, n_token)`` and each norm regularizer has shape
-        ``(nf, nloc, 1)``. The real-atom ``mask`` has shape ``(nf, nloc)``.
+        ``(nf, 1)``. The real-atom ``mask`` has shape ``(nf, nloc)``.
         Only frames selected by ``frame_mask`` contribute. Prediction terms
         select real rows whose token target differs from ``pad_idx``.
-        Bind the objective with ``from_config`` before evaluating the model
-        to retain separate norm penalties for masked training and validation.
 
         Training derives distance targets from clean ``unimol_coord_target``
         coordinates and the real-atom mask. Distance columns include the
@@ -302,7 +291,7 @@ class UniMolLoss(Loss):
         virtual tokens are at the origin.
 
         Direct callers may supply two-dimensional logits already gathered
-        in selection order, per-frame or already reduced scalar regularizers,
+        in selection order, per-frame regularizers,
         a column mask ``unimol_token_mask`` with shape ``(nf, ncol)`` and unnormalized
         ``unimol_dist_target`` distances with shape ``(nf, nloc, ncol)``.
         Deriving either distance field requires the real-atom mask.
@@ -310,11 +299,7 @@ class UniMolLoss(Loss):
         del learning_rate, natoms, mae
         mask = model_dict.get("mask")
         frames = label_frames(label_dict)
-        if (
-            self.masked_token_loss > 0
-            or self.masked_coord_loss > 0
-            or self.masked_dist_loss > 0
-        ):
+        if "mask" in self.required_outputs:
             token_target = label_dict["unimol_token_target"]
             xp = array_api_compat.array_namespace(token_target)
             selected = token_target != self.pad_idx
@@ -389,19 +374,6 @@ class UniMolLoss(Loss):
             dist_label = (work_precision(distances[pairs]) - DIST_MEAN) / DIST_STD
             residual = work_precision(prediction[..., :ncol][rows][pairs]) - dist_label
             record("dist_loss", smooth_l1_error(residual, self.beta))
-        weights = None
-        if mask is not None and (
-            self.x_norm_loss > 0 or self.delta_pair_repr_norm_loss > 0
-        ):
-            xp = array_api_compat.array_namespace(mask)
-            # The atomic output repeats each penalty N times. Its N rows
-            # together carry one share of the mean over selected molecules.
-            key = "x_norm" if self.x_norm_loss > 0 else "delta_pair_norm"
-            dtype = xp.result_type(model_dict[key].dtype, xp.float32)
-            sites = mask_rows(xp.astype(mask, dtype), frames)
-            counts = xp.sum(sites, axis=1, keepdims=True)
-            weights = sites / xp.clip(counts, 1.0, None)
-            frames = counts[:, 0] > 0
         for key, name in (
             ("x_norm", "x_norm_loss"),
             ("delta_pair_norm", "delta_pair_norm_loss"),
@@ -409,7 +381,8 @@ class UniMolLoss(Loss):
             if key in self.required_outputs:
                 if supervised_positions is not None:
                     supervised_positions[key] = frames
-                record(name, _frame_penalty(model_dict[key], weights, frames), frames)
+                penalties = mask_rows(work_precision(model_dict[key]), frames)
+                record(name, penalties, frames)
         terms = [(key, weight * metrics[name]) for key, name, weight in self._terms]
         loss = supervised_sum(terms, supervised_positions)
         metrics["pretrain_loss"] = loss
@@ -428,6 +401,7 @@ class UniMolLoss(Loss):
         return UniMolFrameTransform(
             type_map,
             type_map_tokens=self._type_map_tokens,
+            max_atoms=self._max_atoms,
             seed=self.data_seed,
             stream=stream,
             mask_prob=self.mask_prob,

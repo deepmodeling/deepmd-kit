@@ -333,6 +333,9 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         self.uses_output_statistics = uses_output_statistics
         outputs = self.fitting_output_def()
         self.bias_keys = list(outputs)
+        self._frame_outputs = frozenset(
+            name for name, field in outputs.items() if not field.atomic
+        )
         self._check_output_bias(self.preset_out_bias)
         width = max(field.size for field in outputs.values())
         shape = (len(outputs), self.get_ntypes(), width)
@@ -1029,6 +1032,8 @@ class BaseAtomicModel(NativeOP, PluginVariant, PluginRegistry, registry="atomic 
         ret_dict = self.apply_out_stat(ret_dict, atype)
         lead = atom_mask.shape
         for kk in ret_dict.keys():
+            if kk in self._frame_outputs:
+                continue
             out = ret_dict[kk]
             # An explicit width keeps the reshape defined on empty domains.
             trail = math.prod(out.shape[len(lead) :])

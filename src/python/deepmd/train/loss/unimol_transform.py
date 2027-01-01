@@ -35,6 +35,7 @@ from deepmd.data.fields import (
 )
 from deepmd.dpmodel.descriptor.unimol import (
     UNIMOL_MASK_TOKEN,
+    UNIMOL_SPECIAL_TOKENS,
     UniMolVocabulary,
 )
 from deepmd.dpmodel.nn.seed import (
@@ -243,6 +244,9 @@ class UniMolFrameTransform(SampledFrameTransform):
         masked atom has to be expressible as a type.
     type_map_tokens : Sequence[str], optional
         Vocabulary in descriptor order. Defaults to the Uni-Mol v1 vocabulary.
+    max_atoms : int, optional
+        Largest number of real atoms supported by the selected readouts
+        and the encoder sequence, excluding both virtual tokens.
     seed : int
         Seed combined with the frame index and its sampled visit.
     mask_token : str
@@ -264,6 +268,7 @@ class UniMolFrameTransform(SampledFrameTransform):
         type_map: Sequence[str],
         *,
         type_map_tokens: Sequence[str] | None = None,
+        max_atoms: int | None = None,
         seed: int = 1,
         mask_token: str = UNIMOL_MASK_TOKEN,
         stream: str = "default",
@@ -280,6 +285,7 @@ class UniMolFrameTransform(SampledFrameTransform):
                 "type_map and descriptor vocabulary."
             )
         self.seed = seed
+        self.max_atoms = max_atoms
         mask_idx = vocabulary.token_of[mask_token]
         self.type_to_token = vocabulary.type_to_token
         type_index = {sym: i for i, sym in enumerate(type_map)}
@@ -288,10 +294,11 @@ class UniMolFrameTransform(SampledFrameTransform):
         )
         # The unknown token has no unique inverse element mapping.
         self.type_map = list(type_map)
-        self.untokenizable = np.array(
-            [i for i, sym in enumerate(type_map) if sym not in vocabulary.token_of],
-            dtype=np.int64,
+        elements = set(vocabulary.tokens).difference(
+            UNIMOL_SPECIAL_TOKENS, [mask_token]
         )
+        # The final entry accepts the vacant slot index -1.
+        self.allowed = np.array([sym in elements for sym in type_map] + [True])
         # Every random replacement must map back to an element of the model.
         specials = (*vocabulary.special_indices, mask_idx)
         excluded = [
@@ -337,39 +344,48 @@ class UniMolFrameTransform(SampledFrameTransform):
         """
         coord = np.asarray(frame["coord"], dtype=np.float64).reshape(-1, 3)
         atype = np.asarray(frame["atype"], dtype=np.int64).reshape(-1)
-        if self.untokenizable.size and bool(np.any(np.isin(atype, self.untokenizable))):
-            unknown = sorted(
-                {self.type_map[t] for t in atype[np.isin(atype, self.untokenizable)]}
-            )
+        allowed = self.allowed[atype]
+        if not allowed.all():
+            unknown = sorted({self.type_map[t] for t in atype[~allowed]})
             raise ValueError(
                 f"Uni-Mol cannot express element(s) {unknown} in frame "
                 f"{frame_index} of {dataset}. Use a supported type_map."
             )
+        # Padding affects neither the molecular capacity nor the masking draw.
+        present = atype >= 0
+        count = np.count_nonzero(present)
+        if count < 2:
+            raise ValueError(
+                f"Uni-Mol requires at least two real atoms. Frame {frame_index} "
+                f"of {dataset} has {count}."
+            )
+        if self.max_atoms is not None and count > self.max_atoms:
+            raise ValueError(
+                f"Frame {frame_index} of {dataset} has {count} atoms. The model "
+                f"accepts at most {self.max_atoms} after reserving two virtual tokens. "
+                "Check descriptor.max_atoms, max_seq_len and fitting_net.max_atoms."
+            )
         if not draw:
             draw = (self._visits,)
             self._visits += 1
-        # Negative type indices mark absent slots. They must not shift the
-        # centroid or participate in the random draw for a physical atom.
-        present = atype >= 0
         result = dict(frame)
         result["coord"] = np.zeros_like(coord)
         result["atype"] = atype.copy()
         result["unimol_coord_target"] = np.zeros_like(coord)
         result["unimol_token_target"] = np.full_like(atype, self.corruption.pad_idx)
-        if present.any():
-            sites = slice(None) if present.all() else present
-            centered = center_coordinates(coord[sites])
-            epoch = hash((self.stream, self._source_index, *draw))
-            corrupted = self.corruption.apply(
-                self.type_to_token[atype[sites]],
-                centered,
-                _sample_rng(self.seed, epoch, frame_index),
-            )
-            result["coord"][sites] = corrupted["coordinates"]
-            result["atype"][sites] = self.token_to_type[corrupted["tokens"]]
-            # Targets retain the vocabulary indices predicted by the token head.
-            result["unimol_coord_target"][sites] = centered
-            result["unimol_token_target"][sites] = corrupted["targets"]
+        sites = slice(None) if count == len(atype) else present
+        centered = center_coordinates(coord[sites])
+        epoch = hash((self.stream, self._source_index, *draw))
+        corrupted = self.corruption.apply(
+            self.type_to_token[atype[sites]],
+            centered,
+            _sample_rng(self.seed, epoch, frame_index),
+        )
+        result["coord"][sites] = corrupted["coordinates"]
+        result["atype"][sites] = self.token_to_type[corrupted["tokens"]]
+        # Targets retain the vocabulary indices predicted by the token head.
+        result["unimol_coord_target"][sites] = centered
+        result["unimol_token_target"][sites] = corrupted["targets"]
         result["find_unimol_token_target"] = np.float32(1.0)
         result["find_unimol_coord_target"] = np.float32(1.0)
         return result

@@ -79,12 +79,15 @@ class DPUniMolAtomicModel(DPAtomicModel):
         self,
         extended_coord: Array,
         extended_atype: Array,
-        nlist: Array,
+        nlist: Array | None = None,
         mapping: Array | None = None,
         fparam: Array | None = None,
         aparam: Array | None = None,
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
+        *,
+        outputs: tuple[str, ...] | None = None,
+        features: dict[str, Array] | None = None,
     ) -> dict[str, Array]:
         """Run the backbone and its heads at token resolution.
 
@@ -100,6 +103,10 @@ class DPUniMolAtomicModel(DPAtomicModel):
             count is needed to reject periodic images.
         mapping, fparam, aparam, comm_dict, charge_spin
             Unused by this model.
+        outputs
+            Requested head outputs and penalties, or all if omitted.
+        features
+            Receives the descriptor in input atom order when requested.
 
         Returns
         -------
@@ -111,7 +118,11 @@ class DPUniMolAtomicModel(DPAtomicModel):
             backbone = self.descriptor.forward_tokens(
                 extended_coord, extended_atype, nlist
             )
-        return self._predict_atoms(backbone)
+        if features is not None:
+            features["descriptor"] = gather_atom_rows(
+                backbone["node_ebd"][:, 1:-1], backbone["atom_rows"]
+            )
+        return self._predict_atoms(backbone, outputs)
 
     def forward_atomic_graph(
         self,
@@ -145,9 +156,14 @@ class DPUniMolAtomicModel(DPAtomicModel):
             )
         return self._predict_atoms(backbone)
 
-    def _predict_atoms(self, backbone: dict[str, Array]) -> dict[str, Array]:
-        """Project the complete sequence before restoring physical atom rows."""
+    def _predict_atoms(
+        self, backbone: dict[str, Array], outputs: tuple[str, ...] | None = None
+    ) -> dict[str, Array]:
+        """Restore atom rows without gathering the per-molecule penalties."""
+        predictions = self.fitting_net(backbone, outputs=outputs)
         return {
-            name: gather_atom_rows(value, backbone["atom_rows"])
-            for name, value in self.fitting_net(backbone).items()
+            name: value
+            if name in self._frame_outputs
+            else gather_atom_rows(value, backbone["atom_rows"])
+            for name, value in predictions.items()
         }

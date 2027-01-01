@@ -558,8 +558,8 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
             "token_logits": rng.normal(size=(nf, nloc, SMALL["vocab"])),
             "coord_update": rng.normal(size=(nf, nloc, 3)),
             "pair_dist": rng.normal(size=(nf, nloc, ncol)),
-            "x_norm": np.full((nf, nloc, 1), 1.25),
-            "delta_pair_norm": np.full((nf, nloc, 1), 2.5),
+            "x_norm": np.full((nf, 1), 1.25),
+            "delta_pair_norm": np.full((nf, 1), 2.5),
             "mask": np.ones((nf, nloc), dtype=np.int64),
         }
         labels = {
@@ -590,8 +590,8 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
             "token_logits": rng.normal(size=(nf, nloc, SMALL["vocab"])),
             "coord_update": rng.normal(size=(nf, nloc, 3)),
             "pair_dist": rng.normal(size=(nf, nloc, ncol)),
-            "x_norm": np.zeros((nf, nloc, 1)),
-            "delta_pair_norm": np.zeros((nf, nloc, 1)),
+            "x_norm": np.zeros((nf, 1)),
+            "delta_pair_norm": np.zeros((nf, 1)),
             "mask": mask,
         }
         # Direct callers may compact all non-padding logits before filtering frames.
@@ -616,7 +616,6 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
         self.assertTrue(np.isfinite(explicit))
         labels["unimol_token_target"][mask == 0] = -1
         labels["unimol_coord_target"][mask == 0] = np.nan
-        pred["x_norm"][mask == 0] = np.nan
         targets = {
             k: v
             for k, v in labels.items()

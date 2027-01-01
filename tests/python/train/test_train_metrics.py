@@ -563,8 +563,8 @@ def test_pretraining_uses_token_coordinate_pair_and_molecule_counts() -> None:
         "token_logits": logits,
         "coord_update": np.broadcast_to(residual, (3, 3, 3)),
         "pair_dist": np.broadcast_to(residual, (3, 3, 5)),
-        "x_norm": np.where(mask[..., None], residual, np.nan),
-        "delta_pair_norm": 2 * residual[:, 0, 0],
+        "x_norm": residual[:, 0],
+        "delta_pair_norm": 2 * residual[:, 0],
     }
     token = (math.log(2) + 3 * math.log1p(math.e)) / 4
     # The distance term includes two extra columns per selected atom.
