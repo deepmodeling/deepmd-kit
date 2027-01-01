@@ -8,10 +8,10 @@ from dargs import (
     Argument,
 )
 
-from deepmd.config.arguments import fitting as fitting_args
 from deepmd.device import (
     to_torch_tensor,
 )
+from deepmd.dpmodel.options import fitting as fitting_args
 from deepmd.execution import (
     heads,
 )

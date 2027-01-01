@@ -18,10 +18,6 @@ from typing import (
 from deepmd.components import (
     FITTING_TYPE_ALIASES,
 )
-from deepmd.config.model import (
-    FITTING_FIELD_ALIASES,
-    canonical_fields,
-)
 from deepmd.config.output_bias import (
     normalize_preset_out_bias,
 )
@@ -33,6 +29,12 @@ from deepmd.dpmodel.elements.output_bias import (
 )
 from deepmd.dpmodel.elements.type_map import (
     map_atom_exclude_types,
+)
+from deepmd.dpmodel.options.common import (
+    canonical_fields,
+)
+from deepmd.dpmodel.options.fitting import (
+    FITTING_FIELD_ALIASES,
 )
 from deepmd.train.prepare.inheritance import (
     project_network,

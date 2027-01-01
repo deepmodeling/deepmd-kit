@@ -66,7 +66,7 @@ a table only when its reference matches your labels.
 
 ```bash
 python - <<'PY'
-from deepmd.config.output_bias import bundled_preset_out_bias_tables
+from deepmd.dpmodel.elements.output_bias import bundled_preset_out_bias_tables
 
 elements = {"O", "H"}
 for name, table in bundled_preset_out_bias_tables().items():

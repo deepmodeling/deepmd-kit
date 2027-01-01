@@ -13,9 +13,6 @@ from scipy.special import (
     erf,
 )
 
-from deepmd.config.arguments.long_range import (
-    long_range_args,
-)
 from deepmd.config.factory import (
     get_model,
 )
@@ -42,6 +39,9 @@ from deepmd.dpmodel.neighbor.graph import (
     build_topologies,
     pair_force_virial,
     unordered_pair_index,
+)
+from deepmd.dpmodel.options.interactions import (
+    long_range_args,
 )
 
 from ....cases.models.long_range import (

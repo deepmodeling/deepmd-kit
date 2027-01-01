@@ -5,9 +5,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.config.arguments.model import (
-    model_args,
-)
 from deepmd.device import (
     to_torch_tensor,
 )
@@ -16,6 +13,9 @@ from deepmd.dpmodel.neighbor.exclusions import (
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
+)
+from deepmd.dpmodel.options.model import (
+    model_args,
 )
 from deepmd.execution.bindings.factory import (
     get_model,

@@ -6,50 +6,41 @@ from typing import (
     Any,
 )
 
-from deepmd.components import (
-    DPA4_TYPES,
-)
 from deepmd.config.bridging import (
     bridge_index,
     concise_bridging_options,
     resolve_bridging_options,
-)
-from deepmd.config.model import (
-    descriptor_leaves,
-    fitting_output_kind,
-    fitting_type_of,
-    has_bridging,
-    owns_vacuum_reference,
-    protect_grid_centers,
-    validate_component_precisions,
-    validate_interaction_output,
-    validate_linear_model,
-    validate_model_input,
-    validate_srtab,
 )
 from deepmd.dpmodel.elements.output_bias import (
     canonical_bias,
     project_preset_out_bias,
 )
 from deepmd.dpmodel.options.composition import (
+    descriptor_leaves,
+    fitting_type_of,
+    has_bridging,
+    owns_vacuum_reference,
+    protect_grid_centers,
     resolve_linear_weights,
+    validate_component_precisions,
+    validate_interaction_output,
+    validate_linear_model,
+    validate_model_input,
+    validate_srtab,
 )
-from deepmd.dpmodel.options.dpa4 import (
-    validate_dpa4_options,
+from deepmd.dpmodel.options.descriptor import (
+    validate_descriptor_options,
+)
+from deepmd.dpmodel.options.experts import (
+    validate_moe_configuration,
 )
 from deepmd.dpmodel.options.fitting import (
     check_property_name,
     default_fparam_array,
-)
-from deepmd.dpmodel.registry import (
-    installed_component,
+    fitting_output_kind,
 )
 from deepmd.options import (
     is_reserved_task,
-)
-
-from .experts import (
-    validate_moe_configuration,
 )
 
 
@@ -116,13 +107,7 @@ def _check_branch(
     # Transferred experts retain source slots even when target elements differ.
     expert_types = None if pretrained else elements
     for index, leaf in enumerate(descriptor_leaves(descriptor)):
-        kind = leaf.get("type")
-        if kind in DPA4_TYPES:
-            validate_dpa4_options(leaf)
-        elif kind:
-            extension = installed_component("descriptor", kind)
-            if extension is not None:
-                extension.constructor.validate_config(leaf)
+        validate_descriptor_options(leaf)
         suffix = "" if leaf is descriptor else f".list[{index}]"
         validate_moe_configuration(leaf, expert_types, f"{path}.descriptor{suffix}")
     fitting = branch.get("fitting_net", {})

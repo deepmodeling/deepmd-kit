@@ -39,8 +39,8 @@ from deepmd.dpmodel.registry import (
 
 _Factory = Callable[[], Argument | list[Argument]]
 _Registration = tuple[_Factory, tuple[str, ...], str]
-_arguments: ContextVar[dict[tuple["ArgsPlugin", str], Argument] | None] = ContextVar(
-    "arguments", default=None
+_arguments: ContextVar[dict[tuple["ComponentFields", str], Argument] | None] = (
+    ContextVar("arguments", default=None)
 )
 
 
@@ -91,10 +91,10 @@ def _copy_argument(template: Argument) -> Argument:
     return result
 
 
-class ArgsPlugin:
+class ComponentFields:
     """Register factories returning a whole argument or its dictionary fields."""
 
-    def __init__(self, kind: str | None = None) -> None:
+    def __init__(self, kind: str) -> None:
         self.kind = kind
         self._entries: dict[str, _Registration] = {}
         self._names: dict[str, str] = {}
@@ -113,7 +113,6 @@ class ArgsPlugin:
     @cached_property
     def components(self) -> dict[str, Component]:
         """Pair public options with the corresponding built-in model classes."""
-        assert self.kind is not None
         constructors = class_registry(self.kind).get_plugins()
         declarations = {}
         for name, (factory, aliases, _) in self._entries.items():
@@ -125,7 +124,7 @@ class ArgsPlugin:
                 declarations.update(dict.fromkeys(component.names, component))
         return declarations
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> "ArgsPlugin":
+    def __deepcopy__(self, memo: dict[int, Any]) -> "ComponentFields":
         """Keep nested schemas linked to the same installed components."""
         return self
 
@@ -157,9 +156,7 @@ class ArgsPlugin:
         return _copy_argument(arguments[self, name])
 
     @argument_scope()
-    def get_all_argument(
-        self, allowed: Callable[[str], bool] | None = None
-    ) -> list[Argument]:
+    def choices(self, allowed: Callable[[str], bool] | None = None) -> list[Argument]:
         """Evaluate selected factories in registration order."""
         return [
             self.get_argument(name)
@@ -201,7 +198,7 @@ class ComponentVariant(Variant):
 
     def __init__(
         self,
-        registry: ArgsPlugin,
+        registry: ComponentFields,
         *,
         default_tag: str = "",
         doc: str = "",
@@ -211,7 +208,7 @@ class ComponentVariant(Variant):
         self._allowed = allowed
         super().__init__(
             "type",
-            registry.get_all_argument(allowed),
+            registry.choices(allowed),
             optional=bool(default_tag),
             default_tag=default_tag,
             doc=doc,
@@ -220,7 +217,7 @@ class ComponentVariant(Variant):
     def get_choice(self, argdict: dict, path: list[str] | None = None) -> Argument:
         """Resolve the selected declaration before dargs traverses its fields."""
         tag = argdict.get(self.flag_name, self.default_tag)
-        if self._kind is not None and isinstance(tag, str) and tag:
+        if isinstance(tag, str) and tag:
             component = installed_component(self._kind, tag)
             if (
                 component is not None

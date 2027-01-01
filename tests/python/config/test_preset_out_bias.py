@@ -12,7 +12,6 @@ import numpy as np
 import pytest
 
 from deepmd.config.output_bias import (
-    bundled_preset_out_bias_tables,
     load_preset_out_bias_table,
     normalize_preset_out_bias,
     resolve_preset_out_bias_tables,
@@ -20,6 +19,7 @@ from deepmd.config.output_bias import (
 from deepmd.dpmodel.elements.output_bias import (
     REFERENCE_CHARGE_SPIN_KEY,
     REFERENCE_SPIN_KEY,
+    bundled_preset_out_bias_tables,
     check_preset_out_bias,
 )
 

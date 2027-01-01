@@ -127,7 +127,7 @@ def test_canonical_child_gets_dpa4_defaults() -> None:
 
 def test_bridge_uses_the_learned_neighborhood() -> None:
     """A full neighborhood and its inner potential need no training survey."""
-    from deepmd.config.arguments.model import (
+    from deepmd.dpmodel.options.model import (
         model_args,
     )
     from deepmd.execution.bindings.models import (
@@ -377,7 +377,7 @@ def test_linear_child_vacuum_reference() -> None:
 
 def test_standard_dpa4_default_ener_in_compositions() -> None:
     """Standard models with a DPA4 descriptor keep ener fitting while type='dpa4' uses dpa4_ener."""
-    from deepmd.config.arguments.model import (
+    from deepmd.dpmodel.options.model import (
         model_args,
     )
 

@@ -5,7 +5,7 @@ from dargs import (
     Argument,
 )
 
-from deepmd.config.model import (
+from deepmd.dpmodel.options.descriptor.fields import (
     DESCRIPTOR_FIELD_ALIASES,
     REPFLOW_FIELD_ALIASES,
 )

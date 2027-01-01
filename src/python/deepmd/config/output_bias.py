@@ -20,28 +20,11 @@ from typing import (
 )
 
 from deepmd.dpmodel.elements.output_bias import (
+    BUNDLED_TABLES_FILE,
     CanonicalBias,
+    bundled_preset_out_bias_tables,
     canonical_bias,
 )
-
-BUNDLED_TABLES_FILE = Path(__file__).with_name("preset_out_bias_tables.json")
-
-
-def bundled_preset_out_bias_tables() -> dict[str, dict[str, Any]]:
-    """Preset tables shipped with the package, keyed by table name.
-
-    The database file holds one entry per table name with the ``source`` of
-    the table and its ``values`` keyed by element symbol; the bundled entries
-    are tables of isolated-atom energies in eV.
-
-    Returns
-    -------
-    dict[str, dict[str, Any]]
-        For every table name, its values keyed by element symbol.
-    """
-    with open(BUNDLED_TABLES_FILE) as stream:
-        database = json.load(stream)
-    return {name: entry["values"] for name, entry in database.items()}
 
 
 def load_preset_out_bias_table(

@@ -6,10 +6,14 @@ assigned output requires entries for all observed, non-excluded types.
 Other outputs remain eligible for statistical calibration.
 """
 
+import json
 from collections.abc import (
     Callable,
     Iterable,
     Sequence,
+)
+from pathlib import (
+    Path,
 )
 from typing import (
     Any,
@@ -34,6 +38,26 @@ CanonicalBias = dict[str, Sequence[list[Any] | float | None]]
 REFERENCE_SPIN_KEY = "@spin"
 REFERENCE_CHARGE_SPIN_KEY = "@charge_spin"
 _REFERENCE_KEYS = (REFERENCE_SPIN_KEY, REFERENCE_CHARGE_SPIN_KEY)
+
+
+BUNDLED_TABLES_FILE = Path(__file__).with_name("preset_out_bias_tables.json")
+
+
+def bundled_preset_out_bias_tables() -> dict[str, dict[str, Any]]:
+    """Preset tables shipped with the package, keyed by table name.
+
+    The database file holds one entry per table name with the ``source`` of
+    the table and its ``values`` keyed by element symbol; the bundled entries
+    are tables of isolated-atom energies in eV.
+
+    Returns
+    -------
+    dict[str, dict[str, Any]]
+        For every table name, its values keyed by element symbol.
+    """
+    with open(BUNDLED_TABLES_FILE) as stream:
+        database = json.load(stream)
+    return {name: entry["values"] for name, entry in database.items()}
 
 
 def add_type_bias(value: Array, atype: Array, bias: Array, std: Array) -> Array:

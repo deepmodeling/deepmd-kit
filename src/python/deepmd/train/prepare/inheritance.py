@@ -29,15 +29,8 @@ from dargs.dargs import (
     ArgumentError,
 )
 
-from deepmd.config.arguments.descriptor import (
-    descrpt_variant_type_args,
-)
 from deepmd.config.factory import (
     resolve_fitting_widths,
-)
-from deepmd.config.model import (
-    NEURON_ALIAS,
-    resolve_task_options,
 )
 from deepmd.dpmodel.elements.type_map import (
     map_atom_exclude_types,
@@ -48,6 +41,15 @@ from deepmd.dpmodel.elements.type_map import (
 )
 from deepmd.dpmodel.nn.experts import (
     element_names,
+)
+from deepmd.dpmodel.options.composition import (
+    resolve_task_options,
+)
+from deepmd.dpmodel.options.descriptor import (
+    descrpt_variant_type_args,
+)
+from deepmd.dpmodel.options.fitting import (
+    NEURON_ALIAS,
 )
 from deepmd.dpmodel.spin import (
     spin_selection,

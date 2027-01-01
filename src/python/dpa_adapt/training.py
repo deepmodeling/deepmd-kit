@@ -31,12 +31,6 @@ from deepmd.config.bridging import (
     resolve_bridging_options,
     route_canonical_learned_options,
 )
-from deepmd.config.model import (
-    FITTING_FIELD_ALIASES,
-    TASK_OPTIONS,
-    canonical_fields,
-    descriptor_leaves,
-)
 from deepmd.data.config import (
     BatchRule,
 )
@@ -46,6 +40,16 @@ from deepmd.data.paths import (
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
     source_rows_for_target_types,
+)
+from deepmd.dpmodel.options.common import (
+    canonical_fields,
+)
+from deepmd.dpmodel.options.composition import (
+    TASK_OPTIONS,
+    descriptor_leaves,
+)
+from deepmd.dpmodel.options.fitting import (
+    FITTING_FIELD_ALIASES,
 )
 from deepmd.files import (
     check_output_paths,

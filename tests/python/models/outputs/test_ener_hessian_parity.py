@@ -3,11 +3,11 @@
 
 import torch
 
-from deepmd.config.arguments.model import (
-    model_args,
-)
 from deepmd.device import (
     to_torch_tensor,
+)
+from deepmd.dpmodel.options.model import (
+    model_args,
 )
 from deepmd.execution.bindings.factory import (
     get_model,

@@ -18,7 +18,7 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.options.dpa4 import (
+from deepmd.dpmodel.options.descriptor.dpa4 import (
     normalize_mode,
 )
 from deepmd.dpmodel.precision import (

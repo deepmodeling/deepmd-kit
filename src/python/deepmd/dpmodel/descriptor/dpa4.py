@@ -78,7 +78,7 @@ from deepmd.dpmodel.nn.parameters import (
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
-from deepmd.dpmodel.options.dpa4 import (
+from deepmd.dpmodel.options.descriptor.dpa4 import (
     DEFAULT_ENV_EXP,
     DEFAULT_RADIAL_MLP,
     DEFAULT_S2_ACTIVATION,

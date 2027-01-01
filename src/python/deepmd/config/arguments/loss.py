@@ -20,13 +20,6 @@ from deepmd.config.loss import (
     check_smooth_l1_beta,
 )
 
-from .plugin import (
-    ArgsPlugin,
-    ComponentVariant,
-)
-
-loss_args_plugin = ArgsPlugin()
-
 
 def _weights(
     key: str, quantity: str, start: float = 0.0, limit: float = 0.0
@@ -141,12 +134,6 @@ def _intensive_energy_virial() -> Argument:
     )
 
 
-@loss_args_plugin.register(
-    "ener",
-    alias=["ener_hess"],
-    doc="Fit energies, Cartesian forces and optional virials or derivatives. "
-    "Set ``start_pref_h`` or ``limit_pref_h`` to enable Hessian supervision.",
-)
 def loss_ener() -> list[Argument]:
     return [
         *_mechanical_weights(spin=False),
@@ -233,16 +220,10 @@ def loss_ener() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register("grid_density", doc="Fit electron densities at grid points.")
 def loss_grid_density() -> list[Argument]:
     return _weights("d", "electron density at query points", 1.0, 1.0)
 
 
-@loss_args_plugin.register(
-    "ener_spin",
-    doc="Fit spin-dependent energies and forces. The training input enables "
-    "energy, Cartesian force and magnetic force errors by default.",
-)
 def loss_ener_spin() -> list[Argument]:
     return [
         *_mechanical_weights(spin=True),
@@ -253,13 +234,6 @@ def loss_ener_spin() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register(
-    "dos",
-    doc="Fit the density of states. Total spectra and their cumulative values "
-    "use ``dos`` labels. Site-projected spectra and their cumulative values use "
-    "``atom_dos``. The training input enables only the site-projected spectrum "
-    "by default.",
-)
 def loss_dos() -> list[Argument]:
     return [
         *_weights("dos", "density of states (`dos`)"),
@@ -269,9 +243,6 @@ def loss_dos() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register(
-    "population", doc="Fit atomic electron populations, spins and their totals."
-)
 def loss_population() -> list[Argument]:
     """Return the argument list for the population loss function."""
     targets = {
@@ -320,17 +291,6 @@ def _smooth_l1_beta(terms: str) -> Argument:
     )
 
 
-@loss_args_plugin.register(
-    "property",
-    doc="Fit invariant properties. For extensive properties, first divide "
-    "predictions and labels by the number of contributing atoms in each frame. "
-    "The ``smooth_mae``, ``mae`` and ``mse`` objectives sum errors over valid frames "
-    "and components. Their reported metrics use means. For both the objective "
-    "and the metric, ``rmse`` takes the square root of the mean squared error "
-    "and ``mape`` uses the mean absolute value of "
-    "``(prediction - label) / (label + 0.001)``. MAPE is undefined for a label "
-    "of -0.001 after any per-atom reduction.",
-)
 def loss_property() -> list[Argument]:
     choices = "``smooth_mae``, ``mae``, ``mse``, ``rmse`` and ``mape``"
     doc_loss_func = (
@@ -360,11 +320,6 @@ def loss_property() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register(
-    "tensor",
-    doc="Fit dipoles or polarizabilities. Set both ``pref`` and ``pref_atomic``. "
-    "At least one weight must be positive.",
-)
 def loss_tensor() -> list[Argument]:
     doc_global_weight = (
         "Nonnegative weight for the global `dipole.npy` or `polarizability.npy` labels."
@@ -394,11 +349,6 @@ def loss_tensor() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register(
-    "unimol",
-    doc="Predict element identities, coordinates and pair distances from "
-    "partially masked structures.",
-)
 def loss_unimol() -> list[Argument]:
     doc_masked_token_loss = "Weight of the element-prediction term."
     doc_masked_coord_loss = "Weight of the coordinate-denoising term."
@@ -509,8 +459,74 @@ def loss_variant_type_args() -> Variant:
         "such a term."
     )
 
-    return ComponentVariant(
-        loss_args_plugin,
+    return Variant(
+        "type",
+        [
+            Argument(
+                "ener",
+                dict,
+                loss_ener(),
+                alias=["ener_hess"],
+                doc="Fit energies, Cartesian forces and optional virials or derivatives. "
+                "Set ``start_pref_h`` or ``limit_pref_h`` to enable Hessian supervision.",
+            ),
+            Argument(
+                "grid_density",
+                dict,
+                loss_grid_density(),
+                doc="Fit electron densities at grid points.",
+            ),
+            Argument(
+                "ener_spin",
+                dict,
+                loss_ener_spin(),
+                doc="Fit spin-dependent energies and forces. The training input enables "
+                "energy, Cartesian force and magnetic force errors by default.",
+            ),
+            Argument(
+                "dos",
+                dict,
+                loss_dos(),
+                doc="Fit the density of states. Total spectra and their cumulative values "
+                "use ``dos`` labels. Site-projected spectra and their cumulative values use "
+                "``atom_dos``. The training input enables only the site-projected spectrum "
+                "by default.",
+            ),
+            Argument(
+                "population",
+                dict,
+                loss_population(),
+                doc="Fit atomic electron populations, spins and their totals.",
+            ),
+            Argument(
+                "property",
+                dict,
+                loss_property(),
+                doc="Fit invariant properties. For extensive properties, first divide "
+                "predictions and labels by the number of contributing atoms in each frame. "
+                "The ``smooth_mae``, ``mae`` and ``mse`` objectives sum errors over valid frames "
+                "and components. Their reported metrics use means. For both the objective "
+                "and the metric, ``rmse`` takes the square root of the mean squared error "
+                "and ``mape`` uses the mean absolute value of "
+                "``(prediction - label) / (label + 0.001)``. MAPE is undefined for a label "
+                "of -0.001 after any per-atom reduction.",
+            ),
+            Argument(
+                "tensor",
+                dict,
+                loss_tensor(),
+                doc="Fit dipoles or polarizabilities. Set both ``pref`` and ``pref_atomic``. "
+                "At least one weight must be positive.",
+            ),
+            Argument(
+                "unimol",
+                dict,
+                loss_unimol(),
+                doc="Predict element identities, coordinates and pair distances from "
+                "partially masked structures.",
+            ),
+        ],
+        optional=True,
         default_tag="ener",
         doc=doc_loss,
     )

@@ -23,8 +23,8 @@ section are relative to `src/python/deepmd/`.
    the canonical name with `BaseDescriptor.register` and import the class
    in the package's `__init__.py`. Define aliases once in
    `DESCRIPTOR_TYPE_ALIASES` in `components.py`. When registering the
-   argument function with `descrpt_args_plugin.register` in
-   `config/arguments/descriptor/__init__.py`, pass the same tuple as
+   argument function with `descriptor_fields.register` in
+   `dpmodel/options/descriptor/__init__.py`, pass the same tuple as
    `alias`. Check defaults, explicit overrides and
    invalid combinations against the [generated input reference](../train/train-input.rst).
 1. Implement the contract of `BaseDescriptor` and `DescriptorOp` in

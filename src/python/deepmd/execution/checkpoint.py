@@ -20,12 +20,14 @@ from typing import (
     NamedTuple,
 )
 
-from deepmd.config.model import (
-    fitting_output_kind,
-    resolve_spin_protection,
-)
 from deepmd.config.multi_task import (
     split_shared_reference,
+)
+from deepmd.dpmodel.options.composition import (
+    resolve_spin_protection,
+)
+from deepmd.dpmodel.options.fitting import (
+    fitting_output_kind,
 )
 from deepmd.options import (
     DEFAULT_TASK_KEY,

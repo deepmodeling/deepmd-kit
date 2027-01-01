@@ -26,14 +26,6 @@ from deepmd.components import (
     DPA4_TYPES,
     model_components,
 )
-from deepmd.config.model import (
-    TASK_OPTIONS,
-    fitting_output_kind,
-    fitting_type_of,
-    has_bridging,
-    learned_model_defaults,
-    validate_interaction_output,
-)
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
     source_rows_for_target_types,
@@ -45,6 +37,16 @@ from deepmd.dpmodel.neighbor.short_range import (
     clamp_fraction,
     contact_support,
     truncation_fraction,
+)
+from deepmd.dpmodel.options.composition import (
+    TASK_OPTIONS,
+    fitting_type_of,
+    has_bridging,
+    learned_model_defaults,
+    validate_interaction_output,
+)
+from deepmd.dpmodel.options.fitting import (
+    fitting_output_kind,
 )
 from deepmd.dpmodel.options.interactions import (
     SUPPORTED_INNER_MODES,

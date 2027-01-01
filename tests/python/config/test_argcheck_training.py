@@ -20,10 +20,6 @@ from dargs.dargs import (
     ArgumentTypeError,
 )
 
-from deepmd.config.arguments.plugin import (
-    ArgsPlugin,
-    argument_scope,
-)
 from deepmd.config.arguments.training import (
     training_args,
 )
@@ -40,6 +36,10 @@ from deepmd.config.training import (
 )
 from deepmd.dpmodel.descriptor import (
     BaseDescriptor,
+)
+from deepmd.dpmodel.options.choices import (
+    ComponentFields,
+    argument_scope,
 )
 from deepmd.options import (
     read_json,
@@ -562,7 +562,7 @@ def test_named_data_group_error_path() -> None:
 
 def test_nested_plugin_defaults() -> None:
     """One definition serves all nested uses without sharing mutable defaults."""
-    plugins = ArgsPlugin()
+    plugins = ComponentFields("descriptor")
     revision = 0
 
     @plugins.register("leaf", alias=["legacy"])
@@ -577,7 +577,7 @@ def test_nested_plugin_defaults() -> None:
         leaf.doc = "Nested items"
         return Argument("parent", dict, [leaf])
 
-    leaf, nested = plugins.get_all_argument()
+    leaf, nested = plugins.choices()
     assert leaf.alias == ("legacy",)
     assert nested.alias == ("root",) and nested.doc == "Nested field"
     with pytest.raises(ValueError, match="legacy"):

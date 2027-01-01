@@ -27,8 +27,8 @@ if TYPE_CHECKING:
     from deepmd.components import (
         PluginRegistry,
     )
-    from deepmd.config.arguments.plugin import (
-        ArgsPlugin,
+    from deepmd.dpmodel.options.choices import (
+        ComponentFields,
     )
 
 
@@ -75,22 +75,18 @@ class Component:
 
 
 @cache
-def _builtins(kind: str) -> "ArgsPlugin | None":
+def _builtins(kind: str) -> "ComponentFields | None":
     """Read the declarations of one category without constructing a model."""
     if kind == "descriptor":
-        from deepmd.config.arguments.descriptor import descrpt_args_plugin as registry
+        from deepmd.dpmodel.options.descriptor import descriptor_fields as registry
     elif kind == "fitting":
-        from deepmd.config.arguments.fitting import fitting_args_plugin as registry
+        from deepmd.dpmodel.options.fitting import fitting_fields as registry
     elif kind == "model":
-        from deepmd.config.arguments.model import model_args_plugin as registry
+        from deepmd.dpmodel.options.model import model_fields as registry
     elif kind == "long_range":
-        from deepmd.config.arguments.long_range import (
-            long_range_args_plugin as registry,
-        )
+        from deepmd.dpmodel.options.interactions import long_range_fields as registry
     elif kind == "interaction_kernel":
-        from deepmd.config.arguments.long_range import (
-            interaction_kernel_args_plugin as registry,
-        )
+        from deepmd.dpmodel.options.interactions import kernel_fields as registry
     else:
         return None
     return registry
@@ -151,10 +147,9 @@ def _describe_provider(owner: type | Component | _Provider | None) -> str:
     return f"{owner.distribution} ({owner.target})"
 
 
-def _owner(registry: "ArgsPlugin", name: str) -> Component | _Provider | None:
+def _owner(registry: "ComponentFields", name: str) -> Component | _Provider | None:
     """Require unique ownership before importing any matching package."""
     kind = registry.kind
-    assert kind is not None
     declaration = registry.components.get(name)
     entries = _installed().get((kind, name))
     if not entries:
@@ -174,7 +169,7 @@ def _owner(registry: "ArgsPlugin", name: str) -> Component | _Provider | None:
 
 
 @cache
-def _load(registry: "ArgsPlugin", provider: _Provider) -> Component:
+def _load(registry: "ComponentFields", provider: _Provider) -> Component:
     """Import a declaration once for all names of one installed provider."""
     entry = provider.entry
     try:

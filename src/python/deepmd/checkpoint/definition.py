@@ -27,12 +27,6 @@ from deepmd.components import (
 from deepmd.config.bridging import (
     BRIDGING_OPTIONS,
 )
-from deepmd.config.model import (
-    TASK_OPTIONS,
-    descriptor_leaves,
-    has_bridging,
-    validate_linear_sharing,
-)
 from deepmd.config.multi_task import (
     split_shared_reference,
 )
@@ -53,6 +47,12 @@ from deepmd.dpmodel.descriptor.hybrid import (
 )
 from deepmd.dpmodel.descriptor.type_tables import (
     TypeSelection,
+)
+from deepmd.dpmodel.options.composition import (
+    TASK_OPTIONS,
+    descriptor_leaves,
+    has_bridging,
+    validate_linear_sharing,
 )
 from deepmd.options import (
     DEFAULT_TASK_KEY,

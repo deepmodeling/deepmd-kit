@@ -15,9 +15,6 @@ from typing import (
     Any,
 )
 
-from deepmd.config.model import (
-    DEFAULT_STAT_NBATCH,
-)
 from deepmd.data.batch import (
     is_reserved_label,
 )
@@ -36,6 +33,9 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.elements.output_bias import (
     preset_type_check,
+)
+from deepmd.dpmodel.options.composition import (
+    DEFAULT_STAT_NBATCH,
 )
 from deepmd.dpmodel.spin import (
     DEFAULT_SPIN_SCHEME,

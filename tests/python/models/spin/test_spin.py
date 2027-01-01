@@ -4,7 +4,7 @@
 import numpy as np
 import pytest
 
-from deepmd.config.model import (
+from deepmd.dpmodel.options.composition import (
     env_protection_descriptors,
 )
 from deepmd.dpmodel.spin import (

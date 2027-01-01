@@ -22,7 +22,7 @@ from deepmd.dpmodel.descriptor.dpa4c_nn import (
 from deepmd.dpmodel.descriptor.dpa4c_nn.spin import (
     SpinLayout,
 )
-from deepmd.dpmodel.options.dpa4 import (
+from deepmd.dpmodel.options.descriptor.dpa4 import (
     SUPPORTED_CHANNELS,
     SUPPORTED_LMAX,
 )

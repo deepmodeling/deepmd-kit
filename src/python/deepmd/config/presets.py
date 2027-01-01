@@ -16,12 +16,6 @@ from deepmd.components import (
 from deepmd.config.bridging import (
     BRIDGING_OPTIONS,
 )
-from deepmd.config.model import (
-    DESCRIPTOR_FIELD_ALIASES,
-    FITTING_FIELD_ALIASES,
-    REPFLOW_FIELD_ALIASES,
-    canonical_fields,
-)
 from deepmd.config.multi_task import (
     SHARED_ENTRIES,
     SharedGroup,
@@ -30,6 +24,16 @@ from deepmd.config.multi_task import (
 )
 from deepmd.config.preset_data import (
     MODEL_PRESETS,
+)
+from deepmd.dpmodel.options.common import (
+    canonical_fields,
+)
+from deepmd.dpmodel.options.descriptor.fields import (
+    DESCRIPTOR_FIELD_ALIASES,
+    REPFLOW_FIELD_ALIASES,
+)
+from deepmd.dpmodel.options.fitting import (
+    FITTING_FIELD_ALIASES,
 )
 
 log = logging.getLogger(__name__)

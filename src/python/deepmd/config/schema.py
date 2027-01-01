@@ -13,9 +13,6 @@ from deepmd.components import (
 from deepmd.config.loss import (
     ENERGY_LOSS_FUNCTIONS,
 )
-from deepmd.config.model import (
-    TASK_OPTIONS,
-)
 from deepmd.config.multi_task import (
     SHARED_COMPONENTS,
     SHARED_ENTRIES,
@@ -27,6 +24,9 @@ from deepmd.config.training import (
     EPOCH_ALIASES,
     STEP_ALIASES,
     ZERO_STAGES,
+)
+from deepmd.dpmodel.options.composition import (
+    TASK_OPTIONS,
 )
 from deepmd.options import (
     RANDOM_HEAD,

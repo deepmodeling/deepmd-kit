@@ -11,11 +11,11 @@ from pathlib import (
 import numpy as np
 import torch
 
-from deepmd.config.arguments.model import (
-    model_args,
-)
 from deepmd.device import (
     to_torch_tensor,
+)
+from deepmd.dpmodel.options.model import (
+    model_args,
 )
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,

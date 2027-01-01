@@ -14,12 +14,7 @@ from deepmd.components import (
     DESCRIPTOR_TYPE_ALIASES,
     DPA4_ENERGY_FITTINGS,
 )
-from deepmd.config.model import (
-    LINEAR_MODEL_TYPES,
-    fitting_output_kind,
-    learned_model_defaults,
-)
-from deepmd.config.output_bias import (
+from deepmd.dpmodel.elements.output_bias import (
     bundled_preset_out_bias_tables,
 )
 from deepmd.dpmodel.neighbor.contact_clamp import (
@@ -32,6 +27,13 @@ from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_SUPPORT,
     DEFAULT_TRUNCATION,
 )
+from deepmd.dpmodel.options.composition import (
+    LINEAR_MODEL_TYPES,
+    learned_model_defaults,
+)
+from deepmd.dpmodel.options.fitting import (
+    fitting_output_kind,
+)
 from deepmd.dpmodel.spin import (
     DEFAULT_SPIN_SCHEME,
 )
@@ -39,27 +41,28 @@ from deepmd.options import (
     RANDOM_HEAD_DOC,
 )
 
+from .choices import (
+    ComponentFields,
+    ComponentVariant,
+    argument_scope,
+)
 from .common import (
     valid_pairs,
 )
 from .descriptor import (
-    descrpt_args_plugin,
+    descriptor_fields,
     descrpt_variant_type_args,
+    uses_mixed_neighbors,
 )
 from .descriptor.fields import (
     AUTO_SEL,
 )
 from .fitting import (
-    fitting_args_plugin,
+    fitting_fields,
     fitting_variant_type_args,
 )
-from .long_range import (
+from .interactions import (
     long_range_args,
-)
-from .plugin import (
-    ArgsPlugin,
-    ComponentVariant,
-    argument_scope,
 )
 
 
@@ -112,7 +115,7 @@ def spin_args() -> list[Argument]:
     ]
 
 
-model_args_plugin = ArgsPlugin("model")
+model_fields = ComponentFields("model")
 _TABLE_DOC = (
     "The first column gives the separation in Å. The remaining columns give "
     "energies in eV for unordered pairs in type-index order. With two types, "
@@ -309,7 +312,7 @@ def model_args() -> Argument:
         "model",
         dict,
         _model_fields(),
-        [ComponentVariant(model_args_plugin, default_tag="standard")],
+        [ComponentVariant(model_fields, default_tag="standard")],
     )
 
 
@@ -378,33 +381,17 @@ def _bridging_method_args() -> list[Argument]:
     ]
 
 
-def _mixed_descriptor(name: str) -> bool:
-    """Limit linear compositions to descriptors with a shared neighbor list."""
-    canonical = descrpt_args_plugin.canonical_name(name)
-    if canonical is not None:
-        return canonical not in ("se_e2_a", "se_e2_r", "se_e3")
-
-    from deepmd.dpmodel import (
-        lookup,
-    )
-    from deepmd.dpmodel.descriptor.se import (
-        SpeciesSE,
-    )
-
-    return not issubclass(lookup("descriptor", name).constructor, SpeciesSE)
-
-
 def _learned_model_args(kind: str, *, linear: bool = False) -> Argument:
     """Limit linear terms to energy heads with mixed-type environments."""
     if kind == "dpa4":
         descriptor = Variant(
             "type",
-            [descrpt_args_plugin.get_argument("dpa4")],
+            [descriptor_fields.get_argument("dpa4")],
             optional=True,
             default_tag="dpa4",
         )
         fitting = ComponentVariant(
-            fitting_args_plugin,
+            fitting_fields,
             default_tag="dpa4_ener",
             allowed=lambda head: (
                 head in DPA4_ENERGY_FITTINGS
@@ -419,9 +406,9 @@ def _learned_model_args(kind: str, *, linear: bool = False) -> Argument:
         )
         doc = "DPA4 (SeZM) with an equivariant message-passing descriptor."
     elif linear:
-        descriptor = ComponentVariant(descrpt_args_plugin, allowed=_mixed_descriptor)
+        descriptor = ComponentVariant(descriptor_fields, allowed=uses_mixed_neighbors)
         fitting = ComponentVariant(
-            fitting_args_plugin,
+            fitting_fields,
             default_tag="ener",
             allowed=lambda head: fitting_output_kind(head) in (None, "ener"),
         )
@@ -448,12 +435,12 @@ def _learned_model_args(kind: str, *, linear: bool = False) -> Argument:
     )
 
 
-@model_args_plugin.register("standard")
+@model_fields.register("standard")
 def standard_model_args() -> Argument:
     return _learned_model_args("standard")
 
 
-@model_args_plugin.register("dpa4", alias=DESCRIPTOR_TYPE_ALIASES["dpa4"])
+@model_fields.register("dpa4", alias=DESCRIPTOR_TYPE_ALIASES["dpa4"])
 def sezm_model_args() -> Argument:
     return _learned_model_args("dpa4")
 
@@ -501,7 +488,7 @@ def inner_potential_model_args() -> Argument:
     )
 
 
-@model_args_plugin.register("linear_ener")
+@model_fields.register("linear_ener")
 def linear_ener_model_args() -> Argument:
     """Declare the composition and its supported inline components."""
     analytical = {

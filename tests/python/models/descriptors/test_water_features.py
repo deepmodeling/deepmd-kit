@@ -8,13 +8,6 @@ from dargs import (
     Argument,
 )
 
-from deepmd.config.arguments.descriptor import (
-    descrpt_hybrid_args,
-    smooth,
-)
-from deepmd.config.arguments.descriptor.dpa4 import (
-    descrpt_se_zm_args,
-)
 from deepmd.device import (
     to_torch_tensor,
 )
@@ -28,6 +21,13 @@ from deepmd.dpmodel.descriptor.dpa3 import (
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
     build_neighbor_graph,
+)
+from deepmd.dpmodel.options.descriptor import (
+    descrpt_hybrid_args,
+    smooth,
+)
+from deepmd.dpmodel.options.descriptor.dpa4 import (
+    descrpt_se_zm_args,
 )
 from deepmd.execution import (
     descriptors,

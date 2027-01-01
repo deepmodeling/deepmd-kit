@@ -44,7 +44,7 @@ from deepmd.dpmodel.nn.network import (
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
-from deepmd.dpmodel.options.dpa4 import (
+from deepmd.dpmodel.options.descriptor.dpa4 import (
     normalize_mode,
     radial_mixing,
 )

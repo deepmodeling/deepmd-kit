@@ -181,7 +181,7 @@ def parse_shared_type(name: str) -> tuple[str, int | None]:
 
 def task_models(model_config: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Resolve task ownership and aliases without loading any model resources."""
-    from deepmd.config.model import (
+    from deepmd.dpmodel.options.composition import (
         resolve_task_options,
     )
 
@@ -225,7 +225,7 @@ def preprocess_shared_params(
         If a reference is missing, a sharing level is invalid or tasks do
         not define the same type map in the same order.
     """
-    from deepmd.config.model import (
+    from deepmd.dpmodel.options.composition import (
         fitting_type_of,
     )
     from deepmd.dpmodel.sharing import (

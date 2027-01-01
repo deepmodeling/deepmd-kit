@@ -23,20 +23,6 @@ from deepmd.config.bridging import (
     prepare_bridge,
     warn_descriptor_exclusions,
 )
-from deepmd.config.model import (
-    FITTING_FIELD_ALIASES,
-    canonical_fields,
-    descriptor_leaves,
-    fitting_output_kind,
-    owns_vacuum_reference,
-    protect_grid_centers,
-    resolve_spin_protection,
-    validate_component_precisions,
-    validate_interaction_output,
-    validate_linear_model,
-    validate_model_input,
-    validate_srtab,
-)
 from deepmd.config.output_bias import (
     resolve_preset_out_bias_tables,
 )
@@ -58,6 +44,24 @@ from deepmd.dpmodel.model import (
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_INNER_MODE,
     DEFAULT_SMIN_ALPHA,
+)
+from deepmd.dpmodel.options.common import (
+    canonical_fields,
+)
+from deepmd.dpmodel.options.composition import (
+    descriptor_leaves,
+    owns_vacuum_reference,
+    protect_grid_centers,
+    resolve_spin_protection,
+    validate_component_precisions,
+    validate_interaction_output,
+    validate_linear_model,
+    validate_model_input,
+    validate_srtab,
+)
+from deepmd.dpmodel.options.fitting import (
+    FITTING_FIELD_ALIASES,
+    fitting_output_kind,
 )
 from deepmd.dpmodel.spin import (
     SpinSelection,

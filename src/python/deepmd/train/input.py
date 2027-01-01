@@ -31,18 +31,12 @@ from deepmd.config.arguments.data import (
 from deepmd.config.arguments.loss import (
     loss_args,
 )
-from deepmd.config.arguments.model import (
-    model_args,
-)
 from deepmd.config.arguments.model_checks import (
     check_model_config,
 )
 from deepmd.config.arguments.optimization import (
     learning_rate_args,
     optimizer_args,
-)
-from deepmd.config.arguments.plugin import (
-    argument_scope,
 )
 from deepmd.config.arguments.training import (
     training_args,
@@ -54,15 +48,21 @@ from deepmd.config.arguments.validation import (
 from deepmd.config.learning_rate import (
     training_stop_lr,
 )
-from deepmd.config.model import (
-    resolve_spin_protection,
-    resolve_task_options,
-)
 from deepmd.config.output_bias import (
     resolve_preset_out_bias_tables,
 )
 from deepmd.config.training import (
     check_task_names,
+)
+from deepmd.dpmodel.options.choices import (
+    argument_scope,
+)
+from deepmd.dpmodel.options.composition import (
+    resolve_spin_protection,
+    resolve_task_options,
+)
+from deepmd.dpmodel.options.model import (
+    model_args,
 )
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,

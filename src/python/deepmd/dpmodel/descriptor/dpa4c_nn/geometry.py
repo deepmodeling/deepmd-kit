@@ -9,7 +9,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from deepmd.dpmodel.options.dpa4 import (
+from deepmd.dpmodel.options.descriptor.dpa4 import (
     SUPPORTED_CHANNELS,
     SUPPORTED_LMAX,
 )

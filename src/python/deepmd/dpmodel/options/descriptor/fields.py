@@ -16,6 +16,19 @@ from ..common import (
     valid_pairs,
 )
 
+_AXIS_ALIASES = {"axis_neuron": "n_axis_neuron"}
+DESCRIPTOR_FIELD_ALIASES = {
+    "se_e2_a": _AXIS_ALIASES,
+    "se_atten": {**_AXIS_ALIASES, "smooth_type_embedding": "smooth_type_embdding"},
+    "se_atten_v2": _AXIS_ALIASES,
+    "dpa2": {"add_tebd_to_repinit_out": "repformer_add_type_ebd_to_seq"},
+    "dpa4": {"mixing_layers": "so2_layers"},
+}
+REPFLOW_FIELD_ALIASES = {
+    "edge_init_use_dist": "edge_use_dist",
+    "use_exp_switch": "use_env_envelope",
+}
+
 AUTO_SEL = (
     "With ``auto:factor``, multiply the training maximum by a positive finite "
     "factor, discard the fractional part, then round up to a multiple of four. "
