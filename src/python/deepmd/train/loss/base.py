@@ -31,12 +31,32 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.model.base_model import (
     model_output_kind,
 )
+from deepmd.metrics.errors import (
+    comparable,
+)
 from deepmd.metrics.reduction import (
     Diagnostic,
+)
+from deepmd.quantities import (
+    ModelOutputs,
+    ObservedValues,
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
 )
+
+
+class LossInputs(dict[str, Array]):
+    """Aligned prediction tensors with the physical domains of the evaluation."""
+
+    def __init__(self, outputs: ModelOutputs, atom_types: Array) -> None:
+        super().__init__(outputs)
+        self.outputs = outputs
+        self.atom_types = atom_types
+
+    def observed(self, name: str, target: Array, frames: Array | bool) -> Array:
+        """Select observed frames or rows in the named output's physical domain."""
+        return comparable(self.outputs, name, ObservedValues(target), frames)
 
 
 def check_schedule(

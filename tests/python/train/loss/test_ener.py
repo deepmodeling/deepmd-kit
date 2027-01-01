@@ -5,16 +5,134 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
+)
+from deepmd.quantities import (
+    FORCE,
+    ModelOutputs,
+)
 from deepmd.train.loss import (
     EnergyLoss,
+)
+from deepmd.train.loss.base import (
+    LossInputs,
+)
+from deepmd.train.loss.reduction import (
+    BatchMetrics,
+)
+from deepmd.train.objective import (
+    TrainingObjective,
+)
+from deepmd.train.tasks import (
+    TrainingTask,
 )
 
 from ....cases.seed import (
     GLOBAL_SEED,
 )
+from ....cases.training.config import (
+    normalize_model,
+    se_a_water_model,
+)
+
+
+def test_force_projection_with_excluded_energy_site() -> None:
+    """A neighbor excluded from atomic energy still moves under a displacement."""
+    config = se_a_water_model()
+    config["atom_exclude_types"] = [1]
+    for component in ("descriptor", "fitting_net"):
+        config[component]["precision"] = "float64"
+    model = build(normalize_model(config)).to(DEVICE)
+    types = torch.tensor([[0, 1]], device=DEVICE)
+    coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=DEVICE)
+    coord[0, 1, 0] = 1
+    force = model(coord, types)["force"]
+    target = force.detach().clone()
+    target[0, :, 0] += force.new_tensor([2.0, -2.0])
+    residual = target - force
+    parameters = [p for p in model.parameters() if p.requires_grad]
+    for ordinary, direction in ((False, [1, 1]), (False, [0, 1]), (True, [0, 1])):
+        loss = EnergyLoss(
+            1.0,
+            start_pref_e=0.0,
+            limit_pref_e=0.0,
+            start_pref_f=float(ordinary),
+            limit_pref_f=float(ordinary),
+            start_pref_pf=float(ordinary),
+            limit_pref_pf=float(ordinary),
+            start_pref_gf=1.0,
+            limit_pref_gf=1.0,
+            numb_generalized_coord=1,
+        )
+        task = TrainingTask(DEFAULT_TASK_KEY, model, loss)
+        objective = TrainingObjective({task.key: task})
+        jacobian = torch.zeros_like(force)
+        jacobian[0, :, 0] = force.new_tensor(direction)
+        labels = {
+            "force": target,
+            "find_force": True,
+            "drdq": jacobian,
+            "find_drdq": True,
+            "atom_pref": force.new_tensor([[[2.0] * 3, [9.0] * 3]]),
+            "find_atom_pref": True,
+        }
+        value, _, report, sites = objective(
+            coord, types, label=labels, cur_lr=1.0, collect_metrics="totals"
+        )
+        expected = (residual * jacobian).sum().square()
+        assert report.totals["rmse_gf"].weight == 1
+        torch.testing.assert_close(report.totals["rmse_gf"].total, expected)
+        if ordinary:
+            expected = expected + 3 * residual[0, 0].square().mean()
+            assert report.totals["rmse_f"].weight == 3
+            assert report.totals["rmse_pf"].weight == 3
+        assert sites["force"].tolist() == [[ordinary or bool(direction[0]), True]]
+        torch.testing.assert_close(value, expected)
+        reference = torch.autograd.grad(
+            expected, parameters, allow_unused=True, retain_graph=True
+        )
+        actual = torch.autograd.grad(value, parameters, allow_unused=True)
+        torch.testing.assert_close(actual, reference)
+
+
+def test_partial_force_projection() -> None:
+    """A missing real force invalidates its column while padding has no effect."""
+    types = torch.tensor([[0, -1, 1]], device=DEVICE)
+    force = torch.zeros((1, 3, 3), device=DEVICE, requires_grad=True)
+    outputs = ModelOutputs(
+        {"force": force}, {"force": FORCE}, validity={"force": types == 0}
+    )
+    model = LossInputs(outputs, types)
+    target = torch.full_like(force, torch.nan)
+    target[0, 0] = force.new_tensor([2, 0, 0])
+    jacobian = force.new_zeros((1, 3, 3, 2))
+    jacobian[0, :, 0] = force.new_tensor([[1, 1], [9, 9], [0, 1]])
+    loss = EnergyLoss(
+        1.0,
+        start_pref_e=0.0,
+        limit_pref_e=0.0,
+        start_pref_f=0.0,
+        limit_pref_f=0.0,
+        start_pref_gf=1.0,
+        numb_generalized_coord=2,
+    )
+    report = BatchMetrics(types)
+    labels = {"force": target, "find_force": True, "drdq": jacobian, "find_drdq": True}
+    sites = {}
+    value, _ = loss(1.0, 3, model, labels, supervised_positions=sites, report=report)
+    assert sites["force"].tolist() == [[True, False, False]]
+    assert value.item() == 4 and report.totals["rmse_gf"].weight == 1
+    value.backward()
+    expected = torch.zeros_like(force)
+    expected[0, 0, 0] = -4
+    torch.testing.assert_close(force.grad, expected)
 
 
 def test_weighted_energy_excludes_missing_frames_and_padding() -> None:

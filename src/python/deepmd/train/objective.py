@@ -34,6 +34,9 @@ from deepmd.options import (
 from deepmd.structures import (
     AtomicFrames,
 )
+from deepmd.train.loss.base import (
+    LossInputs,
+)
 from deepmd.train.loss.reduction import (
     BatchMetrics,
     NonFiniteLoss,
@@ -97,7 +100,7 @@ def predict(
     prepared_batch: BatchGraph | None = None,
     geometries: list[BatchGraph] | None = None,
     mat_draws: tuple[torch.Tensor | None, ...] | None = None,
-) -> dict[str, torch.Tensor]:
+) -> LossInputs:
     """Align execution results to the objective's supervised atom and frame axes."""
     types = frames.atom_types
     if probe is not None:
@@ -112,7 +115,7 @@ def predict(
         mat_draws=mat_draws,
         geometries=geometries,
     )
-    prediction = dict(result)
+    prediction = LossInputs(result, types)
     if (name := evaluate.responses.hessian) is not None:
         matrix = result[name]
         if isinstance(matrix, tuple) or matrix.shape[-1] != 3 * types.shape[1]:

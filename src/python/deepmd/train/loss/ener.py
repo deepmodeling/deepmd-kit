@@ -54,6 +54,7 @@ from deepmd.structures import (
 )
 from deepmd.train.loss.base import (
     Loss,
+    LossInputs,
     ScheduledLoss,
     check_schedule,
     prefactor,
@@ -662,6 +663,8 @@ class EnergyLoss(ScheduledLoss):
         residual = target - xp.reshape(work_precision(model["force"]), (-1, 3))
         loss = 0
         if self.has_f or self.has_pf:
+            if isinstance(model, LossInputs):
+                mask = mask & model.outputs.valid("force")
             # The weighted term can only narrow the Cartesian selection.
             # Without a Cartesian term only the joint labels enter the norm.
             keys = ("force",) if self.has_f else self._pf_labels
@@ -693,26 +696,53 @@ class EnergyLoss(ScheduledLoss):
                 )
         if self.has_gf:
             frames = label_frames(labels, "force", "drdq")
-            nodes = label_atoms(frames, mask, natoms)
-            if not self.has_f:
+            squared, complete, nodes = self._project_forces(
+                model, labels, residual, frames, natoms
+            )
+            if frames is not False:
                 record_atoms(supervised_positions, "force", nodes, natoms, packed=False)
-            # Project the unnormalized Cartesian residual. Each generalized
-            # coordinate contributes one frame label.
-            jacobian = xp.reshape(labels["drdq"], (-1, 3, self.numb_generalized_coord))
-            projected = (
-                mask_rows(jacobian, nodes) * mask_rows(residual, nodes)[..., None]
-            )
-            projected = xp.sum(
-                xp.reshape(projected, (-1, natoms * 3, self.numb_generalized_coord)),
-                axis=1,
-            )
-            squared = xp.square(projected)
-            mse = observed_mean(squared, frames)
+            mse = observed_mean(squared, complete)
             if report is not None:
-                report.add("rmse_gf", squared, frames, "rms", domain="frame")
+                report.add("rmse_gf", squared, complete, "rms", domain="frame")
             loss += prefactor(*self._gf, ratio) * mse
-            metrics["rmse_gf"] = self.display_if_exist(xp.sqrt(mse), has_labels(frames))
+            metrics["rmse_gf"] = self.display_if_exist(
+                xp.sqrt(mse), has_labels(complete)
+            )
         return loss
+
+    def _project_forces(
+        self,
+        model: dict[str, Array],
+        labels: dict[str, Array],
+        residual: Array,
+        frames: Array | bool,
+        natoms: int,
+    ) -> tuple[Array, Array, Array]:
+        """Return squared projections, complete columns and participating sites."""
+        xp = array_api_compat.array_namespace(residual)
+        jacobian = xp.reshape(
+            work_precision(labels["drdq"]), (-1, natoms, 3, self.numb_generalized_coord)
+        )
+        # A missing real force invalidates only columns that depend on it.
+        # Padding carries neither force nor a Jacobian row.
+        required = xp.any(jacobian != 0, axis=2)
+        if isinstance(model, LossInputs):
+            required = required & (model.atom_types >= 0)[..., None]
+            observed = model.observed("force", labels["force"], frames)
+            complete = ~xp.any(required & ~observed[..., None], axis=1)
+        else:
+            if (mask := model.get("mask")) is not None:
+                required = required & mask[..., None]
+            complete = xp.ones_like(required[:, 0], dtype=xp.bool)
+        complete = complete & (
+            frames[:, None] if getattr(frames, "ndim", 0) else frames
+        )
+        selected = required & complete[:, None, :]
+        nodes = xp.any(selected, axis=2)
+        # Project raw Cartesian residuals before relative or weighted scaling.
+        jacobian = xp.where(selected[:, :, None, :], jacobian, 0.0)
+        diff = xp.reshape(mask_rows(residual, nodes), (-1, natoms, 3, 1))
+        return xp.square(xp.sum(jacobian * diff, axis=(1, 2))), complete, nodes
 
     def _atomic_loss(
         self,

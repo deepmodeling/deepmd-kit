@@ -123,13 +123,17 @@ class BatchMetrics:
         elif rows.ndim == 0:
             count = xp.astype(rows, xp.int64) * math.prod(elements.shape)
         else:
-            count = xp.sum(rows, dtype=xp.int64) * math.prod(elements.shape[1:])
+            count = xp.sum(rows, dtype=xp.int64) * math.prod(
+                elements.shape[rows.ndim :]
+            )
         total = xp.sum(elements, dtype=xp.float64)
         self.totals[name] = MetricTotal(total, count, reduction)
         if self.peaks is not None:
             self.check_observations(name, elements, frame_ids=frame_ids, domain=domain)
         if domain is not None:
             frames = self._atomic_frames(rows) if domain == "atom" else rows
+            if getattr(frames, "ndim", 0) == 2:
+                frames = xp.any(frames, axis=1)
             self._frames = self._frames | frames
 
     def check_observations(
@@ -320,8 +324,8 @@ def mask_rows(values: Array, mask: Array | bool | None, *, fill: float = 0.0) ->
 def observed_mean(elem: Array, rows: Array | bool | None) -> Array:
     """Average errors whose missing rows are already zero.
 
-    ``elem`` has shape (N,) or (N, d). Nonlinear errors are evaluated on
-    selected residuals, so the mask is needed only for the denominator.
+    The mask covers the leading axes of ``elem``. Each selected row contributes
+    all trailing components. Nonlinear errors use preselected residuals.
     """
     xp = array_api_compat.array_namespace(elem)
     if 0 in elem.shape:
@@ -335,10 +339,8 @@ def observed_mean(elem: Array, rows: Array | bool | None) -> Array:
     if elem.shape == (1,):
         return xp.reshape(xp.astype(elem, dtype, copy=False), ())
     count = xp.sum(xp.astype(rows, dtype, copy=False))
-    if elem.ndim > 2:
-        elem = xp.reshape(elem, (elem.shape[0], -1))
-    if elem.ndim == 2:
-        count = count * elem.shape[1]
+    if elem.ndim > rows.ndim:
+        count = count * math.prod(elem.shape[rows.ndim :])
     # Empty selections have a zero numerator. The denominator stays positive
     # even in reverse-mode differentiation of an empty selection.
     return xp.sum(elem, dtype=dtype) / xp.clip(count, 1.0, None)

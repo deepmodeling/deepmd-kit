@@ -5,13 +5,78 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel import (
+    build,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
+)
+from deepmd.options import (
+    DEFAULT_TASK_KEY,
 )
 from deepmd.train.loss import (
     PopulationLoss,
     PropertyLoss,
 )
+from deepmd.train.objective import (
+    TrainingObjective,
+)
+from deepmd.train.tasks import (
+    TrainingTask,
+)
+
+from ....cases.training.config import (
+    normalize_model,
+    se_a_water_model,
+)
+
+
+def test_intensive_property_requires_contributing_sites() -> None:
+    """Only the oxygen-containing frame defines the average and its gradient."""
+    config = se_a_water_model()
+    config["atom_exclude_types"] = [1]
+    config["fitting_net"].update(
+        type="property", property_name="gap", task_dim=1, intensive=True
+    )
+    model = build(normalize_model(config)).to(DEVICE)
+    objective = PropertyLoss.from_config(
+        model, 1.0, loss_func="rmse", metric=["mae", "rmse", "mape"]
+    )
+    task = TrainingTask(DEFAULT_TASK_KEY, model, objective)
+    module = TrainingObjective({task.key: task})
+    types = torch.tensor([[0, 1], [1, 1]], device=DEVICE)
+    coord = torch.zeros((2, 2, 3), device=DEVICE, dtype=torch.float64)
+    coord[:, 1, 0] = 1
+    prediction = model(coord, types)["gap"]
+    target = prediction.detach().clone()
+    target[0] += 2
+    target[1] = -0.001
+    objective.validate_batch(
+        {"gap": target.cpu().numpy(), "atype": types.cpu().numpy()}
+    )
+    labels = {"gap": target, "find_gap": True}
+    for training in (True, False):
+        value, metrics, report, sites = module.train(training)(
+            coord, types, label=labels, cur_lr=1.0, collect_metrics="totals"
+        )
+        assert value.item() == pytest.approx(2)
+        assert metrics["mae"].item() == pytest.approx(2)
+        assert metrics["mape"].isfinite()
+        assert all(total.weight == 1 for total in report.totals.values())
+        if training:
+            assert sites["gap"].tolist() == [True, False]
+            parameters = [p for p in model.parameters() if p.requires_grad]
+            reference = torch.autograd.grad(
+                -prediction[0].sum(), parameters, allow_unused=True
+            )
+            actual = torch.autograd.grad(value, parameters, allow_unused=True)
+            torch.testing.assert_close(actual, reference)
+    labels["find_gap"] = types[:, 0] == 1
+    value, _, report, sites = module.train()(
+        coord, types, label=labels, cur_lr=1.0, collect_metrics="totals"
+    )
+    assert not value.requires_grad and not sites["gap"].any()
+    assert all(total.weight == 0 for total in report.totals.values())
 
 
 def test_property_scale() -> None:

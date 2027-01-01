@@ -28,6 +28,7 @@ from deepmd.structures import (
 )
 from deepmd.train.loss.base import (
     Loss,
+    LossInputs,
 )
 from deepmd.train.loss.reduction import (
     BatchMetrics,
@@ -96,7 +97,7 @@ class PropertyLoss(Loss):
             intensive=model.get_intensive(),
         )
         loss = cls(**params)
-        if not loss.intensive and loss._uses_mape:
+        if loss._uses_mape:
             types = model.atomic_model.contributing_types()
             if types is not None:
                 loss._included_types = tuple(types)
@@ -137,13 +138,20 @@ class PropertyLoss(Loss):
         self.out_std = None if out_std is None else tuple(out_std)
         self.intensive = intensive
 
+    @staticmethod
+    def _observations(labels: dict[str, Any], key: str) -> Array | bool:
+        # Required columns may be supplied directly without an availability flag.
+        if "find_" + key in labels:
+            return label_frames(labels, key)
+        return label_frames(labels)
+
     def validate_batch(self, batch: dict[str, Any]) -> None:
         """Check normalized MAPE denominators while labels are on the host."""
         if not self._uses_mape:
             return
         targets = work_precision(batch[self._label.key]).reshape(-1, self.task_dim)
-        valid = label_frames(batch)
-        if not self.intensive:
+        valid = self._observations(batch, self._label.key)
+        if not self.intensive or "atype" in batch:
             types = batch["atype"]
             included = (
                 types >= 0
@@ -152,6 +160,7 @@ class PropertyLoss(Loss):
             )
             counts = included.sum(axis=1)
             valid = valid & (counts > 0)
+        if not self.intensive:
             # Match the label precision used by the loss. Integer counts would
             # promote float32 targets to float64 before testing the offset.
             targets = targets / np.maximum(counts, 1).astype(targets.dtype)[:, None]
@@ -187,9 +196,10 @@ class PropertyLoss(Loss):
         xp = array_api_compat.array_namespace(pred)
         dev = array_api_compat.device(pred)
         label = work_precision(label_dict[var_name])
-        frame_mask = label_frames(label_dict)
-        counts = None
-        if not self.intensive:
+        frame_mask = self._observations(label_dict, var_name)
+        if isinstance(model_dict, LossInputs):
+            frame_mask = model_dict.observed(var_name, label, frame_mask)
+        if not self.intensive or not isinstance(model_dict, LossInputs):
             counts = frame_atom_counts(
                 model_dict, label.dtype if self._uses_mape else pred.dtype
             )
