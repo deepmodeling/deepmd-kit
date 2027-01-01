@@ -273,6 +273,13 @@ def _spin_trajectory(
                     local, _ = simulation.step(local)
                     serial.step(reference)
                     ids = local.charges.long()
+                    assert torch.isfinite(local.charges).all()
+                    assert torch.equal(local.charges, ids)
+                    ownership = (
+                        ids[:, None] == torch.arange(8, device=ids.device)
+                    ).sum(0)
+                    torch.distributed.all_reduce(ownership, group=mesh.get_group())
+                    assert torch.equal(ownership, torch.ones_like(ownership))
                     assert len(ids) == (8 - count if rank else count)
                     if step == 1:
                         assert not torch.equal(original, local.charges)
@@ -306,6 +313,17 @@ def _spin_trajectory(
                     simulation.step(local)
                 torch.testing.assert_close(local.forces, previous, atol=0, rtol=0)
 
+    # A multi-row default has no stable identity after migration.
+    with (
+        DeePMDModelWrapper(
+            potential, magnetic_moments_key="node_attrs", default_aparam=[0.2, 0.8]
+        ) as model,
+        DistributedModel(model, domain) as distributed,
+    ):
+        whole = Batch.from_data_list([data])
+        with pytest.raises(ValueError, match="aparam"):
+            distributed.from_batch(whole if not rank else None)
+
     # A custom node property can disappear during halo reconstruction.
     # An available default must never hide the loss of an explicit input.
     with (
@@ -318,6 +336,107 @@ def _spin_trajectory(
         whole.add_key("aparam", [data.node_embeddings])
         with pytest.raises(ValueError, match="built-in atomic field for aparam"):
             distributed.from_batch(whole if not rank else None)
+
+
+def _open_clusters(
+    rank: int, mesh: torch.distributed.DeviceMesh, config: dict, *, freeze: bool
+) -> None:
+    from contextlib import (
+        ExitStack,
+    )
+
+    from ase import (
+        Atoms,
+    )
+    from nvalchemi.data import (
+        AtomicData,
+        Batch,
+    )
+    from nvalchemi.distributed import (
+        DistributedModel,
+        DomainConfig,
+        ShardedBatch,
+    )
+    from nvalchemi.neighbors import (
+        compute_neighbors,
+    )
+
+    from deepmd.integrations.nvalchemi import (
+        DeePMDModelWrapper,
+    )
+    from deepmd.integrations.nvalchemi.domain import (
+        open_box,
+    )
+
+    from ...cases.models.canonical import (
+        _model,
+    )
+
+    # Neither cluster enters the other domain's halo. The two domains
+    # have different numbers of sources and share a single charge constraint.
+    atoms = Atoms("CONCONNC", pbc=False)
+    atoms.positions[:, 0] = [4.1, 5.3, 6.4, 15.7, 17.3, 18.5, 19.8, 21.1]
+    atoms.positions[1::2, 1] = 1.35
+    atoms.positions += [0, 1.1, 1.2]
+    data = AtomicData.from_atoms(atoms, device=DEVICE, dtype=torch.float64)
+    data.charge = data.positions.new_ones((1, 1))
+    data.spin = data.positions.new_ones((1, 1))
+    owned = (data.positions[:, 0] >= 12) == rank
+    source = _model("plain", config)
+    with ExitStack() as resources:
+        model = resources.enter_context(DeePMDModelWrapper(source, compute_stress=True))
+        domain = DomainConfig(
+            mesh=mesh,
+            cutoff=model.rcut,
+            grid_dims=(2, 1, 1),
+            require_nondegenerate=True,
+        )
+        whole, origin = open_box(Batch.from_data_list([data]), margin=model.rcut)
+        torch.testing.assert_close(whole.positions + origin, data.positions)
+        compute_neighbors(whole, config=model.model_config.neighbor_config)
+        expected = model(whole)
+        wrappers = (model,)
+        if freeze:
+            path = Path("open.pt2")
+            staged = resources.enter_context(
+                DeePMDModelWrapper(
+                    source,
+                    domain=domain,
+                    freeze=True,
+                    dynamic_charge_spin=True,
+                    destination=path,
+                    compute_stress=True,
+                )
+            )
+            reopened = resources.enter_context(
+                DeePMDModelWrapper(path, domain=domain, compute_stress=True)
+            )
+            assert staged.session.deployed and reopened.session.deployed
+            for entry in staged.artifact.info.entries:
+                assert entry.boundary == "open" and entry.remote_sources
+            wrappers = (staged, reopened)
+
+        for wrapper in wrappers:
+            with DistributedModel(wrapper, domain) as distributed:
+                shard = ShardedBatch.from_batch(
+                    whole if not rank else None, mesh, domain
+                )
+                result = distributed(shard)
+                assert shard.n_owned == len(shard.padded_batch.positions)
+                torch.testing.assert_close(
+                    result["energy"], expected["energy"], atol=1e-10, rtol=1e-10
+                )
+                torch.testing.assert_close(
+                    result["forces"],
+                    expected["forces"][owned],
+                    atol=1e-10,
+                    rtol=1e-10,
+                )
+                assert not result["stress"].any()
+                with wrapper.narrowed_outputs({"forces"}):
+                    force_only = distributed(shard)
+                assert set(force_only) == {"forces"}
+                torch.testing.assert_close(force_only["forces"], result["forces"])
 
 
 def _open_system(rank: int, mesh: torch.distributed.DeviceMesh, config: dict) -> None:
@@ -351,54 +470,10 @@ def _open_system(rank: int, mesh: torch.distributed.DeviceMesh, config: dict) ->
         long_range_config,
     )
 
-    # Neither cluster enters the other domain's halo. The two domains
-    # have different numbers of sources and share a single charge constraint.
-    atoms = Atoms("CONCONNC", pbc=False)
-    atoms.positions[:, 0] = [4.1, 5.3, 6.4, 15.7, 17.3, 18.5, 19.8, 21.1]
-    atoms.positions[1::2, 1] = 1.35
-    atoms.positions += [0, 1.1, 1.2]
-    data = AtomicData.from_atoms(atoms, device=DEVICE, dtype=torch.float64)
-    data.charge = data.positions.new_ones((1, 1))
-    data.spin = data.positions.new_ones((1, 1))
-    owned = (data.positions[:, 0] >= 12) == rank
     for kernel in ("les", "sog"):
         for constraint in (None, {"source": "charge_spin"}):
             definition = dict(config, long_range=long_range_config(kernel, constraint))
-            with DeePMDModelWrapper(
-                _model("plain", definition), compute_stress=True
-            ) as model:
-                domain = DomainConfig(
-                    mesh=mesh,
-                    cutoff=model.rcut,
-                    grid_dims=(2, 1, 1),
-                    require_nondegenerate=True,
-                )
-                whole, origin = open_box(
-                    Batch.from_data_list([data]), margin=model.rcut
-                )
-                torch.testing.assert_close(whole.positions + origin, data.positions)
-                compute_neighbors(whole, config=model.model_config.neighbor_config)
-                expected = model(whole)
-                with DistributedModel(model, domain) as distributed:
-                    shard = ShardedBatch.from_batch(
-                        whole if not rank else None, mesh, domain
-                    )
-                    result = distributed(shard)
-                    assert shard.n_owned == len(shard.padded_batch.positions)
-                    torch.testing.assert_close(
-                        result["energy"], expected["energy"], atol=1e-10, rtol=1e-10
-                    )
-                    torch.testing.assert_close(
-                        result["forces"],
-                        expected["forces"][owned],
-                        atol=1e-10,
-                        rtol=1e-10,
-                    )
-                    assert not result["stress"].any()
-                    with model.narrowed_outputs({"forces"}):
-                        force_only = distributed(shard)
-                    assert set(force_only) == {"forces"}
-                    torch.testing.assert_close(force_only["forces"], result["forces"])
+            _open_clusters(rank, mesh, definition, freeze=False)
 
     # A rigid translation outside the initial partition box must preserve
     # the edge between atoms on opposite sides of the split.
@@ -447,3 +522,39 @@ def test_repartitioned_frames_match_single_domain(tmp_path: Path) -> None:
     if not all(is_nv_available(torch.device("cuda", i)) for i in range(2)):
         pytest.skip("Requires NVALCHEMI and Warp support on both GPUs")
     spawn_two_ranks(_halo_prediction, tmp_path, device="cuda", timeout=60)
+
+
+def _deploy_clusters(rank: int, kernel: str, constrained: bool) -> None:
+    from torch.distributed.device_mesh import (
+        init_device_mesh,
+    )
+
+    from ...cases.models.canonical import (
+        _CONFIG,
+    )
+    from ...cases.models.long_range import (
+        long_range_config,
+    )
+
+    mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("domain",))
+    config = deepcopy(_CONFIG)
+    for block in ("descriptor", "fitting_net"):
+        config[block]["precision"] = "float64"
+    constraint = {"source": "charge_spin"} if constrained else None
+    config["long_range"] = long_range_config(kernel, constraint)
+    _open_clusters(rank, mesh, config, freeze=True)
+
+
+@pytest.mark.cuda_ci
+@pytest.mark.skipif(
+    not is_nvidia(DEVICE) or torch.cuda.device_count() < 2,
+    reason="Requires two NVIDIA GPUs and a CUDA target",
+)
+@pytest.mark.parametrize("kernel", ["les", "sog"])
+@pytest.mark.parametrize("constrained", [False, True])
+def test_deployed_open_domains(tmp_path: Path, kernel: str, constrained: bool) -> None:
+    """A reopened program returns remote-source gradients without any halo rows."""
+    pytest.importorskip("nvalchemi")
+    if not all(is_nv_available(torch.device("cuda", i)) for i in range(2)):
+        pytest.skip("Requires NVALCHEMI and Warp support on both GPUs")
+    spawn_two_ranks(_deploy_clusters, tmp_path, kernel, constrained, device="cuda")

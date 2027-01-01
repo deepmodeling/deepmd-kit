@@ -33,13 +33,18 @@ Check forces against negative centered differences of energy at several
 step sizes in a smooth region. Test cutoff crossings and distance ties
 separately against the selection rules. For virials, deform the cell at
 fixed fractional coordinates and fixed Cartesian magnetic moments. For
-force training, perturb a weight and compare the resulting loss slope
-with its gradient. Check an optimizer update too. Matching forces alone
-can hide a missing mixed derivative.
+force training, choose a weight and input with a nonzero force loss
+slope. Compare centered differences of that loss with the parameter
+gradient. Include an unrelated parameter as a control and check an
+optimizer update. Matching forces alone can hide a missing mixed
+derivative.
 
-To check an evaluation metric, change a single label. Predictions must
-stay fixed. Locate the changed residual and recompute the metric from
-the original rows and valid counts. An average can hide swapped frames.
+To check an evaluation metric, change one comparable label while holding
+the model, inputs, masks and weights fixed. Predictions must stay fixed.
+Locate the changed residual and recompute the numerator and denominator
+from the original rows. For two observed atoms with force weights 3 and
+0, the weighted test denominator is 3 × (3 + 0) = 9. The corresponding
+training loss counts all six selected components.
 
 ## Test what survives the handoff
 

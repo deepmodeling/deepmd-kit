@@ -11,6 +11,10 @@ For CPU deployment, follow “Export and check both frames” in
 entry, device and required inputs for your client before running.
 Use `dp skills read deepmd-install` for installation requirements.
 
+The SDK clients evaluate a single three-atom molecule. The LAMMPS and
+i-PI inputs use the first 192-atom water frame. Compare each with Python
+on the corresponding structure.
+
 If you need the example, start in a new working directory.
 
 ```sh

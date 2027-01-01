@@ -27,7 +27,7 @@ For a CUDA model supported by both `deepmd` and `deepmd/kk`, compare
 the two styles using one MPI rank, the same executable and the same
 `.pt2` package. Set `atom_modify map yes` before reading the system.
 Verify the style in each log. Use the ordinary `deepmd` style with the
-CPU model from the [water quick start](../getting-started/quick_start.md).
+CPU model from the [water quick start](../examples/quickstart/README.md).
 
 ## Find the first step that differs
 

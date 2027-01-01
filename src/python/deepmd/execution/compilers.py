@@ -6,6 +6,7 @@ from __future__ import (
 )
 
 import io
+import json
 from contextlib import (
     nullcontext,
 )
@@ -37,6 +38,7 @@ from deepmd.execution.programs.reciprocal import (
 )
 from deepmd.structures import (
     AtomicFrames,
+    FrameRequirements,
 )
 
 if TYPE_CHECKING:
@@ -61,13 +63,19 @@ class Program:
     reference: ModelOutputs
     fixed_charge_spin: tuple[int, int] | None
     used_state: frozenset[str]
+    requirements: FrameRequirements
+    type_map: tuple[str, ...] | None
+    cutoff: float | None
+    bounded_neighbors: bool
     neighbors: tuple[torch.Tensor, ...] = ()
+    operator: str | None = None
     operators: tuple[str, ...] = ()
     constants: tuple[torch.Tensor, ...] = ()
     single_precision: frozenset[str] = frozenset()
     min_frame_size: int = 0
     max_frame_size: int | None = None
     exchange: dict[str, str] | None = None
+    remote_sources: bool = False
 
 
 def sample_frames(
@@ -331,7 +339,9 @@ def _compile(
         edges = torch.export.Dim(
             "edges", min=0, max=torch.iinfo(torch.int64).max // row_bytes
         )
-        boundaries = torch.export.Dim("offsets", min=1 if domain else 2)
+        boundaries = torch.export.Dim(
+            "offsets", min=1 if domain else 2, max=limit + 1 if domain else None
+        )
         shapes.extend([{0: boundaries}, {0: edges}, {0: edges}])
         if len(neighbors) == 4:
             shapes.append({0: nframes, 1: natoms})
@@ -347,11 +357,49 @@ def _compile(
         tuple(args),
         tuple(shapes),
         evaluate,
+        input_names=(
+            "positions",
+            "atom_types",
+            *(("cell",) if frames.pbc else ()),
+            *neighbor_names,
+            *names,
+        ),
         check=check,
         reference=reference,
         fixed=fixed,
         neighbors=check_neighbors,
     )
+
+
+def _dependencies(graph: torch.fx.GraphModule, evaluate: Evaluator) -> tuple[str, ...]:
+    """Retain only the bound native dependencies of the exported calculation."""
+    operators = {}
+    for module in graph.modules():
+        if not isinstance(module, torch.fx.GraphModule):
+            continue
+        for node in module.graph.nodes:
+            op = node.target
+            if not isinstance(op, torch._ops.OpOverload):
+                continue
+            if op.namespace in ("aten", "prim", "prims"):
+                continue
+            name = op.__name__.removesuffix(".default")
+            if op.namespace == "deepmd" and name in evaluate.operators:
+                operators[name] = None
+            elif not (
+                evaluate.target.layout == "domain"
+                and op.namespace == "deepmd_domain"
+                and name
+                in (
+                    "read_rows",
+                    "add_to_owners",
+                    "frame_sum",
+                    "read_sources",
+                    "add_sources",
+                )
+            ):
+                raise ValueError(f"Unsupported deployment operator {op}")
+    return tuple(operators)
 
 
 def compile_program(
@@ -360,6 +408,7 @@ def compile_program(
     shapes: tuple[dict[int, torch.export.Dim], ...],
     evaluate: Evaluator,
     *,
+    input_names: tuple[str, ...],
     check: AtomicFrames,
     reference: ModelOutputs,
     fixed: tuple[int, int] | None,
@@ -398,7 +447,11 @@ def compile_program(
             strict=False,
             prefer_deferred_runtime_asserts_over_guards=True,
         )
+    operators = _dependencies(exported.graph_module, evaluate)
     options = configure_inductor(aoti=True)
+    options["aot_inductor.metadata"] = {
+        "DEEPMD_INPUT_NAMES": json.dumps(input_names, separators=(",", ":"))
+    }
     # The uniform frame width is a symbolic fill value. Inductor's cumsum
     # rewrite assumes the fill is a literal when forming the frame offsets.
     options["pattern_matcher"] = False
@@ -438,22 +491,19 @@ def compile_program(
         torch._inductor.aoti_compile_and_package(
             exported, package_path=buffer, inductor_configs=options
         )
-    operators = tuple(
-        dict.fromkeys(
-            node.target.__name__.removesuffix(".default")
-            for node in traced.graph.nodes
-            if isinstance(node.target, torch._ops.OpOverload)
-            and node.target.namespace == "deepmd"
-        )
-    )
     return Program(
         buffer.getvalue(),
         check,
         reference,
         fixed,
         _used_state(evaluate.model, traced),
+        evaluate.frame_requirements,
+        evaluate.computation.type_map,
+        evaluate.computation.cutoff,
+        evaluate.computation.bounded_neighbors,
         neighbors=neighbors,
         exchange=exchange,
+        remote_sources=evaluate.remote_sources,
         operators=operators,
         single_precision=evaluate.computation.single_precision_outputs,
         min_frame_size=evaluate.computation.min_frame_size,
@@ -501,8 +551,12 @@ def deployment_programs(evaluate: Evaluator) -> tuple[Program, ...]:
                     reference,
                     fixed,
                     used,
+                    evaluate.frame_requirements,
+                    evaluate.computation.type_map,
+                    evaluate.computation.cutoff,
+                    evaluate.computation.bounded_neighbors,
                     neighbors=neighbors,
-                    operators=(kernel.operator,),
+                    operator=kernel.operator,
                     constants=constants,
                     single_precision=evaluate.computation.single_precision_outputs,
                     min_frame_size=evaluate.computation.min_frame_size,

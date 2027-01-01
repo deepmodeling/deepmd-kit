@@ -258,3 +258,23 @@ def test_freeze_requires_separate_destination(tmp_path: Path) -> None:
     assert destination.read_bytes() == _CHECKPOINT.read_bytes()
     with pytest.raises(ValueError, match="destination"):
         DP(build(_config("se_e2_a")), freeze=True)
+
+
+@pytest.mark.cpu_ci
+def test_cached_parameter_kind(tmp_path: Path) -> None:
+    """Both fresh and cached evaluations reject non-real parameters."""
+    config = _config("dpa4c")
+    config["fitting_net"].update(numb_fparam=1, numb_aparam=1)
+    path = _write_checkpoint(tmp_path / "params.pt", config)
+    atoms = Atoms("OH", positions=[[0, 0, 0], [1, 0, 0]])
+    atoms.info.update(fparam=[1.0], aparam=[1.0])
+    cached = DP(path, device="cpu")
+    energy = cached.get_potential_energy(atoms)
+    for name in ("fparam", "aparam"):
+        for invalid in (True, 1 + 0j):
+            atoms.info[name] = [invalid]
+            for calculator in (DP(path, device="cpu"), cached):
+                with pytest.raises(ValueError, match=name):
+                    calculator.get_potential_energy(atoms)
+        atoms.info[name] = [1.0]
+        assert cached.get_potential_energy(atoms) == energy

@@ -1,24 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "dpa4c/frames.h"
+
 #include <ATen/ATen.h>
-#include <ATen/core/dispatch/Dispatcher.h>
 #include <torch/library.h>
 
 #include <map>
 
-#include "ops/registration.h"
+#include "device/cpu/fitting/graph_fitting.h"
+#include "device/cpu/graph/edge_force_virial.h"
+#include "device/cpu/graph/neighbor_search.h"
+#include "dpa4c/payload.h"
+#include "graph_compress.h"
+#include "ops/registration/operators.h"
 
 namespace {
 
 using Tensors = std::vector<at::Tensor>;
-using Stack = std::vector<c10::IValue>;
-
-// All stages use the CPU operator registrations of this installation. Keep
-// the forward record local to its matching pullback, including empty graphs.
-Stack run(const char* name, Stack arguments) {
-  auto op = c10::Dispatcher::singleton().findSchemaOrThrow(name, "");
-  op.callBoxed(&arguments);
-  return arguments;
-}
 
 // A single-block, nonmagnetic descriptor, shared scalar fitting and physical
 // response. The first sixteen tensors follow dpa4c_graph_compress. The two
@@ -38,28 +35,22 @@ Tensors frames(const Tensors& inputs,
                   (!periodic ||
                    inputs[2].sizes() == at::IntArrayRef({types.size(0), 3, 3})),
               "Invalid DPA4C frame layout");
-  TORCH_CHECK(state.size() >= 23 && state[16].numel() == 6 &&
-                  state[17].dim() == 1 && state[17].numel() >= 3 &&
-                  state[16].is_contiguous() && state[17].is_contiguous(),
-              "Invalid DPA4C constants");
+  const auto depth = deepmd_dpa4c::fitting_depth(state);
+  TORCH_CHECK(state[16].numel() == 6, "Expected one CPU descriptor block");
   const auto* geometry = state[16].const_data_ptr<double>();
   const auto* layout = state[17].const_data_ptr<int64_t>();
-  const auto depth = state[17].numel() - 2;
   TORCH_CHECK(state.size() == 21 + 2 * depth, "Invalid fitting layer count");
   const Tensors weights(state.begin() + 18, state.begin() + 18 + depth);
   const Tensors biases(state.begin() + 18 + depth, state.end() - 3);
-  const std::vector<int64_t> residuals(layout + 2, layout + 2 + depth);
+  const std::vector<int64_t> residuals(layout + 3, layout + 3 + depth);
   const auto& bias = state.back();
   TORCH_CHECK(
       bias.numel() + 1 == state[5].size(0) &&
           types.ge(-1).logical_and(types.lt(bias.numel())).all().item<bool>(),
       "Atom type outside the DPA4C table");
-  const auto requested = [&](std::string_view name) {
-    return std::find(names.begin(), names.end(), name) != names.end();
-  };
-  const bool per_atom = requested("atom_virial");
-  const bool derivatives =
-      requested("force") || requested("virial") || per_atom;
+  const auto tally = deepmd_dpa4c::requested_tally(names);
+  const bool per_atom = tally == deepmd::Tally::Atomic;
+  const bool derivatives = deepmd::needs_forces(tally);
   const auto valid = types.ge(0);
   const auto energy = at::zeros({types.size(0)}, at::kDouble);
   const auto atomic = at::zeros(types.sizes(), at::kDouble);
@@ -77,59 +68,44 @@ Tensors frames(const Tensors& inputs,
       continue;
     }
     const auto local = types[i].index_select(0, rows);
-    auto graph =
-        run("deepmd::neighbor_graph", {positions[i].index_select(0, rows),
-                                       periodic ? inputs[2][i] : empty,
-                                       periodic, geometry[2], at::kFloat});
-    const auto& index = graph[0];
-    const auto& delta = graph[1];
-    const auto& offsets = graph[3];
-    const auto& order = graph[4];
-    const auto& source_offsets = graph[5];
-    Stack descriptor{delta, index, graph[2], empty, offsets, local};
-    descriptor.insert(descriptor.end(), state.begin(), state.begin() + 16);
-    descriptor.emplace_back(true);
-    descriptor.emplace_back(layout[0]);
-    descriptor.insert(descriptor.end(), geometry, geometry + 6);
-    descriptor.emplace_back();
-    auto output = run("deepmd::dpa4c_graph_compress", descriptor);
-    // This is the only reader of the features. The fitting writes its
-    // feature cotangent into the same tensor after evaluating the energy.
-    Stack head{output[0],
-               local,
-               weights,
-               biases,
-               residuals,
-               state[state.size() - 3],
-               state[state.size() - 2],
-               bias,
-               layout[1]};
-    if (derivatives) {
-      head.emplace_back(at::ones({n}, at::kDouble));
-      head.emplace_back(0);
-    }
-    auto fitted = run(derivatives ? "deepmd::graph_fitting_energy_gradient"
-                                  : "deepmd::graph_fitting",
-                      std::move(head));
-    const auto values = fitted[0].toTensor().flatten();
+    auto [index, delta, mask, offsets, order, source_offsets] =
+        deepmd::neighbor_graph(positions[i].index_select(0, rows),
+                               periodic ? inputs[2][i] : empty, periodic,
+                               geometry[2], at::kFloat);
+    deepmd_dpa4c::Payload model{
+        index,       mask,        empty,       offsets,     local,
+        state[0],    {},          {},          state[3],    state[4],
+        state[5],    state[6],    state[7],    state[8],    state[9],
+        state[10],   state[11],   state[12],   {},          {},
+        state[15],   true,        layout[0],   geometry[0], geometry[1],
+        geometry[2], geometry[3], geometry[4], geometry[5]};
+    auto [features, saved] = deepmd_dpa4c_cpu::evaluate(delta, model);
+    // The joint readout overwrites features with their cotangent.
+    const auto& head = state[state.size() - 3];
+    const auto& offset = state[state.size() - 2];
+    auto values = derivatives ? deepmd::cpu::graph_fitting_energy_gradient(
+                                    features, local, weights, biases, residuals,
+                                    head, offset, bias, layout[1],
+                                    at::ones({n}, at::kDouble), layout[2])
+                              : std::get<0>(deepmd::cpu::graph_fitting(
+                                    features, local, weights, biases, residuals,
+                                    head, offset, bias, layout[1]));
+    values = values.flatten();
     atomic[i].index_copy_(0, rows, values);
     energy[i].copy_(values.sum());
     if (!derivatives) {
       continue;
     }
-    descriptor.insert(descriptor.begin(), output.begin(), output.end());
-    descriptor.insert(descriptor.end() - 1, {empty, empty});
-    auto gradients =
-        run("deepmd::dpa4c_graph_compress_backward", std::move(descriptor));
-    auto responses = run("deepmd::canonical_edge_force_virial",
-                         {gradients[0], delta, offsets, source_offsets, order,
-                          at::full({1}, n, at::kLong), empty, n, per_atom,
-                          index.toTensor().select(0, 0)});
-    force[i].index_copy_(0, rows, responses[0].toTensor().to(force.dtype()));
-    virial[i].copy_(responses[2].toTensor()[0]);
+    auto gradients = deepmd_dpa4c_cpu::pullback(features, saved, delta,
+                                                std::move(model), empty, empty);
+    auto responses = deepmd::cpu::canonical_edge_force_virial(
+        std::get<0>(gradients), delta, offsets, source_offsets, order,
+        at::full({1}, n, at::kLong), empty, n, per_atom, index.select(0, 0));
+    force[i].index_copy_(0, rows, std::get<0>(responses).to(force.dtype()));
+    virial[i].copy_(std::get<2>(responses)[0]);
     if (per_atom) {
       moments[i].index_copy_(0, rows,
-                             responses[1].toTensor().to(moments.dtype()));
+                             std::get<1>(responses).to(moments.dtype()));
     }
   }
   const std::map<std::string, at::Tensor> available{

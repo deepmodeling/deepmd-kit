@@ -85,6 +85,6 @@ Neither descriptor includes a direct MM–MM pair. MM atoms can still feel a cor
 
 On held-out structures, compare $E_{\rm low}+\Delta E_{\rm model}$ with $E_{\rm high}$ and add the predicted force correction to the low-level force on each atom.
 The second descriptor sets the QM–MM cutoff to 3 Å. Move an MM molecule until every atom in it is more than 3 Å from every QM atom, including periodic images. Its energy and force corrections should vanish.
-Check this limit again after any [bias change](change-bias.md).
+Check this limit again after any [bias change](../../train/change-bias.md).
 
 The derivation adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

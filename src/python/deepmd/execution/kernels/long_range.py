@@ -8,8 +8,7 @@ and returns atomic energies, charge derivatives, and forces and virials at
 fixed charges. The caller differentiates the charge network to add its
 response to atomic displacements.
 
-A CUDA call may couple domains through an MPI communicator. The CPU
-reference evaluates a single domain and requires a zero handle.
+These kernels require all frame sources on the local device.
 """
 
 import math
@@ -348,11 +347,11 @@ def _reference(
     spacing: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Evaluate the operator in float64, over the explicit pairs or the meshes."""
-    if int(communicator.reshape(-1)[0]) != 0:
-        raise NotImplementedError(
-            "The CPU reference of latent_charge_sum requires a zero communicator "
-            "for a single domain. Use the CUDA kernel for multiple ranks."
-        )
+    from deepmd.execution.runtime.communication import (
+        check_local_communicator,
+    )
+
+    check_local_communicator(communicator)
     frame_count = n_node_per_frame.shape[0]
     periodic = (
         0 if box is None else int(torch.count_nonzero(torch.any(box != 0.0, dim=-1)))
@@ -467,13 +466,8 @@ def latent_charge_sum(
     prefactor
         Factor of every pair term, in eV Å.
     communicator
-        The address of the MPI_Comm handle of a system decomposed into
-        domains, one per rank, as an int64 CPU tensor of one element, or zero,
-        the default, for a single domain. Across domains the call takes one
-        frame, whose charged nodes are those of every rank; the outputs are
-        those of the charged nodes of this rank, the other nodes carry no
-        charge, and ``virial`` is the share of this rank. The CPU reference
-        requires a zero handle.
+        A single int64 CPU slot containing zero, or ``None``. Compact
+        evaluation requires a complete frame on one domain.
     box
         The cells of periodic frames with shape ``(F, 9)``, float64 on the
         CPU, the rows of every row-major 3x3 cell being its lattice vectors,

@@ -2,6 +2,7 @@
 """Check the artifacts selected by the Python build frontend."""
 
 import json
+import subprocess
 import sys
 import sysconfig
 from email.parser import (
@@ -45,7 +46,32 @@ def test_portable_metadata_and_editable_resources(
     monkeypatch.setenv("PATH", "")
     assert not build.get_requires_for_build_wheel()
     assert not build.get_requires_for_build_editable()
-    preview = tmp_path / build.prepare_metadata_for_build_wheel(str(tmp_path))
+    # A warm interpreter can satisfy an accidental torch import from sys.modules.
+    # Use the backend declared to frontends with a failing torch package first.
+    _torch_installation(tmp_path, "2.14.1")
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            """
+import importlib
+import sys
+import tomllib
+from pathlib import Path
+
+root = Path(sys.argv[1])
+system = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["build-system"]
+sys.path[:0] = [str(root), *system["backend-path"]]
+backend = importlib.import_module(system["build-backend"])
+backend.prepare_metadata_for_build_wheel(str(root))
+assert "torch" not in sys.modules
+""",
+            str(tmp_path),
+        ],
+        check=True,
+    )
+    (preview,) = tmp_path.glob("deepmd_kit-*.dist-info")
     editable = tmp_path / "editable"
     editable.mkdir()
     info = build.prepare_metadata_for_build_editable(str(editable))

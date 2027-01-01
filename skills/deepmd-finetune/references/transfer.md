@@ -67,8 +67,12 @@ energy fitting or a charge network, since membership can differ.
 | Single     | No selection for a multi-task source                    | Use the first descriptor and a fresh fitting, even if there is a `Default` task.               |
 | Multi-task | Omit `finetune_head` for a matching source task name    | Transfer the matching head and retain its bias. An alias alone does not count as a name match. |
 | Multi-task | Specify a name or alias, even for a matching task       | Transfer the selected head and fit a bias correction.                                          |
-| Multi-task | Omit `finetune_head` for an unmatched task              | Use the first descriptor and a fresh fitting.                                                  |
-| Either     | Select `RANDOM`                                         | Use the first descriptor and a fresh fitting.                                                  |
+| Multi-task | Omit `finetune_head` for an unmatched task              | Initialize a fresh fitting.                                                                    |
+| Either     | Select `RANDOM`                                         | Initialize a fresh fitting.                                                                    |
+
+A fresh fitting uses the first source descriptor unless its entire
+descriptor is shared with a target task that inherits one. In that case,
+use the descriptor inherited by that group.
 
 For a fresh fitting, supply the fitting settings and loss. Training
 estimates its biases directly from target labels. With
@@ -123,8 +127,11 @@ choose how to fit the biases.
   task and preserves those shared with other tasks. Recalibration can
   change energies and forces for models using frame or atomic parameters.
 
-When `atom_ener.npy` supplies observations for a type, their mean
-overrides its frame fit. `change` adds the mean atomic residual to the
+If both total and atomic energies are present, `atom_ener.npy` replaces
+the frame fit only when every contributing atom in every eligible frame
+has a label. A partial set leaves the entire frame fit in place.
+With no total energy labels, atomic references can be used alone.
+For each calibrated type, `change` adds the mean atomic residual to the
 stored bias and `set` replaces the bias with the mean atomic label.
 Check energies and forces on independent compositions after calibration.
 For long-range models see `dp skills read deepmd-model references/long-range.md`.

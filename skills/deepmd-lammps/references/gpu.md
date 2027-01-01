@@ -3,7 +3,7 @@
 Use `dp skills read deepmd-freeze references/gpu.md` to freeze a compressed
 DPA4C Nano model as `water-gpu.pt2`, check its recorded target and compare
 it against the checkpoint. Work in `water/` with the bundled
-`deployment/lammps/check_water.py`. Check the pair style, SDK and runtime
+`deployment/lammps/water/check.py`. Check the pair style, SDK and runtime
 dependencies in the job environment with
 `dp skills read deepmd-lammps references/model-deployment.md`.
 
@@ -41,7 +41,7 @@ Run the compressed water example on one rank.
 ```sh
 lmp -k on g 1 -sf kk -pk kokkos gpu/aware off \
     -var style deepmd/kk -var model water-gpu.pt2 -var tag kk \
-    -log kk.log -in deployment/lammps/in.lammps > kk.screen 2>&1
+    -log kk.log -in deployment/lammps/water/in.lammps > kk.screen 2>&1
 ```
 
 Check `kk.screen` for `pair deepmd/kk` and `kokkos_device`. To use the
@@ -51,7 +51,7 @@ for the Python comparison.
 After a successful run, check the same model and frame in Python.
 
 ```sh
-python -m deployment.lammps.check_water water-gpu.pt2 kk
+python -m deployment.lammps.water.check water-gpu.pt2 kk
 ```
 
 ## Run two ranks on one node
@@ -65,8 +65,8 @@ the same order. Use `comm_style brick` and assign one GPU per rank.
 export OMP_NUM_THREADS=1
 mpiexec -n 2 lmp -k on g 2 -sf kk -pk kokkos gpu/aware off \
     -var style deepmd/kk -var model water-gpu.pt2 -var tag kk2 \
-    -log kk2.log -in deployment/lammps/in.lammps > kk2.screen 2>&1 &&
-DEVICE=cuda:0 python -m deployment.lammps.check_water water-gpu.pt2 kk2
+    -log kk2.log -in deployment/lammps/water/in.lammps > kk2.screen 2>&1 &&
+DEVICE=cuda:0 python -m deployment.lammps.water.check water-gpu.pt2 kk2
 ```
 
 Check `kk2.screen` for one two-rank run using `deepmd/kk`. If the

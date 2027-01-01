@@ -3,7 +3,7 @@
 Use `torchrun` and `dp` from the same environment on every host.
 One process, called a rank, reads a local batch. Ranks synchronize
 gradients for one optimizer update. PyTorch needs Gloo for CPU
-communication and NCCL or RCCL for distributed GPU training.
+communication and NCCL for distributed NVIDIA GPU training.
 
 ## Check two CPU ranks
 
@@ -50,11 +50,11 @@ python - <<'PY'
 import torch
 import torch.distributed as dist
 
-print("CUDA", torch.version.cuda, "HIP", torch.version.hip)
+print("CUDA", torch.version.cuda)
 for index in range(torch.cuda.device_count()):
     print(index, torch.cuda.get_device_name(index))
 if dist.is_available():
-    print("Gloo", dist.is_gloo_available(), "NCCL/RCCL", dist.is_nccl_available())
+    print("Gloo", dist.is_gloo_available(), "NCCL", dist.is_nccl_available())
 PY
 ```
 

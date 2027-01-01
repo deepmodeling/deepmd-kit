@@ -46,7 +46,7 @@ message(
 )
 
 # The bibliography parser is a standalone, standard-library-only build input.
-set(citation_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../python/deepmd")
+set(citation_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../python/deepmd/files")
 set(bibliography "${CMAKE_CURRENT_SOURCE_DIR}/../../../CITATIONS.bib")
 set(header "${CMAKE_CURRENT_BINARY_DIR}/deepmd_citations.h")
 add_custom_command(
@@ -54,26 +54,36 @@ add_custom_command(
   COMMAND
     "${CMAKE_COMMAND}" -E env "PYTHONPATH=${citation_dir}"
     "${Python_EXECUTABLE}" -B -S
-    "${CMAKE_CURRENT_SOURCE_DIR}/generate_citations.py" "${bibliography}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/citations/generate.py" "${bibliography}"
     "${header}"
-  DEPENDS generate_citations.py "${citation_dir}/citation.py" "${bibliography}"
+  DEPENDS citations/generate.py "${citation_dir}/citation.py" "${bibliography}"
   VERBATIM)
 add_library(
   deepmd_lmp MODULE
-  plugin.cpp
-  pair_deepmd.cpp
-  host_pair.cpp
-  exchange.cpp
-  parameter_source.cpp
-  model_deviation.cpp
-  compute_deepmd_fparam_dedn.cpp
-  compute_deeptensor_atom.cpp
+  styles/plugin.cpp
+  styles/pair_deepmd.cpp
+  styles/pair_settings.cpp
+  styles/host_pair.cpp
+  styles/compute_deepmd_fparam_dedn.cpp
+  styles/compute_deeptensor_atom.cpp
+  evaluation/model.cpp
+  evaluation/frame.cpp
+  evaluation/host_frame.cpp
+  evaluation/exchange.cpp
+  evaluation/parameter_source.cpp
+  deviation/model_deviation.cpp
+  deviation/deviation_report.cpp
   "${header}")
 target_compile_features(deepmd_lmp PRIVATE cxx_std_17)
 target_include_directories(
   deepmd_lmp
-  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}"
-          "${lmp_src}" "${lmp_src}/PLUGIN")
+  PRIVATE styles
+          evaluation
+          deviation
+          "${CMAKE_CURRENT_SOURCE_DIR}"
+          "${CMAKE_CURRENT_BINARY_DIR}"
+          "${lmp_src}"
+          "${lmp_src}/PLUGIN")
 target_link_libraries(deepmd_lmp PRIVATE DeePMD::c)
 string(TOUPPER "${host_LAMMPS_SIZES}" sizes)
 target_compile_definitions(deepmd_lmp PRIVATE LAMMPS_${sizes})

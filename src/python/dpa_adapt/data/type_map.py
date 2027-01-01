@@ -47,7 +47,7 @@ def read_checkpoint_type_map(
     from deepmd import (
         checkpoint,
     )
-    from dpa_adapt._validation import (
+    from dpa_adapt.descriptors.extraction import (
         resolve_pretrained,
     )
 

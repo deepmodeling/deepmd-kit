@@ -1,6 +1,6 @@
 # Freeze a model for deployment
 
-Use `dp freeze` to export one task from a training checkpoint. Keep the original `.pt` for [restart](../train/training-advanced.md), [fine-tuning](../train/finetuning.md) and future exports. For [Python inference](../inference/python.md) or [testing](../test/test.md) you can also load the checkpoint directly.
+Use `dp freeze` to export one task from a training checkpoint. Keep the original `.pt` for [restart](/skills/deepmd-train/references/restart.md), [fine-tuning](../train/finetuning.md) and future exports. For [Python inference](/skills/deepmd-predict/references/model-artifacts.md) or [testing](/skills/deepmd-predict/references/held-out-evaluation.md) you can also load the checkpoint directly.
 
 ## Choose the output
 
@@ -15,11 +15,11 @@ Freezing preserves the summation method used by a periodic
 [latent-charge model](../model/interactions/long-range.md).
 If you explicitly switch to particle-mesh Ewald (PME), check mesh
 convergence on representative frames. Evaluate the effect of
-[compression](compress.md) separately.
+[compression](/skills/deepmd-freeze/references/compression.md) separately.
 
 ## Export the water checkpoint
 
-Run in `water/` after training the DPA4C Nano model in the {ref}`water example <water-example>`. Run `export DEVICE=cpu` if you opened a fresh shell. If the example already produced `model.pt2`, reuse it and proceed to the checks.
+Run in `water/` after training the DPA4C Nano model in the {doc}`water example </examples/quickstart/README>`. Run `export DEVICE=cpu` if you opened a fresh shell. If the example already produced `model.pt2`, reuse it and proceed to the checks.
 
 ```bash
 dp freeze -c model.ckpt-2.pt -o model.pt2 &&
@@ -33,7 +33,7 @@ The first command writes the compiled package and logs the model's citations. If
 Run `dp show model.pt2 type-map deployment` to confirm that O precedes H and the target device is `cpu`. The [deployment report](../model/selection/inspect.md) reads the archive without running the model.
 
 Check the reported energy and force errors on both training frames.
-To verify the export, use the [Python comparison](../inference/python.md#check-the-export)
+To verify the export, use the [Python comparison](/skills/deepmd-predict/references/model-artifacts.md#check-the-export)
 on the same two frames. It includes all nine predicted virial components
 per frame, even though the example has no virial labels.
 
@@ -67,5 +67,5 @@ images. A multi-rank calculation also needs support for the actual
 domain exchanges. Check the [LAMMPS guide](../third-party/lammps-command.md)
 and test a static structure at the intended rank count.
 
-For tabulation during export, see [Compress a model](compress.md).
+For tabulation during export, see [Compress a model](/skills/deepmd-freeze/references/compression.md).
 For all flags, see the [command reference](../cli.rst).

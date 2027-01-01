@@ -30,8 +30,12 @@ dp skills read deepmd-train
 dp skills read deepmd-train references/restart.md
 ```
 
-Check the working directory, inputs and expected outputs against the
-guide. Report what the checks establish and what remains unverified.
+Check the working directory, inputs and output paths against the guide.
+For a restart, verify the checkpoint type, data identity and remaining
+budget. If a prerequisite fails, stop and identify the affected input.
+Keep the originals and diagnostics. Report the task and rank on failure,
+the batches consumed and updates completed, output locations and any
+unverified results.
 
 ## Develop DeePMD-kit
 

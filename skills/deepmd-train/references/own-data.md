@@ -156,7 +156,9 @@ interval independently of `disp_freq`.
 
 With `save_best` enabled, training retains up to `max_best_ckpt` files
 per ranking. In `best.ckpt.<id>-<step>.t-<rank>.pt`, rank 1 has the
-lowest error. On restart, keep the selected files available in
+lowest error in the current ranking. A protected restart source can
+retain an older rank suffix. Check the scoring conditions, file identifier,
+step and score before selecting a checkpoint. On restart, keep the selected files available in
 `validating.save_best_dir`. A change of metric starts
 a separate ranking when it first saves a file. If you switch back
 before then, for example after logging with `save_best` disabled,

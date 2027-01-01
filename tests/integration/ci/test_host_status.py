@@ -37,7 +37,7 @@ def test_host_exit_status(tmp_path: Path, suite: str, status: int) -> None:
     python = tmp_path / "python"
     python.write_text(
         "#!/bin/bash\n"
-        "if [[ $2 != tools.ci.shards ]]; then exit 0; fi\n"
+        "if [[ $2 != tools.ci.testing.shards ]]; then exit 0; fi\n"
         'echo "$@" >> calls\n'
         "if [[ $(wc -l < calls) != 1 ]]; then exit 0; fi\n"
         "if [[ $STATUS == 143 ]]; then kill -TERM $$; fi\n"
@@ -45,7 +45,7 @@ def test_host_exit_status(tmp_path: Path, suite: str, status: int) -> None:
     )
     python.chmod(0o755)
     result = subprocess.run(
-        [REPO_ROOT / "tools/ci/hosts.sh", suite],
+        [REPO_ROOT / "tools/ci/clients/hosts.sh", suite],
         cwd=tmp_path,
         env={
             **os.environ,

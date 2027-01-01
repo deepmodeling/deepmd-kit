@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "ops/deviation.h"
-
 #include <deepmd/c_api.h>
 
 #include <algorithm>
@@ -11,7 +9,8 @@
 #include <vector>
 
 #include "error.h"
-#include "runtime/session/layout.h"
+#include "ops/deviation/moments.h"
+#include "runtime/validation/layout.h"
 #ifdef DEEPMD_TORCH_HAS_CUDA
 #include "runtime/storage/streams.h"
 #include "runtime/storage/views.h"
@@ -21,7 +20,6 @@ namespace {
 using deepmd::require;
 using deepmd::deviation::Comparison;
 using deepmd::deviation::Member;
-using deepmd::deviation::Moments;
 using deepmd::deviation::Strides;
 using deepmd::runtime::validate;
 
@@ -36,36 +34,6 @@ Strides row_strides(const DP_Layout& layout, uint32_t axes, uint64_t width) {
   }
   return axes == 2 ? Strides{width * layout.shape[1], width}
                    : Strides{width, 0};
-}
-
-template <int Width>
-void compare_cpu(const Comparison& input,
-                 const Member* members,
-                 const char* quantity) {
-  for (uint64_t row = 0; row < input.rows; ++row) {
-    const uint64_t f = row / input.sites;
-    const uint64_t i = row % input.sites;
-    const auto atoms = input.atom_counts.data ? input.atom_counts.at(f, i) : 1;
-    require(atoms >= 0, "Expected nonnegative atom counts");
-    const bool selected =
-        atoms && (!input.selection.data || input.selection.at(f, i));
-    double value = 0.;
-    if (selected) {
-      Moments<Width> state{};
-      for (uint64_t m = 0; m < input.member_count; ++m) {
-        if (!state.add(members[m], m, f, i, atoms)) {
-          throw deepmd::Failure(DP_INVALID_ARGUMENT,
-                                "Non-finite " + std::string(quantity) +
-                                    " in member " + std::to_string(m) +
-                                    ", row " + std::to_string(row));
-        }
-      }
-      value = state.result(input.member_count, input.level);
-      require(std::isfinite(value), "Non-finite model deviation");
-    }
-    input.values.at(f, i) = value;
-    input.valid.at(f, i) = selected;
-  }
 }
 
 template <int Width>
@@ -181,7 +149,7 @@ void compare(const DP_Comparison& input, const DP_Destination& output) {
     return;
   }
 #endif
-  compare_cpu<Width>(data, members.data(), input.quantity);
+  deepmd::deviation::compare_cpu<Width>(data, members.data(), input.quantity);
 }
 }  // namespace
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "device/nv/math/reduction.cuh"
+#include "device/nv/math/scalar/reduction.cuh"
 #include "fitting.cuh"
 
 namespace deepmd::training {

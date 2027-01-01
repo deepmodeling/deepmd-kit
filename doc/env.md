@@ -1,7 +1,7 @@
 # Runtime environment variables
 
 Set these variables in the shell or job script before starting the process.
-For compiler and toolkit selection, see [Build from source](install/install-from-source.md).
+For compiler and toolkit selection, see [Build from source](/skills/deepmd-install/references/source.md).
 
 ## Select devices and CPU threads
 
@@ -19,7 +19,7 @@ A compiled `.pt2` file requires its target device.
 Use `CUDA_VISIBLE_DEVICES` to limit the devices
 visible to each job. `OMP_NUM_THREADS` sets the OpenMP thread count.
 Allocate threads per process when sharing a node. See
-[CPU threads and distributed jobs](troubleshooting/howtoset_num_nodes.md).
+[CPU threads and distributed jobs](troubleshooting/processes-and-threads.md).
 
 :::{envvar} DP_INTRA_OP_PARALLELISM_THREADS
 
@@ -53,8 +53,8 @@ positive value disables growth. Recoverable GPU memory errors can still
 reduce a batch to one frame. This also applies to full validation.
 
 For density predictions, each grid point in the current block counts as
-one additional atom per frame. If one frame exceeds device memory,
-reduce `grid_batch_size`.
+one additional atom per frame. When points can be evaluated independently,
+lower `DP_INFER_BATCH_SIZE` to reduce the initial point block for one frame.
 :::
 
 :::{envvar} DP_TEST_CHUNK_ATOMS
@@ -89,7 +89,7 @@ Keep the database unchanged while training jobs read it.
 :::{envvar} DP_NODE_TILE
 
 Set the maximum number of nodes per tile for supported inference
-kernels. The default is `131072`. Smaller tiles can reduce temporary
+readouts. The default is `131072`. Smaller tiles can reduce temporary
 memory use. Set `0` to process the entire node dimension at once.
 :::
 
@@ -98,14 +98,6 @@ memory use. Set `0` to process the entire node dimension at once.
 Set `1` to recompute DPA4 activations during eager prediction or validation,
 trading additional computation for less memory. This option is off by
 default. Compiled validation and frozen programs use their own schedules.
-:::
-
-:::{envvar} DP_CPU_MALLOC_RETAIN
-
-On systems using glibc, the native PyTorch operators allow large CPU
-memory blocks to remain available for reuse. Set `0` before loading the
-library to keep the host allocator settings. The policy affects the
-whole process, including a simulator that loads the operators.
 :::
 
 ## Choose precision and acceleration
@@ -183,11 +175,10 @@ For eager GPU inference, `0` (default) disables optional CUDA kernels,
 operations, including whole-model energy, force and virial evaluation
 for eligible models.
 
-On NVIDIA GPUs, full-neighborhood exports use level `2` even if you set
-a lower value. This includes combinations containing DPA4C. A `.pt2`
-export with DPA4 or DPA4.5 and no DPA4C honors explicit settings and
-defaults both `DP_CUDA_INFER` and {envvar}`DP_TRITON_INFER` to `2`.
-Bounded-neighborhood `.pt2` exports default to level `1`.
+When freezing for CUDA, an unset `DP_CUDA_INFER` defaults to `2`.
+Explicit levels apply to both bounded and full neighborhoods. The
+level permits implementations. Inspect the executed kernels to
+determine which ran, and the package entries to see what was exported.
 :::
 
 :::{envvar} DP_TRITON_INFER
@@ -195,7 +186,8 @@ Bounded-neighborhood `.pt2` exports default to level `1`.
 For GPU inference, `0` disables Triton operators, `1` allows general
 kernels and `2` adds shape-specific kernels. Level `3` also permits
 compensated float16 matrix products on supported DPA4 shapes with
-float32 activations and weights. Eager inference defaults to `0`.
+float32 activations and weights. The default is `0` for both eager
+inference and freezing.
 :::
 
 For DPA4 eager inference, `DP_CUTE_INFER=1` selects CuTe and
@@ -214,17 +206,17 @@ Use level `2` if the range is uncertain or the results are nonfinite.
 
 Set a positive integer to limit how many operations the compiler can
 fuse into a kernel. The default is `8`. Set it before [compiling training
-or validation](train/training-advanced.md#compile-training) or freezing
+or validation](train/execution.md#compile-training) or freezing
 a `.pt2` package. Standalone `.pt` evaluation and loading an existing
 package do not read this setting.
 :::
 
 ## Load native libraries
 
-Use the [SDK runtime](inference/cxx.md#model-runtime) with the
+Use the [SDK runtime](/skills/deepmd-simulation/references/sdk.md#model-runtime) with the
 matching LibTorch installation. Confirm the resolved library paths
 inside the job environment. For LAMMPS, follow
-[plugin discovery](install/install-lammps.md#load-the-pair-styles)
+[plugin discovery](/skills/deepmd-install/references/lammps.md#load-the-pair-styles)
 to load the pair styles.
 
 ## Diagnose execution
@@ -237,12 +229,4 @@ Select the minimum severity of PyTorch C++ messages. Choose `INFO`,
 unchanged. Set this before importing PyTorch to
 include lower-severity messages. Python warnings and exceptions are
 independent.
-:::
-
-:::{envvar} DP_PROFILER
-
-Set a writable filename prefix to log supported CUDA inference events,
-including graph capture, replay and communication. Each process appends
-records to `<prefix>.<host>.<pid>.gpu<device>.log`. Leave the variable
-unset to disable profiling.
 :::

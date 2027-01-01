@@ -2,4 +2,4 @@
 
 #define DPA4C_CPU_ISA avx2
 #define DPA4C_CPU_BLOCK 8
-#include "kernel.h"
+#include "edge_scan.h"

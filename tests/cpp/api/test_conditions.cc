@@ -155,8 +155,20 @@ void periodic_sum(const std::string& stem) {
     WaterNeighbors list(boundary);
     const auto neighbors = list.view();
     auto call = water(boundary);
-    call.frames.cell = boundary == DP_PERIODIC ? &lattice : nullptr;
     call.neighbors = &neighbors;
+    if (boundary == DP_PERIODIC) {
+      // Invertible, but too ill-conditioned for the reciprocal sum.
+      const double flat[] = {13, 0, 0, 0, 13, 0, 13, 0, 1e-6};
+      const DP_View thin{flat, lattice.layout};
+      call.frames.cell = &thin;
+      reject(DP_INVALID_ARGUMENT, [&] { session.evaluate(call); });
+      // Check the mesh bound before a generated conversion to int64.
+      const double huge[] = {1e20, 0, 0, 0, 13, 0, 0, 0, 13};
+      const DP_View unbounded{huge, lattice.layout};
+      call.frames.cell = &unbounded;
+      reject(DP_INVALID_ARGUMENT, [&] { session.evaluate(call); });
+      call.frames.cell = &lattice;
+    }
     check_frames(session.evaluate(call), reference,
                  {boundary == DP_PERIODIC ? "periodic" : "cluster"});
   }

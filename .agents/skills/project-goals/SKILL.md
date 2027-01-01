@@ -21,8 +21,9 @@ sum can still feel a force.
 Read DeePMD NPY and conforming LMDB datasets directly. Standalone
 `dp test` evaluates every original frame of each selected source once,
 in order, regardless of training repetitions. A measured zero counts.
-A missing label contributes neither an error nor a count. Changing batch
-boundaries preserves the totals and denominators of reported metrics.
+A missing optional label contributes neither an error nor a count.
+Identify the source and quantity when a required reference is missing.
+Changing batch boundaries preserves totals and denominators.
 
 ## Preserve the physics across implementations
 
@@ -44,24 +45,33 @@ stop the simulation.
 
 ## Preserve model identity and training progress
 
-Accept the core model, task, data and training sections of ordinary
-v3 `pt-expt` `input.json` files unchanged. Report unsupported settings.
-Restore the effective model definition and statistics saved in the source.
-Supported v3 `pt-expt` `.pt` files work directly for prediction, `dp test`,
-fine-tuning and freezing. Initialization and fine-tuning start fresh
-optimization. A frozen `.pt2` runs its declared deployment entries only.
+For supported training operations, accept the model, task, data and
+training sections of ordinary v3 `pt-expt` JSON inputs unchanged. Report
+unsupported settings. Supported v3 `pt-expt` `.pt` files work directly for
+prediction, `dp test`, initialization, fine-tuning and freezing. Restore
+the effective model definition and statistics. Initialization and
+fine-tuning start fresh optimization.
+
+Apply deterministic distance tie breaking when selecting neighbors and
+choose particle mesh Ewald grids per frame for both old and new weights.
+Results can differ from v3 at exact ties or when v3 used the largest grid
+in a mixed batch.
+
+A frozen `.pt2` runs only declared entries supported by the environment.
 Keep the `.pt` to transfer weights or freeze again. Deployment packages
 carry no cross-version compatibility guarantee.
 
-A shared parameter has one optimizer state. An inactive parameter stays
-untouched even when an active parameter with zero gradient would change.
-A skipped update consumes its batch without advancing the learning rate
-or weight average.
+A shared parameter has one optimizer state. Inactive rows retain their
+values and optimizer state even when an active row with zero gradient
+would change. A skipped update consumes its batch. Only successful
+updates advance the learning rate schedule and exponential moving
+average of weights.
 
 Restart requires a full v4 checkpoint. With unchanged data, settings and
 rank count, restore the random state and resume at the next unconsumed
 batch. Prefetched work may have advanced its own random streams beyond
 the committed position. Under deterministic execution the next
 update matches uninterrupted training. If the rank count changes, retain
-model and optimizer state and schedule progress, reset sampling and tell
-the user. A failed save preserves the last usable checkpoint.
+the model, optimizer state, schedule progress, training budget, epoch
+length and task probabilities. Repartition the state and restart sampling.
+Warn that frames may repeat. A failed save preserves the last usable checkpoint.

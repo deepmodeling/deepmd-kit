@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <deepmd/c_api.h>
 
-#include <algorithm>
 #include <cstring>
 #include <string>
 
 #include "api/error.h"
-#include "ops/registration.h"
+#include "ops/registration/operators.h"
+#include "runtime/exchange/domain.h"
+#include "runtime/program/binding.h"
 #include "runtime/session/session.h"
 
 #ifdef __linux__
@@ -58,24 +59,6 @@ std::string build_id() {
 #else
 std::string build_id() { return DP_BUILD_ID; }
 #endif
-
-const DP_EntryInfo& select_entry(const DP_ProgramInfo& info,
-                                 const char* id,
-                                 DP_Device device) {
-  const auto* end = info.entries + info.entry_count;
-  const auto* entry = std::find_if(info.entries, end, [id](const auto& item) {
-    return std::strcmp(id, item.entry_id) == 0;
-  });
-  if (entry == end) {
-    throw Failure(DP_UNSUPPORTED,
-                  std::string("Unknown deployment entry: ") + id);
-  }
-  if (entry->device_kind != device.kind) {
-    throw Failure(DP_UNSUPPORTED,
-                  std::string("Unsupported device for entry: ") + id);
-  }
-  return *entry;
-}
 
 }  // namespace
 
@@ -130,7 +113,8 @@ DP_Status dp_create_session(const DP_Program* program,
     require(session, "Missing session destination.");
     *session = nullptr;
     require(program && entry_id, "Expected a program and entry identifier.");
-    const auto& entry = select_entry(program->info, entry_id, device);
+    const auto& entry =
+        deepmd::runtime::select_entry(program->info, entry_id, device);
     deepmd::register_operators();
     *session = new DP_Session(*program, entry, device);
   });
@@ -141,9 +125,12 @@ DP_Status dp_submit(DP_Session* session,
                     DP_Result** result,
                     DP_Error* error) {
   return checked(error, [&] {
-    require(result, "Missing result destination.");
-    *result = nullptr;
-    require(session && call, "Expected a session and call.");
+    deepmd::runtime::Exchange exchange(call ? call->partition : nullptr);
+    exchange.prepare([&] {
+      require(result, "Missing result destination.");
+      *result = nullptr;
+      require(session && call, "Expected a session and call.");
+    });
     *result = session->submit(*call).release();
   });
 }

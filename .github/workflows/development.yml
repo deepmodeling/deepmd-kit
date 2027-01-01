@@ -36,9 +36,18 @@ jobs:
         with:
           target: ${{ inputs.target }}
           plan_artifact: ${{ inputs.plan_artifact }}
+      - name: Export the registered source tests for the GPU runner
+        if: inputs.target == 'cuda-wide'
+        run: python -m tools.ci.testing.export_ctest build/native native-tests
+      - uses: actions/upload-artifact@v7
+        if: inputs.target == 'cuda-wide'
+        with:
+          name: native-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: native-tests
+          if-no-files-found: error
       - name: Compare CTest execution with native registration
         if: inputs.target == 'native-cpu'
-        run: tools/ci/test_cc_local.sh build/native
+        run: tools/ci/testing/check_ctest.sh build/native
       - uses: actions/upload-artifact@v7
         if: always() && inputs.target == 'native-cpu'
         with:
@@ -60,6 +69,29 @@ jobs:
         with:
           target: ${{ inputs.target }}
           plan_artifact: ${{ inputs.plan_artifact }}
+
+      - uses: actions/download-artifact@v8
+        if: inputs.target == 'cuda-wide'
+        with:
+          name: native-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: native-tests
+      - name: Run the registered CUDA source tests
+        if: inputs.target == 'cuda-wide'
+        run: |
+          chmod +x native-tests/bin/*
+          site=$(dirname "$TORCH_ROOT")
+          libs="$site/deepmd/lib:$TORCH_ROOT/lib:$VIRTUAL_ENV/lib"
+          for directory in "$site"/nvidia/*/lib; do
+            if [[ -d $directory ]]; then libs="$libs:$directory"; fi
+          done
+          export LD_LIBRARY_PATH="$libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          tools/ci/testing/check_ctest.sh native-tests --source-cuda
+      - uses: actions/upload-artifact@v7
+        if: always() && inputs.target == 'cuda-wide'
+        with:
+          name: native-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+          path: native-tests/reports
+          if-no-files-found: error
 
   test_shard:
     name: Python shard

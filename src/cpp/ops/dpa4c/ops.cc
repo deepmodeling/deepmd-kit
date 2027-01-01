@@ -39,11 +39,10 @@
 // a further block of a smaller cutoff than the block before then scans the
 // edges inside it alone, and without them every further block scans the edges
 // of the first. A descriptor of one block passes none or an empty matrix, and
-// no cutoffs. A node set of a decomposed domain that holds halo
-// rows after its owned rows passes their border plan, `halo_send`,
-// `halo_swaps` and `communicator` (comm/border_exchange.h), with
-// which the operator refreshes the features of the halo rows that the
-// further blocks read; it then evaluates the owned rows alone.
+// no cutoffs. Local images follow their owners. The compact border plan
+// (`halo_send`, `halo_swaps`, zero `communicator`) refreshes their features
+// before each further block evaluates the owned rows
+// (exchange/border_exchange.h).
 //
 // The long-range operator predicts one latent charge per owned real atom.
 // It accepts spin-free descriptors and omits the magnetic-force output.
@@ -65,7 +64,7 @@
 
 #include <string>
 
-#include "ops/registration.h"
+#include "ops/registration/operators.h"
 
 void deepmd::define_dpa4c(torch::Library& library) {
   library.def(

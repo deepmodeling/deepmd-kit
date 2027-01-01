@@ -54,7 +54,7 @@ these training frames.
 ## Recalculate the reference labels
 
 [recalculate.py](recalculate.py) reads the coordinates, cells and atom
-types from `datasets/hessian-rhf/`. The [original labels](../../archive/hessian/README.md)
+types from `datasets/hessian-rhf/`. The [original labels](../../hessian-archive/README.md)
 fail a rotational consistency check and are kept separately. The script
 computes energies, forces and Hessians together with restricted Hartree–Fock
 and the STO-3G basis. It uses the negative Cartesian energy gradient

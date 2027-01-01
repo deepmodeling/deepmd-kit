@@ -91,7 +91,7 @@ The invariant width remains `neuron[-1]` times `axis_neuron`, plus `tebd_dim` wh
 
 ## Model compression
 
-[Compression](../../freeze/compress.md) requires `strip` mode and `resnet_dt` set to false.
+[Compression](/skills/deepmd-freeze/references/compression.md) requires `strip` mode and `resnet_dt` set to false.
 It tabulates the type network for any attention depth and the radial network only when `attn_layer` is zero.
 
 For an interpolated radial function, forces and virials use derivatives

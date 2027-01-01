@@ -66,7 +66,7 @@ ALL_PAIRS = "all_pairs"
 
 @dataclass(frozen=True, slots=True)
 class DomainPairs:
-    """The owned coordinates and source exchange of one open frame."""
+    """The physical node coordinates and source exchange of one open frame."""
 
     positions: Array
     exchange: FrameExchange

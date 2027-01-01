@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -64,6 +65,28 @@ void test_short_transfers() {
   }
 }
 
+void test_nonfinite_reply() {
+  std::string reply;
+  double energy = 0, force[6] = {}, virial[9] = {};
+  auto reject = [&](double& component, const char* field) {
+    for (double invalid : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()}) {
+      component = invalid;
+      try {
+        ipi::encode_forces(reply, 2, energy, force, virial);
+      } catch (const std::runtime_error& error) {
+        check(std::strstr(error.what(), field), "Incorrect failing component.");
+        continue;
+      }
+      throw std::runtime_error("Nonfinite reply accepted.");
+    }
+    component = 0;
+  };
+  reject(energy, "energy");
+  reject(force[5], "force[5]");
+  reject(virial[7], "virial[7]");
+}
+
 void test_virial_order() {
   // An isotropic potential can hide a missing transpose behind a symmetric W.
   const double virial[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -89,6 +112,7 @@ int main() {
   try {
     test_short_transfers();
     test_virial_order();
+    test_nonfinite_reply();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

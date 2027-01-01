@@ -141,7 +141,9 @@ typedef struct {
  * require cell (F,3,3), with lattice vectors as rows in angstroms. Use NULL
  * for open boundaries. For one frame, positions, pbc and cell also accept
  * (S,3), (3,) and (3,3). Query points are unsupported. Set point_offsets
- * to NULL.
+ * to NULL. Periodic cells require finite, linearly independent rows.
+ * With reciprocal-space terms, the absolute volume divided by the
+ * product of the three vector lengths must exceed 1e-6.
  *
  * CPU DP_CANDIDATES entries accept packed frames. Supply slot_offsets as
  * F+1 strictly increasing DP_INT64 boundaries from zero to C, positions
@@ -219,13 +221,13 @@ typedef struct {
   /** DP_LayoutKind selects complete frames, candidates or a spatial domain. */
   int32_t layout;
   /** Fixed extents of each compiled call. Zero denotes a dynamic axis.
-   * atom_count is the slot width, including any padding or copies. */
+   * slot_count is the slot width, including any padding or copies. */
   int64_t frame_count;
-  int64_t atom_count;
+  int64_t slot_count;
   int64_t edge_count;
   /** Lower bounds on frame count and slot width. */
   int64_t frame_min;
-  int64_t atom_min;
+  int64_t slot_min;
   const DP_Quantity* inputs;
   uint64_t input_count;
   const DP_Quantity* outputs;
@@ -309,7 +311,11 @@ typedef struct {
  * Row packets are contiguous matrices with shapes (O,D) and (H,D).
  * read_rows fills the copies in order.
  * add_to_owners adds the transpose to existing owner values, reversing any
- * relay stages. frame_sum writes the sum of equally shaped shares.
+ * relay stages. frame_sum writes the sum of equally shaped, contiguous
+ * shares. Open domains with long-range interactions also use frame_sum
+ * for DP_INT64 owner counts (size,) and floating-point source matrices
+ * (N,D) in rank order, where N is the sum of the owner counts. Empty
+ * domains participate in these reductions with zero contributions.
  *
  * Before transfers, agree returns a common DP_Status through group_status.
  * A failure takes precedence over DP_INSUFFICIENT_CAPACITY and then DP_OK.

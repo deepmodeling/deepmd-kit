@@ -52,7 +52,7 @@ For [shared type embeddings](type-embeddings.md), use [DPA-1](dpa1.md) with `att
 
 ## Model compression
 
-Check [which programs use the embedding tables](../../freeze/compress.md#choose-a-compatible-model) before timing inference.
+Check [which programs use the embedding tables](/skills/deepmd-freeze/references/compression.md#choose-a-compatible-model) before timing inference.
 Compare predictions with the checkpoint near the shortest expected distance.
 
 The equations adapt Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

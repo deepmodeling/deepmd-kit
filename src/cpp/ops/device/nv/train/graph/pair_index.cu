@@ -19,9 +19,9 @@
 #include <utility>
 #include <vector>
 
-#include "device/nv/dispatch/hw_dispatch.cuh"
-#include "device/nv/registration.h"
-#include "device/nv/train/tensors.cuh"
+#include "device/nv/dispatch/resident_grid.cuh"
+#include "device/nv/registration/operators.h"
+#include "device/nv/train/graph/tensors.cuh"
 
 namespace deepmd::training {
 namespace {

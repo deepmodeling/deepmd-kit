@@ -124,6 +124,20 @@ def test_cell_pair_identity() -> None:
         )
         assert torch.equal(fused.edge_vec[fused.edge_mask], vectors)
 
+    # At this FP32 origin, adding an image tilt to the position loses
+    # information. Each signed translation must survive exactly once.
+    point = torch.full((1, 3), 2**22, dtype=torch.float32)
+    cell = point.new_tensor([[4, 0, 0], [0, 0.75, 0], [0.1875, -0.5, 1.25]])
+    dst, src, shifts = cell_graph_builder.cell_search_ijs(point, cell, 1.85)
+    expected = [
+        [0, j, k]
+        for j in range(-2, 3)
+        for k in range(-1, 2)
+        if 0 < (0.1875 * k) ** 2 + (0.75 * j - 0.5 * k) ** 2 + (1.25 * k) ** 2 < 1.85**2
+    ]
+    assert not dst.any() and not src.any()
+    assert sorted(shifts.tolist()) == expected
+
     for count in (0, 1):
         graph = cell_graph_builder.build_neighbor_graph_fused(
             pair[:count], types[:count], None, 2.0
@@ -300,10 +314,22 @@ def test_cell_projection_and_image_limits() -> None:
     assert centers.tolist() == [0, 1] and sources.tolist() == [1, 0]
     assert images.count_nonzero() == 0
 
+    # The lattice is a frame property, including for an empty frame.
+    with pytest.raises(RuntimeError, match="invertible lattice"):
+        search(xyz[:0], torch.zeros_like(cell), 1.0)
+    unresolved = torch.tensor(
+        [[1e9, 1e9, 0], [1e9, 1e9 + 128, 0], [0, 0, 10]], dtype=torch.float32
+    )
+    with pytest.raises(RuntimeError, match="invertible lattice"):
+        search(xyz[:1].float(), unresolved, 1.0)
+
     # Bound the image search before enumerating any bin or allocating edges.
     axis = torch.eye(3, dtype=xyz.dtype)
     with pytest.raises(RuntimeError, match="image range exceeds int32"):
         search(xyz, axis, 2**31)
+    # Each reach fits independently, but their Cartesian product does not.
+    with pytest.raises(RuntimeError, match="image range exceeds int32"):
+        search(xyz, axis / 2048, 1.0)
     distant = xyz.new_tensor([[2**62, 0, 0], [-(2**62), 0, 0]])
     with pytest.raises(RuntimeError, match="image differences exceed int64"):
         search(distant, axis, 1.0)

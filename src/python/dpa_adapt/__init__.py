@@ -29,21 +29,21 @@ def _lazy_exports(namespace: dict, modules: dict[str, str]) -> Callable[[str], o
 
 
 _LAZY = {
-    "DPAConditionError": ".conditions",
-    "cross_validate": ".cv",
-    "train_test_split": ".split",
+    "DPAConditionError": ".data.errors",
+    "cross_validate": ".evaluation.cross_validation",
+    "train_test_split": ".data.split",
     "SmilesDataResult": ".data",
     "attach_labels": ".data.labels",
     "check_data": ".data",
     "convert": ".data.conversion",
     "load_dataset": ".data",
     "smiles_to_npy": ".data",
-    "DPARegressor": ".regression",
-    "FittedRegressor": ".regression",
-    "extract_descriptors": ".features",
-    "MFTFineTuner": ".mft",
-    "DPATrainer": ".trainer",
-    "NeuralModel": ".neural",
+    "DPARegressor": ".regression.estimators",
+    "FittedRegressor": ".regression.estimators",
+    "extract_descriptors": ".descriptors.extraction",
+    "MFTFineTuner": ".neural.joint_task",
+    "DPATrainer": ".neural.single_task",
+    "NeuralModel": ".neural.result",
 }
 
 __all__ = list(_LAZY)

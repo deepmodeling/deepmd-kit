@@ -33,13 +33,12 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            tools/ci
             tools/release
       - uses: actions/download-artifact@v8
         with:
           pattern: package-${{ fromJSON(needs.qualify.outputs.approval).batch }}-*
           path: packages
-      - run: python3 tools/ci/release.py
+      - run: python3 tools/release/check_batch.py
       - &lookup
         name: Check published bytes before each upload attempt
         id: lookup

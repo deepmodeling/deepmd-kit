@@ -65,5 +65,5 @@ can give the same total virial.
 
 ## Model compression
 
-To prepare the example for compression, set `repinit.tebd_input_mode` to `strip` before training. This separates type and radial embeddings so the type contribution can be precomputed and the radial function tabulated. Keep `repinit.resnet_dt` false. [Verify the compressed program](../../freeze/compress.md#choose-a-compatible-model)
+To prepare the example for compression, set `repinit.tebd_input_mode` to `strip` before training. This separates type and radial embeddings so the type contribution can be precomputed and the radial function tabulated. Keep `repinit.resnet_dt` false. [Verify the compressed program](/skills/deepmd-freeze/references/compression.md#choose-a-compatible-model)
 on representative structures before measuring performance.

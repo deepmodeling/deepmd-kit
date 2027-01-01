@@ -20,7 +20,7 @@ build:
           - cmake/**/*
           - "{src/cpp,src/integrations,tests}/**/{CMakeLists.txt,*.cmake,*.cmake.in}"
           - pyproject.toml
-          - tools/{build,ci,release}/**/*
+          - tools/{build,ci,release,docker}/**/*
           - .devcontainer/**/*
           - .github/actions/{setup-cuda,install-wheel,record,build-wheel,python-suite}/action.yml
           - .github/workflows/{ci,target,development,cuda_request,publish}.yml
@@ -51,7 +51,9 @@ CUDA:
           - src/python/deepmd/execution/kernels/**/*
           - src/python/deepmd/integrations/nvalchemi/**/*
           - tests/python/execution/kernels/**/*.py
-          - tests/integration/packaging/test_{neighbor_search,cuda_execution}.py
+          - tests/python/geometry/search/test_periodic_backends.py
+          - tests/integration/packaging/wheel/{test_cuda_execution,check_cuda}.py
+          - tests/integration/workflows/test_cuda_checkpoint.py
           - tests/integration/distributed/test_{nvalchemi,vesin}.py
           - tests/integration/nvalchemi/**/*.py
           - tests/integration/mpi/**/*.py

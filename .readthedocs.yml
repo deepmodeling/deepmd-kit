@@ -9,6 +9,6 @@ build:
     post_install:
       - python -m pip install "pip>=25.1"
       - python -m pip install --group docs .
-sphinx:
-  configuration: doc/conf.py
-  fail_on_warning: true
+    build:
+      html:
+        - python -m sphinx -E -W --keep-going -c doc/sphinx -b html doc "$READTHEDOCS_OUTPUT/html"

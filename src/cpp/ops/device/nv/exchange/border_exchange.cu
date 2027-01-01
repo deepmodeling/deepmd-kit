@@ -13,7 +13,7 @@ namespace {
 constexpr int kThreads = 128;
 
 // Each lane owns disjoint columns. Aligned feature fields transfer four
-// float32 values at once. A packet can start at an arbitrary scalar offset,
+// float32 values at once. A field can start at an arbitrary scalar offset,
 // and a scalar field need not have a vector-aligned stride.
 template <class T, bool Add, int Lanes>
 __device__ __forceinline__ void copy_row(const T* source,
@@ -96,8 +96,8 @@ void exchange_rows_cuda(BorderRows<T> source,
                         int count,
                         bool add,
                         cudaStream_t stream) {
-  // An aligned FP32 packet with 512 columns supplies one float4 per
-  // thread. Short packets preserve the parallelism of four rows per CTA.
+  // An aligned FP32 field with 512 columns supplies one float4 per
+  // thread. Short fields preserve the parallelism of four rows per CTA.
   const auto launch = [&](auto lanes) {
     constexpr int n = decltype(lanes)::value;
     constexpr int rows = kThreads / n;

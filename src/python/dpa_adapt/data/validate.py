@@ -16,7 +16,7 @@ import numpy as np
 from dpa_adapt.data.errors import (
     DPADataError,
 )
-from dpa_adapt.data.loader import (
+from dpa_adapt.data.systems import (
     BOX_DET_TOLERANCE,
     _get_source,
     _system_sets,

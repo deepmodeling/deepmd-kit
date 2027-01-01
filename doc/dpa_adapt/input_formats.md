@@ -10,6 +10,10 @@ directory itself. In Python, `dpa_adapt.load_dataset` expands glob
 patterns in strings. Use a `pathlib.Path` for a literal directory name
 such as `Path("sys[01]")`.
 
+For fixed-feature commands each directory includes its nested systems.
+Requesting both a parent and a child counts the child twice. File paths
+in a list resolve relative to the directory where the command starts.
+
 Check the structures before fitting.
 
 ```sh
@@ -59,8 +63,20 @@ uses the supplied training array in sorted system order. Use `--overwrite`
 to replace an existing column explicitly.
 
 ```sh
-cp -R datasets/qm9/gap/train labeled &&
-dpa-adapt data attach-labels --data labeled --head gap --overwrite --values datasets/qm9/gap/train_labels.npy
+test ! -e labeled && cp -R datasets/qm9/gap/train labeled &&
+dpa-adapt data attach-labels --data labeled --head gap_copy --values datasets/qm9/gap/train_labels.npy &&
+python - <<'PY'
+from pathlib import Path
+
+import numpy as np
+
+values = np.load("datasets/qm9/gap/train_labels.npy")
+for system, expected in zip(sorted(Path("labeled").glob("sys_*")), values, strict=True):
+    folder = system / "set.000"
+    original = Path("datasets/qm9/gap/train") / system.name / "set.000/gap.npy"
+    np.testing.assert_array_equal(np.load(folder / "gap_copy.npy").ravel(), np.ravel(expected))
+    assert (folder / "gap.npy").read_bytes() == original.read_bytes()
+PY
 ```
 
 For one system the first axis indexes all original frames. The command
@@ -77,9 +93,8 @@ from dpa_adapt import attach_labels
 
 attach_labels(
     "labeled",
-    {"property_name": "gap", "task_dim": 1, "unit": "eV"},
+    {"property_name": "gap_ev", "task_dim": 1, "unit": "eV"},
     np.load("datasets/qm9/gap/train_labels.npy"),
-    overwrite=True,
 )
 ```
 

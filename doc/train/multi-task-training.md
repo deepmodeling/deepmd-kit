@@ -7,7 +7,7 @@ Use separate tasks when datasets have different targets for the same geometry, f
 Work from the root of a fresh copy of `examples/` in the source repository. The DPA4C Nano example assigns `datasets/water/train/0` to `water_1` and `datasets/water/train/2` to `water_2`.
 
 ```bash
-dp train training/multitask/input.json -o multitask.out.json &&
+DEVICE=cpu dp train training/multitask/input.json -o multitask.out.json &&
 dp show multitask/model.ckpt-4.pt model-branch --json &&
 dp test -m multitask/model.ckpt-4.pt --task water_2 --train-data training/multitask/input.json
 ```
@@ -59,19 +59,19 @@ A shared charge network uses common input statistics. Each network assigns its o
 
 ## Allocate the training steps
 
-With a fixed `training.numb_steps`, choose how to sample a task before selecting a [batch within that task](training-advanced.md#choose-batches).
+With a fixed `training.numb_steps`, choose how to sample a task before selecting a [batch within that task](sampling.md#choose-batches).
 
 - For fixed proportions, set {dargs:argument}`training.model_prob <multi-task/training/model_prob>` to a weight for every task. Weights must be nonnegative with a positive sum. The example gives both tasks equal probability. A short run can still select them an unequal number of times.
-- For the same expected number of [nominal epochs](training-advanced.md#choose-batches), omit `model_prob` and set `model_prob_policy` to `"epoch_length"`. The per-process batch counts, filtering and within-task sampling probabilities determine the nominal epoch lengths.
+- For the same expected number of [nominal epochs](sampling.md#choose-batches), omit `model_prob` and set `model_prob_policy` to `"epoch_length"`. The per-process batch counts, filtering and within-task sampling probabilities determine the nominal epoch lengths.
 - With neither setting, task weights count NPY systems and retained LMDB frames. Group sizes add without weighting by group probability.
 
 To set a different target number of epochs for each task, use {dargs:argument}`training.num_epoch_dict <multi-task/training/num_epoch_dict>` in place of `numb_steps` and `model_prob`. For task $t$ let $e_t$ be its positive epoch target and $b_t$ its nominal batches per epoch. The total run length is $\lceil\sum_t e_t b_t\rceil$ steps and the sampling probability is $e_t b_t/\sum_j e_j b_j$.
 
-For synchronized or independent task selection across processes, see [distributed training](parallel-training.md).
+For synchronized or independent task selection across processes, see [distributed training](/skills/deepmd-train/references/distributed.md).
 
 ## Resume the run or take one head
 
-To replay steps 3 and 4 of this example, stay at the example root so the
+To replay steps 3 and 4, keep `DEVICE=cpu` and stay at the example root so the
 data paths still point to the original systems. Follow **Replay a water
 update** in `dp skills read deepmd-train references/restart.md`. Read
 `multitask.out.json` in place of `out.json` in the Python block and
@@ -79,7 +79,7 @@ pass `--restart multitask/model.ckpt-2.pt` to `dp train`. Compare
 `replay/lcurve.out` with the final two rows of `multitask.out`,
 including the sampled tasks.
 
-[Restart all tasks](training-advanced.md#resume-training) in their original `model_dict` order. Preserve their sharing and sampling choices. For a single output, select the task by name or alias when [fine-tuning](finetuning.md#fine-tuning-from-a-multi-task-pre-trained-model) or [freezing](../freeze/freeze.md). A frozen single-head model already identifies the selected weights.
+[Restart all tasks](/skills/deepmd-train/references/restart.md#resume-with-the-same-samples) in their original `model_dict` order. Preserve their sharing and sampling choices. For a single output, select the task by name or alias when [fine-tuning](finetuning.md#fine-tuning-from-a-multi-task-pre-trained-model) or [freezing](../freeze/freeze.md). A frozen single-head model already identifies the selected weights.
 
 ## Multi-task input reference
 

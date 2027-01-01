@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#include "device/nv/train/program.cuh"
+#include "device/nv/train/traversal/program.cuh"
 
 namespace deepmd::training {
 

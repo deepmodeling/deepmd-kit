@@ -4,7 +4,8 @@
 [`dp_ipi` client](../install/install-ipi.md) supplies energy, forces and
 virial at the positions and cell requested by the server.
 
-Choose a periodic CPU entry that accepts positions and cell in `float64`
+Follow the [i-PI guide](/skills/deepmd-simulation/references/ipi.md) to
+start the server and client. Choose a periodic CPU entry that accepts positions and cell in `float64`
 and atom types in `int64`. The entry must return energy, forces and virial
 in `float64`. The model weights can use a different precision. For any
 additional condition, the program must declare a default or fixed value
@@ -13,7 +14,7 @@ appropriate for every frame.
 ## Run two steps with water
 
 Run both commands on the same host from the extracted `water/` directory
-of the {ref}`water example <water-example>` or a copy of `examples/` from
+of the {doc}`water example </examples/quickstart/README>` or a copy of `examples/` from
 a source checkout. Keep the [frozen CPU model](../freeze/freeze.md)
 `model.pt2` beside `deployment/`. The example includes these three files.
 
@@ -22,7 +23,7 @@ a source checkout. Keep the [frozen CPU model](../freeze/freeze.md)
 - {download}`water.json <../../examples/deployment/ipi/water.json>` connects the client to this simulation.
 
 Run the [two-terminal example](/examples/deployment/ipi/README.md).
-Compare the first potential energy with the [Python prediction](../inference/python.md#predict-one-periodic-frame)
+Compare the first potential energy with the [Python prediction](/skills/deepmd-predict/references/model-artifacts.md#predict-one-periodic-frame)
 for the same 192-atom cell. Use a validated potential for physical sampling.
 
 ## Match the client to your simulation
@@ -34,7 +35,9 @@ language: json
 ```
 
 `graph_file` names the model compiled for the client device. `coord_file`
-supplies the atom count and names in server order. Put only the positive
+supplies the real atom count and names in server order. Check the
+selected entry’s slot capacity separately. Keep padding out of the XYZ
+file. Put only the positive
 integer atom count on the first line of the XYZ file and a comment on
 the second line. Each atom record contains the name followed by 3, 6 or 9
 fields. The client maps each name through `atom_type`, whose values are

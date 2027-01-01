@@ -7,9 +7,9 @@ your data.
 
 ## Inspect one VASP frame
 
-Run the [VASP conversion example](/examples/training/conversion/README.md) from a fresh copy of `examples/`.
+Run the [VASP conversion example](/examples/vasp_to_npy/README.md) from a fresh copy of `examples/`.
 
-```{literalinclude} ../../examples/training/conversion/convert.py
+```{literalinclude} ../../examples/vasp_to_npy/convert.py
 ---
 language: python
 ---
@@ -33,5 +33,5 @@ Convert each partition to its own [system](system.md). Set
 to the corresponding paths. The `set_size` argument of
 `system.to("deepmd/npy", path, set_size=2000)` limits the number of frames
 in each on-disk set. Splitting one system into sets alone does not create
-an independent validation sample. Check [storage and paths](data-conv.md)
+an independent validation sample. Check [storage and paths](storage.md)
 before [starting training](../train/training.md).

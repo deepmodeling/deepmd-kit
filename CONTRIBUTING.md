@@ -26,9 +26,9 @@ A concrete example helps others assess the effects on existing models.
 
 Create a branch from the current `master` of
 [deepmodeling/deepmd-kit](https://github.com/deepmodeling/deepmd-kit).
-Follow the [source installation guide](doc/install/install-from-source.md)
+Follow the [source installation guide](skills/deepmd-install/references/source.md)
 to prepare an isolated Python environment and compiler. For a specific
-device, follow the [PyTorch setup](doc/install/install-from-source.md#select-a-pytorch-build)
+device, follow the [PyTorch setup](skills/deepmd-install/references/source.md#select-a-pytorch-build)
 and apply the indicated build options to the following editable install.
 Run it from the repository root to include the test dependencies.
 
@@ -73,7 +73,8 @@ skip reasons.
 - For [CI and packaging](doc/development/cicd.md), check which tests,
   artifacts and devices were used. Reproduce the affected selection locally
   when possible.
-- For [documentation](doc/README), build and preview the site. Run edited
+- For [documentation](doc/README), run the strict Sphinx build and check links.
+  Preview the site and run edited
   commands and code samples in the documented working directory.
 
 Return to the repository root and remove your temporary files after

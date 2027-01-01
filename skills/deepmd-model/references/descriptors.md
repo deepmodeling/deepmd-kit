@@ -31,6 +31,10 @@ statistics pass enabled and inspect the resolved values. Repeat the
 measurement at every distinct cutoff. On restart, `auto` reuses the
 saved capacities. Keep explicit counts consistent with the checkpoint.
 
+For each LMDB source the survey samples up to 2,000 eligible frames
+without replacement. Denser environments may occur outside this sample.
+Check representative high-density structures before choosing a capacity.
+
 ## Train a DeepPot-SE model
 
 The SE-A descriptor `se_e2_a` uses both radial and directional inputs.

@@ -8,13 +8,13 @@ from pathlib import (
 
 import pytest
 
-from tools.ci.gate import (
+from tools.ci.results.receipts import (
     _verify_mpi,
 )
-from tools.ci.shards import (
+from tools.ci.testing.shards import (
     run_suite,
 )
-from tools.ci.verify import (
+from tools.ci.testing.verify_suite import (
     verify_suite,
 )
 
@@ -97,6 +97,18 @@ def test_shard_evidence(tmp_path: Path, suite: tuple[Path, dict, dict]) -> None:
     history["timings"]["seconds"] = dict.fromkeys(single["selected"], 30)
     cache = tmp_path / "history.json"
     cache.write_text(json.dumps(history))
+
+    # A history with two workers can shrink to one file before collection.
+    # In that case the first job owns the tests and needs no second worker.
+    single_file = tmp_path / "single-file"
+    spec = plan["targets"]["portable"]["suites"]["science"]
+    paths = spec["paths"]
+    spec["paths"] = paths[:1]
+    assert run_suite(*job, single_file, history=cache, slots=2) == 0
+    inline = json.loads((single_file / "assignment.json").read_bytes())
+    assert inline["independent_seconds"] == 0
+    assert (single_file / "report-1.json").exists()
+    spec["paths"] = paths
 
     split = tmp_path / "split"
     assert run_suite(*job, split, history=cache, slots=2) == 0

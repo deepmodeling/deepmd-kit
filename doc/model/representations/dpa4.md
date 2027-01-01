@@ -78,10 +78,10 @@ For DPA4.5 training across tasks, chemical elements or frame states, add `"moe":
 
 To resume training, keep the full checkpoint with its active router, the training input and the original software environment. For inference or initialization, merge the experts into a weights-only file for the desired task and electronic state.
 
-Run the {download}`two-task example <../../../examples/training/experts/input.json>` from a fresh copy of the source tree's `examples/` directory. The example trains for four steps.
+Run the {download}`two-task example <../../../examples/training/multitask/experts.json>` from a fresh copy of the source tree's `examples/` directory. The example trains for four steps.
 
 ```bash
-dp train training/experts/input.json -o experts.out.json &&
+dp train training/multitask/experts.json -o experts.out.json &&
 dp moe-merge experts/model.ckpt-4.pt --task water_1 --elements O H --charge-spin 0 1 -o experts/water_1.pt &&
 dp test -m experts/water_1.pt -s datasets/water/validation
 ```
@@ -94,7 +94,7 @@ During training, `mat_prob` controls the fraction of frames evaluated with share
 
 ## Inference precision and performance
 
-[Mixed-precision training](../../train/training-advanced.md#mixed-precision) is off by default. Enable it with `training.enable_amp` on supported GPUs. Choose inference precision independently at export. For [feature extraction](../../inference/embedding.md) from a spin-free model, keep the checkpoint.
+[Mixed-precision training](../../train/execution.md#mixed-precision) is off by default. Enable it with `training.enable_amp` on supported GPUs. Choose inference precision independently at export. For [feature extraction](/skills/deepmd-predict/references/features.md) from a spin-free model, keep the checkpoint.
 
 [Freeze](../../freeze/freeze.md) an energy checkpoint on the target device type with the default neighborhood selection. DPA4 and DPA4.5 require full neighborhoods and use ordinary freezing without `--compress`. For force-sensitive simulations, keep `DP_TF32_INFER` and `DP_AMP_INFER` at `0` during export. Changing these settings after export requires rebuilding the `.pt2`. Compare energies, forces and virials on the same frames before and after export.
 

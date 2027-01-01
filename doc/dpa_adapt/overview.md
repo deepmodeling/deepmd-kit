@@ -87,13 +87,13 @@ error. Ridge and a single MLP provide point estimates only.
 ## Train a neural property head
 
 `frozen_head` trains the new fitting network while keeping the source
-descriptor fixed. Choose `finetune` to update both. Supply separate
+descriptor in inference mode, including its element-specific weights. Choose `finetune` to update both. Supply separate
 validation systems and use a fresh `output_dir` for each experiment.
 
 Each call to `fit` starts an experiment. The returned `NeuralModel`
 identifies the numbered online checkpoint published by this run. The
 output directory also holds `result.json` with the checkpoint path,
-SHA-256 digest, downstream task, output name and width, consumed batches
+SHA-256 digest, downstream task, output name, width, declared units, consumed batches
 and applied updates. A run without a newly published checkpoint cannot
 supply a fitted model.
 
@@ -164,7 +164,7 @@ selected energy task unless `type_map` is supplied. Keep the original
 element order for a switched pair table.
 
 For a property target, the auxiliary and downstream
-[batch sizes](../train/training-advanced.md#choose-batches) default to
+[batch sizes](../train/sampling.md#choose-batches) default to
 `auto:128` and `auto:512`, respectively. For an energy target, both
 default to `batch_size`. Override either with `aux_batch_size` or
 `downstream_batch_size`.
@@ -174,6 +174,7 @@ default to `batch_size`. Override either with `aux_batch_size` or
 | `property`      | Fresh head supervised by `property_name`                                     | `aux_prob`, `1 - aux_prob`               | `property`                |
 | `ener`          | Transferred energy fitting network with energy, force and virial supervision | `aux_prob`, `1`                          | `DOWNSTREAM`              |
 
+The fitted auxiliary task is named `auxiliary` regardless of the source task name.
 The trainer normalizes the weights to choose a task at each step. At the
 default `aux_prob` of 0.5, the probability of drawing the auxiliary task
 is 1/2 for a property target and 1/3 for an energy target.

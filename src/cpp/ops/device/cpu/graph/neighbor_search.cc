@@ -6,6 +6,8 @@
 // rows. The differentiable path returns image shifts. Inference reuses
 // displacements from the search and builds both CSR views.
 
+#include "neighbor_search.h"
+
 #include <ATen/Parallel.h>
 #include <torch/torch.h>
 
@@ -16,8 +18,9 @@
 #include <vector>
 
 #include "graph/cell_grid.h"
-#include "group.h"
-#include "ops/registration.h"
+#include "graph/lattice.h"
+#include "ops/registration/operators.h"
+#include "source_rows.h"
 
 namespace deepmd {
 namespace {
@@ -34,27 +37,6 @@ struct SearchGrid : graph::CellGrid<std::int64_t> {
   bool periodic = false;
 };
 
-/// Invert a 3x3 row-major matrix; throws when the lattice is degenerate.
-void invert3(const double* matrix, double* inverse, const char* op) {
-  const double a = matrix[0], b = matrix[1], c = matrix[2];
-  const double d = matrix[3], e = matrix[4], f = matrix[5];
-  const double g = matrix[6], h = matrix[7], i = matrix[8];
-  const double determinant =
-      a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-  TORCH_CHECK(std::abs(determinant) > 0.0, op,
-              ": the lattice matrix is singular");
-  const double scale = 1.0 / determinant;
-  inverse[0] = (e * i - f * h) * scale;
-  inverse[1] = (c * h - b * i) * scale;
-  inverse[2] = (b * f - c * e) * scale;
-  inverse[3] = (f * g - d * i) * scale;
-  inverse[4] = (a * i - c * g) * scale;
-  inverse[5] = (c * d - a * f) * scale;
-  inverse[6] = (d * h - e * g) * scale;
-  inverse[7] = (b * g - a * h) * scale;
-  inverse[8] = (a * e - b * d) * scale;
-}
-
 /**
  * @brief Choose the cell divisions and the image reach for one lattice.
  *
@@ -64,14 +46,23 @@ void invert3(const double* matrix, double* inverse, const char* op) {
  * reach grows instead, so a cell smaller than the cutoff is searched over as
  * many images as it takes.
  */
-SearchGrid make_periodic_grid(const double* lattice,
+SearchGrid make_periodic_grid(const torch::Tensor& cell,
                               std::int64_t atom_count,
                               double rcut,
                               const char* op) {
   SearchGrid grid;
   grid.periodic = true;
+  const auto host = cell.to(torch::kFloat64).contiguous();
+  const auto* lattice = host.const_data_ptr<double>();
   std::copy(lattice, lattice + 9, grid.lattice);
-  invert3(lattice, grid.inverse, op);
+  const auto precision = cell.scalar_type() == torch::kFloat32
+                             ? std::numeric_limits<float>::epsilon()
+                             : std::numeric_limits<double>::epsilon();
+  TORCH_CHECK(graph::valid_lattice(lattice, false, grid.inverse, precision), op,
+              ": expected a finite, invertible lattice matrix");
+  if (!atom_count) {
+    return grid;
+  }
   // The perpendicular width along a direction is the volume divided by the
   // area of the opposite face, which the inverse already encodes: the norm of
   // its corresponding column is one over that width.
@@ -80,7 +71,7 @@ SearchGrid make_periodic_grid(const double* lattice,
     const double gx = grid.inverse[axis];
     const double gy = grid.inverse[3 + axis];
     const double gz = grid.inverse[6 + axis];
-    width[axis] = 1.0 / std::sqrt(gx * gx + gy * gy + gz * gz);
+    width[axis] = 1.0 / std::hypot(gx, gy, gz);
     TORCH_CHECK(std::isfinite(width[axis]) && width[axis] > 0, op,
                 ": invalid lattice width on axis ", axis);
   }
@@ -203,6 +194,9 @@ Buckets bucket_atoms(const SearchCoordinates& coordinates,
   }
   if (grid.periodic) {
     // A shift combines the winding difference with the candidate bin's wrap.
+    // The table of candidate bins has the same signed 32-bit index range
+    // as the sorted image table. Division avoids overflowing its extent.
+    std::int64_t remaining = std::numeric_limits<std::int32_t>::max();
     for (int axis = 0; axis < 3; ++axis) {
       const auto span = static_cast<std::uint64_t>(upper[axis]) -
                         static_cast<std::uint64_t>(lower[axis]);
@@ -210,7 +204,9 @@ Buckets bucket_atoms(const SearchCoordinates& coordinates,
       TORCH_CHECK(
           span <= std::numeric_limits<std::int64_t>::max() - grid.reach[axis],
           "Lattice image differences exceed int64 on axis ", axis);
+      remaining /= 2 * grid.reach[axis] + 1;
     }
+    TORCH_CHECK(remaining > 0, "Lattice image range exceeds int32");
   }
   for (std::int64_t cell = 0; cell < cell_count; ++cell) {
     buckets.start[cell + 1] += buckets.start[cell];
@@ -337,7 +333,7 @@ PreparedSearch prepare_search(const char* op,
   TORCH_CHECK(coord.scalar_type() == torch::kFloat64 ||
                   coord.scalar_type() == torch::kFloat32,
               op, ": coord must be float32 or float64");
-  if (prepared.atom_count == 0) {
+  if (!periodic && !prepared.atom_count) {
     return prepared;
   }
   const auto position = coord.to(torch::kFloat64).contiguous();
@@ -354,9 +350,10 @@ PreparedSearch prepare_search(const char* op,
   const double radius =
       rcut + 8 * std::numeric_limits<double>::epsilon() * scale;
   if (periodic) {
-    const auto host_cell = cell.to(torch::kFloat64).contiguous();
-    prepared.grid = make_periodic_grid(host_cell.const_data_ptr<double>(),
-                                       prepared.atom_count, radius, op);
+    prepared.grid = make_periodic_grid(cell, prepared.atom_count, radius, op);
+    if (!prepared.atom_count) {
+      return prepared;
+    }
   } else {
     prepared.grid = make_nonperiodic_grid(values, prepared.atom_count, radius);
   }

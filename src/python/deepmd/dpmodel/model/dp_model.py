@@ -322,7 +322,7 @@ class DPModelBase:
             conditions.pop("aparam", None)
         learned = learned_atomic_models(atomic)
         training = getattr(self, "training", False)
-        mat_terms = tuple(term.has_experts() for term in learned) if training else ()
+        mat_terms = tuple(term.samples_mat() for term in learned) if training else ()
         observe = training and any(
             (clamp := getattr(term.descriptor, "contact_clamp", None)) is not None
             and not clamp.frozen

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -9,6 +10,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -124,6 +126,35 @@ void write_strided_force(deepmd::Session& session,
   pending.get();
 }
 
+void pinned_cells(deepmd::Session& session, DP_Call call, cudaStream_t stream) {
+  // Delay production so a premature host read observes the wrong lattice.
+  double* data;
+  check(cudaMallocHost(reinterpret_cast<void**>(&data), 9 * sizeof(double)));
+  std::unique_ptr<double, decltype(&cudaFreeHost)> storage(data, cudaFreeHost);
+  DP_View lattice{data, call.frames.cell->layout};
+  lattice.layout.device = {DP_CPU, 0};
+  call.frames.cell = &lattice;
+  Buffer<double, 9> staged;
+  staged.upload({2.6, 3.2, 4.3, 2.6, 3.2, 4.3, 2.3, 4.5, 1.4});
+  auto produce = [&] {
+    check(cudaLaunchHostFunc(stream, delay, nullptr));
+    check(cudaMemcpyAsync(data, staged.data, 9 * sizeof(double),
+                          cudaMemcpyDeviceToHost, stream));
+  };
+  std::fill_n(data, 9, 0.);
+  data[0] = data[4] = data[8] = 10.;
+  produce();
+  try {
+    session.submit(call);
+    throw std::runtime_error("A singular pinned cell was accepted.");
+  } catch (const deepmd::Error& error) {
+    require(error.status == DP_INVALID_ARGUMENT, "Unexpected lattice error.");
+  }
+  staged.upload({-10., 0., 0., 0., 10., 0., 0., 0., 10.});
+  produce();
+  session.evaluate(call);
+}
+
 void run(const char* path) {
   int count;
   check(cudaGetDeviceCount(&count));
@@ -136,7 +167,7 @@ void run(const char* path) {
   Buffer<int64_t, 3> types;
   Buffer<uint8_t, 3> mask;
   Buffer<double, 19> retained;
-  Buffer<double, 1> delayed;
+  Buffer<double, 1> delayed, energy;
   std::array<double, 9> xyz{5.9572, 5., 5., 5., 5., 5., 4.76, 5.927, 5.};
   initial.upload(xyz);
   xyz[0] += 0.05;
@@ -234,6 +265,7 @@ void run(const char* path) {
           "The session changed the caller's current device.");
   check(cudaSetDevice(0));
 
+  pinned_cells(session, call, producer.handle);
   Buffer<double, 18> strided;
   write_strided_force(session, call, reader.handle, strided);
 
@@ -242,7 +274,7 @@ void run(const char* path) {
   // input copy in both cases so reading before the producer gives the
   // warm-up geometry instead of the requested one.
   std::optional<Gate> production;
-  if (entry->frame_count > 0 && entry->atom_count > 0 &&
+  if (entry->frame_count > 0 && entry->slot_count > 0 &&
       (entry->layout == DP_PADDED || entry->edge_count > 0)) {
     production.emplace(producer.handle);
   } else {
@@ -254,6 +286,11 @@ void run(const char* path) {
 
   if (production) {
     first.wait(&consume);
+    // A second producer must enqueue behind the first without waiting on
+    // the host. Both calls borrow the same unmodified input.
+    call.stream = &consume;
+    session.submit(call).release(&consume);
+    call.stream = &submit;
     production->open = true;
     require(!production->timeout, "The stream dependency blocked the host.");
   }
@@ -307,8 +344,20 @@ void run(const char* path) {
   auto second = session.submit(call);
   second.wait(nullptr);
   gate.open = true;
-  session.close();
   require(!gate.timeout, "Submission waited for an unrelated result reader.");
+
+  // A retained result owns its storage independently of the session.
+  double expected_energy;
+  check(cudaMemcpy(&expected_energy, second.get_output("energy").values.data,
+                   sizeof(double), cudaMemcpyDeviceToHost));
+  Gate outstanding(reader.handle);
+  second.wait(&consume);
+  check(cudaMemcpyAsync(energy.data, second.get_output("energy").values.data,
+                        sizeof(double), cudaMemcpyDeviceToDevice,
+                        reader.handle));
+  session.close();
+  outstanding.open = true;
+  require(!outstanding.timeout, "Session close waited for a retained result.");
   const auto force = second.get_output("force");
   require(force.values.data == forces.data && force.valid &&
               force.valid->data == mask.data,
@@ -340,6 +389,11 @@ void run(const char* path) {
   require(std::abs(data[1] - next[0]) > 1e-7,
           "Changing one coordinate did not change the retained force.");
   second.release(&consume);
+  double observed_energy;
+  check(cudaMemcpy(&observed_energy, energy.data, sizeof(double),
+                   cudaMemcpyDeviceToHost));
+  require(observed_energy == expected_energy,
+          "Closing a session invalidated a retained energy.");
   for (auto value : data) {
     std::cout << std::setprecision(17) << value << ' ';
   }

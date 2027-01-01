@@ -94,7 +94,7 @@ To try virtual sites with SE-A, replace `native` with `virtual` in both
 commands. The input `properties/spin/virtual.json` uses the same data and
 a nickel displacement scale of 0.314 Å/$\mu_B$.
 
-For [Python inference](../../inference/python.md), put the moments in
+For [Python inference](/skills/deepmd-predict/references/model-artifacts.md), put the moments in
 `AtomicFrames.conditions` under `spin`. Request `force_mag` from the
 session. The magnetic forces have shape `(nframes, natoms, 3)` in eV/μB.
 Select sites with `result.valid("force_mag")`, a boolean array with

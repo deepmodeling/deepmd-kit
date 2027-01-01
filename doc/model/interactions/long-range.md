@@ -4,10 +4,10 @@ Use `model.long_range` with a [DPA4 or DPA4.5](../representations/dpa4.md) or [D
 
 ## Train on a periodic system
 
-Run the {download}`periodic water input <../../../examples/training/long_range/input.json>` from a fresh copy of the source tree's `examples/` directory. It uses a DPA4C Nano energy model with a latent Ewald summation kernel and a neutral charge constraint.
+Run the {download}`periodic water input <../../../examples/training/water/long_range.json>` from a fresh copy of the source tree's `examples/` directory. It uses a DPA4C Nano energy model with a latent Ewald summation kernel and a neutral charge constraint.
 
 ```bash
-dp train training/long_range/input.json &&
+dp train training/water/long_range.json &&
 dp test -m long_range/model.ckpt-2.pt -s datasets/water/validation
 ```
 
@@ -90,7 +90,7 @@ comparing the same checkpoint and frames with each change in isolation.
 
 ## Training and inference
 
-Use the [energy loss](../outputs/energy.md). For periodic models with the PME mesh, [training compilation](../../train/training-advanced.md#compile-training) is optional on CPU. Use `.pt` directly for prediction and freeze to `.pt2` for deployment. DPA4C compression tabulates the descriptor and retains the charge network.
+Use the [energy loss](../outputs/energy.md). For periodic models with the PME mesh, [training compilation](../../train/execution.md#compile-training) is optional on CPU. Use `.pt` directly for prediction and freeze to `.pt2` for deployment. DPA4C compression tabulates the descriptor and retains the charge network.
 
 ### Compatible combinations
 
@@ -102,7 +102,7 @@ Use the [energy loss](../outputs/energy.md). For periodic models with the PME me
 
 Select a CUDA device for freezing and compare energy, forces and
 virial with the source for the same cells and states. Device support
-for [compression](../../freeze/compress.md) and the availability of
+for [compression](/skills/deepmd-freeze/references/compression.md) and the availability of
 periodic long-range calculations are separate requirements.
 
 ### LAMMPS

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <new>
+#include <tuple>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -21,7 +22,25 @@
 #include "dpa4c/geometry.h"
 #include "graph/pair_potential.h"
 
+namespace at {
+class Tensor;
+}
+namespace deepmd_dpa4c {
+struct Payload;
+}
+
 namespace deepmd_dpa4c_cpu {
+
+std::tuple<at::Tensor, at::Tensor> evaluate(const at::Tensor& edge_vec,
+                                            deepmd_dpa4c::Payload model);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> pullback(
+    const at::Tensor& descriptor_gradient,
+    const at::Tensor& state,
+    const at::Tensor& edge_vec,
+    deepmd_dpa4c::Payload model,
+    const at::Tensor& pair_table,
+    const at::Tensor& pair_seed);
 
 using deepmd::kPairRow;
 

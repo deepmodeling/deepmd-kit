@@ -9,7 +9,7 @@ class PairDeepMDKokkos : public PairDeepMD, public KokkosBase {
  public:
   PairDeepMDKokkos(LAMMPS*, ModelStyle);
   void init_style() override;
-  void prepare_frame() override;
+  int64_t prepare_frame(const StepParameters&) override;
   deepmd::Result submit_member(int index,
                                const OutputRequest&,
                                const StepParameters&) override;
@@ -43,6 +43,8 @@ class PairDeepMDKokkos : public PairDeepMD, public KokkosBase {
   std::vector<Indices> type_maps;
   AtomMapping mapping;
   bool compact = false;
+  double candidate_radius = 0.;
+  int64_t edge_count = 0;
   DeviceField forces, magnetic_forces;
   Kokkos::View<KK_ACC_FLOAT*, LMPDeviceType> pending;
   static DeviceField field(const DP_OutputView&, size_t count);

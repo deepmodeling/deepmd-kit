@@ -4,11 +4,13 @@
 import json
 import tempfile
 from collections.abc import (
+    Iterable,
     Iterator,
     Mapping,
 )
 from pathlib import (
     Path,
+    PureWindowsPath,
 )
 from typing import (
     Any,
@@ -27,18 +29,122 @@ from deepmd.files import (
 from deepmd.numeric import (
     is_real_dtype,
 )
-from dpa_adapt._validation import (
-    label_key,
-)
-from dpa_adapt.data.loader import (
-    _set_directories,
-    _set_nframes,
-)
 
+_STRUCTURE_FIELDS = frozenset(
+    {
+        "coord",
+        "box",
+        "type_map",
+        "real_atom_types",
+        "stru_id",
+        "numb_copy",
+        "frame_mask",
+        "grid",
+        "orig",
+        "atom_types",
+        "atype",
+        "atom_names",
+        "atom_numbs",
+        "coords",
+        "cells",
+        "real_atom_names",
+        "nopbc",
+    }
+)
+_CONDITION_FIELDS = frozenset({"fparam", "aparam", "charge_spin", "spin", "spins"})
+_RESERVED_LABEL_FIELDS = _STRUCTURE_FIELDS | _CONDITION_FIELDS
 METADATA = "dpa_adapt.json"
 type _Head = str | dict[str, Any]
 type _Values = np.ndarray | tuple[np.ndarray, ...]
 type _Targets = dict[Path, np.ndarray | dict[str, Any]]
+
+
+def validate_fparam_dim(fparam_dim: int) -> None:
+    """Raise ``ValueError`` unless *fparam_dim* is a non-negative int.
+
+    ``0`` means "no fparam conditioning"; any positive value is the width of
+    the per-frame ``fparam.npy`` arrays.
+    """
+    if (
+        not isinstance(fparam_dim, int)
+        or isinstance(fparam_dim, bool)
+        or fparam_dim < 0
+    ):
+        raise ValueError(f"fparam_dim must be a non-negative int; got {fparam_dim!r}.")
+
+
+def _reserved_label(name: str) -> bool:
+    key = name.casefold()
+    return key in _RESERVED_LABEL_FIELDS or key.startswith("find_")
+
+
+def validate_property(property_name: str | None, task_dim: int) -> None:
+    """Check the file stem and width of a neural property target."""
+    if not isinstance(property_name, str) or not property_name.isidentifier():
+        raise ValueError(
+            "property_name must be a valid Python identifier "
+            f"(no spaces or slashes), got {property_name!r}."
+        )
+    if _reserved_label(property_name):
+        raise ValueError(
+            f"property_name {property_name!r} conflicts with a reserved "
+            "structure, condition or observation column."
+        )
+    if not isinstance(task_dim, int) or isinstance(task_dim, bool) or task_dim < 1:
+        raise ValueError(f"task_dim must be an int >= 1, got {task_dim!r}.")
+
+
+def label_name(name: str) -> str:
+    """Require one file stem distinct from geometry, types, conditions and source row IDs."""
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or name in {".", ".."}
+        or name.casefold().endswith(".npy")
+        or PureWindowsPath(name).name != name
+        or _reserved_label(name)
+    ):
+        raise ValueError(
+            f"Expected a non-structural, non-condition label name without .npy, got {name!r}."
+        )
+    return name
+
+
+def check_target_conditions(
+    target_key: str | list[str] | None,
+    selected_conditions: frozenset[str] | set[str],
+) -> None:
+    """Reject targets that also serve as selected model or regressor conditions."""
+    if target_key is None or not selected_conditions:
+        return
+    keys = [target_key] if isinstance(target_key, str) else target_key
+    selected = {name.casefold() for name in selected_conditions}
+    for key in keys:
+        if isinstance(key, str) and key.casefold() in selected:
+            raise ValueError(
+                f"Target {key!r} cannot also serve as a selected model condition."
+            )
+
+
+def label_key(head: str | dict) -> str:
+    """Select the property name before consulting the fitting type."""
+    if isinstance(head, str):
+        return label_name(head)
+    if not isinstance(head, dict):
+        raise TypeError(f"head must be str or dict, got {type(head).__name__!r}")
+    if "property_name" in head:
+        return label_name(head["property_name"])
+    kind = head.get("type")
+    if kind is None:
+        raise ValueError("head dict must contain 'property_name' or 'type'.")
+    if kind == "property":
+        raise ValueError("head type 'property' requires a 'property_name' key.")
+    if kind not in ("dos", "dipole", "polar"):
+        raise ValueError(
+            f"Unknown dict head type {kind!r}. Use dos, dipole, polar or "
+            "a plain label name."
+        )
+    return "polarizability" if kind == "polar" else kind
 
 
 def metadata(root: Path) -> dict[str, Any]:
@@ -59,6 +165,29 @@ def column_unit(key: str, units: Mapping[str, str]) -> str | None:
     return unit
 
 
+def column_units(
+    records: Iterable[Mapping[str, Any]],
+    keys: Iterable[str],
+    expected: Mapping[str, str | None] | None = None,
+) -> dict[str, str | None]:
+    """Merge declared units across all sources of a task without rescaling."""
+    tables = [record.get("units", {}) for record in records]
+    result = {}
+    for key in keys:
+        units = {column_unit(key, table) for table in tables} - {None}
+        if len(units) > 1:
+            raise ValueError(f"Conflicting units for {key!r}: {sorted(units)}.")
+        unit = next(iter(units), None)
+        if (
+            expected is not None
+            and unit is not None
+            and expected.get(key) not in (None, unit)
+        ):
+            raise ValueError(f"Expected {key} in {expected[key]}, got {unit}.")
+        result[key] = unit
+    return result
+
+
 def _layout(head: _Head) -> tuple[str, int | None, str | None]:
     key = label_key(head)
     fields = head if isinstance(head, dict) else {}
@@ -75,6 +204,11 @@ def _layout(head: _Head) -> tuple[str, int | None, str | None]:
 
 
 def _sets(system: Path, values: _Values) -> Iterator[tuple[Path, np.ndarray]]:
+    from dpa_adapt.data.systems import (
+        _set_directories,
+        _set_nframes,
+    )
+
     folders = _set_directories(system)
     if not folders or is_lmdb(str(system)):
         raise ValueError(f"Expected an NPY system with set.* directories in {system}.")
@@ -114,6 +248,10 @@ def label_targets(
     overwrite: bool,
 ) -> _Targets:
     """Bind every column, system and original frame before starting publication."""
+    from dpa_adapt.data.systems import (
+        _set_directories,
+    )
+
     if not data.is_dir():
         raise ValueError(f"Data path is not a directory: {data}")
     single = bool(_set_directories(data))

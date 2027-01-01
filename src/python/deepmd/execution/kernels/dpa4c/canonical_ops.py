@@ -319,6 +319,7 @@ def _self_swap_exchange(
     """Use the common border exchange and its adjoint for a single CPU domain."""
     from deepmd.execution.runtime.communication import (
         BorderPlan,
+        check_local_communicator,
     )
 
     if swaps is None and send_nodes is None and communicator is None:
@@ -327,10 +328,7 @@ def _self_swap_exchange(
         raise RuntimeError(
             "A border plan requires send nodes, swaps and a communicator."
         )
-    if communicator.numel() != 1 or int(communicator.item()) != 0:
-        raise RuntimeError(
-            "The CPU reference requires a single domain and a zero communicator."
-        )
+    check_local_communicator(communicator)
     if swaps.numel() == 0:
         return None
     if n_local.numel() != 1 or swaps.ndim != 2 or swaps.shape[1] != 5:

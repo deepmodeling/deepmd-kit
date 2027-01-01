@@ -75,7 +75,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.plan_artifact }}
-      - run: tools/ci/sdk.sh
+      - run: tools/ci/packages/sdk.sh
       - uses: actions/upload-artifact@v7
         with: *sdk
       - uses: ./.github/actions/record
@@ -114,7 +114,7 @@ jobs:
           path: sdk
       - name: Water
         if: inputs.target != 'portable'
-        run: tools/ci/hosts.sh water
+        run: tools/ci/clients/hosts.sh water
       - uses: ./.github/actions/record
         if: inputs.target != 'portable'
         with:
@@ -161,7 +161,7 @@ jobs:
         with:
           name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}-install-ubuntu-22.04
           path: example
-      - run: tools/ci/hosts.sh water
+      - run: tools/ci/clients/hosts.sh water
       - uses: ./.github/actions/record
         with:
           consumer: water
@@ -184,7 +184,7 @@ jobs:
           target: ${{ inputs.target }}
           consumer: freeze
           plan: ${{ inputs.plan_artifact }}
-      - run: python -m tools.ci.programs ${{ matrix.group }}
+      - run: python -m tools.ci.clients.programs ${{ matrix.group }}
       - uses: actions/upload-artifact@v7
         with:
           name: api-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
@@ -221,8 +221,8 @@ jobs:
           path: models
       - name: Verify native registration and SDK preloading
         if: inputs.target != 'portable'
-        run: python -m tools.ci.shards test --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite registration --output evidence
-      - run: tools/ci/hosts.sh "$CLIENT"
+        run: python -m tools.ci.testing.shards test --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite registration --output evidence
+      - run: tools/ci/clients/hosts.sh "$CLIENT"
       - uses: ./.github/actions/record
         with:
           consumer: ${{ env.CLIENT }}
@@ -278,7 +278,7 @@ jobs:
           target: ${{ inputs.target }}
           consumer: distributed
           plan: ${{ inputs.plan_artifact }}
-      - run: python -m tools.ci.shards test --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite distributed --output evidence
+      - run: python -m tools.ci.testing.shards test --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite distributed --output evidence
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -302,7 +302,7 @@ jobs:
           plan: ${{ inputs.plan_artifact }}
       - run: |
           mkdir -p evidence
-          COVERAGE_FILE="$PWD/evidence/.coverage" python -m coverage run --source=deepmd,dpa_adapt --parallel-mode -m tools.ci.shards test \
+          COVERAGE_FILE="$PWD/evidence/.coverage" python -m coverage run --source=deepmd,dpa_adapt --parallel-mode -m tools.ci.testing.shards test \
             --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite "$SUITE" --output evidence
       - uses: actions/upload-artifact@v7
         if: always()
@@ -326,7 +326,7 @@ jobs:
           target: portable
           consumer: compiled
           plan: ${{ inputs.plan_artifact }}
-      - run: python -m tools.ci.shards test --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite compiled --output evidence
+      - run: python -m tools.ci.testing.shards test --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite compiled --output evidence
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -348,7 +348,7 @@ jobs:
           consumer: mpi
           plan: ${{ inputs.plan_artifact }}
       - name: Run ranks on distinct local devices
-        run: timeout --kill-after=30s 300s "$MPI_HOME/bin/mpiexec" -n 4 python -m tools.ci.mpi
+        run: timeout --kill-after=30s 300s "$MPI_HOME/bin/mpiexec" -n 4 python -m tools.ci.testing.mpi
       - uses: ./.github/actions/record
         with:
           consumer: mpi
@@ -366,7 +366,7 @@ jobs:
     steps:
       - *checkout
       - *install-freezer
-      - run: python -m tools.ci.programs trained
+      - run: python -m tools.ci.clients.programs trained
       - uses: actions/upload-artifact@v7
         with:
           name: trained-${{ github.run_id }}-${{ github.run_attempt }}
@@ -398,7 +398,7 @@ jobs:
         with:
           name: trained-${{ github.run_id }}-${{ github.run_attempt }}
           path: models
-      - run: tools/ci/hosts.sh ${{ matrix.client }}
+      - run: tools/ci/clients/hosts.sh ${{ matrix.client }}
       - uses: ./.github/actions/record
         with:
           consumer: ${{ matrix.client }}
@@ -416,7 +416,7 @@ jobs:
     steps:
       - *checkout
       - *install-freezer
-      - run: python -m tools.ci.programs domain
+      - run: python -m tools.ci.clients.programs domain
       - uses: actions/upload-artifact@v7
         with:
           name: domain-${{ github.run_id }}-${{ github.run_attempt }}
@@ -444,7 +444,7 @@ jobs:
         with:
           name: domain-${{ github.run_id }}-${{ github.run_attempt }}
           path: models
-      - run: tools/ci/hosts.sh mpi-client
+      - run: tools/ci/clients/hosts.sh mpi-client
       - uses: ./.github/actions/record
         with:
           consumer: mpi-client
@@ -458,7 +458,7 @@ jobs:
     steps:
       - *checkout
       - *install-freezer
-      - run: python -m tools.ci.programs lammps
+      - run: python -m tools.ci.clients.programs lammps
       - uses: actions/upload-artifact@v7
         with:
           name: lammps-models-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
@@ -486,13 +486,14 @@ jobs:
           consumer: lammps
           plan: ${{ inputs.plan_artifact }}
       - *download-sdk
-      - run: cat tools/build/versions.env >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           repository: lammps/lammps
-          ref: ${{ env.LAMMPS_VERSION }}
+          ref: stable_30Sep2026_update2
           path: build/lammps
           persist-credentials: false
+      - name: Record the tested LAMMPS revision
+        run: git -C build/lammps rev-parse HEAD
       - *download-api
       - *download-domain
       - *download-trained
@@ -500,7 +501,7 @@ jobs:
         with:
           name: lammps-models-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
           path: models
-      - run: tools/ci/hosts.sh lammps
+      - run: tools/ci/clients/hosts.sh lammps
       - uses: ./.github/actions/record
         with:
           consumer: lammps

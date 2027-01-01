@@ -1,7 +1,8 @@
 # Run two water dynamics steps with i-PI
 
 Use the CPU `model.pt2` from the [DPA4C quickstart](../../quickstart/README.md).
-Install i-PI and the `dp_ipi` driver. Run both commands on the same host
+Install i-PI separately and follow
+`dp skills read deepmd-install references/native.md` to build `dp_ipi`. Run both commands on the same host
 from the directory containing `model.pt2` and `deployment/`, either the
 extracted `water/` or a copy of `examples/`. The example includes the
 [server input](input.xml), [initial structure](conf.xyz) and
@@ -29,5 +30,5 @@ constant volume and energy.
 
 Check `simulation.out` for steps 0, 1 and 2, with potential energy in eV
 and temperature in K. The initial potential energy should be near
-−29888.07 eV. Small differences from the Python value are expected from
+−29888.07 eV. Use this value as a scale check only. Small differences from the Python value are expected from
 the conversion between eV and atomic units.

@@ -3,7 +3,7 @@
 Use a {ref}`hybrid descriptor <model[standard]/descriptor[hybrid]>` when a single fitting network should learn from several descriptions of each atom.
 For example, use both distances and angles in the first coordination shells and retain radial information farther away.
 
-Follow the [water training task](../selection/overview.md#run-a-model-example) from `examples/`. The {download}`hybrid input <../../../examples/training/hybrid/input.json>` defines two components in `model.descriptor.list`.
+Follow the [water training task](../selection/overview.md#run-a-model-example) from `examples/`. The {download}`hybrid input <../../../examples/training/water/hybrid.json>` defines two components in `model.descriptor.list`.
 
 | Component in list order | Cutoff | Features per atom                           |
 | ----------------------- | ------ | ------------------------------------------- |
@@ -28,6 +28,6 @@ To combine separate energy predictions with fixed coefficients, use a [linear en
 
 ## Model compression
 
-[Compression](../../freeze/compress.md) requires every component to support it with the chosen settings.
+[Compression](/skills/deepmd-freeze/references/compression.md) requires every component to support it with the chosen settings.
 
 The explanation adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

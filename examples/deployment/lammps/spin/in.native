@@ -2,7 +2,7 @@
 units           metal
 atom_style      spin
 atom_modify     map array
-read_data       datasets/nio/native.data
+read_data       deployment/lammps/spin/native.data
 
 pair_style      dpa4spin spin-native.pt2
 pair_coeff      * * Ni O

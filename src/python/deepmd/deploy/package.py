@@ -8,6 +8,8 @@ from __future__ import (
 import json
 import math
 import re
+import shutil
+import tempfile
 from collections.abc import (
     Callable,
     Mapping,
@@ -21,6 +23,9 @@ from dataclasses import (
     field,
     fields,
     is_dataclass,
+)
+from pathlib import (
+    Path,
 )
 from threading import (
     Lock,
@@ -50,9 +55,6 @@ from deepmd.quantities import (
 )
 
 if TYPE_CHECKING:
-    from pathlib import (
-        Path,
-    )
     from typing import (
         BinaryIO,
     )
@@ -65,7 +67,7 @@ if TYPE_CHECKING:
 
 
 _MANIFEST = "extra/deepmd.json"
-_REVISION = 1
+_REVISION = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +142,7 @@ class Entry:
     boundary: str
     layout: str
     frame_count: int
-    atom_count: int
+    slot_count: int
     inputs: tuple[TensorSpec, ...]
     outputs: tuple[TensorSpec, ...]
     program: str | None
@@ -148,14 +150,21 @@ class Entry:
     torch_version: str
     edge_count: int | None = None
     exchange: Mapping[str, str] | None = None
+    remote_sources: bool | None = None
     min_frame_size: int = 0
     max_frame_size: int | None = None
+    operator: str | None = None
     operators: tuple[str, ...] | None = None
     constants: tuple[Constant, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.exchange is not None:
             object.__setattr__(self, "exchange", _immutable(self.exchange))
+
+    @property
+    def requires_native(self) -> bool:
+        """Whether the main call or a dependency needs the installed SDK."""
+        return self.operator is not None or self.operators is not None
 
     @property
     def _neighbor_slots(self) -> slice:
@@ -249,6 +258,7 @@ class Package:
     _archive: ZipFile
     _root: str
     source_file: InputFile | None
+    _resources: ExitStack
     bindings: dict[tuple[str, torch.device], Callable[..., dict[str, torch.Tensor]]] = (
         field(default_factory=dict)
     )
@@ -263,7 +273,7 @@ class Package:
         with self.binding_lock:
             self.bindings.clear()
             self.native = None
-            self._archive.close()
+            self._resources.close()
 
     def native_program(self) -> Program:
         """Open the pinned generation once under the binding lock."""
@@ -276,6 +286,15 @@ class Package:
                 raise ValueError("Cannot open a closed deployment archive")
             self.native = Program(self._archive.fp, self.info)
         return self.native
+
+    def program_path(self, name: str) -> Path:
+        """Hold an extracted executable until its last binding is released."""
+        with self.open_member(name) as source:
+            directory = self._resources.enter_context(tempfile.TemporaryDirectory())
+            path = Path(directory) / "program.pt2"
+            with path.open("wb") as output:
+                shutil.copyfileobj(source, output, length=1 << 20)
+        return path
 
     def open_member(self, name: str) -> BinaryIO:
         return self._archive.open(self._root + name)
@@ -527,18 +546,22 @@ def _entry(record: dict, members: dict[str, int]) -> Entry:
         or entry.boundary not in ("open", "periodic")
         or not _name(entry.torch_version)
         or any(
-            type(n) is not int or n < 0 for n in (entry.frame_count, entry.atom_count)
+            type(n) is not int or n < 0 for n in (entry.frame_count, entry.slot_count)
         )
     ):
         raise ValueError(f"Invalid target or dimensions for {entry.entry_id}")
-    if entry.constants is not None:
+    if entry.operator is not None:
         if (
             entry.program is not None
             or type(entry.size) is not int
             or entry.size != 0
-            or not entry.operators
-            or len(entry.operators) != 1
-            or any(item.device not in ("cpu", entry.device) for item in entry.constants)
+            or not _name(entry.operator)
+            or not entry.operator.isidentifier()
+            or entry.operators is not None
+            or any(
+                item.device not in ("cpu", entry.device)
+                for item in entry.constants or ()
+            )
             or (
                 entry.layout != "padded"
                 and (entry.device != "cuda" or entry.layout != "candidates")
@@ -552,7 +575,8 @@ def _entry(record: dict, members: dict[str, int]) -> Entry:
         ):
             raise ValueError(f"Invalid installed function for {entry.entry_id}")
     elif (
-        entry.program != f"data/deepmd/programs/{entry.entry_id}.pt2"
+        entry.constants is not None
+        or entry.program != f"data/deepmd/programs/{entry.entry_id}.pt2"
         or type(entry.size) is not int
         or entry.size <= 0
         or members.get(entry.program) != entry.size
@@ -572,6 +596,12 @@ def _entry(record: dict, members: dict[str, int]) -> Entry:
         or entry.inputs[: len(signature)] != signature
     ):
         raise ValueError(f"Invalid frame signature for {entry.entry_id}")
+    if "remote_sources" in record and (
+        entry.remote_sources is not True
+        or entry.layout != "domain"
+        or entry.boundary != "open"
+    ):
+        raise ValueError("Remote sources require an open domain program")
     if entry.layout == "domain":
         if entry.frame_count != 1 or not isinstance(entry.exchange, Mapping):
             raise ValueError(
@@ -792,8 +822,7 @@ def open_package(path: str | Path, *, expected: str | None = None) -> Package:
         info = _decode(archive.read(root + _MANIFEST), members)
         if expected is not None and info.identity != expected:
             raise ValueError(f"Expected deployment {expected!r}, got {info.identity!r}")
-        resources.pop_all()
-        return Package(info, archive, root, source_file)
+        return Package(info, archive, root, source_file, resources.pop_all())
 
 
 def inspect(path: str | Path) -> Manifest:

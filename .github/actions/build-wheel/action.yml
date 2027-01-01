@@ -46,9 +46,16 @@ runs:
         CI_CHECK_ID: ${{ job.check_run_id }}
       run: |
         . tools/build/build_parallel.sh
-        python -m tools.ci.build "$TARGET"
+        python -m tools.ci.packages.build "$TARGET"
     - uses: actions/upload-artifact@v7
       with:
         name: ${{ (inputs.target == 'native-cpu' || inputs.target == 'cuda-wide') && 'build' || 'package' }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
         path: dist
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v7
+      if: inputs.target == 'cu126' || inputs.target == 'cu130'
+      with:
+        name: torch-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+        path: torch-wheel
+        compression-level: 0
         if-no-files-found: error

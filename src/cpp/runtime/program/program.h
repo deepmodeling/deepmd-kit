@@ -4,15 +4,25 @@
 #include <ATen/core/Tensor.h>
 #include <deepmd/c_api.h>
 
-#include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace deepmd::runtime {
 struct Archive;
 
+struct EntrySource {
+  std::string torch_version;
+  std::string program;
+  std::string operation;
+  std::vector<std::string> dependencies;
+};
+
 struct FrameLimits {
+  bool reciprocal = false;
+  double mesh_spacing = 0;
+  double ragged_cutoff = 0;
   int64_t min_atoms = 0;
   int64_t max_atoms = INT64_MAX;
 };
@@ -30,28 +40,9 @@ struct DP_Program {
   explicit DP_Program(const char* path);
   std::shared_ptr<deepmd::runtime::Archive> archive;
   const deepmd::runtime::FrameLimits& limits(const DP_EntryInfo& entry) const;
+  const deepmd::runtime::EntrySource& source(const DP_EntryInfo& entry) const;
+  std::vector<at::Tensor> constants(const DP_EntryInfo& entry,
+                                    int device_index) const;
+  void extract(const std::string& record, const std::string& path) const;
   DP_ProgramInfo info{};
 };
-
-namespace deepmd::runtime {
-
-using Tensors = std::vector<at::Tensor>;
-
-enum class Capture { None, Fixed, Candidates };
-
-struct Runner {
-  std::function<Tensors(const Tensors&, void*)> compute;
-  Capture capture = Capture::None;
-
-  bool captures_positions(const at::Tensor& positions) const {
-    return capture != Capture::None && positions.is_cuda();
-  }
-
-  Tensors run(const Tensors& arguments, void* stream) const;
-};
-
-Runner bind(const DP_Program& program,
-            const DP_EntryInfo& entry,
-            int device_index);
-
-}  // namespace deepmd::runtime

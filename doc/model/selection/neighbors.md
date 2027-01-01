@@ -13,7 +13,7 @@ Training can still compute statistics for density normalization, calibration and
 
 ## Measure the counts
 
-Run both commands from the `water/` directory created by the {ref}`quickstart <water-example>`.
+Run both commands from the `water/` directory created by the {doc}`quickstart </examples/quickstart/README>`.
 The following example sizes a bounded descriptor at the same 6 Å cutoff as the water model.
 
 ```bash

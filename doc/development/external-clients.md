@@ -7,6 +7,12 @@ Verify a specific combination before using it for production.
 
 ## Applications that call the native library
 
+For an external dynamics engine such as Generative MD, check the
+[candidate list and domain requirements](/skills/deepmd-simulation/references/sdk.md#supply-an-external-neighbor-list)
+and [buffer lifetimes](/skills/deepmd-simulation/references/sdk.md#reuse-buffers).
+Verify atom identities again after repartitioning. These contracts
+describe the DeePMD-kit side of an integration.
+
 For [GROMACS](https://github.com/HuXioAn/gromacs/tree/deepmd-oneModel),
 [OpenMM](https://github.com/JingHuangLab/openmm_deepmd_plugin),
 [Amber](https://ambermd.org/Manuals.php),
@@ -16,7 +22,7 @@ check that the adapter supports the installed public C ABI and the
 requested deployment entry. A host linked to a different interface
 may need source changes before recompilation.
 
-1. Build the adapter against the [installed SDK](../install/install-from-c-library.md)
+1. Build the adapter against the [installed SDK](/skills/deepmd-install/references/native.md)
    using `DeePMD::c` and the public C header or C++ wrapper. Reconfigure
    and rebuild when changing SDKs or the host ABI. Confirm the loaded
    SDK build ID and LibTorch build in the actual job.
@@ -54,7 +60,7 @@ Repeat on each execution host. Use JSON for training inputs, a `.pt`
 checkpoint for source prediction or further training, and `dp freeze`
 to prepare a deployment program when required.
 
-For a parser check, start in a [water example](../getting-started/quick_start.md)
+For a parser check, start in a [water example](../examples/quickstart/README.md)
 that has both checkpoints. Use unused output prefixes.
 
 ```sh
@@ -65,7 +71,7 @@ dp model-devi -m model.ckpt-1.pt model.ckpt-2.pt -s datasets/water/tiny -o clien
 ```
 
 Reject nonzero exit statuses before reading results. Read the named
-columns and units in the [test detail files](../test/test.md).
+columns and units in the [test detail files](/skills/deepmd-predict/references/held-out-evaluation.md).
 `client.e.out` has two frame rows and `client.f.out` has 384 atom rows
 for this example. Join by source, frame and atom slot. Distinguish
 missing observations from invalid predictions and from rows excluded

@@ -47,12 +47,14 @@ from deepmd.dpmodel.elements import (
 from deepmd.dpmodel.neighbor.region import (
     cell_volume,
 )
-from deepmd.integrations import (
-    POTENTIAL_OUTPUTS,
-    check_type_index,
-)
 from deepmd.integrations.freeze import (
     freeze_potential,
+)
+from deepmd.integrations.potential.outputs import (
+    POTENTIAL_OUTPUTS,
+)
+from deepmd.structures import (
+    check_type_index,
 )
 from deepmd.virial import (
     stress_from_virial,
@@ -265,7 +267,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                         dynamic_charge_spin=dynamic_charge_spin,
                     )
                 else:
-                    from .domain import (
+                    from .collective_freeze import (
                         freeze_domain,
                     )
 
@@ -392,7 +394,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             or not torch.distributed.is_initialized()
         ):
             return super().make_neighbor_hooks(max_neighbors, neighbor_list_method)
-        from .domain import (
+        from .halo import (
             DomainNeighbors,
         )
 
@@ -408,11 +410,11 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
 
     def distribution_spec(self, strategy: StrategyKind | None = None) -> MLIPSpec:
         """Use spatial halos for one distributed system."""
-        from . import (
-            domain,
+        from .halo import (
+            distribution_spec,
         )
 
-        return domain.distribution_spec(self, strategy)
+        return distribution_spec(self, strategy)
 
     def distributed_setup(self, ctx: DistributedContext) -> None:
         """Bind the current halo and validate the required search radius."""
@@ -501,6 +503,8 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             if rows is None:
                 raise ValueError(f"{key} is required by this model")
         else:
+            if value.device != self.device:
+                raise ValueError(f"Expected {key} on {self.device}, got {value.device}")
             # Only tensors with a row axis can contain reserved capacity.
             if (value.ndim > 1 or (value.ndim == 1 and width == 1)) and value.shape[
                 0
@@ -661,6 +665,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                     value = torch.where(periodic[:, None, None], value, 0.0)
                 value = stress_from_virial(symmetric_part(value), volume)
             output[key] = value.to(dtype)
+            checks[f"finite {name}"] = torch.isfinite(output[key]).all()
         return output, checks
 
     def _empty(self, batch: BatchViews) -> dict[str, torch.Tensor]:
@@ -702,20 +707,17 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         for group, periodic in batch.groups(
             partial_pbc=self.session.supports_partial_pbc
         ):
-            if len(group.positions):
-                frames, inputs = group.inputs(self.session.precision, periodic=periodic)
-                result = evaluate(frames, **inputs)
-                values, checks = self.host_outputs(group, result)
-                if checks:
-                    complete = torch.stack(tuple(checks.values())).tolist()
-                    for name, ok in zip(checks, complete, strict=True):
-                        if not ok:
-                            raise ValueError(
-                                f"The model does not define {name} for all live rows."
-                            )
-                parts.append(values)
-            else:
-                parts.append(self._empty(group))
+            frames, inputs = group.inputs(self.session.precision, periodic=periodic)
+            result = evaluate(frames, **inputs)
+            values, checks = self.host_outputs(group, result)
+            if checks:
+                complete = torch.stack(tuple(checks.values())).tolist()
+                for name, ok in zip(checks, complete, strict=True):
+                    if not ok:
+                        raise ValueError(
+                            f"The model does not define {name} for all live rows."
+                        )
+            parts.append(values)
         if len(parts) == 1:
             return parts[0]
         return {
@@ -735,12 +737,48 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             "graph_embeddings": (spec.axes[-1],),
         }
 
+    def _check_embedding_targets(self, data: AtomicData | Batch) -> None:
+        """Reject input keys and shared storage before modifying the batch schema."""
+        inputs = {
+            "positions",
+            "atomic_numbers",
+            "batch_idx",
+            "batch_ptr",
+            "neighbor_matrix",
+            "neighbor_matrix_shifts",
+            "num_neighbors",
+            "cell",
+            "pbc",
+            "charge",
+            "spin",
+        }
+        for name, key in (("fparam", self.fparam_key), ("aparam", self.aparam_key)):
+            if name in self.session.input_specs:
+                inputs.add(key)
+        for name in self.embedding_shapes:
+            target = getattr(data, name, None)
+            if name in inputs:
+                raise ValueError(f"Cannot use input {name} as an embedding target.")
+            if target is None or not target.numel():
+                continue
+            for key in inputs:
+                value = getattr(data, key, None)
+                if (
+                    value is not None
+                    and value.untyped_storage() == target.untyped_storage()
+                ):
+                    raise ValueError(
+                        f"Embedding target {name} shares storage with {key}."
+                    )
+            inputs.add(name)
+
     @torch.inference_mode(False)
     def compute_embeddings(
         self, data: AtomicData | Batch, **kwargs: Any
     ) -> AtomicData | Batch:
         """Write live descriptors and their sums to the batch in model precision."""
         width = self.embedding_shapes["node_embeddings"][0]
+        self._check_embedding_targets(data)
         batch = self.batch_views(data, active=set())
         nodes = batch.positions.new_empty(
             (0, width), dtype=self.session.descriptor_dtype
@@ -751,8 +789,6 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             )
             parts = []
             for group, periodic in batch.groups(partial_pbc=True):
-                if not len(group.positions):
-                    continue
                 frames, inputs = group.inputs(self.session.precision, periodic=periodic)
                 result = evaluate(frames, **inputs)
                 mask = group.live(result.valid("descriptor"))

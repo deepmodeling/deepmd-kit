@@ -19,6 +19,7 @@ from deepmd.deploy import (
     package,
 )
 from deepmd.deploy.loader import (
+    load,
     select_entries,
 )
 from deepmd.execution import (
@@ -40,7 +41,7 @@ def _manifest(identity: str) -> package.Manifest:
             boundary="open",
             layout="padded",
             frame_count=0,
-            atom_count=0,
+            slot_count=0,
             inputs=inputs,
             outputs=outputs,
             program=f"data/deepmd/programs/{name}.pt2",
@@ -157,7 +158,7 @@ def test_fixed_state_is_not_an_installed_argument(tmp_path: Path) -> None:
         inputs=(*entry.inputs, charge),
         program=None,
         size=0,
-        operators=("potential",),
+        operator="potential",
         constants=(package.Constant(member, "float32", (1,), "cpu"),),
     )
     path = tmp_path / "fixed.pt2"
@@ -170,6 +171,20 @@ def test_fixed_state_is_not_an_installed_argument(tmp_path: Path) -> None:
     loaded = package.inspect(path).entries[0]
     assert loaded.conditions == (charge,)
     assert loaded.arguments == entry.inputs
+    assert loaded.requires_native and loaded.operators is None
+    for invalid in (
+        replace(installed, operators=("dependency",)),
+        replace(installed, program=entry.program),
+        replace(entry, constants=installed.constants),
+    ):
+        package.write(
+            path,
+            replace(info, entries=(invalid,)),
+            (b"A" if invalid.program else None,),
+            constants={bytes(4): member},
+        )
+        with pytest.raises(ValueError, match=r"installed function|missing program"):
+            package.inspect(path)
 
 
 def test_default_must_fit_declared_precision(tmp_path: Path) -> None:
@@ -206,3 +221,15 @@ def test_undeclared_difference_step_is_rejected() -> None:
     request = Request(("energy",), hvp_method="finite_difference", step=0.1)
     with pytest.raises(ValueError, match="step"):
         select_entries(_manifest("exact"), request, Target(torch.device("cpu")))
+
+
+def test_program_copy_follows_archive_ownership(tmp_path: Path) -> None:
+    path = tmp_path / "water.pt2"
+    package.write(path, _manifest("water"), (b"A", b"B"))
+    request = Request(("energy",))
+    target = Target(torch.device("cpu"))
+    with load(path, request=request, target=target) as owner:
+        with load(owner.package, request=request, target=target) as borrowed:
+            copy = borrowed.package.program_path(borrowed.entry(False).program)
+        assert copy.read_bytes() == b"A"
+    assert not copy.exists()

@@ -44,7 +44,9 @@ Use `loss.loss_func` to choose the objective and `loss.metric` to select
 diagnostics in `bands.out`. For extensive properties the training loss
 and diagnostics divide each prediction and label by the number of included
 atoms in that frame. Intensive properties require no further normalization
-by atom count.
+by atom count. A frame without contributing atoms has no defined
+mean. Its label contributes neither a loss nor a diagnostic count for
+an averaged property.
 
 The `mae`, `mse` and `smooth_mae` objectives sum penalties over the batch
 and all components. Their diagnostics report means.

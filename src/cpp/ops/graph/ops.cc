@@ -2,7 +2,7 @@
 
 #include <torch/library.h>
 
-#include "ops/registration.h"
+#include "ops/registration/operators.h"
 
 // Graph and neighbor schemas are available on every build, including operators
 // whose kernels require a CUDA-enabled PyTorch.
@@ -16,7 +16,7 @@ void deepmd::define_graph(torch::Library& library) {
       "Tensor edge_mask, Tensor destination_row_ptr, Tensor source_order, "
       "Tensor source_row_ptr)");
   library.def(
-      "nv_matrix_to_canonical_into(Tensor positions, Tensor batch_idx, "
+      "neighbor_matrix_to_csr_out(Tensor positions, Tensor batch_idx, "
       "Tensor matrix, Tensor counts, Tensor? shifts, Tensor? cell, Tensor? "
       "pbc, "
       "Tensor types, Tensor? keep, float cutoff, Tensor(a!) row, Tensor(b!) "
@@ -57,29 +57,24 @@ void deepmd::define_graph(torch::Library& library) {
       "Tensor mask, Tensor node_frame, Tensor start, Tensor contacts, "
       "float bin_scale, int? nframes=None) -> Tensor");
   library.def(
-      "verlet_displacements(Tensor coord, Tensor? cell, Tensor center, "
-      "Tensor source, Tensor shift, Tensor ptr, float cutoff, ScalarType "
-      "dtype) -> "
-      "(Tensor vectors, Tensor keep)");
-  library.def(
-      "ragged_nv_prep_and_count(Tensor(a) coord, Tensor atype, Tensor n_node, "
-      "Tensor? cell, float rcut, bool write_wrap, int cell_list_threshold=0) "
+      "ragged_neighbor_counts(Tensor(a) coord, Tensor atype, Tensor n_node, "
+      "Tensor? cell, float rcut, bool write_wrap) "
       "-> "
       "(Tensor meta, Tensor batch_idx, Tensor batch_ptr, Tensor(a) coord_norm, "
       "Tensor wrap_shift, Tensor shift_range, Tensor num_half_shifts, "
       "Tensor cell_bound, Tensor row_ptr)");
   library.def(
-      "ragged_nv_fill_native(Tensor coord_norm, Tensor batch_idx, "
+      "ragged_neighbor_edges(Tensor coord_norm, Tensor batch_idx, "
       "Tensor batch_ptr, Tensor? cell, Tensor? shift_range, "
       "Tensor? cell_bound, Tensor row_ptr, float rcut, int e_valid, "
-      "bool write_grad_meta, bool square_in_double=False) -> "
+      "bool write_grad_meta) -> "
       "(Tensor edge_index, Tensor edge_vec, Tensor edge_mask, "
       "Tensor shift, Tensor edge_frame)");
   library.def(
-      "ragged_nv_scan_num_neighbors(Tensor num_neighbors) -> "
+      "neighbor_matrix_offsets(Tensor num_neighbors) -> "
       "(Tensor row_ptr, int max_found, int e_valid)");
   library.def(
-      "ragged_nv_decode_matrix(Tensor neighbor_matrix, Tensor num_neighbors, "
+      "neighbor_matrix_edges(Tensor neighbor_matrix, Tensor num_neighbors, "
       "Tensor? shifts, Tensor row_ptr, Tensor coord_norm, Tensor? cell, "
       "Tensor batch_idx, int e_valid, bool write_grad_meta) -> "
       "(Tensor edge_index, Tensor edge_vec, Tensor edge_mask, "
@@ -94,14 +89,11 @@ void deepmd::register_graph_autograd(torch::Library& library) {
   library.impl("edge_force_virial", torch::CppFunction::makeFallthrough());
   library.impl("canonical_edge_force_virial",
                torch::CppFunction::makeFallthrough());
-  library.impl("nv_matrix_to_canonical_into",
+  library.impl("neighbor_matrix_to_csr_out",
                torch::CppFunction::makeFallthrough());
-  library.impl("verlet_displacements", torch::CppFunction::makeFallthrough());
-  library.impl("ragged_nv_prep_and_count",
+  library.impl("ragged_neighbor_counts", torch::CppFunction::makeFallthrough());
+  library.impl("ragged_neighbor_edges", torch::CppFunction::makeFallthrough());
+  library.impl("neighbor_matrix_offsets",
                torch::CppFunction::makeFallthrough());
-  library.impl("ragged_nv_fill_native", torch::CppFunction::makeFallthrough());
-  library.impl("ragged_nv_scan_num_neighbors",
-               torch::CppFunction::makeFallthrough());
-  library.impl("ragged_nv_decode_matrix",
-               torch::CppFunction::makeFallthrough());
+  library.impl("neighbor_matrix_edges", torch::CppFunction::makeFallthrough());
 }

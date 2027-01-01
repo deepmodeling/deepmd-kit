@@ -1,5 +1,7 @@
-```{include} ../../skills/deepmd-predict/references/model-deviation.md
-```
+# Interpret model deviation
+
+Follow the [ensemble workflow](/skills/deepmd-predict/references/model-deviation.md)
+to calculate deviations or compare predictions with labels.
 
 Use an ensemble to identify structures for labeling
 {cite:p}`Zhang_PhysRevMater_2019_v3_p23804,Zhang_ComputPhysCommun_2020_v253_p107206`.
@@ -39,4 +41,4 @@ for unit conversion and atom selection.
 With `--real_error`, each available reference label replaces $c$.
 For the preceding example a measured value of 1 eV/atom in the $xx$
 entry gives a relative RMS error of $\sqrt{2}/1.5$. Use
-[`dp test`](test.md) to evaluate one model's accuracy.
+[`dp test`](/skills/deepmd-predict/references/held-out-evaluation.md) to evaluate one model's accuracy.

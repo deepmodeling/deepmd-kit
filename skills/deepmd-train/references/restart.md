@@ -105,7 +105,7 @@ should reproduce the update.
   At the same process count this resets sampling for every task while
   restoring the model random streams.
 - **Different process count.** Training retains the model, optimizer,
-  budget and schedule progress. It starts fresh task and data sampling
+  budget, epoch length, task probabilities and schedule progress. It starts fresh task and data sampling
   streams and warns that batches can repeat.
 - **Checkpoint already exists.** A scheduled numbered file blocks a
   replay at the same destination. Keep the existing results. Use new

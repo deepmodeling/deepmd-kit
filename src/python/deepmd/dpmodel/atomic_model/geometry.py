@@ -577,7 +577,7 @@ def prepare_graph_fields(
         else:
             if box is not None or graph.n_node.shape[0] != 1:
                 raise ValueError("Distributed long-range sums require one open frame")
-            pairs = DomainPairs(positions[: exchange.owned], exchange, atomic.pair_excl)
+            pairs = DomainPairs(positions, exchange, atomic.pair_excl)
             topologies = {ALL_PAIRS: pairs}
     return (
         nodes(aparam, atomic.get_dim_aparam()) if aparam is not None else None,

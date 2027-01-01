@@ -15,7 +15,7 @@
 #include <mutex>
 #include <type_traits>
 
-#include "device/nv/long_range/fourier.cuh"
+#include "device/nv/long_range/field/fourier.cuh"
 #include "order.h"
 
 namespace deepmd::long_range::pme {

@@ -12,6 +12,7 @@ from copy import (
 )
 from dataclasses import (
     dataclass,
+    replace,
 )
 from functools import (
     cache,
@@ -62,7 +63,6 @@ from deepmd.dpmodel.conditions import (
 )
 from deepmd.dpmodel.model.base_model import (
     model_output_kind,
-    model_uses_bounded_neighbors,
 )
 from deepmd.dpmodel.model.expert_merge import (
     has_expert_router,
@@ -134,6 +134,41 @@ class Artifact:
         return self.info.identity
 
 
+@dataclass(frozen=True, slots=True)
+class DomainCheck:
+    """Device-independent input and reference rows for one domain entry."""
+
+    positions: torch.Tensor
+    types: torch.Tensor
+    cell: torch.Tensor | None
+    conditions: dict[str, torch.Tensor]
+    outputs: dict[str, tuple[torch.Tensor, torch.Tensor, float]]
+
+    @classmethod
+    def from_program(
+        cls, program: Program, reference: ModelOutputs, tolerance: float
+    ) -> DomainCheck:
+        frames = program.frames
+        outputs = {}
+        for name, value in reference.items():
+            bound = _tolerance(value, tolerance, name in program.single_precision)
+            outputs[name] = (value.detach().cpu(), reference.valid(name).cpu(), bound)
+        return cls(
+            frames.positions.cpu(),
+            frames.atom_types.cpu(),
+            None if frames.cell is None else frames.cell.cpu(),
+            {key: row.values.cpu() for key, row in frames.conditions.items()},
+            outputs,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class StagedArtifact(Artifact):
+    """Retain domain references only while the host validates the staged program."""
+
+    domain_checks: tuple[DomainCheck, ...]
+
+
 def select_source(
     source: str | Path | SelectedSource | torch.nn.Module, *, task: str | None = None
 ) -> SelectedSource:
@@ -171,7 +206,7 @@ def _conditions(model: torch.nn.Module, program: Program) -> tuple[TensorSpec, .
         if name == "first_atom_type":
             conditions.append(TensorSpec(name, "int64", (1,), "1"))
             continue
-        spec = model.input_specs[name]
+        spec = program.requirements.conditions[name]
         fixed = None
         ranges = None
         default = None
@@ -180,9 +215,9 @@ def _conditions(model: torch.nn.Module, program: Program) -> tuple[TensorSpec, .
             fixed = program.fixed_charge_spin
             ranges = CHARGE_STATE_TABLE_RANGES
             unit = "1"
-            if fixed is None:
+            if fixed is None and hasattr(model, "get_default_chg_spin"):
                 default = frame_default_values(model.get_default_chg_spin())
-        elif name == "fparam":
+        elif name == "fparam" and hasattr(model, "get_default_fparam"):
             default = frame_default_values(model.get_default_fparam())
         conditions.append(
             TensorSpec(
@@ -213,7 +248,7 @@ def _entry(
             reference.specs[name].axes,
             reference.specs[name].unit,
             f"valid:{name}" if reference.validity_mask(name) is not None else None,
-            model.reference_columns.get(name),
+            getattr(model, "reference_columns", {}).get(name),
             f"contributors:{name}"
             if reference.contributions(name) is not None
             else None,
@@ -228,9 +263,10 @@ def _entry(
         boundary="periodic" if frames.pbc else "open",
         layout="domain" if domain else "candidates" if program.neighbors else "padded",
         exchange=program.exchange,
+        remote_sources=program.remote_sources or None,
         edge_count=0 if program.neighbors else None,
         frame_count=1 if domain else 0,
-        atom_count=0,
+        slot_count=0,
         inputs=frame_inputs(
             str(frames.positions.dtype).removeprefix("torch."),
             periodic=frames.pbc,
@@ -241,12 +277,18 @@ def _entry(
         outputs=outputs,
         program=f"data/deepmd/programs/{key}.pt2" if program.data else None,
         size=len(program.data) if program.data else 0,
+        operator=program.operator,
         operators=program.operators or None,
         constants=tuple(map(constant, program.constants)) or None,
         torch_version=TORCH_VERSION.public,
         min_frame_size=program.min_frame_size,
         max_frame_size=program.max_frame_size,
     )
+
+
+def _tolerance(value: torch.Tensor, tolerance: float, single: bool) -> float:
+    bound = max(tolerance, 1e-10 if value.dtype == torch.float64 else 1e-5)
+    return max(bound, torch.finfo(torch.float32).eps) if single else bound
 
 
 def _check_outputs(
@@ -263,9 +305,7 @@ def _check_outputs(
         torch.testing.assert_close(
             result.contributions(name), reference.contributions(name)
         )
-        bound = max(tolerance, 1e-10 if value.dtype == torch.float64 else 1e-5)
-        if name in single_precision:
-            bound = max(bound, torch.finfo(torch.float32).eps)
+        bound = _tolerance(value, tolerance, name in single_precision)
         description = f"{label}: {name} ({reference.specs[name].unit})"
         torch.testing.assert_close(
             result[name],
@@ -276,24 +316,45 @@ def _check_outputs(
         )
 
 
-class _CompleteDomain:
-    """A single participating domain with every physical atom locally owned."""
+class _LocalSources:
+    """A complete domain owns every source, including those read via halo copies."""
 
     def __init__(self, count: int) -> None:
         self.count = count
 
     def read_rows(self, owned: torch.Tensor) -> torch.Tensor:
-        if owned.shape[0] != self.count:
-            raise ValueError("A domain transfer included nonphysical reference rows")
+        if len(owned) != self.count:
+            raise ValueError("Each physical owner must supply exactly one source.")
         return owned[:0]
 
+    def add_to_owners(self, rows: torch.Tensor) -> torch.Tensor:
+        if len(rows):
+            raise ValueError("Unexpected remote gradient in a complete domain.")
+        return rows.new_zeros((self.count, rows.shape[1]))
+
+
+class _MirrorDomain:
+    """Read every source through a copy in reverse owner order.
+
+    A single participant keeps the exact whole-frame reference while exercising
+    both the layer transfers and the return of endpoint contributions.
+    """
+
+    def __init__(self, count: int) -> None:
+        self.remote = _LocalSources(count)
+
+    def read_rows(self, owned: torch.Tensor) -> torch.Tensor:
+        return owned.flip(0)
+
     def add_to_owners(self, copies: torch.Tensor) -> torch.Tensor:
-        if copies.shape[0]:
-            raise ValueError("Unexpected copies in a complete domain")
-        return copies.new_zeros((self.count, copies.shape[1]))
+        return copies.flip(0)
 
     def frame_sum(self, share: torch.Tensor) -> torch.Tensor:
-        return share
+        return share.clone()
+
+
+def _with_copies(rows: torch.Tensor) -> torch.Tensor:
+    return torch.cat((rows, rows.flip(1)), dim=1)
 
 
 def _verify(artifact: Artifact, programs: list[Program], tolerance: float) -> None:
@@ -314,7 +375,25 @@ def _verify(artifact: Artifact, programs: list[Program], tolerance: float) -> No
                 )
             }
             if entry.layout == "domain":
-                neighbors["partition"] = _CompleteDomain(frames.positions.shape[1])
+                frames = replace(
+                    frames,
+                    positions=_with_copies(frames.positions),
+                    atom_types=_with_copies(frames.atom_types),
+                    conditions={
+                        slot.name: (
+                            _with_copies(frames.conditions[slot.name].values)
+                            if "atom" in slot.axes
+                            else frames.conditions[slot.name]
+                        )
+                        for slot in entry.conditions
+                    },
+                )
+                neighbors["source"] = (
+                    frames.positions.shape[1] - 1 - neighbors["source"]
+                )
+                if "stable_ids" in neighbors:
+                    neighbors["stable_ids"] = _with_copies(neighbors["stable_ids"])
+                neighbors["partition"] = _MirrorDomain(len(neighbors["offsets"]) - 1)
             _check_outputs(
                 evaluate(frames, **neighbors),
                 reference,
@@ -425,9 +504,10 @@ def _verify_compression(
     target: torch.device,
     description: Mapping[str, Any],
     tolerance: float,
-) -> None:
+) -> list[ModelOutputs]:
     """Check that the generated computation depends on every claimed table."""
     evaluate = execution.bind(original.to(target), request, execution.Target(target))
+    references = []
     buffers = {table["buffer"] for table in description["tables"]}
     for program in compiled:
         missing = buffers - program.used_state
@@ -435,12 +515,12 @@ def _verify_compression(
             raise ValueError(
                 f"Generated outputs do not depend on tables {sorted(missing)}"
             )
+        reference = evaluate(program.frames)
         _check_outputs(
-            program.reference,
-            evaluate(program.frames),
-            "compression",
-            max(tolerance, 1e-8),
+            program.reference, reference, "compression", max(tolerance, 1e-8)
         )
+        references.append(reference)
+    return references
 
 
 def freeze(
@@ -454,7 +534,7 @@ def freeze(
     charge_spin: Sequence[float] | None = None,
     training_script: str | Path | None = None,
     dynamic_charge_spin: bool = False,
-    accept: Callable[[Artifact], None] | None = None,
+    accept: Callable[[StagedArtifact], None] | None = None,
 ) -> Artifact:
     """Publish one task after loading and comparing each generated program.
 
@@ -473,10 +553,12 @@ def freeze(
         path = Path(f"{path}.pt2")
     if path.suffix != ".pt2":
         raise ValueError(f"Expected a .pt2 destination, got {path}")
-    protected = [item for item in (selected.file, training_script) if item is not None]
+    protected = [] if selected.file is None else [selected.file]
+    if training_script is not None:
+        protected.append(InputFile(training_script))
     check_output_paths([path, *log_destinations()], protected)
     model = selected.model
-    if has_expert_router(model):
+    if hasattr(model, "atomic_model") and has_expert_router(model):
         raise ValueError("Merge dynamic experts with dp moe-merge before freezing")
     if entries is None:
         names = tuple(
@@ -491,11 +573,13 @@ def freeze(
         evaluate = execution.bind(model, request, target)
         if evaluate.supports_candidates:
             entries += ((request, execution.Target(target.device, "candidates")),)
-        if evaluate.supports_domain_program:
-            entries += ((request, execution.Target(target.device, "domain")),)
+        if outputs := evaluate.domain_outputs:
+            domain = execution.Target(target.device, "domain")
+            entries += ((execution.Request(outputs=outputs), domain),)
     if not entries or len({target.device.type for _, target in entries}) != 1:
         raise ValueError("Specify one or more entries for a single device type")
     programs = []
+    checks = []
     devices = {
         target.device.index for _, target in entries if target.device.type == "cuda"
     }
@@ -518,6 +602,7 @@ def freeze(
             charge_spin=charge_spin,
             dynamic_charge_spin=dynamic_charge_spin,
             destination=path,
+            protected=protected,
         )
         for request, target in entries:
             model.to(target.device)
@@ -526,9 +611,17 @@ def freeze(
                 levels = {"DP_CUDA_INFER": "2"}
             with kernel_target(target.device, trace_levels=levels):
                 compiled = execution.build_entry(model, request, target)
-            if description is not None:
-                _verify_compression(
+            if description is None:
+                references = [program.reference for program in compiled]
+            else:
+                references = _verify_compression(
                     compiled, original, request, target.device, description, tolerance
+                )
+            if accept is not None and target.layout == "domain":
+                bound = tolerance if description is None else max(tolerance, 1e-8)
+                checks.extend(
+                    DomainCheck.from_program(p, reference, bound)
+                    for p, reference in zip(compiled, references, strict=True)
                 )
             programs.extend(compiled)
     scheme = None
@@ -538,7 +631,20 @@ def freeze(
     elif isinstance(model, SpinModelBase):
         scheme = "virtual"
         scale = tuple(model.spin.get_virtual_scale_mask().tolist())
-    selected_types = tuple(model.get_sel_type() or ())
+    selected_types = (
+        tuple(model.get_sel_type() or ()) if hasattr(model, "get_sel_type") else ()
+    )
+    type_map = programs[0].type_map
+    if not type_map or any(program.type_map != type_map for program in programs):
+        raise ValueError(
+            "All deployment entries must declare the same nonempty type map"
+        )
+    atomic = getattr(model, "atomic_model", None)
+    cutoff = (
+        model.get_rcut()
+        if hasattr(model, "get_rcut")
+        else max(program.cutoff or 0.0 for program in programs)
+    )
     # Independently prepared layouts can produce distinct tensor objects
     # with identical bytes. Serialize each shared tensor once and reuse its
     # member across layouts. Shape, dtype and placement belong to each use.
@@ -556,12 +662,16 @@ def freeze(
     info = Manifest(
         identity=uuid4().hex,
         task=selected.task,
-        type_map=tuple(model.get_type_map()),
-        cutoff=model.get_rcut(),
+        type_map=type_map,
+        cutoff=cutoff,
         entries=tuple(_entry(i, p, model, constant) for i, p in enumerate(programs)),
-        output_kind=model_output_kind(model),
-        bounded_neighbors=model_uses_bounded_neighbors(model),
-        supports_partial_pbc=model.atomic_model.supports_partial_pbc(),
+        output_kind=(
+            model_output_kind(model)
+            if hasattr(model, "model_output_type")
+            else getattr(model, "output_kind", None)
+        ),
+        bounded_neighbors=any(program.bounded_neighbors for program in programs),
+        supports_partial_pbc=atomic is not None and atomic.supports_partial_pbc(),
         selected_types=selected_types,
         spin_scheme=scheme,
         virtual_scale=scale,
@@ -572,8 +682,19 @@ def freeze(
     with staged_file_path(path, filename="model.pt2") as staged:
         artifact = Artifact(Path(staged), info)
         write(artifact.path, info, tuple(p.data for p in programs), constants=constants)
+        staged_file = artifact.path.lstat()
         _verify(artifact, programs, tolerance)
         if accept is not None:
-            accept(artifact)
+            accept(StagedArtifact(artifact.path, info, tuple(checks)))
         check_output_paths([path, *log_destinations()], protected)
+        current = artifact.path.lstat()
+        if (
+            not os.path.samestat(staged_file, current)
+            or staged_file.st_size != current.st_size
+            or staged_file.st_mtime_ns != current.st_mtime_ns
+            or staged_file.st_ctime_ns != current.st_ctime_ns
+        ):
+            raise ValueError(
+                f"Expected deployment {artifact.identity}, but the staged file changed"
+            )
     return Artifact(path, info)

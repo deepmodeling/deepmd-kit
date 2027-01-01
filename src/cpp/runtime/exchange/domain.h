@@ -6,13 +6,19 @@
 #include <exception>
 #include <vector>
 
-#include "api/error.h"
-
-struct DP_Session;
+#include "runtime/validation/error.h"
 
 namespace deepmd::runtime {
 
 void register_domain_operators();
+
+enum class Operation {
+  ReadRows,
+  AddToOwners,
+  FrameSum,
+  ReadSources,
+  AddSources
+};
 
 struct Transfer {
   using Transport = decltype(DP_Partition::add_to_owners);
@@ -50,21 +56,36 @@ class Exchange {
     }
   }
 
-  std::vector<at::Tensor> run(const DP_Session& session,
-                              const std::vector<at::Tensor>& inputs);
-  at::Tensor rows(const at::Tensor& value, bool transpose);
+  class Scope {
+   public:
+    Scope(Exchange& exchange, int64_t slots);
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+    ~Scope();
+
+   private:
+    Exchange* previous_;
+  };
+
+  at::Tensor exchange(Operation op,
+                      const at::Tensor& rows,
+                      const at::Tensor& owned = {});
   void finish(std::vector<Transfer>& transfers) const;
 
  private:
   void agree(DP_Status local) const;
   void send(Transfer& transfer) const;
-  Transfer feature_transfer(const at::Tensor& value,
-                            bool transpose,
-                            at::Tensor& result) const;
+  void source_layout(const at::Tensor& rows);
+  Transfer packet(Operation op,
+                  const at::Tensor& rows,
+                  const at::Tensor& owned,
+                  at::Tensor& result) const;
 
   const DP_Partition* domain_;
   const DP_Stream* stream_;
   int64_t slots_ = 0;
+  int64_t source_begin_ = 0;
+  int64_t source_count_ = -1;
   std::exception_ptr interrupted_;
 };
 

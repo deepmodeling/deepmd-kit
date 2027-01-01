@@ -7,7 +7,7 @@ required cases in `plan.json`. To inspect the selection locally, check out
 the candidate and supply its base commit from the repository root.
 
 ```bash
-python -m tools.ci.plan HEAD~1 --output plan.json
+python -m tools.ci.scheduling.plan HEAD~1 --output plan.json
 ```
 
 An empty or unverifiable comparison selects the full checks available
@@ -60,14 +60,27 @@ the offline installation and run the installed water workflow.
 python -m pip install --no-index --only-binary=:all: --find-links wheels \
     --require-hashes -r requirements.txt
 python -m pip check
-python -I tests/integration/packaging/check_water.py
+python -I tests/integration/packaging/wheel/check_water.py
 ```
 
 The water check uses independent working directories for both model families.
 It compares training and prediction from the presets and the explicit
 inputs, checks the reported errors against the labeled frames and exercises
-restart. On NVIDIA hardware the separate kernel and neighbor checks require
-the official wheel. Extended development kernels cannot qualify that wheel.
+restart. Both installations use the first checkpoint and original frames
+for prediction. On NVIDIA hardware, use the official wheel with the Torch
+file from the matching build. To exercise periodic search, force training
+and the prediction after one update, run the following command in the
+default environment.
+
+```bash
+python -I tests/integration/packaging/wheel/check_cuda.py --work-dir cuda-check
+```
+
+Run the same command with `--offline` in the environment installed from
+local files. Keep the working directory and the recorded weights. The
+replay checks the driver, device architecture, Warp compilation and
+actual launches. A separate environment checks that swapping the two
+official Torch builds prevents registration.
 
 ## Reproduce a scientific test
 
@@ -79,7 +92,7 @@ wheel in the checkout and select a fresh evidence directory.
 
 ```bash
 export DEVICE=cpu
-python -m tools.ci.shards test --plan plan.json --target portable \
+python -m tools.ci.testing.shards test --plan plan.json --target portable \
     --artifact dist/*.whl --suite scientific --output evidence
 ```
 
@@ -105,7 +118,7 @@ and variation. To run a partition after a collection-only pass, use its
 one-based number and original assignment. Each worker writes separately.
 
 ```bash
-python -m tools.ci.shards run --plan plan.json --target portable \
+python -m tools.ci.testing.shards run --plan plan.json --target portable \
     --artifact dist/*.whl --suite scientific --assignment evidence/assignment.json \
     --shard 1 --output worker-1
 ```
@@ -132,7 +145,7 @@ Run the CTest registration and execution check on a configured build
 with tests enabled.
 
 ```bash
-tools/ci/test_cc_local.sh build/native
+tools/ci/testing/check_ctest.sh build/native
 ```
 
 For installed CPU tests, configure the standalone `tests/cpp` project
@@ -160,7 +173,10 @@ across all four ranks and require a separate GPU for each CUDA rank.
 Inspect the root report and the three peer directories for individual
 results. The summary counts each collective once.
 
-The CUDA builder needs no device. Each NVIDIA SDK runs
+The CUDA builder needs no device. In the development build, CTest
+registration on the builder determines which executables run alongside
+the matching installed wheel on a GPU. This includes `runtime.replay`
+and `training.program`. Each NVIDIA SDK runs
 the C API deviation checks on a GPU after installation, including stream
 capture and results with invalid rows. For each Linux wheel, use the
 checkpoint from its default installation to freeze a program on the

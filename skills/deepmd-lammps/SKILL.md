@@ -29,16 +29,17 @@ Follow `dp skills read deepmd-lammps references/model-deployment.md`
 to load the external plugin and confirm `pair style plugin deepmd` with
 `plugin list`. The guide also covers library diagnostics and CPU MPI runs.
 
-For the SDK and plugin prerequisites, see
-`dp skills read deepmd-install references/native.md`.
+Build the SDK with `dp skills read deepmd-install references/source.md`.
+Use `dp skills read deepmd-install references/native.md` for runtime libraries
+and `dp skills read deepmd-install references/lammps.md` for the plugin.
 
 ## Prepare one frame for CPU or GPU
 
-The supplied `deployment/lammps/in.lammps` evaluates the first periodic
+The supplied `deployment/lammps/water/in.lammps` evaluates the first periodic
 water frame with `run 0`. Pass the pair style and archive with `-var`.
 Setting `tag` writes a high-precision force dump in atom ID order. Choose
 a fresh tag and use it for the log, screen output and Python check.
-Use `deployment/lammps/check_water.py` from the packaged example.
+Use `deployment/lammps/water/check.py` from the packaged example.
 
 For GPU or Kokkos execution continue with
 `dp skills read deepmd-lammps references/gpu.md`. For CPU run
@@ -47,8 +48,8 @@ For GPU or Kokkos execution continue with
 export DEVICE=cpu
 dp show model.pt2 type-map deployment
 lmp -var style deepmd -var model model.pt2 -var tag cpu \
-    -log cpu.log -in deployment/lammps/in.lammps > cpu.screen 2>&1 &&
-python -m deployment.lammps.check_water model.pt2 cpu
+    -log cpu.log -in deployment/lammps/water/in.lammps > cpu.screen 2>&1 &&
+python -m deployment.lammps.water.check model.pt2 cpu
 ```
 
 Check `cpu.screen` for `Model files (1): model.pt2` and `pair deepmd`.

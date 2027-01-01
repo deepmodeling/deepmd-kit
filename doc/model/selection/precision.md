@@ -13,10 +13,10 @@ The descriptor and fitting network can specify their parameter precision indepen
 Where supported, `"precision": "default"` follows the interface setting.
 Check the [input reference](../../train/train-input.rst) and the chosen preset for explicit component defaults.
 
-The {ref}`water quickstart <water-example>` combines the default double-precision interface with single-precision networks. The {download}`explicit DPA4C example <../../../examples/quickstart/dpa4c_explicit.json>` sets `precision` to `"float32"` in both `model.descriptor` and `model.fitting_net`.
+The {doc}`water quickstart </examples/quickstart/README>` combines the default double-precision interface with single-precision networks. The {download}`explicit DPA4C example <../../../examples/quickstart/dpa4c_explicit.json>` sets `precision` to `"float32"` in both `model.descriptor` and `model.fitting_net`.
 Inspect the resolved definitions with [`dp show`](inspect.md).
 
-[Mixed-precision training](../../train/training-advanced.md#mixed-precision) is off by default. Check the model and GPU requirements before enabling it. Inference has separate precision settings.
+[Mixed-precision training](../../train/execution.md#mixed-precision) is off by default. Check the model and GPU requirements before enabling it. Inference has separate precision settings.
 
 Compare energy per atom, force components and virial on the same validation frames after a precision change.
 Report the units and the maximum component error as well as the average.

@@ -1,37 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#include <ATen/core/Tensor.h>
-#include <c10/core/Event.h>
-
-#include <vector>
-
-#include "runtime/program/program.h"
+#include "runtime/session/result.h"
 
 namespace deepmd::runtime {
-struct Streams;
+class Replay;
 }
-
-struct DP_Result {
-  struct Output {
-    DP_Quantity definition;
-    at::Tensor values;
-    at::Tensor valid;
-    DP_View valid_view{};
-    at::Tensor contributors;
-    DP_View contributor_view{};
-  };
-
-  DP_Program program;
-  std::vector<Output> outputs;
-  std::shared_ptr<c10::Event> produced;
-  std::weak_ptr<deepmd::runtime::Streams> streams;
-
-  void wait(const DP_Stream* stream) const;
-  static void release(DP_Result* result, const DP_Stream* stream);
-
-  DP_OutputView get_output(const char* name) const;
-};
 
 struct DP_Session {
   DP_Program program;
@@ -40,7 +14,13 @@ struct DP_Session {
   // Each declared default or fixed condition lives on the session device.
   std::vector<at::Tensor> condition_defaults;
   deepmd::runtime::Runner runner;
-  std::shared_ptr<deepmd::runtime::Streams> streams;
+  std::shared_ptr<c10::Event> produced;
+  std::shared_ptr<deepmd::runtime::Readers> readers;
+#ifdef DEEPMD_TORCH_HAS_CUDA
+  std::unique_ptr<deepmd::runtime::Replay> replay;
+#endif
+
+  ~DP_Session();
 
   DP_Session(const DP_Program& source,
              const DP_EntryInfo& selected,

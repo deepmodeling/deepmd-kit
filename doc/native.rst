@@ -24,6 +24,6 @@ identity before binding an entry.
 
 A successful submission yields a result. Wait before reading its
 values and release it after the last consumer finishes. The
-:doc:`client guide <inference/cxx>` explains input and output ownership.
+:doc:`client guide </skills/deepmd-simulation/references/sdk>` explains input and output ownership.
 
 .. autodoxygenindex::

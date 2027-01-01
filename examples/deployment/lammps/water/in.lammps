@@ -1,0 +1,17 @@
+units metal
+atom_style atomic
+atom_modify map yes
+boundary p p p
+read_data deployment/lammps/water/water.lmp
+
+variable style index deepmd
+variable model index model.pt2
+pair_style ${style} ${model}
+pair_coeff * * O H
+
+thermo_style custom step atoms pe vol pxx pyy pzz pxy pxz pyz
+thermo_modify format float %.15g
+run 0
+
+if $(is_defined(variable,tag)) then &
+  "write_dump all custom ${tag}.dump id type x y z fx fy fz modify sort id format float %.17g"

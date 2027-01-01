@@ -40,15 +40,10 @@ from dpa_adapt.data.errors import (
 from dpa_adapt.data.labels import (
     METADATA,
 )
-from dpa_adapt.data.loader import (
+from dpa_adapt.data.systems import (
     _check_frame_axis,
     _set_directories,
     read_system,
-)
-from dpa_adapt.data.smiles import (
-    _molecular_rows,
-    is_molecular_table,
-    smiles_to_npy,
 )
 from dpa_adapt.data.type_map import (
     remap_atom_types,
@@ -56,6 +51,11 @@ from dpa_adapt.data.type_map import (
 )
 from dpa_adapt.data.validate import (
     check_data,
+)
+from dpa_adapt.molecules.records import (
+    _molecular_rows,
+    is_molecular_table,
+    smiles_to_npy,
 )
 
 if TYPE_CHECKING:
@@ -271,6 +271,9 @@ class Conversion:
         """Prepare all successful systems and their manifest before publication."""
         assert self.structures is not None
         targets, skipped, manifest = self.structures
+        if strict and skipped:
+            first = skipped[0]
+            raise DPADataError(f"{first['input']}: {first['error']}")
         root = self.root
         fmt = self.fmt
         if type_map is not None:
@@ -436,6 +439,8 @@ def _write_structure(
     if validate:
         loaded = read_system(str(stage), "deepmd/npy")
         for issue in check_data(loaded, strict=strict):
+            if issue.severity == "error":
+                raise DPADataError(f"{source}/{issue.set_dir}: {issue.description}")
             _LOG.warning("[Validation] %s: %s", source, issue.description)
 
 

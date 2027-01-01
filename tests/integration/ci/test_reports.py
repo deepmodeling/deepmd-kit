@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Requirements for accelerator, multi-rank and host reports."""
 
+import hashlib
 import json
 from pathlib import (
     Path,
@@ -8,7 +9,10 @@ from pathlib import (
 
 import pytest
 
-from tools.ci.check_reports import (
+from tools.ci.results.receipts import (
+    check_replay,
+)
+from tools.ci.testing.check_reports import (
     check,
 )
 
@@ -50,6 +54,18 @@ def test_native_reports(tmp_path: Path) -> None:
         check(report, registration=inventory, cuda=True)
     with pytest.raises(ValueError, match=r"missing api\.conditions"):
         check(report, registration=inventory, programs=True)
+    registered("api.deviation", "api.program", "api.deviation_cuda")
+    check(report, registration=inventory, cuda=True)
+    with pytest.raises(ValueError, match=r"missing runtime.replay"):
+        check(report, registration=inventory, source_cuda=True)
+    registered(
+        "api.deviation",
+        "api.program",
+        "api.deviation_cuda",
+        "runtime.replay",
+        "training.program",
+    )
+    check(report, registration=inventory, source_cuda=True)
     registered("api.deviation")
     with pytest.raises(ValueError, match=r"missing api\.program"):
         check(report, registration=inventory)
@@ -62,3 +78,37 @@ def test_native_reports(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="differs from registration"):
         check(report, registration=inventory)
+
+
+def test_replay_requires_same_weights_and_device(tmp_path: Path) -> None:
+    target = {"torch": "2.13.0+cu126", "architectures": [86, 90]}
+    digest = hashlib.sha256(b"checkpoint").hexdigest()
+    (tmp_path / "model.ckpt-2.pt").write_bytes(b"checkpoint")
+    receipt = {
+        "target": "cu126",
+        "consumer": "install-ubuntu-22.04",
+        "checkpoint": digest,
+    }
+    cuda = {
+        "torch": target["torch"],
+        "device": "GPU",
+        "capability": [8, 6],
+        "driver": 13000,
+        "warp": "1",
+        "checkpoint": digest,
+        "kernels": ["force"],
+        "search": ["vesin", "nv"],
+    }
+    water = {"checkpoints": {"dpa4c": digest, "dpa4.5": "a" * 64}}
+    for phase in ("default", "offline"):
+        (tmp_path / f"cuda-{phase}.json").write_text(json.dumps(cuda))
+        (tmp_path / f"water-{phase}.json").write_text(json.dumps(water))
+    (tmp_path / "mismatch.json").write_text(json.dumps({"rejected": "cu130"}))
+    check_replay(tmp_path, receipt, target)
+    with pytest.raises(ValueError, match="different checkpoint"):
+        check_replay(tmp_path, receipt | {"checkpoint": "b" * 64}, target)
+    with pytest.raises(ValueError, match="accelerator"):
+        check_replay(tmp_path, receipt, target | {"architectures": [90]})
+    (tmp_path / "cuda-offline.json").write_text(json.dumps(cuda | {"driver": 12000}))
+    with pytest.raises(ValueError, match="inconsistent cuda"):
+        check_replay(tmp_path, receipt, target)

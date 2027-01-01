@@ -23,7 +23,7 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
-#include "device/nv/math/reduction.cuh"
+#include "device/nv/math/scalar/reduction.cuh"
 #include "so2_conv.cuh"
 
 namespace dpa4 {

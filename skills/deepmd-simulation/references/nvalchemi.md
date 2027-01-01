@@ -87,9 +87,9 @@ The model's neighbor configuration supplies the correct cutoff and
 format. Recompute neighbors after editing positions or cells by hand.
 For periodic systems retain the cell and matching image shifts.
 
-If the wrapper reports a missing neighbor conversion operator, run
-the registration check in `dp skills read deepmd-install references/diagnostics.md`.
-For `nv_matrix_to_canonical_into`, expect `True` on your device.
+If the selected implementation requires the native matrix conversion,
+check that the loaded library provides `neighbor_matrix_to_csr_out` for
+the target device. Verify the actual neighbor conversion on this batch.
 
 ## Integrate or relax the batch
 
@@ -271,7 +271,11 @@ See `dp skills read deepmd-predict references/model-artifacts.md`.
 Match training widths and units. Override parameter field names with
 `fparam_key`, `aparam_key` and `magnetic_moments_key`. For nonmagnetic models retaining descriptor
 weights, call `model.compute_embeddings(batch)` after building neighbors.
-Read `batch.node_embeddings` and their per-system sums in `batch.graph_embeddings`.
+The call writes `batch.node_embeddings` and their per-system sums in
+`batch.graph_embeddings`. Check the condition keys before calling it.
+In particular, `aparam_key="node_embeddings"` uses one of these output
+fields as input. Use a separate batch with a nonconflicting field
+mapping for the embedding calculation.
 
 Add D3 dispersion only when absent from the targets. Configure
 `nvalchemi.models.dftd3.DFTD3ModelWrapper` with damping parameters for the

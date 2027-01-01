@@ -11,8 +11,8 @@ from dpa_adapt import (
 )
 
 _LAZY = {
-    "load_data": ".loader",
-    "load_dataset": ".loader",
+    "load_data": ".systems",
+    "load_dataset": ".systems",
     "read_checkpoint_type_map": ".type_map",
     "read_data_type_map_union": ".type_map",
     "validate_type_map_subset": ".type_map",
@@ -21,11 +21,11 @@ _LAZY = {
     "check_data": ".validate",
     "Issue": ".validate",
     "DPADataError": ".errors",
-    "SmilesDataResult": ".smiles",
-    "read_mol_coords": ".smiles",
-    "generate_conformer": ".smiles",
-    "smiles_to_npy": ".smiles",
-    "predict_records_from_data": ".smiles",
+    "SmilesDataResult": "..molecules.records",
+    "read_mol_coords": "..molecules.conformers",
+    "generate_conformer": "..molecules.conformers",
+    "smiles_to_npy": "..molecules.records",
+    "predict_records_from_data": "..molecules.records",
 }
 
 __all__ = list(_LAZY)

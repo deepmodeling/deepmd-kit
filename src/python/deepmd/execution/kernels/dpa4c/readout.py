@@ -129,7 +129,7 @@ def dpa4c_canonical_compress_energy_force(
     adding the on-site term. A nonfinite frame energy or virial sets all
     forces in that frame to NaN, including magnetic forces.
 
-    In each domain, halo nodes follow owned nodes. Before each subsequent
+    Local images follow their owned nodes. Before each subsequent
     message-passing block, the operator refreshes halo features through
     ``border``. It evaluates the owned nodes and accumulates forces on both
     endpoints of their edges. The caller returns halo forces to their owners.
@@ -248,8 +248,8 @@ def dpa4c_canonical_compress_long_range_energy_force(
     It derives the ownership mask from the frame counts, and the charged
     nodes of the module are the owned real nodes.
 
-    The charge head reads the final descriptor block. In each domain,
-    halo nodes follow owned nodes. The operator refreshes halo features
+    The charge head reads the final descriptor block. Local
+    images follow owned nodes. The operator refreshes halo features
     through ``border`` and evaluates only the owned nodes.
 
     Parameters
@@ -271,9 +271,8 @@ def dpa4c_canonical_compress_long_range_energy_force(
     coord
         Node positions with shape ``(N, 3)`` in Å.
     communicator
-        The address of the MPI_Comm handle of a frame decomposed into
-        domains, as an int64 CPU tensor of one element, or zero or ``None``
-        for a single domain.
+        A single int64 CPU slot containing zero, or ``None``. Compact
+        evaluation requires a complete frame on one domain.
     box
         The cells of the frames with shape ``(nf, 9)``, float64 on the CPU, a
         zero row marking a complete non-periodic frame, or ``None`` when no

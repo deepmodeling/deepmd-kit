@@ -21,11 +21,11 @@ A `.pt` training checkpoint can be evaluated directly. A frozen `.pt2` contains 
 
 [Inspect the model](inspect.md) with `dp show`. For a multi-task checkpoint, choose the task matching your reference calculation and pass its name or alias with `--task` when inspecting, testing or freezing the model. For a frozen archive, check the declared inputs and outputs with `dp show model.pt2 deployment`.
 
-Check the element names in your [system](../../data/system.md) and use the model's type order for integer IDs in [Python](../../inference/python.md). The [`observed-type` report](inspect.md#interpret-the-attributes) can help identify gaps in coverage. Neither list establishes accuracy for a new phase, composition or electronic state.
+Check the element names in your [system](../../data/system.md) and use the model's type order for integer IDs in [Python](/skills/deepmd-predict/references/model-artifacts.md). The [`observed-type` report](inspect.md#interpret-the-attributes) can help identify gaps in coverage. Neither list establishes accuracy for a new phase, composition or electronic state.
 
 ## Evaluate the target system
 
-Verify the energy reference, boundary conditions, electronic state and any required frame or atomic parameters. Reserve labeled structures from each target phase or composition for [testing](../../test/test.md). The {ref}`water example <water-example>` checks both training frames. To assess transfer, test all held-out frames.
+Verify the energy reference, boundary conditions, electronic state and any required frame or atomic parameters. Reserve labeled structures from each target phase or composition for [testing](/skills/deepmd-predict/references/held-out-evaluation.md). The {doc}`water example </examples/quickstart/README>` checks both training frames. To assess transfer, test all held-out frames.
 
 For example, from the `examples/` directory of the [two-task water run](../../train/multi-task-training.md), evaluate the second task on the separate validation system.
 
@@ -39,5 +39,5 @@ For an energy model, inspect force components in `target.f.out` and energy offse
 ## Choose the next operation
 
 - [Fine-tune](../../train/finetuning.md) on a new dataset to adapt the parameters. Check the selected fitting network and the mapping of element names to the target system.
-- [Resume training](../../train/training-advanced.md#resume-training) from a full checkpoint containing the training state. An archive or a weights-only file cannot restore optimizer progress.
+- [Resume training](/skills/deepmd-train/references/restart.md#resume-with-the-same-samples) from a full checkpoint containing the training state. An archive or a weights-only file cannot restore optimizer progress.
 - [Freeze](../../freeze/freeze.md) a validated checkpoint for simulation. Compare energy, force and virial predictions before and after export on identical frames.

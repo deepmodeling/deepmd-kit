@@ -328,7 +328,7 @@ def evaluate_graph_outputs(
         pullbacks per component and retain their parameter dependence
         when the requested response participates in training.
     comm_dict
-        Border plan or communication tensors for cross-rank exchange.
+        Row exchange or a local image mapping keyed by ``owner_index``.
         Virtual sites exchange both sites on a single physical atom row.
     topologies
         The topologies the atomic model declares by

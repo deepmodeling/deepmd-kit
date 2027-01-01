@@ -356,9 +356,7 @@ def resolve_canonical_lower(
         and model.get_dim_aparam() == 0
         and not atomic.required_topologies()
     ):
-        if atomic.has_message_passing_across_ranks() and not supports_exchange(
-            target, compact=True
-        ):
+        if atomic.has_message_passing_across_ranks() and not supports_exchange(target):
             return CanonicalRoute(
                 status=CanonicalStatus.FALLBACK,
                 reason=f"The compact graph requires border exchange on {target}.",

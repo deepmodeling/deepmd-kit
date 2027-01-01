@@ -19,10 +19,10 @@
 #include <utility>
 #include <vector>
 
-#include "device/cpu/dispatch.h"
-#include "device/cpu/graph/partition.h"
+#include "device/cpu/dispatch/isa.h"
+#include "device/cpu/graph/row_partition.h"
 #include "dpa4c/payload.h"
-#include "ops/registration.h"
+#include "ops/registration/operators.h"
 
 namespace deepmd_dpa4c_cpu {
 
@@ -399,51 +399,35 @@ std::tuple<torch::Tensor, torch::Tensor> forward(
     std::optional<std::vector<torch::Tensor>> split_tensors) {
   constexpr const char* op = "dpa4c_graph_compress";
   check_split_tensors(op, split_tensors);
-  const Inputs inputs = build_inputs(op, edge_vec,
-                                     {edge_index,
-                                      edge_mask,
-                                      destination_order,
-                                      destination_row_ptr,
-                                      atype,
-                                      table,
-                                      {},
-                                      {},
-                                      pair_film,
-                                      pair_mixing,
-                                      type_embedding,
-                                      readout_matrices,
-                                      coupling_meta,
-                                      coupling_entry,
-                                      coupling_value,
-                                      output_mean,
-                                      output_inv_std,
-                                      spin,
-                                      {},
-                                      {},
-                                      contact_edges,
-                                      canonical,
-                                      lmax,
-                                      table_stride,
-                                      table_max,
-                                      rcut,
-                                      eps,
-                                      degree_floor,
-                                      contact_inner},
-                                     false);
-  const Layout& layout = inputs.layout;
-  auto options = edge_vec.options().dtype(torch::kFloat32);
-  Arguments arguments = inputs.arguments();
-  auto descriptor =
-      torch::empty({arguments.node_count, layout.output_width}, options);
-  auto state =
-      torch::zeros({arguments.node_count, layout.state_stride}, options);
-  arguments.descriptor = descriptor.data_ptr<float>();
-  arguments.state_out = state.data_ptr<float>();
-  // The fixed normalization and invariant readout cost roughly a dozen
-  // edge evaluations per row, including rows with no neighbors.
-  constexpr int64_t kReadoutCost = 12;
-  run_scan(inputs.kernels.forward, arguments, layout, kReadoutCost);
-  return {descriptor, state};
+  return evaluate(edge_vec, {edge_index,
+                             edge_mask,
+                             destination_order,
+                             destination_row_ptr,
+                             atype,
+                             table,
+                             {},
+                             {},
+                             pair_film,
+                             pair_mixing,
+                             type_embedding,
+                             readout_matrices,
+                             coupling_meta,
+                             coupling_entry,
+                             coupling_value,
+                             output_mean,
+                             output_inv_std,
+                             spin,
+                             {},
+                             {},
+                             contact_edges,
+                             canonical,
+                             lmax,
+                             table_stride,
+                             table_max,
+                             rcut,
+                             eps,
+                             degree_floor,
+                             contact_inner});
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
@@ -484,37 +468,71 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
     std::optional<std::vector<torch::Tensor>> split_tensors) {
   constexpr const char* op = "dpa4c_graph_compress_backward";
   check_split_tensors(op, split_tensors);
-  const Inputs inputs = build_inputs(op, edge_vec,
-                                     {edge_index,
-                                      edge_mask,
-                                      destination_order,
-                                      destination_row_ptr,
-                                      atype,
-                                      table,
-                                      {},
-                                      {},
-                                      pair_film,
-                                      pair_mixing,
-                                      type_embedding,
-                                      readout_matrices,
-                                      coupling_meta,
-                                      coupling_entry,
-                                      coupling_value,
-                                      output_mean,
-                                      output_inv_std,
-                                      spin,
-                                      {},
-                                      {},
-                                      contact_edges,
-                                      canonical,
-                                      lmax,
-                                      table_stride,
-                                      table_max,
-                                      rcut,
-                                      eps,
-                                      degree_floor,
-                                      contact_inner},
-                                     pair_table.numel() != 0);
+  return pullback(descriptor_gradient, state, edge_vec,
+                  {edge_index,
+                   edge_mask,
+                   destination_order,
+                   destination_row_ptr,
+                   atype,
+                   table,
+                   {},
+                   {},
+                   pair_film,
+                   pair_mixing,
+                   type_embedding,
+                   readout_matrices,
+                   coupling_meta,
+                   coupling_entry,
+                   coupling_value,
+                   output_mean,
+                   output_inv_std,
+                   spin,
+                   {},
+                   {},
+                   contact_edges,
+                   canonical,
+                   lmax,
+                   table_stride,
+                   table_max,
+                   rcut,
+                   eps,
+                   degree_floor,
+                   contact_inner},
+                  pair_table, pair_seed);
+}
+
+}  // namespace
+
+std::tuple<at::Tensor, at::Tensor> evaluate(const at::Tensor& edge_vec,
+                                            deepmd_dpa4c::Payload model) {
+  constexpr const char* op = "dpa4c_graph_compress";
+  const Inputs inputs = build_inputs(op, edge_vec, std::move(model), false);
+  const Layout& layout = inputs.layout;
+  auto options = edge_vec.options().dtype(torch::kFloat32);
+  Arguments arguments = inputs.arguments();
+  auto descriptor =
+      torch::empty({arguments.node_count, layout.output_width}, options);
+  auto state =
+      torch::zeros({arguments.node_count, layout.state_stride}, options);
+  arguments.descriptor = descriptor.data_ptr<float>();
+  arguments.state_out = state.data_ptr<float>();
+  // The fixed normalization and invariant readout cost roughly a dozen
+  // edge evaluations per row, including rows with no neighbors.
+  constexpr int64_t kReadoutCost = 12;
+  run_scan(inputs.kernels.forward, arguments, layout, kReadoutCost);
+  return {descriptor, state};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> pullback(
+    const at::Tensor& descriptor_gradient,
+    const at::Tensor& state,
+    const at::Tensor& edge_vec,
+    deepmd_dpa4c::Payload model,
+    const at::Tensor& pair_table,
+    const at::Tensor& pair_seed) {
+  constexpr const char* op = "dpa4c_graph_compress_backward";
+  const Inputs inputs =
+      build_inputs(op, edge_vec, std::move(model), pair_table.numel() != 0);
   const Layout& layout = inputs.layout;
   auto options = edge_vec.options().dtype(torch::kFloat32);
   auto edge_gradient = torch::empty({inputs.edge_vec.size(0), 3}, options);
@@ -596,7 +614,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
           pair_energy};
 }
 
-}  // namespace
 }  // namespace deepmd_dpa4c_cpu
 
 void deepmd::register_cpu_dpa4c(torch::Library& library) {

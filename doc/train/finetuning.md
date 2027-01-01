@@ -1,16 +1,16 @@
 # Fine-tune a pretrained model
 
-Start from a v4 or supported v3 `pt-expt` source checkpoint (`.pt`). Use its saved model definition, statistics and weights directly for [prediction](../inference/python.md) or fine-tuning. Only a full v4 training checkpoint can restore the original optimization.
+Start from a v4 or supported v3 `pt-expt` source checkpoint (`.pt`). Use its saved model definition, statistics and weights directly for [prediction](/skills/deepmd-predict/references/model-artifacts.md) or fine-tuning. Only a full v4 training checkpoint can restore the original optimization.
 
-| Goal                                                        | Option                                              | Input                                              |
-| ----------------------------------------------------------- | --------------------------------------------------- | -------------------------------------------------- |
-| Continue the original run, including its optimizer and step | [`--restart`](training-advanced.md#resume-training) | Full training checkpoint (`.pt`)                   |
-| Start a new run with the same model weights                 | `--init-model`                                      | Compatible `.pt` weights, including EMA weights    |
-| Transfer weights to another dataset or task                 | `--finetune`                                        | A `.pt` file with its model definition and weights |
+| Goal                                                        | Option                                                                                 | Input                                              |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Continue the original run, including its optimizer and step | [`--restart`](/skills/deepmd-train/references/restart.md#resume-with-the-same-samples) | Full training checkpoint (`.pt`)                   |
+| Start a new run with the same model weights                 | `--init-model`                                                                         | Compatible `.pt` weights, including EMA weights    |
+| Transfer weights to another dataset or task                 | `--finetune`                                                                           | A `.pt` file with its model definition and weights |
 
 Use one option per run. Initialization and fine-tuning start with a fresh optimizer, schedule and sampling sequence.
 
-For `--init-model` or `--finetune`, start in a separate run directory. Check that the [checkpoint paths](training-advanced.md#keep-checkpoints) chosen by `save_ckpt` and `save_dir`, including numbered files, the latest link and the `checkpoint` pointer, cannot replace the source weights. Keep logs and the resolved input separate as well. Use `--restart` to continue writing the original run's checkpoints.
+For `--init-model` or `--finetune`, start in a separate run directory. Check that the [checkpoint paths](/skills/deepmd-train/references/restart.md#keep-the-right-files) chosen by `save_ckpt` and `save_dir`, including numbered files, the latest link and the `checkpoint` pointer, cannot replace the source weights. Keep logs and the resolved input separate as well. Use `--restart` to continue writing the original run's checkpoints.
 
 ## Single-task fine-tuning
 
@@ -56,13 +56,13 @@ Check the log for the selected task and the first training batch. The inherited 
 
 For a target using `model.model_dict`, even with one named task, omit the command-line `--task` and choose a source in each `model.model_dict` entry. Keep matching entries in `loss_dict` and `training.data_dict`.
 
-| Target branch                                                            | Initial weights and energy bias                                                          |
-| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
-| Exact source task name, no `finetune_head`                               | Keep the bias of shared elements unless the target adds native spin.                     |
-| Explicit `finetune_head`, such as `"water_2"` or its alias `"Water2"`    | Transfer the selected head and adjust its bias to this task's data.                      |
-| `"finetune_head": "RANDOM"` or an unmatched name without `finetune_head` | Take the first source branch's descriptor and initialize the task without a source head. |
+| Target branch                                                            | Initial weights and energy bias                                      |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| Exact source task name, no `finetune_head`                               | Keep the bias of shared elements unless the target adds native spin. |
+| Explicit `finetune_head`, such as `"water_2"` or its alias `"Water2"`    | Transfer the selected head and adjust its bias to this task's data.  |
+| `"finetune_head": "RANDOM"` or an unmatched name without `finetune_head` | Initialize an ordinary fitting network without a source head.        |
 
-A task with a fresh head can share a descriptor inherited by another task. Joining an inherited fitting network keeps its shared weights and allocates a task code and calibration for the new task. To train an independent head, give the task a separate `fitting_net` object.
+When tasks share the entire descriptor, a fresh head uses the descriptor inherited by a retained task in that group. Without such a source, use the first source descriptor. Joining an inherited fitting network keeps its shared weights and allocates a task code and calibration for the new task. To train an independent head, give the task a separate `fitting_net` object.
 
 For models that allow new elements, check each new element's [energy reference](../model/outputs/energy.md#isolated-atom-energy-reference). Verify each new task's code and energy bias. When assigning one-hot codes, reserve enough columns in `fitting_net.dim_case_embd` for the inherited and new codes on each shared network. The energy fitting and charge network can serve different groups of tasks.
 
@@ -96,4 +96,4 @@ Fine-tuning retains geometric statistics. DPA4C calibrates magnetic inputs from 
 
 ## Fine-tuning a native-spin checkpoint
 
-If the source already specifies a nonempty set of magnetic elements, keep that set unchanged. To continue the original task with its optimizer and training progress, use [`--restart`](training-advanced.md#resume-training).
+If the source already specifies a nonempty set of magnetic elements, keep that set unchanged. To continue the original task with its optimizer and training progress, use [`--restart`](/skills/deepmd-train/references/restart.md#resume-with-the-same-samples).

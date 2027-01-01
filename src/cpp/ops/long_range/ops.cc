@@ -28,10 +28,9 @@
 // Kernel 1 uses K(r) = sum_k a_k 2^(-c_k r^2), c_k = log2(e)/(2 sigma_k^2).
 // The float64 coefficient vector stores all amplitudes before all rates.
 //
-// The communicator is a one-element int64 CPU tensor holding the address
-// of the caller's MPI_Comm or zero for a single domain. Multiple ranks
-// decompose a single frame. Each rank contributes its active owners to
-// the shared sum and receives their outputs and share of the frame virial.
+// The single int64 CPU communicator slot must be zero. The compact
+// kernels require complete frame sources. A partitioned frame uses the
+// host's full source route independently of its short-range copies.
 //
 // Open frames split each pair virial equally between its endpoints. In a
 // periodic frame with n_f active rows, W_f = -dE / d(strain). Each active
@@ -41,7 +40,7 @@
 
 #include <torch/library.h>
 
-#include "ops/registration.h"
+#include "ops/registration/operators.h"
 
 void deepmd::define_long_range(torch::Library& library) {
   // latent_charge_sum

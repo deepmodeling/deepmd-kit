@@ -588,18 +588,40 @@ def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> A
     Array
         Samples of shape ``(size,)`` matching ``like``.
     """
-    if array_api_compat.is_torch_array(like):
+    from deepmd.dpmodel.precision import (
+        numpy_dtype,
+    )
+
+    torch_input = array_api_compat.is_torch_array(like)
+    if torch_input:
         import torch
 
-        return (
-            torch.rand(size, dtype=like.dtype, device=like.device) * (high - low) + low
-        )
+        if low == 0.0 and high == 1.0:
+            return torch.rand(size, dtype=like.dtype, device=like.device)
+
+    # Compute the first and last representable values inside the interval
+    # from dtype metadata. Casting after an affine transform can round even
+    # a strictly interior sample onto the excluded upper endpoint.
+    scalar = numpy_dtype(like).type
+    lower, upper = scalar(low), scalar(high)
+    if float(lower) < low:
+        lower = np.nextafter(lower, scalar(math.inf))
+    if float(upper) >= high:
+        upper = np.nextafter(upper, scalar(-math.inf))
+    if not float(lower) <= float(upper):
+        raise ValueError(f"No {like.dtype} values in [{low}, {high}).")
+
+    if torch_input:
+        draws = torch.rand(size, dtype=like.dtype, device=like.device)
+        return torch.clamp(draws * (high - low) + low, float(lower), float(upper))
+
     from deepmd import (
         sampling_rng,
     )
 
     xp = array_api_compat.array_namespace(like)
     drawn = np.asarray(sampling_rng.random(size)) * (high - low) + low
+    np.clip(drawn, float(lower), float(upper), out=drawn)
     return xp.astype(
         xp_asarray_nodetach(xp, drawn, device=array_api_compat.device(like)),
         like.dtype,

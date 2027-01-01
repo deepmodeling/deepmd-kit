@@ -2,7 +2,7 @@
 units           metal
 atom_style      spin
 atom_modify     map array
-read_data       datasets/nio/virtual.data
+read_data       deployment/lammps/spin/virtual.data
 
 pair_style      deepspin spin-virtual.pt2
 pair_coeff      * * Ni O

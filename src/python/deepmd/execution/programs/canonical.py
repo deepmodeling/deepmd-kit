@@ -110,18 +110,16 @@ def evaluate_canonical(
         Node positions in Å with shape ``(N, 3)``, float64, required
         for long-range interactions.
     communicator
-        Address of the ``MPI_Comm`` handle in a one-element int64 CPU
-        tensor. Long-range interactions and halo exchange use the same
-        communicator for a frame partitioned across ranks. Use zero or
-        ``None`` for a complete frame.
+        A single int64 CPU slot containing zero, or ``None``. Compact
+        evaluation requires a complete frame on one domain.
     box
         Cells for long-range evaluation with shape ``(nf, 9)``, float64
         on the CPU. Each row contains three consecutive lattice vectors.
         A zero row marks a complete non-periodic frame. Omit when every
         frame is non-periodic.
     halo_send, halo_swaps
-        Send list and swap table for message passing across domains of
-        one frame. See :class:`~deepmd.execution.runtime.communication.BorderPlan`.
+        Send list and swap table for local images of a single frame.
+        See :class:`~deepmd.execution.runtime.communication.BorderPlan`.
         A direct call on a complete frame may omit both.
     n_global
         Global owned atom counts with shape ``(nf,)``, int64, for

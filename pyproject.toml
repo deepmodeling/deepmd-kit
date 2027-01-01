@@ -4,7 +4,7 @@ requires = [
     "packaging>=26.3",
     "PyYAML>=6.0.3",
 ]
-build-backend = "tools.build"
+build-backend = "tools.build.backend"
 backend-path = ["."]
 
 [project]
@@ -40,10 +40,10 @@ keywords = ["deepmd"]
 
 [project.scripts]
 dp = "deepmd.cli.main:main"
-dpa-adapt = "dpa_adapt.cli:main"
+dpa-adapt = "dpa_adapt.cli.main:main"
 
 [project.entry-points."dpdata.plugins"]
-deepmd_driver = "deepmd.integrations.dpdata"
+deepmd_driver = "deepmd.integrations.dpdata.driver"
 
 [project.urls]
 Homepage = "https://github.com/deepmodeling/deepmd-kit"
@@ -128,7 +128,7 @@ sdist.include = [
     "/cmake/*.cmake",
     "/cmake/*.cmake.in",
     "/src/cpp/CMakeLists.txt",
-    "/src/cpp/exports.map",
+    "/src/cpp/api/exports.map",
     "/src/cpp/include/deepmd/c_api.h",
     "/src/cpp/include/deepmd/deepmd.hpp",
     "/src/cpp/api/*.cc",
@@ -139,7 +139,7 @@ sdist.include = [
     "/src/cpp/ops/**/*.cc",
     "/src/cpp/ops/**/*.h",
     "/src/cpp/ops/**/*.h.in",
-    "/src/cpp/ops/**/sources.cmake",
+    "/src/cpp/ops/**/cmake/*.cmake",
     "/src/cpp/ops/**/*.cu",
     "/src/cpp/ops/**/*.cuh",
     "/src/cpp/ops/**/*.cu.in",
@@ -160,21 +160,20 @@ sdist.include = [
     "/src/integrations/lammps/**/*.cpp",
     "/src/integrations/lammps/**/*.h",
     "/src/integrations/lammps/**/*.h.in",
-    "/src/integrations/lammps/generate_citations.py",
-    "/tools/build/__init__.py",
+    "/src/integrations/lammps/citations/generate.py",
+    "/tools/build/backend.py",
     "/tools/build/metadata.py",
     "/tools/build/resources.py",
-    "/tools/build/versions.env",
     "/tools/release/targets.toml",
     "/src/python/deepmd/**/*.py",
     "/src/python/dpa_adapt/**/*.py",
     "/src/python/deepmd/dpmodel/elements/preset_out_bias_tables.json",
     "/src/python/deepmd/dpmodel/math/lebedev_rules.npz",
     "/src/python/deepmd/dpmodel/math/sphere_product_rules.npz",
-    "/src/python/deepmd/dpmodel/atomic_model/nlh_coefficients.npz",
+    "/src/python/deepmd/dpmodel/composition/terms/nlh_coefficients.npz",
 ]
 sdist.exclude = [
-    "/src/python/deepmd/_version.py",
+    "/src/python/deepmd/files/_version.py",
     "__pycache__/", "*.pyc", "*.log", "build/", "!/tools/build/",
     "CMakeCache.txt", "CMakeFiles/", "cmake_install.cmake", "compile_commands.json",
     "*.o", "*.obj", "*.so", "*.so.*", "*.a", "*.dylib", "*.dll", "*.exe",
@@ -184,7 +183,7 @@ sdist.exclude = [
 provider = {path = ".", module = "tools.build.metadata"}
 
 [[tool.scikit-build.generate]]
-path = "deepmd/_version.py"
+path = "deepmd/files/_version.py"
 template = '''
 version = "${version}"
 '''

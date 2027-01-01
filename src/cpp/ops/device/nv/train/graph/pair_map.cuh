@@ -6,8 +6,8 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
 
-#include "device/nv/math/dual.cuh"
-#include "device/nv/train/tensors.cuh"
+#include "device/nv/math/scalar/dual.cuh"
+#include "device/nv/train/graph/tensors.cuh"
 
 #ifndef DEEPMD_ENABLE_DPA4_FP64
 #define DEEPMD_ENABLE_DPA4_FP64 0

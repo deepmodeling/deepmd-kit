@@ -288,6 +288,13 @@ class DPAtomicModel(BaseAtomicModel):
         """Whether the descriptor or the fitting has MoE."""
         return self.descriptor.has_experts() or self.fitting_net.has_experts()
 
+    def samples_mat(self) -> bool:
+        """Only training components participate in merge-aware sampling."""
+        return any(
+            getattr(component, "training", False) and component.has_experts()
+            for component in (self.descriptor, self.fitting_net)
+        )
+
     def has_expert_router(self) -> bool:
         """Whether a router mixes experts in the descriptor or in the fitting."""
         return (
@@ -1239,22 +1246,29 @@ class DPAtomicModel(BaseAtomicModel):
                 fparam, charge_spin, n_node.shape[0], graph.edge_vec
             )
         # === Step 2. Evaluate the physical and reference features ===
-        training = getattr(self, "training", False)
+        descriptor_training = getattr(self.descriptor, "training", False)
         frame_weights = self.descriptor.has_expert_router() or (
-            training and self.descriptor.has_experts()
+            descriptor_training and self.descriptor.has_experts()
         )
         condition = None
         if frame_weights or (
             (not only_features or hidden)
-            and training
+            and getattr(self.fitting_net, "training", False)
             and self.fitting_net.has_experts()
         ):
             if mat_draws is None:
                 mat_draws = sample_mat(
-                    (training,), graph.edge_vec, graph.n_node.shape[0]
+                    (self.samples_mat(),), graph.edge_vec, graph.n_node.shape[0]
                 )
             (draw,) = mat_draws
             condition = self.expert_condition(graph, atype, charge_spin, draw)
+        descriptor_condition = condition if frame_weights else None
+        if descriptor_condition is not None and not descriptor_training:
+            # A fixed router still reads electronic state, while a trainable
+            # fitting network may apply MAT to the same physical frames.
+            descriptor_condition = dataclasses.replace(
+                descriptor_condition, mat_draw=None
+            )
         features, vacuum, site_ref = self._descriptor_features(
             graph,
             atype,
@@ -1262,7 +1276,7 @@ class DPAtomicModel(BaseAtomicModel):
             spin,
             comm_dict,
             node_mask,
-            condition if frame_weights else None,
+            descriptor_condition,
             l1_channels=l1_channels,
             vacuum=not only_features and self.fitting_net.needs_vacuum_descriptor(),
             descriptor=descriptor,

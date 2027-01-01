@@ -6,16 +6,18 @@ import tomllib
 import pytest
 import yaml
 
-from tools.ci.gate import (
-    _check_consumers,
+from tools.ci.results.gate import (
     incomplete,
     verify_run,
 )
-from tools.ci.plan import (
+from tools.ci.results.receipts import (
+    check_consumers,
+)
+from tools.ci.scheduling.plan import (
     REPOSITORY,
     select_checks,
 )
-from tools.ci.verify import (
+from tools.ci.testing.verify_suite import (
     digest,
 )
 
@@ -148,7 +150,7 @@ def test_sdk_from_checked_source() -> None:
             "program": "a" * 64,
         }
     )
-    _check_consumers(plan, artifacts, [producer, installed, client], [])
+    check_consumers(plan, artifacts, [producer, installed, client], [])
     for mismatch in (
         {"library": "other"},
         {"sdk": "other"},
@@ -158,7 +160,7 @@ def test_sdk_from_checked_source() -> None:
         {"loaded": client["loaded"] | {"sha256": "other"}},
     ):
         with pytest.raises(ValueError):
-            _check_consumers(
+            check_consumers(
                 plan, artifacts, [producer, installed, client | mismatch], []
             )
 
@@ -166,7 +168,7 @@ def test_sdk_from_checked_source() -> None:
         "runtime": installed["runtime"] | {"machine": "arm64"}
     }
     with pytest.raises(ValueError, match="installed environment"):
-        _check_consumers(plan, artifacts, [producer, wrong_platform, client], [])
+        check_consumers(plan, artifacts, [producer, wrong_platform, client], [])
 
 
 def test_failed_attempt_summary() -> None:

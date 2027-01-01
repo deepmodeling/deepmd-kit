@@ -45,6 +45,10 @@ from ...cases.models.dpa4c import (
     _compressed_config,
     activate_blocks,
 )
+from ..support.long_range import (
+    _fused_config,
+    _perturbed_model,
+)
 from .frames import (
     ENERGY,
 )
@@ -124,7 +128,7 @@ def test_frame_energy(
                 "dpa4c_graph_compress_backward",
             )
         else:
-            assert entry.operators == ("dpa4c_frames",)
+            assert entry.operator == "dpa4c_frames"
             assert entry.constants == artifact.info.entries[0].constants
             assert {item.device for item in entry.constants} == {"cpu", device.type}
     loaded = deploy.load(artifact.path, request=request, target=target)
@@ -200,7 +204,7 @@ def test_magnetic_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         entries=((request, target),),
         compression="required",
     )
-    assert all(entry.operators == ("dpa4c_frames",) for entry in artifact.info.entries)
+    assert all(entry.operator == "dpa4c_frames" for entry in artifact.info.entries)
     evaluate = deploy.load(artifact.path, request=request, target=target)
     with torch_operators_only():
         reference = execution.bind(model, request, execution.Target(device))
@@ -248,3 +252,95 @@ def test_magnetic_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         types[0, 0] = -1
         positions[0, 0] = spin[0, 0] = torch.nan
         check()
+
+
+@pytest.mark.cuda_default_ci
+def test_charged_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fixed-state projection follows both the cell and its discrete PME grid."""
+    device = torch.device("cuda:0")
+    if not torch.cuda.is_available() or not has_op(
+        "dpa4c_frames", device, allow_composite=False
+    ):
+        pytest.skip("requires the native CUDA frame operator")
+    monkeypatch.delenv("DP_CUDA_INFER", raising=False)
+    config = _fused_config("les", periodic=True)
+    config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
+    config["long_range"].update(
+        charge_constraint={"source": "charge_spin"}, pme_spacing=1.2
+    )
+    model = _perturbed_model(config).to(device)
+    model.atomic_model.long_range.use_mesh_evaluation()
+    request = execution.Request(ENERGY)
+    target = execution.Target(device, "candidates")
+    artifact = deploy.freeze(
+        model,
+        tmp_path / "charge.pt2",
+        entries=((request, target),),
+        compression="required",
+        charge_spin=(1, 2),
+    )
+    assert all(entry.operator == "dpa4c_frames" for entry in artifact.info.entries)
+    evaluate = deploy.load(artifact.path, request=request, target=target)
+    with torch_operators_only():
+        reference = execution.bind(model, request, execution.Target(device))
+    positions = torch.tensor(
+        [[[0.1, 0.3, 0.5], [1.3, 0.2, 0.3], [8.9, 2.0, 0.1], [8.6, 0.3, 0.2]]],
+        dtype=torch.float64,
+        device=device,
+    )
+    types = torch.tensor([[0, 1, 0, 1]], device=device)
+    base = positions.new_tensor([[[9.6, 0, 0], [0.8, 11, 0], [-0.5, 0.6, 13]]])
+    state = types.new_tensor([[1, 2]])
+
+    def check(scale: float | None) -> None:
+        box = None if scale is None else scale * base
+        frames = AtomicFrames(positions, types, cell=box, pbc=box is not None)
+        offsets, source, shifts = build_candidates(frames, model.get_rcut())
+        actual = evaluate(frames, offsets=offsets, source=source, image_shifts=shifts)
+        charged = AtomicFrames(
+            positions,
+            types,
+            cell=box,
+            pbc=box is not None,
+            conditions={"charge_spin": state},
+        )
+        with torch_operators_only():
+            expected = reference(charged)
+        for name in request.outputs:
+            torch.testing.assert_close(
+                actual[name], expected[name], rtol=1e-5, atol=1e-5
+            )
+
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+
+    def active_pools() -> set[tuple[int, int]]:
+        stats = torch.cuda.memory_stats_as_nested_dict(device)
+        pools = stats["reserved_bytes_by_private_pools"]
+        return {key for key, sizes in pools.items() if sizes["all"]["current"]}
+
+    original = active_pools()
+    with evaluate.package, torch.cuda.stream(stream):
+        check(None)
+        check(None)
+        check(None)
+        cluster = active_pools() - original
+        check(1.01)
+        # A second session fills the FFT plan cache between warmup and capture.
+        lengths = base.new_tensor([13, 15, 17, 20])
+        cells = base.repeat(16, 1, 1)
+        cells[:, 0, 0], cells[:, 1, 1] = torch.cartesian_prod(lengths, lengths).T
+        batch = AtomicFrames(
+            positions.repeat(16, 1, 1), types.repeat(16, 1), cell=cells, pbc=True
+        )
+        offsets, source, shifts = build_candidates(batch, model.get_rcut())
+        other = deploy.load(artifact.path, request=request, target=target)
+        with other.package:
+            other(batch, offsets=offsets, source=source, image_shifts=shifts)
+        check(1.01)
+        check(1.015)
+        if torch.cuda.get_allocator_backend() == "native":
+            assert cluster and active_pools() - original - cluster
+        # The x axis drops from ten points to eight without an edge count change.
+        for scale in (1.0, 1.0, 1.4, 1.4, 1.01, 1.01):
+            check(scale)

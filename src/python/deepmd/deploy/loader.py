@@ -5,21 +5,20 @@ from __future__ import (
     annotations,
 )
 
+import json
 import math
-import shutil
-import tempfile
 import warnings
 from contextlib import (
+    ExitStack,
     nullcontext,
 )
 from dataclasses import (
     dataclass,
-)
-from pathlib import (
-    Path,
+    replace,
 )
 from typing import (
     TYPE_CHECKING,
+    Self,
 )
 
 from deepmd import (
@@ -52,6 +51,9 @@ from deepmd.structures import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+    )
+    from pathlib import (
+        Path,
     )
 
     from deepmd.execution import (
@@ -86,7 +88,7 @@ def select_entries(
             and entry.device == target.device.type
             and requested <= entry.output_specs.keys()
         ):
-            if entry.operators and _library.installed() is None:
+            if entry.requires_native and _library.installed() is None:
                 missing_native = True
                 continue
             required = frozenset(
@@ -131,7 +133,7 @@ def _bind(
         # AOTI resolves layer transfers while loading the program.
         import deepmd.execution.programs.domain  # noqa: F401
 
-    if entry.operators:
+    if entry.requires_native:
         return package.native_program().bind(entry, target)
 
     installed = TORCH_VERSION.public
@@ -149,14 +151,9 @@ def _bind(
         treespec_loads,
     )
 
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "program.pt2"
-        with package.open_member(entry.program) as source, path.open("wb") as output:
-            shutil.copyfileobj(source, output, length=1 << 20)
-        device = target.index if target.index is not None else -1
-        loader = torch._C._aoti.AOTIModelPackageLoader(
-            str(path), "model", False, 1, device
-        )
+    path = package.program_path(entry.program)
+    device = target.index if target.index is not None else -1
+    loader = torch._C._aoti.AOTIModelPackageLoader(str(path), "model", False, 1, device)
     program = AOTICompiledModel(loader)
     metadata = program.get_metadata()
     if metadata["AOTI_DEVICE_KEY"] != target.type:
@@ -171,7 +168,9 @@ def _bind(
     inputs, outputs = map(treespec_loads, loader.get_call_spec())
     result = outputs.unflatten(range(outputs.num_leaves))
     if (
-        inputs.unflatten(range(inputs.num_leaves))
+        json.loads(metadata.get("DEEPMD_INPUT_NAMES", "null"))
+        != [slot.name for slot in entry.arguments]
+        or inputs.unflatten(range(inputs.num_leaves))
         != (tuple(range(len(entry.arguments))), {})
         or not isinstance(result, dict)
         or list(result) != names
@@ -300,7 +299,7 @@ def _neighbors(
             "Candidate dimensions do not match the frame slots and edge count"
         )
     width = types.shape[1]
-    if not entry.operators or types.is_cuda:
+    if not entry.requires_native or types.is_cuda:
         # The SDK validates host indices itself. On CUDA the producer must
         # check the complete CSR before the first indirect read.
         valid = (
@@ -399,6 +398,18 @@ class Evaluator:
     target: torch.device
     outputs: tuple[str, ...]
     _entries: dict[bool, Entry]
+    _resources: ExitStack | None = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the archive only if this evaluator opened it."""
+        if self._resources is not None:
+            self._resources.close()
 
     def entry(self, pbc: bool) -> Entry:
         """Return the declaration selected for this boundary without loading code."""
@@ -468,7 +479,7 @@ class Evaluator:
             raise ValueError(f"Expected deployment type order {info.type_map}")
         nf = frames.nframes
         n = frames.positions.shape[-2]
-        if entry.frame_count not in (0, nf) or entry.atom_count not in (0, n):
+        if entry.frame_count not in (0, nf) or entry.slot_count not in (0, n):
             raise ValueError(
                 f"{entry.entry_id} cannot evaluate {nf} frames of {n} slots"
             )
@@ -507,12 +518,14 @@ class Evaluator:
         reserved = int("grid" in frames.conditions)
         # The SDK validates complete CPU frames while borrowing their storage.
         # Device producers own these checks before submitting any device work.
-        if not entry.operators or positions.is_cuda:
+        if not entry.requires_native or positions.is_cuda:
             if torch.any((types < -1) | (types >= len(info.type_map) - reserved)):
                 raise ValueError("Atom type index outside the deployment type map")
             if not torch.all(torch.isfinite(positions).all(dim=-1) | (types == -1)):
                 raise ValueError("Real atoms require finite positions")
-        if frames.pbc and (not entry.operators or positions.is_cuda or info.periodic):
+        if frames.pbc and (
+            not entry.requires_native or positions.is_cuda or info.periodic
+        ):
             _check_cells(info, frames.cell)
         scope = nullcontext()
         if partition is not None:
@@ -520,13 +533,15 @@ class Evaluator:
                 transport,
             )
 
+            if entry.remote_sources and getattr(partition, "remote", None) is None:
+                raise ValueError("Open long-range sums require all remote sources")
             owned = len(offsets) - 1
             scope = transport(partition, owned, n)
         elif n == 0:
             _vacant_inputs(entry, args, nf)
         with torch.cuda.device_of(positions), scope:
             run = _runner(self.package, entry, self.target)
-            if entry.operators:
+            if entry.requires_native:
                 values = run(args, self.outputs)
             else:
                 values = run(*(_program_input(arg) for arg in args))
@@ -610,13 +625,18 @@ def load(
     expected: str | None = None,
 ) -> Evaluator:
     """Load the programs serving a single joint request from a trusted archive."""
-    package = source if isinstance(source, Package) else open_package(source)
-    if expected is not None and expected != package.info.identity:
-        raise ValueError(
-            f"Expected deployment {expected!r}, got {package.info.identity!r}"
-        )
-    entries = select_entries(package.info, request, target)
-    return bind_entries(package, entries, request.outputs, target.device)
+    with ExitStack() as resources:
+        if isinstance(source, Package):
+            package = source
+            if expected is not None and expected != package.info.identity:
+                raise ValueError(
+                    f"Expected deployment {expected!r}, got {package.info.identity!r}"
+                )
+        else:
+            package = resources.enter_context(open_package(source, expected=expected))
+        entries = select_entries(package.info, request, target)
+        evaluator = bind_entries(package, entries, request.outputs, target.device)
+        return replace(evaluator, _resources=resources.pop_all())
 
 
 def bind_entries(

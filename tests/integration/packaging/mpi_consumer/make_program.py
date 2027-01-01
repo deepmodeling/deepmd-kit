@@ -2,6 +2,7 @@
 """Build a periodic harmonic pair program for MPI and simulator clients."""
 
 import argparse
+import json
 from pathlib import (
     Path,
 )
@@ -81,7 +82,7 @@ class _HarmonicPairs(torch.nn.Module):
 
 
 @torch.no_grad()
-def _compile(device: str) -> bytes:
+def _compile(device: str, inputs: tuple[package.TensorSpec, ...]) -> bytes:
     # Two owned centers read from four slots through three directed edges.
     slots = Dim("slots", min=0)
     boundaries = Dim("boundaries", min=1)
@@ -109,21 +110,31 @@ def _compile(device: str) -> bytes:
     )
     with TemporaryDirectory() as directory:
         path = Path(directory) / "pairs.pt2"
-        torch._inductor.aoti_compile_and_package(graph, package_path=str(path))
+        names = tuple(slot.name for slot in inputs)
+        torch._inductor.aoti_compile_and_package(
+            graph,
+            package_path=str(path),
+            inductor_configs={
+                "aot_inductor.metadata": {
+                    "DEEPMD_INPUT_NAMES": json.dumps(names, separators=(",", ":"))
+                }
+            },
+        )
         return path.read_bytes()
 
 
 def main(path: Path, device: str = "cpu") -> None:
-    program = _compile(device)
+    inputs = package.frame_inputs("float64", periodic=True, candidates=True)
+    program = _compile(device, inputs)
     entry = package.Entry(
         entry_id="entry_1",
         device=device,
         boundary="periodic",
         layout="domain",
         frame_count=1,
-        atom_count=0,
+        slot_count=0,
         edge_count=0,
-        inputs=package.frame_inputs("float64", periodic=True, candidates=True),
+        inputs=inputs,
         outputs=(
             package.TensorSpec("energy", "float64", (), "eV"),
             package.TensorSpec(

@@ -665,11 +665,18 @@ class LatentChargeLongRange(BaseLongRange):
         """
         xp = array_api_compat.array_namespace(charge)
         owned = pairs.exchange.owned
-        columns = [pairs.positions, charge[:owned]]
+        device = array_api_compat.device(charge)
+        rows = xp.arange(owned, dtype=xp.int64, device=device)
+        columns = [
+            xp.take(pairs.positions, rows, axis=0),
+            xp.take(charge, rows, axis=0),
+        ]
         exclusions = pairs.pair_excl
         exclude = exclusions is not None and exclusions.excluded_pair_count > 0
         if exclude:
-            columns.append(xp.astype(atype[:owned, None], charge.dtype))
+            columns.append(
+                xp.astype(xp.take(atype, rows, axis=0)[:, None], charge.dtype)
+            )
         end = 3 + charge.shape[1]
 
         def interaction(target: Array, source: Array, diagonal: bool) -> Array:
@@ -678,9 +685,10 @@ class LatentChargeLongRange(BaseLongRange):
             value = xp.reshape(self.kernel(xp.reshape(squared, (-1,))), squared.shape)
             if diagonal:
                 # Distinct atoms at contact retain the kernel's finite limit.
-                same = xp.eye(
-                    *squared.shape, dtype=xp.bool, device=array_api_compat.device(value)
-                )
+                device = array_api_compat.device(value)
+                dst = xp.arange(target.shape[0] + 1, dtype=xp.int64, device=device)[1:]
+                src = xp.arange(source.shape[0] + 1, dtype=xp.int64, device=device)[1:]
+                same = dst[:, None] == src
                 value = xp.where(same, 0.0, value)
             if exclude:
                 keep = exclusions.type_keep_mask(
@@ -693,7 +701,8 @@ class LatentChargeLongRange(BaseLongRange):
 
         total = pairs.exchange.sum_sources(xp.concat(columns, axis=1), interaction)
         half = (0.5 * COULOMB_CONSTANT) * total
-        return xp.concat((half, xp.zeros_like(charge[owned:, :1])), axis=0)
+        rest = xp.zeros((charge.shape[0] - owned, 1), dtype=half.dtype, device=device)
+        return xp.concat((half, rest), axis=0)
 
     def charge_target(
         self,
@@ -912,15 +921,20 @@ def constrain_charge(
         if weights is None
         else xp.where(node_mask, weights, xp.zeros_like(weights))
     )
-    weight_sum = segment_sum(weight, frame_id, nf)
-    total = segment_sum(charge[:, channel], frame_id, nf)
-    if frame_sum is not None:
-        whole = frame_sum(xp.stack((weight_sum, total)))
+    if frame_sum is None:
+        weight_sum = segment_sum(weight, frame_id, nf)
+        total = segment_sum(charge[:, channel], frame_id, nf)
+    else:
+        # A spatial partition holds one frame. A direct reduction and a
+        # broadcast preserve the transpose even on a domain with no owners.
+        whole = frame_sum(xp.stack((xp.sum(weight), xp.sum(charge[:, channel]))))
         weight_sum, total = whole[0], whole[1]
     # A positive sum below one still normalizes the relative weights.
     denominator = xp.where(weight_sum > 0, weight_sum, xp.ones_like(weight_sum))
     shift = (total - target) / denominator
-    constrained = charge[:, channel] - xp.take(shift, frame_id, axis=0) * weight
+    if frame_sum is None:
+        shift = xp.take(shift, frame_id, axis=0)
+    constrained = charge[:, channel] - shift * weight
     return xp.concat(
         [charge[:, :channel], constrained[:, None], charge[:, channel + 1 :]],
         axis=-1,

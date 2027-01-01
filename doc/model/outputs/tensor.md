@@ -61,7 +61,7 @@ including the data and output paths. Expect 60 site-labeled frames, 80 total-lab
 The symmetric model cannot fit an antisymmetric part of the reference
 tensor. Compare opposite off-diagonal entries in your labels.
 
-For [Python inference](../../inference/python.md#prepare-your-own-frames),
+For [Python inference](/skills/deepmd-predict/references/model-artifacts.md#prepare-your-own-frames),
 use `infer.open_session` and request `dipole` or `polar` for site
 predictions, `global_dipole` or `global_polar` for frame totals.
 Select valid sites with `result.valid(name)` and match them to the

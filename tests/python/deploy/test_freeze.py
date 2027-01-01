@@ -7,6 +7,9 @@ from dataclasses import (
 from pathlib import (
     Path,
 )
+from typing import (
+    ClassVar,
+)
 from unittest.mock import (
     Mock,
 )
@@ -26,8 +29,16 @@ from deepmd.deploy.freezer import (
 from deepmd.deploy.package import (
     inspect,
 )
+from deepmd.dpmodel.computation import (
+    Computation,
+    DirectValues,
+    Response,
+)
 from deepmd.execution.geometry.candidates import (
     build_candidates,
+)
+from deepmd.quantities import (
+    QuantitySpec,
 )
 from deepmd.structures import (
     AtomicFrames,
@@ -274,3 +285,39 @@ def test_frozen_wave_vectors_at_cutoff(tmp_path: Path, mode: str) -> None:
     actual = deploy.load(package.path, request=request, target=target)(frames)
     for key in request.outputs:
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-10, atol=1e-10)
+
+
+def test_independent_frame_model(tmp_path: Path) -> None:
+    """A model without local atomic terms deploys only portable operations."""
+
+    class Counts(torch.nn.Module):
+        output_specs: ClassVar[dict[str, QuantitySpec]] = {
+            "moments": QuantitySpec((2,), "1")
+        }
+        feature_specs: ClassVar[dict[str, QuantitySpec]] = {}
+        responses: ClassVar[dict[str, Response]] = {}
+
+        def select_computation(
+            self, direct_outputs: tuple[str, ...], features: tuple[str, ...]
+        ) -> Computation:
+            def compute(frames: AtomicFrames) -> DirectValues:
+                count = (frames.atom_types >= 0).sum(1)
+                moments = torch.stack((count, count.square()), -1).double()
+                return DirectValues({"moments": moments})
+
+            return Computation(compute, type_map=("H",), deterministic=True)
+
+    path = tmp_path / "moments.pt2"
+    artifact = deploy.freeze(Counts(), path)
+    assert artifact.info.type_map == ("H",)
+    assert artifact.info.cutoff == 0
+    evaluate = deploy.load(
+        path,
+        request=execution.Request(("moments",)),
+        target=execution.Target(torch.device("cpu")),
+    )
+    frames = AtomicFrames(
+        torch.zeros(3, 2, 3, dtype=torch.float64),
+        torch.tensor([[0, 0], [-1, 0], [-1, -1]]),
+    )
+    assert evaluate(frames)["moments"].tolist() == [[2, 4], [1, 1], [0, 0]]

@@ -9,6 +9,7 @@ import numpy as np
 
 from dpa_adapt import (
     FittedRegressor,
+    NeuralModel,
     extract_descriptors,
 )
 
@@ -31,8 +32,15 @@ def main() -> None:
     np.testing.assert_allclose(metrics.mae, np.mean(np.abs(errors)))
     np.testing.assert_allclose(metrics.rmse, np.sqrt(np.mean(errors**2)))
 
+    neural = NeuralModel.load("adapt-head")
+    paths = [str(path) for path in systems]
+    scores = neural.evaluate(paths)
+    individual = np.concatenate([neural.predict(path) for path in paths])
+    np.testing.assert_array_equal(scores.labels, labels)
+    np.testing.assert_allclose(scores.predictions, individual)
+
     source = extract_descriptors(systems, "adapt-source-2.pt", cache=False)
-    frozen = extract_descriptors(systems, "adapt-head/model.ckpt-2.pt", cache=False)
+    frozen = extract_descriptors(systems, str(neural.checkpoint.path), cache=False)
     assert source.shape == frozen.shape == (3, 70)
     assert np.isfinite(source).all() and np.isfinite(frozen).all()
     np.testing.assert_allclose(frozen, source, rtol=1e-6, atol=1e-7)

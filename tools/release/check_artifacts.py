@@ -236,10 +236,10 @@ def _wheel(
         for name, digest in expected.items():
             if contents.get(name) != digest:
                 raise ValueError(f"Wheel source mismatch in {name}")
-        version_module = wheel.read("deepmd/_version.py").decode().strip()
+        version_module = wheel.read("deepmd/files/_version.py").decode().strip()
         if version_module != f'version = "{report["version"]}"':
             raise ValueError(f"Unexpected generated version: {version_module}")
-        allowed = set(expected) | {"deepmd/_version.py"}
+        allowed = set(expected) | {"deepmd/files/_version.py"}
         if native:
             allowed.update({"deepmd/lib/native.json", "deepmd/lib/libdeepmd.so"})
             report["native"] = _native(wheel, target, directory)

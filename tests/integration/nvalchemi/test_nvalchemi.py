@@ -573,3 +573,42 @@ def test_freeze_and_reopen(tmp_path: Path) -> None:
 def test_bounded_potential() -> None:
     with pytest.raises(NotImplementedError, match="full neighborhoods"):
         DeePMDModelWrapper(build(_config("se_e2_a")), device="cpu")
+
+
+@pytest.mark.native_ci
+@pytest.mark.parametrize("cluster", [None, 0])
+def test_empty_frame_charge_state(cluster: int | None) -> None:
+    """An empty system still carries the electronic state of its frame."""
+    config = _compressed_config(32)
+    config["type_map"] = ["O", "H"]
+    config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
+    live = build(config).to(_TEST_DEVICE).eval()
+    live.fixed_charge_spin = (0, 1)
+    with DeePMDModelWrapper(live) as model:
+        batch = _batch(model, 0, 2, cluster=cluster)
+        batch.charge = batch.positions.new_zeros((2, 1))
+        batch.spin = batch.positions.new_ones((2, 1))
+        assert model(batch)["energy"][0].item() == 0
+        batch.charge[0] = 1
+        batch.spin[0] = 2
+        with pytest.raises(ValueError, match=r"charge|folded"):
+            model(batch)
+
+
+@pytest.mark.native_ci
+@pytest.mark.parametrize("key", ["node_embeddings", "site"])
+def test_embedding_input_alias(key: str) -> None:
+    """Both a configured input key and its backing storage must survive rejection."""
+    config = copy.deepcopy(SMALL_DPA1_CONFIG)
+    config["fitting_net"].update(numb_aparam=1)
+    with DeePMDModelWrapper(build(config).to(_TEST_DEVICE), aparam_key=key) as model:
+        batch = _batch(model, 3)
+        rows = batch.positions.new_ones((3, 1))
+        batch.add_key(key, [rows], level="node")
+        if key != "node_embeddings":
+            batch.add_key("node_embeddings", [batch[key]], level="node")
+            batch.node_embeddings = batch[key].view_as(batch[key])
+        with pytest.raises(ValueError, match="node_embeddings"):
+            model.compute_embeddings(batch)
+        torch.testing.assert_close(batch[key], rows)
+        assert "graph_embeddings" not in batch

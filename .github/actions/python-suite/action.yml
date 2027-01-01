@@ -41,7 +41,7 @@ runs:
         if [[ -n "$SHARD" ]]; then
           args=(run --assignment assignment/assignment.json --shard "$SHARD")
         fi
-        COVERAGE_FILE="$PWD/evidence/.coverage" python -m coverage run --source=deepmd,dpa_adapt --parallel-mode -m tools.ci.shards "${args[@]}" \
+        COVERAGE_FILE="$PWD/evidence/.coverage" python -m coverage run --source=deepmd,dpa_adapt --parallel-mode -m tools.ci.testing.shards "${args[@]}" \
           --plan plan.json --target "$TARGET" --artifact "$WHEEL" --suite scientific --output evidence
     - uses: actions/upload-artifact@v7
       if: always()

@@ -55,4 +55,3 @@ before preparing inputs or changing the energy reference.
    interactions/linear
    interactions/pairtab
    interactions/dprc
-   interactions/change-bias

@@ -85,9 +85,8 @@ def check_owned_frames(
     """Require complete ownership for molecular and nonperiodic all-pairs frames.
 
     A single domain must own all atoms of a complete molecule or an isolated
-    frame whose energy sums over every atom pair. Distributed domains own
-    separate parts of the frame. Periodic images can remain in the halo
-    because the reciprocal-space sum accounts for them.
+    frame whose energy sums over every atom pair. Periodic images can
+    remain in the halo because the reciprocal-space sum accounts for them.
 
     Traced programs rely on their callers to validate the node counts.
 
@@ -98,8 +97,8 @@ def check_owned_frames(
     n_local
         Per-frame owned node counts with shape ``(nf,)``, or ``None``.
     communicator
-        The communicator input of the compact lower, a CPU tensor holding the
-        address of an MPI_Comm handle or zero, or ``None`` for a single domain.
+        A single int64 CPU slot containing zero, or ``None``. Compact
+        evaluation requires a complete frame on one domain.
     box
         Cells of a compact graph. An all-zero tensor denotes an isolated batch.
     topologies
@@ -108,15 +107,19 @@ def check_owned_frames(
     Raises
     ------
     ValueError
-        If a non-periodic frame of a single domain carries halo nodes.
+        If the communicator is invalid or a non-periodic frame carries halo nodes.
     """
     from torch._subclasses.fake_tensor import (
         is_fake,
     )
 
+    if communicator is not None and not is_fake(communicator):
+        from deepmd.execution.runtime.communication import (
+            check_local_communicator,
+        )
+
+        check_local_communicator(communicator)
     if n_local is None or n_local is n_node or is_fake(n_local):
-        return
-    if communicator is not None and int(communicator.reshape(-1)[0]) != 0:
         return
     if box is not None and bool(torch.any(box)):
         return

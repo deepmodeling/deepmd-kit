@@ -191,8 +191,8 @@ With the matching program and plugin available, run a static evaluation
 from `water/` with a fresh log and dump prefix.
 
 ```bash
-lmp -var tag cpu -log cpu.log -in deployment/lammps/in.lammps &&
-python -m deployment.lammps.check_water model.pt2 cpu
+lmp -var tag cpu -log cpu.log -in deployment/lammps/water/in.lammps &&
+python -m deployment.lammps.water.check model.pt2 cpu
 ```
 
 The checker compares IDs, types, positions, cell, total energy, forces and

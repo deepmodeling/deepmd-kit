@@ -87,7 +87,10 @@ same ordered type map. Define exclusions on the composition.
 Both `frozen_head` and `finetune` require validation data.
 Each fit starts a fresh experiment. Reserve a separate directory to
 avoid conflicts with existing checkpoints. The experiment records its
-published online checkpoint and downstream task in `result.json`.
+published online checkpoint, downstream task and declared units in
+`result.json`. Use the same units for each target in training, validation
+and evaluation. A fixed descriptor retains its inference behavior during
+head training.
 
 ```bash
 dpa-adapt data validate --data 'train/*' 'valid/*' &&
@@ -183,7 +186,9 @@ dpa-adapt cv --pretrained source.pt --data 'train/*' --label-key gap \
 ```
 
 Pass one explicit name per source with `--group-by A,A,B,C` to keep
-related structures together. The default uses recorded molecular groups
+related structures together. Direct coordinate arrays get independent
+row numbers for each conversion. Supply matching `groups` in Python to
+associate conformers across conversions. The default uses recorded molecular groups
 or whole sources. Use `--granularity group` to average raw features,
 conditions and labels over each group before fitting and scoring.
 The default scores individual frames. Use `--split-seed` to vary the

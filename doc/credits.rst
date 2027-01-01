@@ -101,5 +101,5 @@ mailing list contributed to discussions and project decisions.
 The methane teaching materials credit the authors of the
 `Bohrium Getting Started Guide <https://nb.bohrium.dp.tech/detail/52879961357>`_
 (© 2024, `CC BY-NC-SA 4.0 <https://creativecommons.org/licenses/by-nc-sa/4.0/>`_).
-The :doc:`distillation exercise <getting-started/distillation>` adapts
+The :doc:`distillation exercise <train/distillation>` adapts
 course material from the University of Science and Technology of China.

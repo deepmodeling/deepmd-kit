@@ -9,7 +9,7 @@
 #include <mutex>
 #include <tuple>
 
-#include "device/nv/workspace/workspace.h"
+#include "device/nv/workspace/arena.h"
 
 namespace deepmd {
 

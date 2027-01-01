@@ -1,7 +1,7 @@
 # Inspect a checkpoint or frozen model
 
 Run `dp show` before preparing type indices, selecting a task or reusing a fitting network. With a checkpoint and no attributes, the command lists all tasks and summarizes their definitions, element coverage and parameter counts.
-From the `water/` directory created by the {ref}`quickstart <water-example>`, inspect the second checkpoint and compare its type order with the frozen model.
+From the `water/` directory created by the {doc}`quickstart </examples/quickstart/README>`, inspect the second checkpoint and compare its type order with the frozen model.
 
 ```bash
 dp show model.ckpt-2.pt type-map descriptor fitting-net size --json

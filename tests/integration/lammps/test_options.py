@@ -42,6 +42,19 @@ def _run_lammps(
     )
 
 
+@pytest.mark.parametrize("elements", ["O", "O H NULL"])
+def test_incomplete_type_mapping(elements: str) -> None:
+    """A partial element table must not silently exclude an atom type."""
+    _run_lammps(
+        "units metal",
+        "region box block 0 20 0 20 0 20",
+        "create_box 2 box",
+        f"pair_style deepmd {MODELS['deepmd']}",
+        f"pair_coeff * * {elements}",
+        diagnostic="pair_coeff expects one element or NULL per LAMMPS type",
+    )
+
+
 def test_deviation_preserves_model(tmp_path: Path) -> None:
     """An existing output can name the same file as a later ensemble member."""
     model = tmp_path / "input.pt2"

@@ -33,8 +33,8 @@ The two steps should produce `unimol/model.ckpt-2.pt` and finite values for
 Assess pretraining on held-out molecules. Compare validation losses
 over many batches because each pass draws new masks. The
 `unimol_pretrain` head does not support `dp test` or `dp embed`.
-For [testing](../../test/test.md) or
-[feature extraction](../../inference/embedding.md), use a supported
+For [testing](/skills/deepmd-predict/references/held-out-evaluation.md) or
+[feature extraction](/skills/deepmd-predict/references/features.md), use a supported
 supervised model, such as Uni-Mol with a property head.
 
 ## Transfer to a labeled property task

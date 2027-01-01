@@ -10,7 +10,8 @@ layout is `padded`, so the program builds its own neighbor list.
 
 ## Build against an installed SDK
 
-Follow `dp skills read deepmd-install references/native.md` to install the SDK
+Install the SDK using `dp skills read deepmd-install references/source.md`.
+Follow `dp skills read deepmd-install references/native.md` to link clients
 and make the matching LibTorch libraries available. Set `SDK` to the
 absolute installation prefix. Use CMake 3.25.2 or newer, a C99 compiler
 and a C++17 compiler for the C++ examples. All clients link to
@@ -50,13 +51,11 @@ reading the result. The C++ objects release their handles on scope exit.
 ## Supply candidate neighbors
 
 [The neighbor-list client](infer_water_nlist.cpp) requires a program with
-a periodic CPU `candidates` entry for the same weights. Use `model.pt2` if
-it declares that entry. If it only declares `padded` entries, supply a
-separate program such as `neighbors.pt2`. The ordinary quickstart freeze
-provides whole-frame entries.
+a periodic CPU `candidates` entry for the same weights. Check that `model.pt2`
+declares this entry before running the external list client.
 
 ```sh
-./native-build/infer_water_nlist neighbors.pt2
+./native-build/infer_water_nlist model.pt2
 ```
 
 Each row contains the other two atoms in the input frame. The four offsets
@@ -75,39 +74,13 @@ all required periodic images.
 Run this check in the same directory with the Python installation used
 for training. It compares all 19 components with the source prediction.
 The absolute tolerances here apply to the single-precision CPU quickstart.
-Keep only the clients you built. To include the external list, add
-`"infer_water_nlist": "neighbors.pt2"` to `clients`.
+Pass the paths of the clients you built. For example, to
+[check all three](check_water.py), run
 
-```python
-import subprocess
-
-import numpy as np
-from deepmd import infer
-from deepmd.structures import AtomicFrames
-
-frames = AtomicFrames(
-    positions=np.array([[[5.9572, 5, 5], [5, 5, 5], [4.76, 5.927, 5]]]),
-    atom_types=np.array([1, 0, 1]),
-    type_map=("O", "H"),
-    pbc=True,
-    cell=10 * np.eye(3)[None],
-)
-tolerances = {"energy": 1e-4, "force": 1e-5, "virial": 1e-4}
-with infer.open_session("model.ckpt-2.pt", device="cpu") as session:
-    reference = session.predict(frames, outputs=tuple(tolerances))
-
-clients = {"infer_water_c": "model.pt2", "infer_water_hpp": "model.pt2"}
-for client, path in clients.items():
-    text = subprocess.check_output([f"./native-build/{client}", path], text=True)
-    rows = {key: values for key, unit, *values in map(str.split, text.splitlines())}
-    for name, atol in tolerances.items():
-        if name == "energy":
-            actual = np.array(rows[name], dtype=float)
-            expected = reference[name]
-        else:
-            actual = np.array([rows[f"{name}[{i}]"] for i in range(3)], dtype=float)
-            expected = reference[name][0]
-        np.testing.assert_array_equal(reference.valid(name), True)
-        np.testing.assert_allclose(actual, expected, rtol=0, atol=atol, equal_nan=False)
-        print(client, name, np.max(np.abs(actual - expected)))
+```sh
+python deployment/native/check_water.py native-build/infer_water_c \
+    native-build/infer_water_hpp native-build/infer_water_nlist
 ```
+
+The check verifies each row label and unit, then prints the largest
+absolute difference for each quantity. It stops on a mismatch.

@@ -21,9 +21,9 @@
 #include <tuple>
 
 #include "device/nv/dispatch/device_profile.h"
-#include "device/nv/dpa4/segment_sum.h"
-#include "device/nv/dpa4/sezm_mixer_layout.cuh"
-#include "device/nv/registration.h"
+#include "device/nv/dpa4/rows/mixer_layout.cuh"
+#include "device/nv/dpa4/rows/segment_sum.h"
+#include "device/nv/registration/operators.h"
 #include "launch.h"
 
 namespace {

@@ -12,7 +12,10 @@ from pathlib import (
 import pytest
 import yaml
 
-from tools.ci.release import (
+from tools.ci.packages.install import (
+    checked_torch,
+)
+from tools.release.check_batch import (
     check_files,
     release_files,
 )
@@ -127,3 +130,19 @@ def test_qualified_files_and_partial_publication(
     (packages / "package-21-1-cu126" / filenames["cu126"]).write_bytes(b"cu130")
     with pytest.raises(ValueError, match="digest"):
         inspect()
+
+
+def test_build_torch_identity(tmp_path: Path) -> None:
+    """The same filename and version cannot substitute different wheel bytes."""
+    wheel = tmp_path / "torch-2.13.0+cu126-cp313-cp313-linux_x86_64.whl"
+    wheel.write_bytes(b"build")
+    checksum = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    record = {
+        "target": "cu126",
+        "native": {"torch_version": "2.13.0+cu126"},
+        "torch": f"https://download.pytorch.org/whl/cu126/{wheel.name}#sha256={checksum}",
+    }
+    assert checked_torch(record, tmp_path) == wheel
+    wheel.write_bytes(b"different")
+    with pytest.raises(ValueError, match="differs from the build"):
+        checked_torch(record, tmp_path)

@@ -60,7 +60,7 @@ the example yourself, or give an agent this task.
 > differ from two energies and 1,152 force components. Report the files,
 > completed steps and errors with units.
 
-Follow the {ref}`water example <water-example>` to replay an update in a separate
+Follow the {doc}`water example </examples/quickstart/README>` to replay an update in a separate
 output directory or compare an export with the source checkpoint. Assess predictive
 accuracy on independent data.
 

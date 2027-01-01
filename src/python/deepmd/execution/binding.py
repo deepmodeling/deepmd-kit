@@ -178,8 +178,8 @@ class Evaluator:
         )
 
     @property
-    def supports_domain(self) -> bool:
-        """Whether all requested terms accept a single frame split by centers."""
+    def domain_outputs(self) -> tuple[str, ...]:
+        """Requested outputs supported on one frame split by centers."""
         from deepmd.dpmodel.atomic_model.dp_atomic_model import (
             DPAtomicModel,
         )
@@ -192,29 +192,28 @@ class Evaluator:
             or self.model.atomic_model.requires_complete_frames()
             or self.request.features
         ):
-            return False
+            return ()
         atomic = self.model.atomic_model
-        outputs = set(self.request.outputs)
+        supported = {"energy", "atom_energy", "force", "virial"}
         if atomic.has_long_range():
-            return (
+            if not (
                 isinstance(atomic, DPAtomicModel)
                 and isinstance(atomic.long_range, LatentChargeLongRange)
                 and atomic.descriptor.supports_edge_parallel()
-                and outputs <= {"energy", "atom_energy", "force", "virial"}
-            )
-        return atomic.supports_edge_parallel() and outputs <= {
-            "energy",
-            "atom_energy",
-            "force",
-            "force_mag",
-            "virial",
-            "atom_virial",
-        }
+            ):
+                return ()
+        elif atomic.supports_edge_parallel():
+            supported.update(("force_mag", "atom_virial"))
+        else:
+            return ()
+        return tuple(name for name in self.request.outputs if name in supported)
 
     @property
-    def supports_domain_program(self) -> bool:
-        """Whether deployment can provide the required partition operations."""
-        return self.supports_domain and not self.model.atomic_model.has_long_range()
+    def remote_sources(self) -> bool:
+        """Whether this partition reads sources beyond its spatial halo."""
+        return (
+            self.target.layout == "domain" and self.model.atomic_model.has_long_range()
+        )
 
     @property
     def input_specs(
@@ -286,11 +285,13 @@ class Evaluator:
 
             if offsets is None or offsets.ndim != 1:
                 raise ValueError("A domain requires offsets for the owned centers")
-            if (
-                self.model.atomic_model.has_long_range()
-                and getattr(partition, "remote", None) is None
-            ):
-                raise ValueError("Open long-range sums require all remote sources")
+            if self.remote_sources:
+                if frames.pbc:
+                    raise ValueError(
+                        "Distributed long-range sums require one open frame"
+                    )
+                if getattr(partition, "remote", None) is None:
+                    raise ValueError("Open long-range sums require all remote sources")
             exchange = FeatureExchange(
                 partition, offsets.shape[0] - 1, frames.positions.shape[-2]
             )
@@ -495,8 +496,12 @@ def _resolve(
     result = Evaluator(
         model, request, target, selected, needs, precision, evaluation_amp_enabled()
     )
-    if target.layout == "domain" and not result.supports_domain:
-        raise ValueError("This calculation cannot use a spatial partition")
+    if target.layout == "domain":
+        if request.features or result.domain_outputs != request.outputs:
+            raise ValueError("This calculation cannot use a spatial partition")
+        if result.remote_sources:
+            selected = replace(selected, boundaries=(False,))
+            result = replace(result, computation=selected)
     if target.layout == "candidates" and not result.supports_candidates:
         raise ValueError("This calculation cannot use external candidates")
     if target.layout != "padded" and model.needs_first_atom_type():
@@ -621,8 +626,6 @@ def build_entry(
     if request.parameter_gradients or request.feature_gradients:
         raise ValueError("Deployment cannot retain training gradients")
     evaluate = _resolve(model, request, target, deployment=True)
-    if target.layout == "domain" and not evaluate.supports_domain_program:
-        raise ValueError("This program cannot exchange remote long-range sources")
 
     with evaluation_amp(evaluate.amp):
         return deployment_programs(evaluate)

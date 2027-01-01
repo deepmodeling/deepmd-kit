@@ -24,13 +24,14 @@ command. With no source option, the search starts in that directory.
 | Option                    | Data source                                                       |
 | ------------------------- | ----------------------------------------------------------------- |
 | `-s held_out`             | One NPY system, an LMDB directory or a tree to search recursively |
-| `-f systems.txt`          | One system path per line, in the order listed                     |
+| `-f systems.txt`          | One recursive search root per nonempty line, in order             |
 | `--train-data input.json` | The training systems in a JSON input                              |
 | `--valid-data input.json` | The validation systems in a JSON input                            |
 
 Check the paths and frame counts in the report. Each occurrence of a
-source contributes every original frame once, in storage order. Listing
-a source twice includes its frames twice. NPY frames continue across
+source contributes every original frame once, in storage order. If `systems.txt` lists
+`held_out` and then `held_out/water`, the latter system contributes twice.
+The same search rules apply to `dp embed -f` and `dp change-bias -f`. NPY frames continue across
 `set.*` directories. LMDB frames follow numeric keys, even when the
 number of atom slots changes between frames.
 

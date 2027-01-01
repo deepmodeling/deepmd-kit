@@ -55,13 +55,16 @@ Expect two total energies in eV, forces of shape `(2, 192, 3)` in eV/Å
 and virials of shape `(2, 3, 3)` in eV. The driver matches the input
 `atom_names` to model labels by name. The output keeps the input type
 numbering, atom order and frame order. Check the names if the model and
-trajectory have different type maps. For isolated molecules, confirm
+trajectory have different type maps. Check the types used by each
+system even if the type table includes unused elements. For isolated molecules, confirm
 `frames.data.get("nopbc", False)` is true so the driver ignores the cell.
 See `dp skills read deepmd-data` for dataset layout.
 
 ## Reuse a multi-task predictor
 
 For a multi-task checkpoint, select the task when opening the model.
+Reuse the open session for compatible systems, checking each system
+against its own element order and boundary conditions.
 Run this example from the separate `water/` directory containing
 `model.ckpt-4.pt` and `datasets/water/tiny/` from
 `dp skills read deepmd-train references/multitask.md`.

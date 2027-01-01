@@ -1,7 +1,7 @@
 # Diagnose large prediction errors
 
 Evaluate the same checkpoint on both training configurations and a
-held-out set representing the intended use. Use [`dp test`](../test/test.md)
+held-out set representing the intended use. Use [`dp test`](/skills/deepmd-predict/references/held-out-evaluation.md)
 to compare energy per atom, force components and available virial labels
 separately. Inspect the worst frames as well as average errors.
 

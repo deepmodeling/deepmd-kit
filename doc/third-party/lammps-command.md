@@ -1,30 +1,31 @@
 # Run molecular dynamics with LAMMPS
 
 Start with a single-point calculation. Once the potential energy and forces
-agree with [Python inference](../inference/python.md), enable time
+agree with [Python inference](/skills/deepmd-predict/references/model-artifacts.md), enable time
 integration. Use the same [frozen `.pt2` model](../freeze/freeze.md) on
 the device type it was compiled for.
 
 ## Load the pair style
 
-In each job, [load the pair styles](../install/install-lammps.md#load-the-pair-styles)
+In each job, [load the pair styles](/skills/deepmd-install/references/lammps.md#load-the-pair-styles)
 for your installation. If LAMMPS reports an unknown pair style, check
 the selected executable and plugin location before changing the model.
 
 ## Check one water frame
 
-Run from the `water` directory of the {doc}`quick start <../getting-started/quick_start>`.
+Run from the `water` directory of the {doc}`quick start <../examples/quickstart/README>`.
 The frozen DPA4C Nano model `model.pt2` stays in this directory. The
-system and simulation input are in `deployment/lammps/`.
+system and simulation input are in `deployment/lammps/water/`.
 
-```{literalinclude} ../../examples/deployment/lammps/in.lammps
+```{literalinclude} ../../examples/deployment/lammps/water/in.lammps
 ---
 language: lammps
 ---
 ```
 
 ```bash
-lmp -var style deepmd -var model model.pt2 -var tag cpu -log cpu.log -in deployment/lammps/in.lammps
+lmp -var style deepmd -var model model.pt2 -var tag cpu -log cpu.log -in deployment/lammps/water/in.lammps &&
+python -m deployment.lammps.water.check model.pt2 cpu
 ```
 
 `run 0` evaluates the first frame of `datasets/water/tiny/set.000` at zero
@@ -33,7 +34,7 @@ velocity without moving any atoms. After changing `pair_style` or
 values cached for this timestep. A warning about the absence of a time
 integration fix is expected. Step 0 in `cpu.log` should report 192 atoms
 and `PotEng` in eV matching the
-[Python prediction](../inference/python.md#predict-one-periodic-frame).
+[Python prediction](/skills/deepmd-predict/references/model-artifacts.md#predict-one-periodic-frame).
 Setting `tag` writes `cpu.dump` sorted by atom ID, with the final three
 columns giving forces in eV/Å.
 
@@ -43,7 +44,7 @@ global pressure-derived virial components in `cpu.log` and `cpu.dump`
 against the Python prediction from `model.pt2`.
 
 ```bash
-python -m deployment.lammps.check_water model.pt2 cpu
+python -m deployment.lammps.water.check model.pt2 cpu
 ```
 
 Single-precision evaluation can change the last digits. For larger
@@ -104,11 +105,10 @@ model indices 0 and 1. If the data file numbers hydrogen first, write
 `pair_coeff * * H O`. List one element per LAMMPS type, using `NULL` in
 a hybrid pair style for types handled exclusively by another potential.
 Masses do not determine the mapping. Without names, `deepmd` maps type
-$i$ to model index $i-1$. A type beyond every model's map is ignored
-with a warning. A type present in only part of an ensemble causes an error.
+$i$ to model index $i-1$. This requires every LAMMPS type to be covered
+in order by every model in the ensemble.
 
-A model with a long-range term requires either three periodic axes or
-none, matching the model's boundary conditions. If one model includes a long-range term, include it in
+Use three periodic axes or none, matching the deployment entry. If one model includes a long-range term, include it in
 every member for nonperiodic systems and for all `deepmd/kk` runs.
 
 ### Preserve the first atom for order-dependent checkpoints
@@ -135,6 +135,9 @@ Omit `first_atom_id` when no active model declares this input.
 
 ### Supply frame and atom parameters
 
+Check the selected `candidates` or `domain` entry with
+`dp show model.pt2 deployment --json`. In `inputs`, read the last
+`axes` value of `fparam` or `aparam` for its width.
 Choose a single source for each required input. Supply values in the
 order, dimensions and physical units used in training. For example, a
 potential trained on an instantaneous temperature in K can read it from
@@ -150,7 +153,7 @@ See the [parameter sources and timing rules](/skills/deepmd-lammps/references/co
 
 The [Be frame model](../../examples/training/parameters/frame.json)
 expects $k_B T_e$ in eV. For a uniform electronic temperature of 3000 K,
-use `fparam 0.25852028` instead of `ttm`.
+use `fparam 0.25852028` as in the [static Be example](../../examples/deployment/lammps/electronic_temperature/fparam.in).
 
 Use `charge_spin charge multiplicity` to set the electronic state of the
 entire frame for all ensemble members, for example `charge_spin 0 1` for
@@ -194,12 +197,12 @@ for a numerical example and the corresponding offline calculation.
 
 ## pair_style `deepspin`
 
-Enable the [SPIN package](../install/install-lammps.md#prepare-a-source-build).
+Enable the [SPIN package](/skills/deepmd-install/references/lammps.md#prepare-a-source-build).
 Use `atom_style spin` and `deepspin` for a [virtual-atom spin
 model](../model/outputs/spin.md) {cite:p}`Yang_PhysRevB_2024_v110_p64427`.
 Provide only the physical atoms in the data file. The
 {download}`virtual-site input <../../examples/deployment/lammps/spin/in.virtual>` reads
-a {download}`four-atom NiO cell <../../examples/datasets/nio/virtual.data>`.
+a {download}`four-atom NiO cell <../../examples/deployment/lammps/spin/virtual.data>`.
 From the source tree's `examples/` directory, freeze
 `spin-virtual/model.ckpt-2.pt` as `spin-virtual.pt2`. Run the following
 command and check `spin.dump` for all four atoms.
@@ -216,9 +219,8 @@ pair_coeff * * Ni O
 ```
 
 The pair style accepts the constant and compute-backed parameters,
-`ttm`, `charge_spin` and model deviation options above. It checks
-`virtual_len` and `spin_norm` but ignores their supplied values, using
-the virtual-site parameters stored in the model. After increasing
+`ttm`, `charge_spin` and model deviation options above. Use the virtual-site
+parameters stored in the model. After increasing
 moment magnitudes, use `run ... pre yes` so the neighbor cutoff covers
 the larger virtual displacements.
 
@@ -226,11 +228,11 @@ the larger virtual displacements.
 
 Use `dpa4spin` for native magnetic moments in [DPA4](../model/representations/dpa4.md)
 and [DPA4C](../model/representations/dpa4c.md). Enable the
-[SPIN package](../install/install-lammps.md#prepare-a-source-build)
+[SPIN package](/skills/deepmd-install/references/lammps.md#prepare-a-source-build)
 and set `units metal` and `atom_style spin`.
 For a single MPI rank, enable an atom map before `read_data`. The
 {download}`native-spin input <../../examples/deployment/lammps/spin/in.native>` uses
-a {download}`64-atom NiO cell <../../examples/datasets/nio/native.data>`.
+a {download}`64-atom NiO cell <../../examples/deployment/lammps/spin/native.data>`.
 From `examples/`, freeze `spin-native/model.ckpt-2.pt` as `spin-native.pt2`.
 Run the following command and check that the last three columns of
 `nio.dump` vanish for oxygen (type 2).
@@ -268,11 +270,11 @@ external neighbors. For multiple ranks it needs a `domain` entry
 supporting the required exchanges. Start with `comm_style brick`
 and the default Newton settings. Check energy, per-ID forces and
 virial against one rank before changing the decomposition.
-See [parallel job settings](../troubleshooting/howtoset_num_nodes.md)
+See [parallel job settings](../troubleshooting/processes-and-threads.md)
 for rank and thread placement.
 
 Use a CPU program for the host styles. For a
-[Kokkos-enabled installation](../install/install-lammps.md#kokkos-pair-styles),
+[Kokkos-enabled installation](/skills/deepmd-install/references/lammps.md#kokkos-pair-styles),
 freeze on CUDA and check that the pair style and program agree on the
 device, conditions and outputs. Enable an atom map before `read_data`.
 Use the SPIN package for `dpa4spin/kk`.
@@ -288,7 +290,7 @@ dp freeze -c model.ckpt-2.pt --compress -o water-gpu.pt2
 
 Follow the [single-rank Kokkos check](/skills/deepmd-lammps/references/gpu.md#check-one-rank) in the same shell.
 
-The comparison with `python -m deployment.lammps.check_water water-gpu.pt2 kk` checks
+The comparison with `python -m deployment.lammps.water.check water-gpu.pt2 kk` checks
 `kk.log` and `kk.dump` against the Python prediction from `water-gpu.pt2` on the same GPU.
 
 ## compute `deepmd/fparam/dedn`
@@ -353,7 +355,7 @@ During dynamics, keep the pair style that supplies the forces. Use
 `comm_modify cutoff` to cover the tensor cutoff plus skin. Avoid neighbor exclusions, group
 restrictions and zero `special_bonds` weights that remove required neighbors.
 
-The compute uses the [external neighbor list](../inference/cxx.md#dipoles-and-polarizabilities)
+The compute uses the [external neighbor list](/skills/deepmd-simulation/references/sdk.md#dipoles-and-polarizabilities)
 from LAMMPS. Message-passing tensor models require one rank with an atom
 map. For a full neighborhood they also require a complete frame without
 retained ghosts.

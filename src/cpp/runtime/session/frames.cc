@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "runtime/session/frames.h"
+
+#include <ATen/ops/arange.h>
+#include <ATen/ops/isfinite.h>
+#include <ATen/ops/where.h>
+#include <c10/util/strides.h>
+
+#include <charconv>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <string_view>
+
+#include "ops/graph/lattice.h"
+#include "ops/long_range/mesh_size.h"
+#include "runtime/session/session.h"
+#include "runtime/storage/atom_slots.h"
+#include "runtime/storage/streams.h"
+#include "runtime/storage/views.h"
+
+namespace deepmd::runtime {
+
+namespace {
+
+void check_extent(int64_t size,
+                  int64_t fixed,
+                  int64_t minimum,
+                  const char* name) {
+  if (size < minimum || (fixed && size != fixed)) {
+    throw Failure(DP_INVALID_ARGUMENT, std::string("Entry does not accept ") +
+                                           std::to_string(size) + " " + name +
+                                           ".");
+  }
+}
+
+at::Tensor index_vector(Arrays& arrays,
+                        const DP_View& input,
+                        const char* name) {
+  auto value = arrays.read(input, name);
+  if (value.scalar_type() != at::kLong || value.dim() != 1) {
+    throw Failure(DP_INVALID_ARGUMENT,
+                  std::string("Expected an int64 vector: ") + name);
+  }
+  return value.contiguous();
+}
+
+struct Candidates {
+  at::Tensor offsets;
+  at::Tensor source;
+  at::Tensor shifts;
+
+  Candidates(Arrays& arrays,
+             const Batch& batch,
+             const DP_EntryInfo& entry,
+             const DP_Neighbors& input,
+             const DP_Partition* domain)
+      : offsets(index_vector(arrays, input.offsets, "offsets")),
+        source(index_vector(arrays, input.source, "source")),
+        shifts(arrays.read(input.image_shifts, "image_shifts")) {
+    const auto slots = domain ? domain->owned_count : batch.begin(batch.frames);
+    const auto edges = source.numel();
+    check_extent(edges, entry.edge_count, 0, "candidate edges");
+    require(shifts.scalar_type() == at::kLong &&
+                shifts.sizes() == at::IntArrayRef{edges, 3},
+            "Expected int64 image shifts with shape (E,3).");
+    require(offsets.numel() == slots + 1,
+            "Expected one candidate row per slot.");
+    if (source.is_cuda()) {
+      // CUDA producers establish the CSR and frame membership invariants
+      // before submission. Device indices remain on the producer stream.
+      return;
+    }
+    require(entry.boundary == DP_PERIODIC || !shifts.any().item<bool>(),
+            "Open boundaries require zero image shifts.");
+    const auto* rows = offsets.const_data_ptr<int64_t>();
+    const auto* columns = source.const_data_ptr<int64_t>();
+    require(rows[0] == 0 && rows[slots] == edges,
+            "Candidate offsets must span every edge.");
+    for (int64_t f = 0; f < batch.frames; ++f) {
+      const auto begin = batch.begin(f);
+      const auto end = batch.begin(f + 1);
+      const auto centers = domain ? slots : end;
+      for (int64_t i = begin; i < centers; ++i) {
+        require(rows[i] <= rows[i + 1] && rows[i + 1] <= edges,
+                "Candidate offsets must be nondecreasing and bounded.");
+      }
+      for (int64_t e = rows[begin]; e < rows[centers]; ++e) {
+        require(columns[e] >= begin && columns[e] < end,
+                "Candidate source must belong to the center's frame.");
+      }
+    }
+    if (batch.row_map.defined()) {
+      auto padded = offsets.new_empty({batch.frames * batch.atoms + 1});
+      auto* out = padded.mutable_data_ptr<int64_t>();
+      for (int64_t f = 0; f < batch.frames; ++f) {
+        const auto end = batch.begin(f + 1);
+        auto* tail =
+            std::copy(rows + batch.begin(f), rows + end, out + f * batch.atoms);
+        std::fill(tail, out + (f + 1) * batch.atoms, rows[end]);
+      }
+      out[batch.frames * batch.atoms] = edges;
+      offsets = std::move(padded);
+      source = batch.row_map.index_select(0, source);
+    }
+  }
+};
+
+AtomSlots read_slots(Arrays& arrays,
+                     const DP_View& input,
+                     const Batch& batch,
+                     int64_t type_count,
+                     bool domain) {
+  auto types = arrays.read(input, "atom_types");
+  require(types.scalar_type() == at::kLong || types.scalar_type() == at::kInt,
+          "Expected int32 or int64 atom types.");
+  if (batch.row_map.defined()) {
+    require(types.dim() == 1 && types.size(0) == batch.row_map.numel(),
+            "Expected one type per packed atom slot.");
+  } else if (types.dim() == 1) {
+    require(types.size(0) == batch.atoms, "Expected one type per slot.");
+    types = types.expand({batch.frames, batch.atoms});
+  } else {
+    require(types.sizes() == at::IntArrayRef{batch.frames, batch.atoms},
+            "Expected atom types with shape (F,S) or (S,).");
+  }
+  // Domains never contain padding. For complete CUDA frames keep the
+  // selection on device, without reducing the types to a host scalar.
+  bool may_have_padding = !domain;
+  if (types.is_cpu() && types.numel()) {
+    const auto minimum = types.min().item<int64_t>();
+    require(minimum >= (domain ? 0 : -1) &&
+                types.max().item<int64_t>() < type_count,
+            "Atom type outside the program type map.");
+    may_have_padding = minimum == -1 || batch.row_map.defined();
+  }
+  types = batch.padded(types.to(at::kLong), -1);
+  return {types, may_have_padding, {}};
+}
+
+void check_boundary(Arrays& arrays,
+                    const DP_Frames& frames,
+                    int64_t count,
+                    bool periodic) {
+  auto pbc = arrays.read(frames.pbc, "pbc", true);
+  if (pbc.dim() == 1) {
+    pbc = pbc.unsqueeze(0);
+  }
+  require(pbc.scalar_type() == at::kBool &&
+              pbc.sizes() == at::IntArrayRef{count, 3} &&
+              (periodic ? pbc.all().item<bool>() : !pbc.any().item<bool>()),
+          "Expected per-frame boundary flags matching the entry.");
+  require(periodic == bool(frames.cell),
+          "Cell presence disagrees with the entry.");
+}
+
+void check_reciprocal_grid(const double* box,
+                           const FrameLimits& limits,
+                           int64_t frame) {
+  const auto reject = [frame](const std::string& reason) {
+    throw Failure(DP_INVALID_ARGUMENT, "Invalid reciprocal grid at frame " +
+                                           std::to_string(frame) + ": " +
+                                           reason);
+  };
+  if (limits.mesh_spacing > 0) {
+    int64_t points = 1;
+    for (int axis = 0; axis < 3; ++axis) {
+      points *= long_range::mesh_axis_size(box + 3 * axis, limits.mesh_spacing,
+                                           reject);
+    }
+    if (points >= std::numeric_limits<int>::max()) {
+      reject("the PME mesh exceeds the signed index range.");
+    }
+  }
+  if (limits.ragged_cutoff > 0) {
+    // A generated program materializes three int64 indices per mode.
+    // Test each extent before conversion and divide out prior extents.
+    constexpr double two_pi = 6.283185307179586;
+    int64_t capacity = INT64_MAX / (3 * sizeof(int64_t));
+    for (int axis = 0; axis < 3; ++axis) {
+      const auto* row = box + 3 * axis;
+      const double length =
+          std::sqrt(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]);
+      const double bound = std::ceil(length * limits.ragged_cutoff / two_pi);
+      if (!(bound <= (capacity - 1) / 2)) {
+        reject("the wave-vector table exceeds the int64 address range.");
+      }
+      capacity /= 2 * static_cast<int64_t>(bound) + 1;
+      if (!capacity) {
+        reject("the wave-vector table exceeds the int64 address range.");
+      }
+    }
+  }
+}
+
+at::Tensor read_cells(Arrays& arrays,
+                      const DP_View& input,
+                      int64_t frames,
+                      at::ScalarType precision,
+                      const FrameLimits& limits,
+                      bool plan_on_host) {
+  const bool host = input.layout.device.kind == DP_CPU;
+  auto cell = arrays.read(input, "cell", host);
+  if (cell.dim() == 2) {
+    cell = cell.unsqueeze(0);
+  }
+  require(cell.scalar_type() == precision &&
+              cell.sizes() == at::IntArrayRef{frames, 3, 3},
+          "Expected one cell per frame in the entry precision.");
+  if (!host) {
+    // Device producers validate the lattice. Only the host mesh planner
+    // needs a synchronous copy of the current cell.
+    return plan_on_host ? cell.to(at::kCPU, at::kDouble) : cell;
+  }
+
+  if (arrays.device.is_cuda()) {
+    require(cell.is_contiguous() && cell.is_pinned(),
+            "A CUDA entry requires a device cell or contiguous pinned host "
+            "cell.");
+    // A previous device-to-host copy may still be filling this cell.
+    deepmd::runtime::device_stream(arrays.device, nullptr).synchronize();
+  }
+
+  const auto lattice = cell.to(at::kDouble).contiguous();
+  const auto* data = lattice.const_data_ptr<double>();
+  const double epsilon = precision == at::kDouble
+                             ? std::numeric_limits<double>::epsilon()
+                             : std::numeric_limits<float>::epsilon();
+  for (int64_t frame = 0; frame < frames; ++frame) {
+    const auto* box = data + 9 * frame;
+    const bool representable = precision == at::kDouble
+                                   ? graph::representable_inverse<double>(box)
+                                   : graph::representable_inverse<float>(box);
+    if (!representable ||
+        !graph::valid_lattice(box, limits.reciprocal, nullptr, epsilon)) {
+      throw Failure(
+          DP_INVALID_ARGUMENT,
+          "Invalid periodic cell at frame " + std::to_string(frame) +
+              (limits.reciprocal ? ": expected relative volume above 1e-6."
+                                 : ": expected finite independent vectors."));
+    }
+    if (limits.reciprocal) {
+      check_reciprocal_grid(box, limits, frame);
+    }
+  }
+  if (plan_on_host) {
+    return lattice;
+  }
+  if (arrays.device.is_cuda()) {
+    return cell.to(arrays.device, precision, true);
+  }
+  return cell;
+}
+
+at::Tensor condition_values(Arrays& arrays,
+                            const Batch& batch,
+                            const DP_Quantity& slot,
+                            const DP_Input& input) {
+  auto values = arrays.read(input.values, slot.name);
+  const auto shape = batch.shape(slot);
+  const bool atomic = slot.rank == 2;
+  const bool shared = std::string_view(slot.name) == "charge_spin";
+  if (atomic && batch.row_map.defined()) {
+    require(
+        values.sizes() == at::IntArrayRef{batch.row_map.numel(), shape.back()},
+        "Expected one condition row per packed slot.");
+    values = batch.padded(values, 0);
+  } else if (values.dim() == slot.rank && (batch.frames == 1 || shared)) {
+    values = values.unsqueeze(0);
+  }
+  if (shared && values.sizes() == at::IntArrayRef{1, 2}) {
+    values = values.expand(shape);
+  }
+  if (values.sizes() != shape ||
+      values.scalar_type() != scalar_type(slot.dtype)) {
+    throw Failure(DP_INVALID_ARGUMENT,
+                  std::string("Invalid shape or dtype: ") + slot.name);
+  }
+  return values;
+}
+
+at::Tensor condition_mask(Arrays& arrays,
+                          const Batch& batch,
+                          const DP_Input& input,
+                          bool atomic) {
+  if (input.row_present) {
+    require(atomic && !input.frame_present,
+            "row_present requires an atomic input without frame_present.");
+    auto rows = arrays.read(*input.row_present, "row_present");
+    require(rows.scalar_type() == at::kBool, "Expected boolean row_present.");
+    if (batch.row_map.defined()) {
+      require(rows.sizes() == at::IntArrayRef{batch.row_map.numel()},
+              "Expected one row_present flag per packed slot.");
+      return batch.padded(rows, 0);
+    }
+    if (batch.frames == 1 && rows.dim() == 1) {
+      rows = rows.unsqueeze(0);
+    }
+    require(rows.sizes() == at::IntArrayRef{batch.frames, batch.atoms},
+            "Expected one row_present flag per slot.");
+    return rows;
+  }
+  if (input.frame_present) {
+    auto present = arrays.read(*input.frame_present, "frame_present");
+    require(present.scalar_type() == at::kBool &&
+                present.sizes() == at::IntArrayRef{batch.frames},
+            "Expected one boolean frame_present flag per frame.");
+    return atomic ? present.unsqueeze(1) : present;
+  }
+  return {};
+}
+
+at::Tensor condition(Arrays& arrays,
+                     const Batch& batch,
+                     const DP_Quantity& slot,
+                     const DP_Input* input,
+                     const at::Tensor& fallback,
+                     AtomSlots& slots) {
+  if (!input && slot.fixed_values) {
+    return {};
+  }
+  at::Tensor defaults;
+  if (fallback.defined() &&
+      (!input || input->frame_present || slot.fixed_values)) {
+    defaults = fallback.expand(batch.shape(slot));
+  }
+  if (!input) {
+    if (!defaults.defined()) {
+      throw Failure(DP_INVALID_ARGUMENT,
+                    std::string("Missing condition: ") + slot.name);
+    }
+    return defaults;
+  }
+  auto values = condition_values(arrays, batch, slot, *input);
+  const bool atomic = slot.rank == 2;
+  auto present = condition_mask(arrays, batch, *input, atomic);
+  if (atomic) {
+    if (present.defined() && batch.atoms) {
+      if (slots.may_have_padding) {
+        present = present.logical_or(slots.padding());
+      }
+      require(present.all().item<bool>(),
+              "Missing per-atom condition on an occupied slot.");
+    }
+    values = slots.clear_padding(values);
+  } else if (present.defined()) {
+    if (defaults.defined()) {
+      values = at::where(present.unsqueeze(1), values, defaults);
+    } else {
+      require(present.all().item<bool>(), "Missing required frame condition.");
+    }
+  }
+  if (slot.fixed_values) {
+    require(values.equal(defaults),
+            "The charge or multiplicity differs from the fixed state.");
+  } else if (slot.index_ranges && values.is_cuda()) {
+    // Reject an invalid embedding index before the runner can dereference it.
+    // Only this acceptance decision crosses the device boundary.
+    auto valid = [&](int64_t column) {
+      const auto states = values.select(1, column);
+      const auto& range = slot.index_ranges[column];
+      return states.ge(range.begin).logical_and_(states.lt(range.end));
+    };
+    require(valid(0).logical_and_(valid(1)).all().item<bool>(),
+            "Charge or multiplicity outside the embedding table.");
+  } else if (slot.index_ranges) {
+    const auto states = values.accessor<int64_t, 2>();
+    for (int64_t i = 0; i < batch.frames; ++i) {
+      require(deepmd::runtime::in_range(states[i][0], slot.index_ranges[0]) &&
+                  deepmd::runtime::in_range(states[i][1], slot.index_ranges[1]),
+              "Charge or multiplicity outside the embedding table.");
+    }
+  } else if (values.is_cpu()) {
+    require(at::isfinite(values).all().item<bool>(),
+            "Expected finite condition values.");
+  }
+  return values;
+}
+
+void append_conditions(Arrays& arrays,
+                       const Batch& batch,
+                       const DP_Session& session,
+                       const DP_Call& call,
+                       AtomSlots& slots,
+                       std::vector<at::Tensor>& arguments) {
+  const auto& entry = session.entry;
+  const auto& frames = call.frames;
+  const size_t first = arguments.size();
+  require(frames.input_count <= entry.input_count - first &&
+              (!frames.input_count || frames.inputs),
+          "Unexpected number of named inputs.");
+  if (first == entry.input_count) {
+    return;
+  }
+  size_t matched = 0;
+  for (size_t i = first; i < entry.input_count; ++i) {
+    const auto& slot = entry.inputs[i];
+    const DP_Input* input = nullptr;
+    for (size_t j = 0; j < frames.input_count; ++j) {
+      const auto& item = frames.inputs[j];
+      require(item.name && *item.name, "Missing input name.");
+      if (std::string_view(item.name) == slot.name) {
+        require(!input, "Duplicate named condition.");
+        input = &item;
+        ++matched;
+      }
+    }
+    if (std::string_view(slot.name) == "first_atom_type") {
+      // Only a complete frame without explicit IDs retains the original
+      // slot order. In that order a leading vacancy uses type zero.
+      if (!input && !call.neighbors->stable_ids) {
+        arguments.push_back(slots.types.narrow(1, 0, 1).clamp_min(0));
+        continue;
+      }
+      require(input && !input->frame_present && !input->row_present,
+              "Provide first_atom_type for every original physical frame.");
+      auto values = condition_values(arrays, batch, slot, *input);
+      const auto count = static_cast<int64_t>(session.program.info.type_count);
+      require(values.ge(0).logical_and_(values.lt(count)).all().item<bool>(),
+              "first_atom_type outside the program type map.");
+      arguments.push_back(std::move(values));
+      continue;
+    }
+    auto values = condition(arrays, batch, slot, input,
+                            session.condition_defaults[i], slots);
+    // A fixed electronic state constrains the call but has no dynamic slot.
+    if (!slot.fixed_values) {
+      arguments.push_back(std::move(values));
+    }
+  }
+  require(matched == frames.input_count, "Unknown named condition.");
+}
+
+at::Tensor stable_ids(Arrays& arrays,
+                      const Batch& batch,
+                      const DP_View* input,
+                      const at::Tensor& types) {
+  if (!input) {
+    return at::arange(batch.atoms, types.options())
+        .expand({batch.frames, batch.atoms});
+  }
+  auto ids = arrays.read(*input, "stable_ids");
+  require(ids.scalar_type() == at::kLong, "Expected int64 stable atom IDs.");
+  if (batch.row_map.defined()) {
+    require(ids.sizes() == at::IntArrayRef{batch.row_map.numel()},
+            "Expected one stable ID per packed slot.");
+    return batch.padded(ids, -1);
+  }
+  if (ids.sizes() == at::IntArrayRef{batch.atoms}) {
+    ids = ids.expand({batch.frames, batch.atoms});
+  }
+  require(ids.sizes() == types.sizes(), "Expected one stable ID per slot.");
+  return ids;
+}
+
+}  // namespace
+
+at::Tensor Arrays::read(const DP_View& input, const char* name, bool host) {
+  spans.push_back(validate(input, name));
+  // ATen's borrowing API takes a mutable pointer. All entry inputs are
+  // read-only, including tensors with broadcast strides.
+  return borrow(const_cast<void*>(input.data), input.layout,
+                host ? c10::Device(c10::kCPU) : device);
+}
+
+at::Tensor Arrays::write(const DP_Buffer* buffer,
+                         const char* name,
+                         int32_t dtype,
+                         at::IntArrayRef shape) {
+  if (!buffer) {
+    return {};
+  }
+  auto span = validate(*buffer, name);
+  for (const auto& used : spans) {
+    require(!span.overlaps(used), "Output storage overlaps another array.");
+  }
+  spans.push_back(span);
+  auto tensor = borrow(buffer->data, buffer->layout, device);
+  if (buffer->layout.dtype != dtype || tensor.sizes() != shape) {
+    throw Failure(DP_INVALID_ARGUMENT,
+                  std::string("Unexpected output shape or dtype for ") + name);
+  }
+  return tensor;
+}
+
+int64_t Batch::begin(int64_t frame) const {
+  return boundaries.defined() ? boundaries.const_data_ptr<int64_t>()[frame]
+                              : frame * atoms;
+}
+
+Batch::Batch(Arrays& arrays,
+             const DP_View* offsets,
+             const at::Tensor& positions) {
+  if (!offsets) {
+    require(positions.dim() == 3 && positions.size(2) == 3,
+            "Expected positions with shape (F,S,3) or (S,3).");
+    frames = positions.size(0);
+    atoms = positions.size(1);
+    return;
+  }
+  require(positions.dim() == 2 && positions.size(1) == 3,
+          "Expected packed positions with shape (C,3).");
+  boundaries = index_vector(arrays, *offsets, "slot_offsets");
+  frames = boundaries.numel() - 1;
+  require(frames > 0 && begin(0) == 0 && begin(frames) == positions.size(0),
+          "Frame offsets must span all atom slots.");
+  atoms = 0;
+  for (int64_t f = 0; f < frames; ++f) {
+    require(begin(f + 1) > begin(f) && begin(f + 1) <= positions.size(0),
+            "Frame offsets must be strictly increasing.");
+    atoms = std::max(atoms, begin(f + 1) - begin(f));
+  }
+  require(frames <= INT64_MAX / atoms / 3 / positions.element_size(),
+          "Padded position storage overflows.");
+  row_map = boundaries.new_empty({positions.size(0)});
+  auto* mapping = row_map.mutable_data_ptr<int64_t>();
+  for (int64_t f = 0; f < frames; ++f) {
+    std::iota(mapping + begin(f), mapping + begin(f + 1), f * atoms);
+  }
+}
+
+at::Tensor Batch::padded(const at::Tensor& value, int64_t fill) const {
+  if (!row_map.defined()) {
+    return value;
+  }
+  auto shape = value.sizes().vec();
+  shape[0] = frames * atoms;
+  auto padded = value.new_full(shape, fill);
+  padded.index_copy_(0, row_map, value);
+  return padded.unflatten(0, {frames, atoms});
+}
+
+at::Tensor Batch::original_rows(const at::Tensor& padded, int64_t axis) const {
+  // Join frame and atom axes without changing the order of components
+  // preceding the rows, e.g. (F,3,S,3) becomes (3,sum(S_f),3).
+  return padded.movedim(0, axis)
+      .flatten(axis, axis + 1)
+      .index_select(axis, row_map);
+}
+
+std::vector<int64_t> Batch::shape(const DP_Quantity& quantity) const {
+  std::vector<int64_t> result{frames};
+  for (uint32_t i = 0; i < quantity.rank; ++i) {
+    const std::string_view axis(quantity.axes[i]);
+    if (axis == "atom") {
+      result.push_back(atoms);
+    } else if (axis == "xyz") {
+      result.push_back(3);
+    } else {
+      int64_t channels;
+      const auto parsed =
+          std::from_chars(axis.data(), axis.data() + axis.size(), channels);
+      if (parsed.ec != std::errc{}) {
+        throw Failure(DP_UNSUPPORTED, std::string("Unsupported output axis: ") +
+                                          quantity.axes[i]);
+      }
+      result.push_back(channels);
+    }
+  }
+  return result;
+}
+
+Inputs::Inputs(Arrays& arrays,
+               const DP_Session& session,
+               const DP_Call& call,
+               at::Tensor positions)
+    : batch(arrays, call.frames.slot_offsets, positions) {
+  const auto& frames = call.frames;
+  const auto& entry = session.entry;
+  check_extent(batch.frames, entry.frame_count, entry.frame_min, "frames");
+  if (call.partition) {
+    const auto& domain = *call.partition;
+    require(domain.rank >= 0 && domain.rank < domain.size &&
+                domain.owned_count >= 0 && domain.owned_count <= batch.atoms,
+            "Invalid spatial domain rank or owned row count.");
+  }
+  check_extent(batch.atoms, entry.slot_count, entry.slot_min, "atom slots");
+  check_boundary(arrays, frames, batch.frames, entry.boundary == DP_PERIODIC);
+  const auto precision = scalar_type(entry.inputs[0].dtype);
+  require(positions.scalar_type() == precision,
+          "Expected positions in the entry precision.");
+  auto slots =
+      read_slots(arrays, frames.atom_types, batch,
+                 session.program.info.type_count, call.partition != nullptr);
+  positions = batch.padded(positions, 0);
+  if (!session.runner.captures_positions(positions)) {
+    positions = slots.clear_padding(positions);
+  }
+  require(positions.is_cuda() || at::isfinite(positions).all().item<bool>(),
+          "Expected finite positions on occupied atom slots.");
+  arguments.reserve(entry.input_count);
+  arguments.push_back(std::move(positions));
+  arguments.push_back(slots.types);
+  const auto& limits = session.program.limits(entry);
+  if (limits.min_atoms || batch.atoms > limits.max_atoms) {
+    // Packed rows and vacant input slots both use the same padding mask.
+    bool valid;
+    if (slots.may_have_padding) {
+      const auto padding = slots.padding().sum(1);
+      valid = padding.ge(batch.atoms - limits.max_atoms)
+                  .logical_and_(padding.le(batch.atoms - limits.min_atoms))
+                  .all()
+                  .item<bool>();
+    } else {
+      valid =
+          batch.atoms >= limits.min_atoms && batch.atoms <= limits.max_atoms;
+    }
+    require(valid, "Real atom count outside the entry's frame limits.");
+  }
+  if (frames.cell) {
+    arguments.push_back(read_cells(arrays, *frames.cell, batch.frames,
+                                   precision, limits,
+                                   bool(session.runner.prepare_cell)));
+  }
+  if (call.neighbors) {
+    Candidates edges(arrays, batch, entry, *call.neighbors, call.partition);
+    arguments.push_back(std::move(edges.offsets));
+    arguments.push_back(std::move(edges.source));
+    arguments.push_back(std::move(edges.shifts));
+    if (arguments.size() < entry.input_count &&
+        std::string_view(entry.inputs[arguments.size()].name) == "stable_ids") {
+      require(!call.partition || call.neighbors->stable_ids,
+              "A partitioned ranked neighborhood requires stable atom IDs.");
+      arguments.push_back(
+          stable_ids(arrays, batch, call.neighbors->stable_ids, arguments[1]));
+    } else {
+      require(!call.neighbors->stable_ids,
+              "The selected entry does not use stable atom IDs.");
+    }
+  }
+  append_conditions(arrays, batch, session, call, slots, arguments);
+  // Generated programs check exact row-major strides, including on empty
+  // and singleton axes where ATen permits other contiguous layouts.
+  for (auto& value : arguments) {
+    const auto strides = c10::contiguous_strides(value.sizes());
+    if (value.strides() != strides) {
+      value = value.is_contiguous() ? value.as_strided(value.sizes(), strides)
+                                    : value.contiguous();
+    }
+  }
+}
+
+}  // namespace deepmd::runtime

@@ -6,23 +6,10 @@
 #include <algorithm>
 #include <cstring>
 #include <new>
-#include <stdexcept>
-#include <string>
+
+#include "runtime/validation/error.h"
 
 namespace deepmd {
-
-struct Failure : std::runtime_error {
-  Failure(DP_Status status, const std::string& message, uint64_t bytes = 0)
-      : std::runtime_error(message), status(status), bytes(bytes) {}
-  DP_Status status;
-  uint64_t bytes;
-};
-
-inline void require(bool condition, const char* message) {
-  if (!condition) {
-    throw Failure(DP_INVALID_ARGUMENT, message);
-  }
-}
 
 inline DP_Status report(DP_Error* error,
                         DP_Status status,

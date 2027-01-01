@@ -143,8 +143,8 @@ const DP_EntryInfo& select_entry(const DP_ProgramInfo& info, int64_t atoms) {
     const auto& entry = info.entries[i];
     if (entry.boundary != DP_PERIODIC || entry.device_kind != DP_CPU ||
         entry.layout != DP_PADDED || entry.frame_min > 1 ||
-        entry.frame_count > 1 || entry.atom_min > atoms ||
-        (entry.atom_count && entry.atom_count != atoms)) {
+        entry.frame_count > 1 || entry.slot_min > atoms ||
+        (entry.slot_count && entry.slot_count != atoms)) {
       continue;
     }
     const auto inputs = entry.inputs;

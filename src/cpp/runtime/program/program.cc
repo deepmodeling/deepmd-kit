@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "runtime/program/program.h"
 
-#include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/ops/empty.h>
-#include <c10/util/tempfile.h>
 #include <caffe2/serialize/inline_container.h>
-#include <torch/csrc/inductor/aoti_package/model_package_loader.h>
-#include <torch/version.h>
-
-#ifdef DEEPMD_TORCH_HAS_CUDA
-#include <ATen/cuda/CUDAContext.h>
-#endif
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
 #include <deque>
-#include <filesystem>
 #include <fstream>
 #include <json.hpp>
 #include <map>
@@ -27,7 +17,7 @@
 #include <string_view>
 #include <vector>
 
-#include "api/error.h"
+#include "runtime/validation/error.h"
 
 namespace deepmd::runtime {
 
@@ -50,13 +40,6 @@ namespace {
 
 using Json = nlohmann::json;
 using Reader = caffe2::serialize::PyTorchStreamReader;
-using Loader = torch::inductor::AOTIModelPackageLoader;
-
-void verify(bool condition, const std::string& message) {
-  if (!condition) {
-    throw Failure(DP_INVALID_PROGRAM, message);
-  }
-}
 
 const char* text(const Json& field) {
   const auto& value = field.get_ref<const std::string&>();
@@ -125,32 +108,6 @@ Json read_manifest(Reader& reader) {
         return true;
       });
 }
-
-// AOTInductor accepts paths. Only the selected member is extracted, and the
-// reader stays pinned across replacement of the original archive path.
-struct StagedProgram {
-  c10::TempDir directory = c10::make_tempdir("deepmd-");
-  std::string path =
-      (std::filesystem::path(directory.name) / "program.pt2").string();
-
-  ~StagedProgram() { std::remove(path.c_str()); }
-
-  void extract(Reader& reader, const std::string& name) const {
-    std::ofstream out;
-    out.exceptions(std::ios::badbit | std::ios::failbit);
-    out.open(path, std::ios::binary);
-    const auto size = reader.getRecordSize(name);
-    std::vector<char> buffer(std::min<size_t>(size, 1 << 20));
-    auto chunks = reader.createChunkReaderIter(name, size, buffer.size());
-    for (size_t remaining = size; remaining > 0;) {
-      const auto count = chunks.next(buffer.data());
-      verify(count && count <= remaining, "Incomplete program: " + name);
-      out.write(buffer.data(), count);
-      remaining -= count;
-    }
-    out.close();
-  }
-};
 
 bool positive(const Json& value) {
   return value.is_number() && value.get<double>() > 0 &&
@@ -254,45 +211,10 @@ void check_inputs(const DP_EntryInfo& entry, bool magnetic) {
   verify(spin == magnetic, "The spin input and spin scheme disagree.");
 }
 
-std::vector<std::string> output_names(const DP_EntryInfo& entry) {
-  std::vector<std::string> expected;
-  for (size_t i = 0; i < entry.output_count; ++i) {
-    expected.emplace_back(entry.outputs[i].name);
-  }
-  for (size_t i = 0; i < entry.output_count; ++i) {
-    if (entry.outputs[i].validity) {
-      expected.emplace_back(entry.outputs[i].validity);
-    }
-  }
-  for (size_t i = 0; i < entry.output_count; ++i) {
-    if (entry.outputs[i].contributors) {
-      expected.emplace_back(entry.outputs[i].contributors);
-    }
-  }
-  return expected;
-}
-
-void check_signature(Loader& runner, const DP_EntryInfo& entry) {
-  const auto spec = runner.get_call_spec();
-  const auto inputs = Json::parse(spec.at(0)).at(1).at("children_spec");
-  const auto outputs = Json::parse(spec.at(1)).at(1);
-  const auto& args = inputs.at(0).at("children_spec");
-  const auto leaf = [](const Json& item) {
-    return item.at("type").is_null() && item.at("children_spec").empty();
-  };
-  const auto arguments =
-      std::count_if(entry.inputs, entry.inputs + entry.input_count,
-                    [](const DP_Quantity& slot) { return !slot.fixed_values; });
-  verify(inputs.size() == 2 && args.size() == static_cast<size_t>(arguments) &&
-             std::all_of(args.begin(), args.end(), leaf) &&
-             inputs.at(1).at("children_spec").empty(),
-         "AOTInductor input count disagrees with the entry.");
-  const auto keys = Json::parse(outputs.at("context").get<std::string>());
-  const auto expected = output_names(entry);
-  const auto& values = outputs.at("children_spec");
-  verify(values.size() == expected.size() && keys == expected &&
-             std::all_of(values.begin(), values.end(), leaf),
-         "AOTInductor outputs disagree with the entry.");
+size_t argument_count(const DP_EntryInfo& entry) {
+  return std::count_if(
+      entry.inputs, entry.inputs + entry.input_count,
+      [](const DP_Quantity& slot) { return !slot.fixed_values; });
 }
 
 }  // namespace
@@ -313,6 +235,7 @@ struct Archive {
   std::vector<std::vector<DP_Quantity>> quantities;
   std::vector<DP_EntryInfo> entries;
   std::vector<FrameLimits> limits;
+  std::vector<EntrySource> sources;
   std::vector<std::vector<int32_t>> exchanges;
 
   const char* const* names(const Json& fields) {
@@ -359,7 +282,10 @@ struct Archive {
     }
   }
 
-  const double* values(const Json& object, const char* key, size_t width) {
+  const double* values(const Json& object,
+                       const char* key,
+                       size_t width,
+                       int32_t type) {
     const auto it = object.find(key);
     if (it == object.end()) {
       return nullptr;
@@ -368,7 +294,8 @@ struct Archive {
            std::string("Invalid width for ") + key);
     auto& result = constants.emplace_back();
     for (const auto& item : *it) {
-      verify(item.is_number() && std::isfinite(item.get<double>()),
+      verify(item.is_number() && std::isfinite(item.get<double>()) &&
+                 (type != DP_FLOAT32 || std::isfinite(item.get<float>())),
              std::string("Expected finite values for ") + key);
       result.push_back(item.get<double>());
     }
@@ -380,8 +307,8 @@ struct Archive {
     const auto [known, inserted] = conditions.emplace(name, field);
     verify(inserted || known->second == field,
            "Inconsistent condition " + name);
-    slot.default_values = values(field, "default_values", width);
-    slot.fixed_values = values(field, "fixed_values", width);
+    slot.default_values = values(field, "default_values", width, slot.dtype);
+    slot.fixed_values = values(field, "fixed_values", width, slot.dtype);
     verify(!(slot.default_values && slot.fixed_values),
            "Conflicting condition values for " + name);
     if (name != "charge_spin") {
@@ -542,6 +469,23 @@ struct Archive {
     return value;
   }
 
+  std::vector<at::Tensor> load_constants(size_t index, int device_index) {
+    std::vector<at::Tensor> tensors;
+    const auto& field = manifest.at("entries").at(index);
+    if (!field.contains("constants")) {
+      return tensors;
+    }
+    std::lock_guard<std::mutex> lock(extraction);
+    for (const auto& item : field.at("constants")) {
+      auto tensor = constant(item, true);
+      if (item.at("device") == "cuda") {
+        tensor = tensor.to(c10::Device(c10::kCUDA, device_index));
+      }
+      tensors.push_back(std::move(tensor));
+    }
+    return tensors;
+  }
+
   DP_EntryInfo describe(const Json& field, bool magnetic) {
     DP_EntryInfo entry{};
     entry.entry_id = text(field.at("entry_id"));
@@ -550,30 +494,36 @@ struct Archive {
     verify(field.size() == 11u + field.contains("min_frame_size") +
                                field.contains("max_frame_size") +
                                field.contains("edge_count") + domain +
+                               field.contains("operator") +
                                field.contains("operators") +
+                               field.contains("remote_sources") +
                                field.contains("constants") &&
                field.contains("exchange") == domain,
            "Unexpected fields for entry " + id);
     verify(id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST"
                                 "UVWXYZ0123456789_-") == std::string::npos,
            "Invalid entry identifier: " + id);
+    auto& source = sources.emplace_back();
     if (field.contains("operators")) {
       const auto& names = field.at("operators");
       verify(names.is_array() && !names.empty(), "Missing operator names.");
       std::set<std::string> unique;
       for (const auto& op : names) {
         verify(unique.insert(text(op)).second, "Duplicate operator name.");
+        source.dependencies.emplace_back(text(op));
       }
     }
     const auto size = extent(field.at("size"));
-    if (field.contains("constants")) {
-      const auto& state = field.at("constants");
+    if (field.contains("operator")) {
+      source.operation = text(field.at("operator"));
+      const auto& state = field.value("constants", Json::array());
       verify(field.at("program").is_null() && !size &&
-                 field.at("operators").size() == 1 &&
+                 source.dependencies.empty() &&
                  (field.at("layout") == "padded" ||
                   (field.at("device") == "cuda" &&
                    field.at("layout") == "candidates")) &&
-                 state.is_array() && !state.empty(),
+                 state.is_array() &&
+                 (!field.contains("constants") || !state.empty()),
              "Invalid installed function for " + id);
       for (const auto& item : state) {
         verify(item.at("device") == "cpu" ||
@@ -583,12 +533,14 @@ struct Archive {
       }
     } else {
       const std::string record = "data/deepmd/programs/" + id + ".pt2";
-      verify(field.at("program") == record && reader.hasRecord(record),
+      source.program = record;
+      verify(!field.contains("constants") && field.at("program") == record &&
+                 reader.hasRecord(record),
              "Missing or invalid program member for " + id);
       verify(size && reader.getRecordSize(record) == uint64_t(size),
              "Invalid program size: " + record);
     }
-    text(field.at("torch_version"));
+    source.torch_version = text(field.at("torch_version"));
     verify(field.at("device") == "cpu" || field.at("device") == "cuda",
            "Unknown target device for " + id);
     entry.device_kind = field.at("device") == "cpu" ? DP_CPU : DP_CUDA;
@@ -605,7 +557,15 @@ struct Archive {
     verify(field.at("boundary") == "periodic" || field.at("boundary") == "open",
            "Unknown boundary for " + id);
     entry.boundary = field.at("boundary") == "periodic" ? DP_PERIODIC : DP_OPEN;
+    if (field.contains("remote_sources")) {
+      verify(domain && entry.boundary == DP_OPEN &&
+                 field.at("remote_sources") == true,
+             "Remote sources require an open domain entry.");
+    }
     auto& range = limits.emplace_back();
+    range.reciprocal = entry.boundary == DP_PERIODIC &&
+                       manifest.contains("periodic") &&
+                       !manifest.at("periodic").empty();
     if (field.contains("min_frame_size")) {
       range.min_atoms = extent(field.at("min_frame_size"));
     }
@@ -615,17 +575,30 @@ struct Archive {
       verify(range.max_atoms > 0 && range.max_atoms >= range.min_atoms,
              "Invalid frame size limits for " + id);
     }
+    if (range.reciprocal) {
+      for (const auto& method : manifest.at("periodic")) {
+        if (method.at("method") == "pme") {
+          const auto spacing = method.at("spacing").get<double>();
+          if (!range.mesh_spacing || spacing < range.mesh_spacing) {
+            range.mesh_spacing = spacing;
+          }
+        } else if (method.at("method") == "ragged") {
+          range.ragged_cutoff =
+              std::max(range.ragged_cutoff, method.at("k_max").get<double>());
+        }
+      }
+    }
     entry.frame_count = extent(field.at("frame_count"));
-    entry.atom_count = extent(field.at("atom_count"));
+    entry.slot_count = extent(field.at("slot_count"));
     entry.frame_min = entry.frame_count ? entry.frame_count : 1;
-    entry.atom_min = entry.atom_count ? entry.atom_count : (domain ? 0 : 1);
+    entry.slot_min = entry.slot_count ? entry.slot_count : (domain ? 0 : 1);
     entry.inputs = definitions(field.at("inputs"), true).data();
     entry.input_count = field.at("inputs").size();
     check_inputs(entry, magnetic);
-    if (field.contains("constants")) {
+    if (field.contains("operator")) {
       const auto arguments = 2u + (entry.boundary == DP_PERIODIC) +
                              3u * (entry.layout == DP_CANDIDATES);
-      verify(entry.input_count == arguments + magnetic &&
+      verify(argument_count(entry) == arguments + magnetic &&
                  (!magnetic || entry.device_kind == DP_CUDA),
              "Unexpected installed function input for " + id);
     }
@@ -654,7 +627,7 @@ struct Archive {
              std::string("Expected a boolean for ") + flag);
     }
     verify(manifest.at("revision").is_number_unsigned() &&
-               manifest.at("revision") == 1,
+               manifest.at("revision") == 2,
            "Unsupported deployment revision.");
     DP_ProgramInfo info{};
     info.identity = text(manifest.at("identity"));
@@ -697,7 +670,8 @@ struct Archive {
     info.spin_scheme = optional_text(manifest, "spin_scheme");
     if (manifest.contains("virtual_scale") &&
         !manifest.at("virtual_scale").is_null()) {
-      info.virtual_scale = values(manifest, "virtual_scale", info.type_count);
+      info.virtual_scale =
+          values(manifest, "virtual_scale", info.type_count, DP_FLOAT64);
     }
     const std::string_view scheme(info.spin_scheme ? info.spin_scheme : "");
     verify((scheme.empty() || scheme == "virtual" || scheme == "native") &&
@@ -762,97 +736,6 @@ struct Archive {
   }
 };
 
-Runner bind(const DP_Program& program,
-            const DP_EntryInfo& entry,
-            int device_index) {
-  const auto& limits = program.limits(entry);
-  if (entry.layout == DP_DOMAIN &&
-      (limits.min_atoms || limits.max_atoms < INT64_MAX)) {
-    throw Failure(DP_UNSUPPORTED,
-                  "Molecular frame limits require complete frames.");
-  }
-  auto& archive = *program.archive;
-  const auto index = &entry - program.info.entries;
-  const auto& field = archive.manifest.at("entries").at(index);
-  if (field.at("torch_version") != TORCH_VERSION) {
-    throw Failure(DP_UNSUPPORTED, std::string(entry.entry_id) +
-                                      " requires PyTorch " +
-                                      text(field.at("torch_version")) +
-                                      ", loaded " TORCH_VERSION ".");
-  }
-  if (field.contains("operators")) {
-    auto& dispatcher = c10::Dispatcher::singleton();
-    const auto key = entry.device_kind == DP_CPU ? c10::DispatchKey::CPU
-                                                 : c10::DispatchKey::CUDA;
-    for (const auto& op : field.at("operators")) {
-      const auto name = std::string("deepmd::") + text(op);
-      const auto handle = dispatcher.findSchema({name, ""});
-      if (!handle || !handle->hasKernelForDispatchKey(key)) {
-        throw Failure(DP_UNSUPPORTED, "Missing installed operator " + name);
-      }
-    }
-    if (field.contains("constants")) {
-      Tensors state;
-      std::lock_guard<std::mutex> lock(archive.extraction);
-      for (const auto& item : field.at("constants")) {
-        auto tensor = archive.constant(item, true);
-        if (item.at("device") == "cuda") {
-          tensor = tensor.to(c10::Device(c10::kCUDA, device_index));
-        }
-        state.push_back(std::move(tensor));
-      }
-      const auto name =
-          std::string("deepmd::") + text(field.at("operators").at(0));
-      auto op = dispatcher.findSchemaOrThrow(name.c_str(), "")
-                    .typed<Tensors(const Tensors&, const Tensors&,
-                                   const std::vector<std::string>&)>();
-      // Installed candidate kernels use the candidate extent as capacity
-      // and resolve all live lengths on device. Whole-frame search can
-      // require a host decision before allocating the edge arrays.
-      return {
-          [op, key, state = std::move(state), names = output_names(entry)](
-              const Tensors& arguments, void*) {
-            return op.redispatch(c10::DispatchKeySet(key), arguments, state,
-                                 names);
-          },
-          entry.layout == DP_CANDIDATES ? Capture::Candidates : Capture::None};
-    }
-  }
-  const std::string record = text(field.at("program"));
-  StagedProgram file;
-  {
-    std::lock_guard<std::mutex> lock(archive.extraction);
-    file.extract(archive.reader, record);
-  }
-  auto runner =
-      std::make_shared<Loader>(file.path, "model", true, 1, device_index);
-  const auto metadata = runner->get_metadata();
-  verify(metadata.at("AOTI_DEVICE_KEY") == field.at("device"),
-         "Unexpected AOTInductor device for " + record);
-#ifdef DEEPMD_TORCH_HAS_CUDA
-  if (entry.device_kind == DP_CUDA) {
-    const auto* properties = at::cuda::getDeviceProperties(device_index);
-    const auto target =
-        std::to_string(10 * properties->major + properties->minor);
-    if (metadata.at("AOTI_COMPUTE_CAPABILITY") != target) {
-      throw Failure(DP_UNSUPPORTED,
-                    record + " does not target CUDA capability " + target);
-    }
-  }
-#endif
-  check_signature(*runner, entry);
-  const auto capability = metadata.find("DEEPMD_CUDA_GRAPH");
-  const bool replayable = entry.layout != DP_DOMAIN &&
-                          capability != metadata.end() &&
-                          capability->second == "1" && entry.frame_count > 0 &&
-                          entry.atom_count > 0 &&
-                          (entry.layout == DP_PADDED || entry.edge_count > 0);
-  return {[runner = std::move(runner)](const Tensors& arguments, void* stream) {
-            return runner->run(arguments, stream);
-          },
-          replayable ? Capture::Fixed : Capture::None};
-}
-
 }  // namespace deepmd::runtime
 
 DP_Program::DP_Program(const char* path)
@@ -862,4 +745,33 @@ DP_Program::DP_Program(const char* path)
 const deepmd::runtime::FrameLimits& DP_Program::limits(
     const DP_EntryInfo& entry) const {
   return archive->limits[&entry - info.entries];
+}
+
+const deepmd::runtime::EntrySource& DP_Program::source(
+    const DP_EntryInfo& entry) const {
+  return archive->sources[&entry - info.entries];
+}
+
+std::vector<at::Tensor> DP_Program::constants(const DP_EntryInfo& entry,
+                                              int device_index) const {
+  return archive->load_constants(&entry - info.entries, device_index);
+}
+
+void DP_Program::extract(const std::string& name,
+                         const std::string& path) const {
+  auto& reader = archive->reader;
+  std::lock_guard<std::mutex> lock(archive->extraction);
+  std::ofstream out;
+  out.exceptions(std::ios::badbit | std::ios::failbit);
+  out.open(path, std::ios::binary);
+  const auto size = reader.getRecordSize(name);
+  std::vector<char> buffer(std::min<size_t>(size, 1 << 20));
+  auto chunks = reader.createChunkReaderIter(name, size, buffer.size());
+  for (size_t remaining = size; remaining > 0;) {
+    const auto count = chunks.next(buffer.data());
+    deepmd::verify(count && count <= remaining, "Incomplete program: " + name);
+    out.write(buffer.data(), count);
+    remaining -= count;
+  }
+  out.close();
 }

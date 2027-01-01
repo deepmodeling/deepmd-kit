@@ -2,7 +2,7 @@
 
 #include <torch/library.h>
 
-#include "ops/registration.h"
+#include "ops/registration/operators.h"
 
 // Device-specific implementations register against these shared schemas.
 void deepmd::define_fitting(torch::Library& library) {

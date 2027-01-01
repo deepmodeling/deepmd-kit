@@ -227,8 +227,34 @@ void self_images(const deepmd::Program& program) {
       {shifts, {cpu, DP_INT64, 2, edge, nullptr, sizeof shifts}},
       nullptr};
   call.frames.positions = &positions;
-  call.frames.cell = &lattice;
   call.frames.atom_types.layout.shape = shape;
+
+  // Equal rows can leave a nonzero determinant after elimination.
+  double skew[] = {1, 1, 3, 1, 1, 3, 2, 4, 5};
+  const DP_View unresolved{skew, lattice.layout};
+  call.frames.cell = &unresolved;
+  call.neighbors = &neighbors;
+  reject(DP_INVALID_ARGUMENT, [&] { external.evaluate(call); });
+
+  // A valid relative volume does not guarantee a representable volume
+  // or inverse. Supplied candidates avoid enumerating an enormous image set.
+  // Antisymmetric minors can overflow or cancel in the deployed inverse.
+  const double near[] = {8, 7, 15, 8, 7.000000000000001, 15, 3, 10, 8};
+  const DP_View cancellation{near, lattice.layout};
+  call.frames.cell = &cancellation;
+  reject(DP_INVALID_ARGUMENT, [&] { external.evaluate(call); });
+  call.frames.cell = &lattice;
+  cell[0] = 1e-200;
+  cell[4] = cell[8] = 1e160;
+  reject(DP_INVALID_ARGUMENT, [&] { external.evaluate(call); });
+  for (double side : {1e-119, 1e121}) {
+    cell[0] = cell[4] = cell[8] = side;
+    reject(DP_INVALID_ARGUMENT, [&] { external.evaluate(call); });
+  }
+  cell[4] = cell[8] = 13;
+  cell[0] = 1e-310;
+  reject(DP_INVALID_ARGUMENT, [&] { external.evaluate(call); });
+
   for (double width : {5., 6.25, 5.}) {
     cell[0] = width;
     call.neighbors = nullptr;
@@ -246,6 +272,25 @@ void self_images(const deepmd::Program& program) {
       check(std::abs(virial[0]) > 1e-8, "Periodic copies did not contribute");
     }
   }
+}
+
+void mixed_cells(const deepmd::Program& program) {
+  deepmd::Session session(program, entry(program, DP_PERIODIC).entry_id, cpu);
+  auto call = water<2>(DP_PERIODIC);
+  double cells[][9] = {{13, 0, 0, 0, 13, 0, 0, 0, 13},
+                       {2.6, 3.2, 4.3, 2.6, 3.2, 4.3, 2.3, 4.5, 1.4}};
+  DP_View lattice{cells, call.frames.cell->layout};
+  lattice.layout.strides = nullptr;
+  lattice.layout.accessible_bytes = sizeof cells;
+  call.frames.cell = &lattice;
+  reject(DP_INVALID_ARGUMENT, [&] { session.evaluate(call); });
+
+  // Reversing one lattice vector preserves the set of periodic images.
+  std::copy_n(cells[0], 9, cells[1]);
+  cells[1][0] = -13;
+  const auto batch = session.evaluate(call);
+  const auto* energies = values(batch, "energy", 2);
+  compare("energy", energies, energies + 1, 1);
 }
 
 void derivatives(const deepmd::Program& program) {
@@ -315,6 +360,7 @@ int main(int, char** argv) {
   compare("atom_energy", values(sites, "atom_energy", 6),
           reference.get("pbc", "expected_e").data(), 6);
   packed(program);
+  mixed_cells(program);
   derivatives(program);
   self_images(program);
   edge_counts(directory);

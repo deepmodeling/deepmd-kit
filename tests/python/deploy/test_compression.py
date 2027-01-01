@@ -77,6 +77,7 @@ def test_lmdb_full_domain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     triple["coords"] = training_array(np.array([[0.0, 0, 0], [0.25, 0, 0], [2, 0, 0]]))
     write_mixed_lmdb("pairs.lmdb", [2] * len(frames) + [3], [*frames, triple])
     data = {"systems": ["pairs.lmdb"], "batch_size": "filter:2", "min_pair_dist": 0.6}
+    data["auto_prob"] = "irrelevant-to-measurement"
     tasks = {
         "water": {"training_data": data},
         "other": {"training_data": {"systems": ["missing"]}},

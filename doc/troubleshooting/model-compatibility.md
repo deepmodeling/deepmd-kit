@@ -11,12 +11,12 @@ Keep the training input, the original checkpoint and its element order together.
 
 DeePMD-kit restores the saved definition, parameters and statistics of
 a supported v3 `pt-expt` or v4 source checkpoint (`.pt`). Use the same
-file directly for [prediction](../inference/python.md), [testing](../test/test.md),
+file directly for [prediction](/skills/deepmd-predict/references/model-artifacts.md), [testing](/skills/deepmd-predict/references/held-out-evaluation.md),
 [fine-tuning](../train/finetuning.md) or [freezing](../freeze/freeze.md).
 Check which training backend produced a v3 file. Other PyTorch checkpoints
 can have the same suffix.
 
-In the {ref}`water example <water-example>`, check the element order
+In the {doc}`water example </examples/quickstart/README>`, check the element order
 before assigning integer types.
 
 ```bash
@@ -32,11 +32,11 @@ dp show multitask/model.ckpt-4.pt model-branch --json
 dp test -m multitask/model.ckpt-4.pt --task water_2 -s datasets/water/validation
 ```
 
-To [resume an interrupted run](../train/training-advanced.md#resume-training),
+To [resume an interrupted run](/skills/deepmd-train/references/restart.md#resume-with-the-same-samples),
 use the training input and a full v4 checkpoint
 with the optimizer state, its parameter table and the completed step.
 Reproducing the next update also depends on the
-[sampling and random state](../train/training-advanced.md#continue-the-sampling-sequence).
+[sampling and random state](/skills/deepmd-train/references/restart.md#resume-with-the-same-samples).
 
 ## Reproduce an earlier prediction
 
@@ -80,7 +80,7 @@ A deployment package has no cross-version compatibility guarantee.
 [Freeze the original checkpoint](../freeze/freeze.md) for the target
 environment when changing DeePMD-kit, PyTorch or the execution device.
 
-In the [water quick start](../getting-started/quick_start.md) directory,
+In the [water quick start](../examples/quickstart/README.md) directory,
 check the target and graph layout before comparing predictions on both frames.
 
 ```bash
@@ -90,10 +90,10 @@ dp test -m model.pt2 -s datasets/water/tiny
 ```
 
 The energy and force errors should agree within the expected numerical
-precision. Use the [Python comparison](../inference/python.md) to check
+precision. Use the [Python comparison](/skills/deepmd-predict/references/model-artifacts.md) to check
 the full force array and virial, including outputs without labels.
 
 If the compiled model cannot load on a different device or with a
 different PyTorch runtime, [freeze the original checkpoint](../freeze/freeze.md)
 for the target environment. Recheck the element order, device and
-[native libraries](../inference/cxx.md#model-runtime) before simulation.
+[native libraries](/skills/deepmd-simulation/references/sdk.md#model-runtime) before simulation.

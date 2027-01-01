@@ -2,9 +2,7 @@
 //
 // FP32 SIMT GEMM tiles for the graph fitting and angular maps. A CTA
 // computes one tile of C = A @ B in depth slices. Operand stagers can
-// transform A and B before committing them to shared memory. The direct
-// asynchronous pipeline in simt_gemm_async.cuh uses the same accumulator
-// layout for aligned slices, including strided angular and order planes.
+// transform A and B before committing them to shared memory.
 
 #pragma once
 

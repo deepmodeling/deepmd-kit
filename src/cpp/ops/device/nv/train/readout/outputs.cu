@@ -3,7 +3,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
 
-#include "device/nv/registration.h"
+#include "device/nv/registration/operators.h"
 #include "device/nv/train/graph/batch.h"
 #include "graph/pair_potential.h"
 

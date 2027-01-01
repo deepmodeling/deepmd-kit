@@ -34,6 +34,9 @@ from deepmd.dpmodel.descriptor.base_descriptor import (
     CompressionSettings,
     CompressionUnavailable,
 )
+from deepmd.files import (
+    InputFile,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -58,25 +61,6 @@ if TYPE_CHECKING:
     )
 
 log = logging.getLogger(__name__)
-
-
-def _training_groups(script: str | Path, task: str | None) -> list[dict]:
-    """Read the selected data section without expanding the model or its presets."""
-    from deepmd.data.config import (
-        data_group_configs,
-    )
-    from deepmd.options import (
-        read_json,
-    )
-
-    training = read_json(script).get("training", {})
-    if "data_dict" in training:
-        if task is None or task not in training["data_dict"]:
-            raise ValueError(f"Missing training data for task {task!r} in {script}")
-        training = training["data_dict"][task]
-    if "training_data" not in training:
-        raise ValueError(f"Expected training_data for task {task!r} in {script}")
-    return data_group_configs(training["training_data"])
 
 
 def _distance_windows(
@@ -136,8 +120,12 @@ def _measure_distance(
     script: str | Path,
     task: str | None,
     destination: str | Path | None,
+    protected: list[InputFile] | None,
 ) -> dict[str, Any]:
     """Reduce the original-row scan and retain source ordinals without file paths."""
+    from deepmd.config.sources import (
+        training_sources,
+    )
     from deepmd.data import (
         open_dataset,
     )
@@ -162,7 +150,7 @@ def _measure_distance(
     location = None
     count = 0
     limits = []
-    for group_index, group in enumerate(_training_groups(script, task)):
+    for group_index, group in enumerate(training_sources(script, task)):
         size = group.get("batch_size")
         limit = None
         if isinstance(size, str):
@@ -174,6 +162,10 @@ def _measure_distance(
             group["systems"], rglob_patterns=group.get("rglob_patterns")
         ) as dataset:
             check_output_paths(outputs, system_files(dataset.paths, outputs=outputs))
+            if protected is not None:
+                # A destination created during acceptance may refer to a
+                # measured file even after its original name is replaced.
+                protected.extend(map(InputFile, system_files(dataset.paths)))
             for index, rows, distances in _distance_windows(model, dataset, limit):
                 count += len(rows)
                 closest = distances.argmin()
@@ -275,6 +267,7 @@ def compress(
     charge_spin: Sequence[float] | None = None,
     dynamic_charge_spin: bool = False,
     destination: str | Path | None = None,
+    protected: list[InputFile] | None = None,
 ) -> dict[str, Any] | None:
     """Specialize a private evaluation model and describe the bound tables.
 
@@ -327,7 +320,9 @@ def compress(
         distance = {"source": "checkpoint", "unit": "Å", "value": minimum}
     elif needs_distance:
         assert training_script is not None
-        distance = _measure_distance(model, training_script, task, destination)
+        distance = _measure_distance(
+            model, training_script, task, destination, protected
+        )
         minimum = distance["value"]
         model.min_nbor_dist = minimum
     settings = CompressionSettings(minimum if minimum is not None else 0.0)

@@ -14,18 +14,21 @@ Do not patch over the defect with flags, wrappers or silent fallbacks.
 Check input and runtime constraints where the relevant facts become known.
 
 For example, geometry supplies candidate neighbors. The model determines
-which contribute. With one slot, excluding the nearest neighbor before
-selection admits the next neighbor. Masking it afterwards leaves an empty
-slot. A faster search must preserve the model's choice.
+which contribute. In an ordinary ranked neighborhood with one slot,
+the closest candidate fills it. If the model excludes this pair, the
+slot stays empty. Filtering before ranking would admit a more distant
+neighbor and change the result. Check both the selected index and the
+active mask when replacing the search.
 
 ## Give each fact one definition and each state one owner
 
-In [the Python package](../../../src/python/deepmd/), `structures`
-describes atomic configurations. `quantities` defines the axes, units
-and availability of values. `data` reads the selected frames and columns
-and preserves source identities. `metrics` aligns observations and reduces errors. Each component
-declares its own options. Derive help and reference material from those
-declarations. Keep operating instructions in [skills/](../../../skills/).
+Keep the definitions of atomic configurations, quantity axes, units
+and validity independent of file formats. Each task identifies the
+reference columns it needs. In [the Python package](../../../src/python/deepmd/),
+`data` reads the selected frames and columns and preserves source
+identities. `metrics` aligns observations and reduces errors. Derive help
+and reference material from each component's option declarations. Keep
+operating instructions in [skills/](../../../skills/).
 
 Write physical equations once in `dpmodel` using the Python Array API.
 PyTorch modules own parameters and persistent buffers. Share parameters
@@ -33,17 +36,18 @@ by identity. Keep task conditions and geometry local to their use.
 `checkpoint` restores the saved definition and state. The calling operation
 selects the task and decides what to transfer or recalibrate.
 
-Training, prediction from source weights and freezing share a model
-definition. The caller specifies outputs and any further differentiation.
-`execution` binds the required geometry, derivatives, communication and
-kernels. Keep device selection, compilation and host protocols independent.
-A new kernel for an existing operation should leave the model, loss and
-host unchanged. Check the device implementation under `src/cpp/ops/device/`,
-its binding in `execution.kernels`, and the target entry in `deploy` when
-tracing coverage from source to simulation.
+Training, prediction from source weights and freezing use the same
+physical equations. The caller specifies outputs and any further
+differentiation. The model selects the computation once. `execution`
+binds geometry, derivatives, communication and kernels to that choice.
+A replacement must preserve all requested intermediate values and
+derivatives. Trace the actual call through Python and any native
+implementation it uses. For deployment, also check which entry was
+packaged and which one the client loaded.
 
-`train` owns sampling and progress. `infer` owns prediction sessions.
-`deploy` freezes an isolated model. Its loader uses declared entries
+`train` records consumed batches independently of prefetched work.
+`infer` owns prediction sessions. `deploy` freezes an isolated model.
+Its loader uses declared entries
 without rebuilding the model or compiling code. Native clients share one C ABI,
 with a thin C++ header. Adapters translate host units, atom identities
 and ownership. The host advances time.
@@ -70,6 +74,6 @@ If a name needs a paragraph of explanation, check whether the code
 combines responsibilities that change independently.
 
 Write identifiers, comments and examples in English. Annotate Python
-parameters and returns. Document public APIs in NumPy style, including axes, units, dtype, device and
-ownership where relevant. Explain non-obvious formulas, shape changes and
-constraints in concise, present-tense comments. Omit development history.
+parameters and returns. Document public APIs in NumPy style, including axes,
+units, dtype, device and ownership where relevant. Explain non-obvious
+formulas, shape changes and constraints in concise, present-tense comments. Omit development history.

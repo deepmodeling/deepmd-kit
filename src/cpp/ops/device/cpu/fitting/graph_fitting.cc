@@ -9,6 +9,8 @@
 // The GEMM epilogue combines bias, activation and the optional residual.
 // The backward pass uses the tanh output or the biased SiLU input.
 
+#include "graph_fitting.h"
+
 #include <ATen/Parallel.h>
 #include <torch/torch.h>
 
@@ -18,9 +20,9 @@
 #include <vector>
 
 #include "activation.h"
-#include "device/cpu/dispatch.h"
+#include "device/cpu/dispatch/isa.h"
 #include "fitting/fitting_plan.h"
-#include "ops/registration.h"
+#include "ops/registration/operators.h"
 
 namespace {
 
@@ -278,6 +280,10 @@ FittingLayerPlan validate(const char* operation,
   return plan;
 }
 
+}  // namespace
+
+namespace deepmd::cpu {
+
 std::tuple<torch::Tensor, torch::Tensor> graph_fitting(
     torch::Tensor x,
     torch::Tensor atype,
@@ -379,11 +385,12 @@ torch::Tensor graph_fitting_energy_gradient(torch::Tensor x,
   return energy;
 }
 
-}  // namespace
+}  // namespace deepmd::cpu
 
 void deepmd::register_cpu_fitting(torch::Library& library) {
-  library.impl("graph_fitting", torch::kCPU, &graph_fitting);
-  library.impl("graph_fitting_backward", torch::kCPU, &graph_fitting_backward);
+  library.impl("graph_fitting", torch::kCPU, &cpu::graph_fitting);
+  library.impl("graph_fitting_backward", torch::kCPU,
+               &cpu::graph_fitting_backward);
   library.impl("graph_fitting_energy_gradient", torch::kCPU,
-               &graph_fitting_energy_gradient);
+               &cpu::graph_fitting_energy_gradient);
 }

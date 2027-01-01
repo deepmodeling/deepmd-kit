@@ -54,7 +54,7 @@ def test_show_deployment_without_torch(
             boundary="open",
             layout="padded",
             frame_count=1,
-            atom_count=2,
+            slot_count=2,
             inputs=frame_inputs("float64", periodic=False),
             outputs=(TensorSpec("energy", "float64", (), "eV"),),
             program=f"data/deepmd/programs/{name}.pt2",

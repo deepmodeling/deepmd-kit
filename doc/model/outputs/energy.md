@@ -5,7 +5,7 @@ coordinate and strain derivatives give forces and the virial, so all
 three observables constrain the same energy surface.
 
 The [water training example](../../train/training.md) fits energies and
-forces for 192 atoms per frame. Its [test files](../../test/test.md#read-the-detail-files)
+forces for 192 atoms per frame. Its [test files](/skills/deepmd-predict/references/held-out-evaluation.md#read-the-detail-files)
 show both total and per-atom energies. The dataset has no virial labels.
 
 ## Choose the labels
@@ -135,12 +135,16 @@ errors in projected forces.
 
 ### Relative and weighted forces
 
+The ordinary `f` and weighted `pf` terms supervise only atoms selected
+to contribute to the energy. An atom outside this selection can still
+experience a force through its effect on other atoms.
+
 For forces that span a wide range, set `relative_f` to a positive force
 scale $\nu$ in eV/Å. The force residual becomes
 $\Delta\mathbf F_i/(\|\mathbf F_i^\ast\|_2+\nu)$, where
 $\mathbf F_i^\ast$ is the reference. The scale limits the weight of
 near-zero forces. The `f` and `pf` diagnostics in the training log become
-dimensionless. Use [`dp test`](../../test/test.md) for force errors in eV/Å.
+dimensionless. Use [`dp test`](/skills/deepmd-predict/references/held-out-evaluation.md) for force errors in eV/Å.
 
 To emphasize selected atoms, set `start_pref_pf` and `limit_pref_pf`
 and provide one nonnegative weight $w_i$ per atom in `atom_pref.npy`.
@@ -156,7 +160,11 @@ use the `gf` prefactors and provide the Jacobian `drdq.npy` with $3K$
 values per atom, Cartesian axis first. The loss compares the projected
 forces $J^{\mathsf T}F$ by MSE with
 $J_{i\alpha,k}=\partial r_{i\alpha}/\partial q_k$. It uses unscaled
-Cartesian residuals. Use the same number of atoms within each batch.
+Cartesian residuals without atom weights. Each column of the Jacobian
+requires valid forces and references on every real atom where the column
+has a nonzero coefficient, including atoms excluded from the energy sum.
+The loss skips a projection if any required contribution is missing.
+Other columns can still contribute. Use the same number of atoms within each batch.
 
 ### Weighted sums of atomic energies
 
@@ -172,9 +180,9 @@ the sum of its coefficients in that frame. The same rule applies to
 element sum to zero in a frame, that frame gives no information about the
 element's bias.
 
-[Full validation](../../train/tensorboard.md#select-a-checkpoint-using-the-full-validation-set)
+[Full validation](../../train/monitoring.md#select-a-checkpoint-using-the-full-validation-set)
 uses the weighted sum even when both energy loss weights are zero. Forces,
-virials, [`dp test`](../../test/test.md) and [`dp change-bias`](../interactions/change-bias.md)
+virials, [`dp test`](/skills/deepmd-predict/references/held-out-evaluation.md) and [`dp change-bias`](../../train/change-bias.md)
 use the ordinary model energy.
 
 ### Symmetric virial labels
@@ -243,8 +251,8 @@ fitting systems that contain La.
 
 For a custom reference, supply a dictionary keyed by element symbol, a
 JSON file holding that dictionary, or a list in `type_map` order.
-The input `training/reference/input.json` in the source examples reads
-`training/reference/e0.json` relative to the working directory. Run from
+The input `training/water/reference.json` in the source examples reads
+`training/water/e0.json` relative to the working directory. Run from
 `examples/` and replace the illustrative values with energies from your
 reference calculation before fitting production data.
 
@@ -291,7 +299,7 @@ name it in `shared_dict` and refer to that name from each branch.
 Branches can share a fitting network while using different references.
 
 [Fine-tuning](../../train/finetuning.md) uses the target model's table and
-reference state. [Calibrating the bias](../interactions/change-bias.md) changes the stored
+reference state. [Calibrating the bias](../../train/change-bias.md) changes the stored
 offset, so verify the resulting isolated energies after calibration.
 
 The energy, derivative and loss formulas are adapted from Zeng et al.

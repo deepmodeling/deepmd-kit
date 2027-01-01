@@ -156,13 +156,19 @@ void PairDeepMDKokkos::init_style() {
             type_idx_map.end();
 }
 
-void PairDeepMDKokkos::prepare_frame() {
+int64_t PairDeepMDKokkos::prepare_frame(const StepParameters& parameters) {
+  candidate_radius = 0.;
   if (neighbor->ago == 0 || compact || !slots.is_allocated()) {
     atomKK->sync(
         Host, (comm->nprocs == 1 ? TAG_MASK : 0) | (compact ? TYPE_MASK : 0));
     mapping.index_atoms(type_idx_map);
     upload(rows, mapping.rows.data(), mapping.rows.size(), "deepmd:rows");
     upload(slots, mapping.slots.data(), mapping.slots.size(), "deepmd:slots");
+  }
+  if (parameters.atomic_width) {
+    const auto sorted = mapping.exchange.copy_conditions(
+        parameters.atomic, parameters.atomic_width, mapping.rows);
+    upload(atomic, sorted.data(), sorted.size(), "deepmd:aparam");
   }
   atomKK->sync(execution_space, datamask_read);
   const auto count = mapping.rows.size();
@@ -194,9 +200,14 @@ void PairDeepMDKokkos::prepare_frame() {
     const auto matrix = model_cell(*domain, length);
     upload(cell, matrix.data(), 9, "deepmd:cell");
   }
+  return static_cast<int64_t>(count);
 }
 
 int64_t PairDeepMDKokkos::candidates(double cutoff) {
+  if (candidate_radius == cutoff) {
+    return edge_count;
+  }
+  candidate_radius = cutoff;
   const auto* nl = static_cast<NeighListKokkos<LMPDeviceType>*>(list);
   if (!nl) {
     error->all(FLERR, "DeePMD Kokkos requires all neighbor centers.");
@@ -266,6 +277,7 @@ int64_t PairDeepMDKokkos::candidates(double cutoff) {
           ++edge;
         }
       });
+  edge_count = edges;
   return edges;
 }
 
@@ -298,62 +310,93 @@ deepmd::Result PairDeepMDKokkos::submit_member(
   const int dtype = model.entry->inputs[0].dtype;
   const int64_t xyz[] = {n, 3}, grid[] = {3, 3}, edge_shape[] = {m, 3},
                 lines = mapping.owned + 1;
-  const auto coords = real_view(positions, positions32, device, dtype, 2, xyz);
-  const uint8_t periodic = domain->nonperiodic ? 0 : 1;
-  const uint8_t flags[] = {periodic, periodic, periodic};
-  DP_View box{};
-  if (periodic) {
-    box = real_view(cell, cell32, device, dtype, 2, grid);
+  FrameInputs inputs;
+  inputs.positions = real_view(positions, positions32, device, dtype, 2, xyz);
+  inputs.types = view(types, device, DP_INT64, 1, &n);
+  if (!domain->nonperiodic) {
+    inputs.cell = real_view(cell, cell32, device, dtype, 2, grid);
   }
   const DP_Neighbors neighbors{view(offsets, device, DP_INT64, 1, &lines),
                                view(sources, device, DP_INT64, 1, edge_shape),
                                view(images, device, DP_INT64, 2, edge_shape),
                                ranked ? &stable_ids : nullptr};
-  DP_Input inputs[5]{};
-  DP_Call call{};
-  auto add = [&](const char* name, DP_View data) {
-    inputs[call.frames.input_count++] = {name, data, nullptr, nullptr};
-  };
   const int64_t one = 1;
   if (parameters.first_atom_type && model.input("first_atom_type")) {
     const int64_t type = model.types[parameters.first_atom_type - 1];
     upload(first_type, &type, 1, "deepmd:first_atom_type");
-    add("first_atom_type", view(first_type, device, DP_INT64, 1, &one));
+    inputs.first_type = view(first_type, device, DP_INT64, 1, &one);
   }
   if (const auto* spin = model.input("spin")) {
-    add("spin", real_view(moments, moments32, device, spin->dtype, 2, xyz));
+    inputs.spin = real_view(moments, moments32, device, spin->dtype, 2, xyz);
   }
   const int64_t nf = parameters.frame.size(),
                 nc = parameters.charge_spin.size(),
                 ap[] = {n, parameters.atomic_width};
   if (nf) {
     upload(params, parameters.frame.data(), nf, "deepmd:fparam");
-    add("fparam", real_view(params, params32, device,
-                            model.input("fparam")->dtype, 1, &nf));
+    inputs.frame = real_view(params, params32, device,
+                             model.input("fparam")->dtype, 1, &nf);
   }
   if (nc) {
     upload(charge, parameters.charge_spin.data(), nc, "deepmd:charge_spin");
-    add("charge_spin", view(charge, device, DP_INT64, 1, &nc));
+    inputs.charge = view(charge, device, DP_INT64, 1, &nc);
   }
   if (parameters.atomic_width) {
-    const auto sorted = mapping.exchange.copy_conditions(
-        parameters.atomic, parameters.atomic_width, mapping.rows);
-    upload(atomic, sorted.data(), sorted.size(), "deepmd:aparam");
-    add("aparam", real_view(atomic, atomic32, device,
-                            model.input("aparam")->dtype, 2, ap));
+    inputs.atomic = real_view(atomic, atomic32, device,
+                              model.input("aparam")->dtype, 2, ap);
   }
-  mapping.check_frame(parameters.frame);
-  call.frames.inputs = inputs;
-  call.frames.positions = &coords;
-  call.frames.atom_types = view(types, device, DP_INT64, 1, &n);
-  call.frames.pbc = {flags, {{DP_CPU, 0}, DP_BOOL, 1, grid, nullptr, 3}};
-  call.frames.cell = periodic ? &box : nullptr;
-  call.neighbors = &neighbors;
-  call.partition = mapping.exchange.partition();
-  call.outputs = request.fields.data();
-  call.output_count = request.count;
-  call.stream = &stream;
-  return model.session->submit(call);
+  // Validate the values actually submitted after narrowing. All views use
+  // compact row order, so a NULL type never participates. Reduce once for
+  // all fields before any domain can enter the program's first exchange.
+  const DP_View fields[] = {inputs.positions, inputs.cell, inputs.spin,
+                            inputs.frame, inputs.atomic};
+  Kokkos::Array<DeviceField, 5> data{};
+  Kokkos::Array<int64_t, 5> sizes{};
+  int64_t extent = 0;
+  for (int i = 0; i < 5; ++i) {
+    const auto& layout = fields[i].layout;
+    if (!layout.rank) {
+      continue;
+    }
+    sizes[i] = std::accumulate(layout.shape, layout.shape + layout.rank,
+                               int64_t{1}, std::multiplies<>());
+    extent = std::max(extent, sizes[i]);
+    if (layout.dtype == DP_FLOAT64) {
+      data[i].real64 = static_cast<const double*>(fields[i].data);
+    } else {
+      data[i].real32 = static_cast<const float*>(fields[i].data);
+    }
+  }
+  int invalid = 0;
+  Kokkos::parallel_reduce(
+      "deepmd:validate_inputs", Range(0, extent),
+      KOKKOS_LAMBDA(const int64_t k, int& mask) {
+        for (int i = 0; i < 5; ++i) {
+          if (k < sizes[i] && !Kokkos::isfinite(data[i](k))) {
+            mask |= 1 << i;
+          }
+        }
+        // A LAMMPS cell is triangular with strictly positive diagonal.
+        if (k < sizes[1] && k % 4 == 0 && data[1](k) <= 0.) {
+          mask |= 1 << 1;
+        }
+      },
+      Kokkos::BOr<int>(invalid));
+  if (comm->nprocs > 1) {
+    MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, world);
+  }
+  if (invalid) {
+    const char* names[] = {"positions", "cell", "spin", "fparam", "aparam"};
+    for (int i = 0; i < 5; ++i) {
+      if (invalid & (1 << i)) {
+        error->all(FLERR,
+                   "Invalid DeePMD {} after conversion to model precision.",
+                   names[i]);
+      }
+    }
+  }
+  return inputs.evaluate(model, request, neighbors,
+                         mapping.exchange.partition(), &stream);
 }
 
 const HostOutput& PairDeepMDKokkos::read_member(int index,

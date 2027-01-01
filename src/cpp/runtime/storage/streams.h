@@ -12,7 +12,7 @@
 
 #include <optional>
 
-#include "api/error.h"
+#include "runtime/validation/error.h"
 
 namespace deepmd::runtime {
 

@@ -211,8 +211,6 @@ def schedule(
     if any(sample[k] != identity[k] for k in ("target", "suite", "environment")):
         return Timings({}), Capacity(1)
     timings = Timings(**sample["timings"])
-    if len(assign_shards(sample["collected"], timings, capacity)) == 1:
-        capacity = Capacity(1)
     return timings, capacity
 
 

@@ -25,7 +25,7 @@ SE-R alone supplies no rotation basis for a dipole or polarizability.
 
 ## Model compression
 
-Each embedding has one scalar input. Check [which programs use the radial tables](../../freeze/compress.md#choose-a-compatible-model) before timing inference.
+Each embedding has one scalar input. Check [which programs use the radial tables](/skills/deepmd-freeze/references/compression.md#choose-a-compatible-model) before timing inference.
 
 See {cite:p}`Zhang_JChemPhys_2022_v156_p124107` for the radial formulation.
 The explanation adapts Zeng et al. {cite:p}`Zeng_JChemPhys_2023_v159_p054801` under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

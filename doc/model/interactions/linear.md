@@ -4,11 +4,11 @@ Set `model.type` to `"linear_ener"` when several energy terms contribute to one 
 For a [hybrid descriptor](../representations/hybrid.md), the fitting network acts on concatenated features.
 Here each learned component has its own fitting network. The model combines its predictions with those of the other components before evaluating the loss.
 
-The {download}`water input <../../../examples/training/linear/input.json>` adds two [DPA-1](../representations/dpa1.md) energy models with cutoffs of 4 and 6 Å.
+The {download}`water input <../../../examples/training/water/linear.json>` adds two [DPA-1](../representations/dpa1.md) energy models with cutoffs of 4 and 6 Å.
 Run it from `examples/` and check that both energy and force errors are finite across all 80 validation frames.
 
 ```sh
-dp train training/linear/input.json -o linear.out.json &&
+dp train training/water/linear.json -o linear.out.json &&
 dp test -m linear/model.ckpt-2.pt -s datasets/water/validation
 ```
 
@@ -17,7 +17,7 @@ Train it against the energy and forces of the combined interaction. Labels for t
 
 ## Set the weights
 
-List the components in `model.models`. Each included center $i$ receives the [output bias](change-bias.md) $b_{t_i}$ of its type and the weighted contributions $E_{ik}$ of the components,
+List the components in `model.models`. Each included center $i$ receives the [output bias](../../train/change-bias.md) $b_{t_i}$ of its type and the weighted contributions $E_{ik}$ of the components,
 
 ```math
 E_i^{\rm mix}=b_{t_i}+\sum_{k=1}^{K} w_k E_{ik}.

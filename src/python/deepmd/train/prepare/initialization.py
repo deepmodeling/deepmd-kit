@@ -624,9 +624,11 @@ def _freeze_descriptors(
         for parameter in descriptor.parameters()
         if parameter.requires_grad
     }
-    if not parameters:
-        return
-    if source is not None and source.keep_descriptor_trainability(wrapper):
+    if (
+        parameters
+        and source is not None
+        and source.keep_descriptor_trainability(wrapper)
+    ):
         log.warning(
             "Restarting %s with %d trainable parameters in descriptors marked "
             "trainable=False to preserve optimizer updates. Use --init-model "
@@ -637,6 +639,8 @@ def _freeze_descriptors(
         return
     for parameter in parameters:
         parameter.requires_grad_(False)
+    for descriptor in descriptors:
+        descriptor.eval()
 
 
 @dataclass(frozen=True)

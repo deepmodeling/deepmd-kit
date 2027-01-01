@@ -8,9 +8,9 @@
 
 #pragma once
 
-#include "device/nv/long_range/frame_sums.cuh"
-#include "mesh_fft.cuh"
-#include "multipole_mesh.cuh"
+#include "assignment.cuh"
+#include "device/nv/long_range/frames/frame_sums.cuh"
+#include "fft.cuh"
 
 namespace deepmd::long_range::pme::spectral {
 

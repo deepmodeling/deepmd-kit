@@ -12,6 +12,8 @@
 // the partial sums follow the thread partition rather than arrival order, so
 // the result is reproducible for a fixed thread count.
 
+#include "edge_force_virial.h"
+
 #include <ATen/Parallel.h>
 #include <torch/torch.h>
 
@@ -21,11 +23,11 @@
 #include <type_traits>
 #include <vector>
 
-#include "device/cpu/dispatch.h"
-#include "graph/tensor.h"
-#include "group.h"
-#include "ops/registration.h"
-#include "partition.h"
+#include "device/cpu/dispatch/isa.h"
+#include "graph/edge_response.h"
+#include "ops/registration/operators.h"
+#include "row_partition.h"
+#include "source_rows.h"
 
 namespace {
 
@@ -321,6 +323,10 @@ edge_force_virial(torch::Tensor edge_gradient,
       edge_spin_gradient.contiguous(), want_atom_virial);
 }
 
+}  // namespace
+
+namespace deepmd::cpu {
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 canonical_edge_force_virial(torch::Tensor edge_gradient,
                             torch::Tensor edge_vec,
@@ -340,6 +346,10 @@ canonical_edge_force_virial(torch::Tensor edge_gradient,
       source_row_ptr.contiguous(), n_node_per_frame,
       edge_spin_gradient.contiguous(), want_atom_virial);
 }
+
+}  // namespace deepmd::cpu
+
+namespace {
 
 torch::Tensor frame_scalar_sum(torch::Tensor node_scalar,
                                torch::Tensor n_node_per_frame) {
@@ -447,7 +457,7 @@ build_graph_csr(torch::Tensor edge_index,
 void deepmd::register_cpu_graph(torch::Library& library) {
   library.impl("edge_force_virial", torch::kCPU, &edge_force_virial);
   library.impl("canonical_edge_force_virial", torch::kCPU,
-               &canonical_edge_force_virial);
+               &cpu::canonical_edge_force_virial);
   library.impl("frame_scalar_sum", torch::kCPU, &frame_scalar_sum);
   library.impl("build_graph_csr", torch::kCPU, &build_graph_csr);
 }

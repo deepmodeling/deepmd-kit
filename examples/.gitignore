@@ -5,6 +5,10 @@
 /*/model.ckpt*.pt
 /experts/water_1.pt
 /out.json
+/analysis/embedding.hdf5
+/replay/input.json
+/replay/out.json
+/recomputed/
 /*.out.json
 /*.out
 /*.out.[0-9]*
@@ -19,7 +23,6 @@
 /datasets/qm9/unimol/validation.lmdb/
 /adapt-source*.pt
 /adapt-gap.pth
-/adapt-gap.pte
 /adapt-gaps.npy
 /adapt-head/
 
@@ -32,7 +35,6 @@
 /log.lammps
 /cpu.log
 /cpu.dump
-/check_water.py
 /frame/log.lammps
 /spin-*/log.lammps
 /nio.dump

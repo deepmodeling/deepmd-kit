@@ -10,7 +10,7 @@ runs:
     - shell: bash
       env:
         CONSUMER: ${{ inputs.consumer }}
-      run: python -m tools.ci.gate --record "$CONSUMER"
+      run: python -m tools.ci.results.receipts "$CONSUMER"
     - uses: actions/upload-artifact@v7
       with:
         name: evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.TARGET }}-${{ inputs.consumer }}

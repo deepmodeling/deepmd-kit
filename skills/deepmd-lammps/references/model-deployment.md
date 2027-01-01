@@ -42,16 +42,16 @@ Expect `pair style plugin deepmd`. Check `deepmd/kk` separately for Kokkos.
 To isolate loading errors, disable autoload and load the absolute
 library path before any pair command. The native
 Linux example below uses `model.pt2` and the bundled
-`deployment/lammps/check_water.py`. Run it in `water/`.
+`deployment/lammps/water/check.py`. Run it in `water/`.
 
 ```sh
 (
     unset LAMMPS_PLUGIN_PATH
     printf 'plugin load "%s/lib/libdeepmd_lmp.so"\n' "$PLUGIN" > in.explicit
-    printf 'plugin list\ninclude deployment/lammps/in.lammps\n' >> in.explicit
+    printf 'plugin list\ninclude deployment/lammps/water/in.lammps\n' >> in.explicit
     lmp -var style deepmd -var model model.pt2 -var tag explicit \
         -log explicit.log -in in.explicit > explicit.screen 2>&1
-) && DEVICE=cpu python -m deployment.lammps.check_water model.pt2 explicit
+) && DEVICE=cpu python -m deployment.lammps.water.check model.pt2 explicit
 ```
 
 For other inputs using explicit loading, keep the `plugin load` line at
@@ -68,7 +68,7 @@ the same two `LD_DEBUG` settings on its actual `lmp` command instead.
 trace=$(mktemp -d)
 LD_DEBUG=libs LD_DEBUG_OUTPUT="$trace/loader" \
     lmp -var style deepmd -var model model.pt2 -var tag trace \
-    -log trace.log -in deployment/lammps/in.lammps > trace.screen 2>&1
+    -log trace.log -in deployment/lammps/water/in.lammps > trace.screen 2>&1
 grep -E 'calling init: .*(dpplugin|deepmd|liblammps|libmpi\.|libtorch\.)' "$trace"/loader.*
 ```
 
@@ -105,8 +105,8 @@ only if the program supports that layout. Start with
 export DEVICE=cpu OMP_NUM_THREADS=1
 export DP_INTRA_OP_PARALLELISM_THREADS=1 DP_INTER_OP_PARALLELISM_THREADS=1
 mpiexec -n 2 lmp -var style deepmd -var model model.pt2 -var tag cpu2 \
-    -log cpu2.log -in deployment/lammps/in.lammps > cpu2.screen 2>&1 &&
-python -m deployment.lammps.check_water model.pt2 cpu2
+    -log cpu2.log -in deployment/lammps/water/in.lammps > cpu2.screen 2>&1 &&
+python -m deployment.lammps.water.check model.pt2 cpu2
 ```
 
 Confirm two MPI tasks sharing one system in `cpu2.screen`. Compare both

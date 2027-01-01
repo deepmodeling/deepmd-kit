@@ -172,7 +172,7 @@ supply atomic moments. Native spin cannot be combined with
 
 Select the numbered target checkpoint using validation results. From
 `water/`, export the ordinary fine-tuned DPA4.5 potential below. The
-source checkpoint has the same filename under `dpa4.5/`. To export the
+source checkpoint has the same filename in the parent directory `water/`. To export the
 merged experts instead, select `merged.pt` and use a separate output.
 
 ```bash

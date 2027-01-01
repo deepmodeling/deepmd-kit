@@ -5,7 +5,7 @@
 
 #include <utility>
 
-#include "ops/registration.h"
+#include "ops/registration/operators.h"
 #include "tabulation/points.h"
 
 #ifdef DEEPMD_TORCH_HAS_CUDA

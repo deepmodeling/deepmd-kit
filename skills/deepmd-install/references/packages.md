@@ -142,7 +142,7 @@ image already available, set `OFFLINE` to the absolute directory
 containing `wheels/` and `requirements.txt`. From the source checkout run
 
 ```sh
-docker build --network=none -f tools/release/docker/Dockerfile -t deepmd-local "$OFFLINE" &&
+docker build --network=none -f tools/docker/Dockerfile -t deepmd-local "$OFFLINE" &&
 docker run --rm --network=none deepmd-local dp skills list
 ```
 

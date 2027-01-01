@@ -11,8 +11,8 @@ magnetic systems, electronic properties and tensor observables.
 
 ## Install
 
-Use a fresh Python 3.13 environment. For a published general-purpose
-wheel with PyTorch and dpdata, run
+Use a fresh Python 3.13 environment. When a general-purpose 4.x wheel
+is available for your platform, install it with PyTorch and dpdata by running
 
 ```bash
 python -m pip install --only-binary=deepmd-kit 'deepmd-kit>=4,<5' &&
@@ -24,7 +24,9 @@ dp skills list
 
 See the [installation guide](skills/deepmd-install/SKILL.md) for NVIDIA
 packages, source builds and offline installation. Use `dp COMMAND --help`
-to check command options. Without a model or data, start with the
+to check command options. The online documentation follows the latest
+development version. For instructions matching your installed version,
+use `dp skills list` and `dp skills read deepmd-train`. Without a model or data, start with the
 [water example](#train-a-water-potential).
 
 ## Check an existing potential
@@ -45,7 +47,8 @@ Without that file, nonnegative indices must follow the model's element
 order. Use `type.raw` for fixed types or `real_atom_types.npy` for
 frame-dependent types.
 
-Compare energy and force errors on independent frames before using the potential.
+For unlabeled structures, use [Python prediction][python]. Compare energy
+and force errors on independent labeled frames before using the potential.
 See [pretrained models][pretrained] for task selection and
 [fine-tuning][finetune] for adapting the weights to new data.
 
@@ -93,7 +96,7 @@ DeePMD-kit is distributed under the
 [lammps]: https://docs.deepmodeling.com/projects/deepmd/en/latest/third-party/lammps-command.html
 [models]: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/index.html
 [pretrained]: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/selection/pretrained.html
-[python]: https://docs.deepmodeling.com/projects/deepmd/en/latest/inference/python.html
-[test]: https://docs.deepmodeling.com/projects/deepmd/en/latest/test/test.html
+[python]: https://docs.deepmodeling.com/projects/deepmd/en/latest/skills/deepmd-predict/references/model-artifacts.html
+[test]: https://docs.deepmodeling.com/projects/deepmd/en/latest/skills/deepmd-predict/references/held-out-evaluation.html
 [train]: https://docs.deepmodeling.com/projects/deepmd/en/latest/train/index.html
-[water]: https://docs.deepmodeling.com/projects/deepmd/en/latest/getting-started/quick_start.html
+[water]: https://docs.deepmodeling.com/projects/deepmd/en/latest/examples/quickstart/README.html

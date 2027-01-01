@@ -1,7 +1,7 @@
 Python API
 ==========
 
-Start with the :doc:`water prediction example <inference/python>`.
+Start with the :doc:`water prediction example </skills/deepmd-predict/references/model-artifacts>`.
 Read the selected task, element order and available result names from
 the session. Use the same units, conditions and atom order for a
 checkpoint and a deployment program.
@@ -20,7 +20,7 @@ Predictions and features
    :members: valid
 
 Use :doc:`model deviation <test/model-deviation>` to compare energy
-models on the same frames. Use :doc:`feature extraction <inference/embedding>`
+models on the same frames. Use :doc:`feature extraction </skills/deepmd-predict/references/features>`
 to save representations from a source checkpoint.
 
 .. autofunction:: deepmd.infer.model_deviation
@@ -48,7 +48,7 @@ Training and evaluation
 -----------------------
 
 Use the same :doc:`training input <train/training>` in Python and
-``dp train``. To :doc:`evaluate a checkpoint <test/test>`, pass the
+``dp train``. To :doc:`evaluate a checkpoint </skills/deepmd-predict/references/held-out-evaluation>`, pass the
 model and labeled systems to ``evaluate_dataset``.
 
 .. autofunction:: deepmd.train.run
@@ -87,9 +87,9 @@ A :doc:`deployment program <freeze/freeze>` contains one selected task.
 Simulation and data tools
 -------------------------
 
-See :doc:`ASE <third-party/ase>` and :doc:`dpdata <third-party/dpdata>`
+See :doc:`ASE <third-party/ase>` and :doc:`dpdata </skills/deepmd-simulation/references/dpdata>`
 for setup and examples. For batches of simulations on one device, see
-:doc:`deepmd.integrations.nvalchemi.DeePMDModelWrapper <third-party/nvalchemi>`.
+:doc:`deepmd.integrations.nvalchemi.DeePMDModelWrapper </skills/deepmd-simulation/references/nvalchemi>`.
 
 .. autoclass:: deepmd.integrations.ase.DP
    :members: calculate

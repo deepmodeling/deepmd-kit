@@ -2,7 +2,8 @@
 
 For either example, run the preparation block in
 `dp skills read deepmd-properties` in a fresh directory. With `dp test -a`,
-provide both frame and site labels. The atomic comparison includes
+provide site labels for the atomic comparison. Frame errors require
+separate frame labels. The atomic comparison includes
 real sites with valid model outputs. Use the same Boolean mask on
 predictions and references for a comparison in Python.
 
@@ -70,7 +71,7 @@ each frame. Check that the count is positive before interpreting it.
 The loss supervises frame values. The decomposition into site values
 need not match a separate partition of the observable. Use `dp test -a`
 only with independent atomic references such as `atom_gap.npy` of shape
-`(F, N, K)` in addition to the frame labels. Check
+`(F, N, K)`. Check
 `check.aproperty.out` for the site rows marked `compared`.
 
 For extensive properties, training divides both prediction and reference
@@ -142,8 +143,8 @@ PY
 Expect `(2, 4)` and `(2, 3, 4)`. The two rows in `check.dos.out` pair
 four labels from `dos.npy` with predictions for each frame. Adding `-a`
 requires `atom_dos.npy` and writes six atom rows in `check.ados.out`.
-With only site labels, compare the site array to the included atoms in
-Python. For per-atom frame DOS errors, `dp test` divides by the number
+With only site labels, inspect the atomic errors and the rows marked
+`compared`. For per-atom frame DOS errors, `dp test` divides by the number
 of real atoms in the frame.
 
 Choose loss terms by setting `start_pref_*` and `limit_pref_*`.

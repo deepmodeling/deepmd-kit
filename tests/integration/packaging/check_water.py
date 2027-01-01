@@ -2,12 +2,16 @@
 """Exercise the installed water workflow outside the checkout without pytest."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+from importlib import (
+    metadata,
+)
 from pathlib import (
     Path,
 )
@@ -118,9 +122,62 @@ def _change_label(
     np.testing.assert_allclose(increase, expected, rtol=0, atol=1e-10)
 
 
-def check_water(root: Path) -> None:
+def _predict(water: Path) -> dict[str, np.ndarray]:
+    import dpdata
+
+    system = dpdata.System(str(water / "datasets/water/tiny"), fmt="deepmd/npy")
+    labeled = system.predict(str(water / "model.ckpt-2.pt"), driver="dp")
+    values = {}
+    for name, shape in (
+        ("energies", (2,)),
+        ("forces", (2, 192, 3)),
+        ("virials", (2, 3, 3)),
+    ):
+        values[name] = labeled[name]
+        np.testing.assert_equal(values[name].shape, shape)
+        np.testing.assert_equal(np.isfinite(values[name]).all(), True)
+    return values
+
+
+def _check_commands() -> None:
+    expected = f"DeePMD-kit v{metadata.version('deepmd-kit')}"
+    for command in (["dp"], [sys.executable, "-I", "-m", "deepmd"]):
+        version = subprocess.check_output([*command, "--version"], text=True)
+        np.testing.assert_equal(version.strip(), expected)
+    subprocess.run(["dpa-adapt", "--help"], check=True)
+    subprocess.run(["dp", "skills", "read", "deepmd-install"], check=True)
+
+
+def _check_predictions(
+    water: Path, labeled: dict[str, np.ndarray], *, offline: bool
+) -> str:
+    """Replay the original weights and frames independently of retraining."""
+    predictions = water / "predictions.npz"
+    if offline:
+        with np.load(predictions) as expected:
+            for name, value in _predict(water).items():
+                np.testing.assert_allclose(
+                    value,
+                    expected[name],
+                    rtol=0,
+                    atol=1e-5 if name == "forces" else 1e-4,
+                    strict=True,
+                )
+    else:
+        np.savez(predictions, **labeled)
+    with (water / "model.ckpt-2.pt").open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_water(root: Path, *, offline: bool = False) -> None:
     """Run preset and explicit models in separate fresh copies."""
     os.environ["DEVICE"] = "cpu"
+    _check_commands()
+    first = root
+    if offline:
+        root = first / "offline"
+        root.mkdir()
+    checkpoints = {}
     for family in ("dpa4c", "dpa4.5"):
         preset = _copy(root / family)
         explicit = _copy(root / f"{family}_explicit")
@@ -133,18 +190,15 @@ def check_water(root: Path) -> None:
         other_energy, other_force = _test(explicit)
         np.testing.assert_allclose(other_energy, energy, rtol=0, atol=1e-4)
         np.testing.assert_allclose(other_force, force, rtol=0, atol=1e-5)
+        labeled = _predict(preset)
+        np.testing.assert_allclose(labeled["energies"], energy, rtol=0, atol=1e-4)
+        np.testing.assert_allclose(
+            labeled["forces"].reshape(-1, 3), force, rtol=0, atol=1e-5
+        )
+        checkpoints[family] = _check_predictions(
+            first / family / "water", labeled, offline=offline
+        )
         if family == "dpa4c":
-            import dpdata
-
-            system = dpdata.System(
-                str(preset / "datasets/water/tiny"), fmt="deepmd/npy"
-            )
-            labeled = system.predict(str(preset / "model.ckpt-2.pt"), driver="dp")
-            np.testing.assert_allclose(labeled["energies"], energy, rtol=0, atol=1e-4)
-            np.testing.assert_allclose(
-                labeled["forces"].reshape(-1, 3), force, rtol=0, atol=1e-5
-            )
-            np.testing.assert_equal(labeled["virials"].shape, (2, 3, 3))
             _change_label(root / "changed", preset, energy, force)
             replay = _copy(root / "replay")
             # The dataset identity includes its location. Reuse the original
@@ -174,16 +228,29 @@ def check_water(root: Path) -> None:
             np.testing.assert_allclose(resumed_energy, energy, rtol=0, atol=1e-4)
             np.testing.assert_allclose(resumed_force, force, rtol=0, atol=1e-5)
 
+    report = {"checkpoints": checkpoints}
+    if offline:
+        expected = json.loads((first / "default.json").read_bytes())
+        np.testing.assert_equal(report, expected)
+    receipt = first / ("offline.json" if offline else "default.json")
+    receipt.write_text(json.dumps(report), encoding="utf-8")
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--work-dir", type=Path, help="Keep results in a new directory."
     )
+    parser.add_argument(
+        "--offline", action="store_true", help="Replay the first installation."
+    )
     args = parser.parse_args()
     if args.work_dir is not None:
-        args.work_dir.mkdir()
-        check_water(args.work_dir.resolve())
+        if not args.offline:
+            args.work_dir.mkdir()
+        check_water(args.work_dir.resolve(), offline=args.offline)
+    elif args.offline:
+        parser.error("--offline requires --work-dir")
     else:
         with TemporaryDirectory() as directory:
             check_water(Path(directory))

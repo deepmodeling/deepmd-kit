@@ -2,8 +2,10 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 
 namespace ipi {
@@ -34,14 +36,24 @@ inline void encode_forces(std::string& reply,
   const auto append = [&](const auto& value) {
     reply.append(reinterpret_cast<const char*>(&value), sizeof(value));
   };
+  const auto append_value = [&](const char* name, size_t index, double value,
+                                double scale) {
+    const double converted = value * scale;
+    if (!std::isfinite(value) || !std::isfinite(converted)) {
+      throw std::runtime_error("Nonfinite " + std::string(name) + "[" +
+                               std::to_string(index) + "] in i-PI reply.");
+    }
+    append(converted);
+  };
   reply = "FORCEREADY  ";
-  append(energy / ev_per_hartree);
+  append_value("energy", 0, energy, 1.0 / ev_per_hartree);
   append(atoms);
   for (size_t i = 0; i < 3 * static_cast<size_t>(atoms); ++i) {
-    append(force[i] * (angstrom_per_bohr / ev_per_hartree));
+    append_value("force", i, force[i], angstrom_per_bohr / ev_per_hartree);
   }
-  for (double component : transpose_and_scale(virial, 1.0 / ev_per_hartree)) {
-    append(component);
+  for (size_t i = 0; i < 9; ++i) {
+    const auto index = (i % 3) * 3 + i / 3;
+    append_value("virial", index, virial[index], 1.0 / ev_per_hartree);
   }
   constexpr int32_t extra_size = 7;
   append(extra_size);

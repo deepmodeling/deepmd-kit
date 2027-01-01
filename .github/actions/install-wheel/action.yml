@@ -30,6 +30,11 @@ runs:
       with:
         name: ${{ (inputs.target == 'native-cpu' || inputs.target == 'cuda-wide') && 'build' || 'package' }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
         path: dist
+    - uses: actions/download-artifact@v8
+      if: inputs.reuse != 'true' && (inputs.target == 'cu126' || inputs.target == 'cu130')
+      with:
+        name: torch-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+        path: torch-wheel
     - name: Create the isolated test environment
       if: inputs.consumer != 'default'
       shell: bash
@@ -42,4 +47,4 @@ runs:
       env:
         TARGET: ${{ inputs.target }}
         CONSUMER: ${{ inputs.consumer }}
-      run: python -m tools.ci.install "$TARGET" "$CONSUMER"
+      run: python -m tools.ci.packages.install "$TARGET" "$CONSUMER"

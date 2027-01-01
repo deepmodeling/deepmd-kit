@@ -3,7 +3,7 @@
 Identify the machine and device that will run the calculation, the
 directory the agent may write to and the interface you need. Before
 installation, point the agent at `skills/deepmd-install/SKILL.md` in
-your checkout or source distribution. The [wheel](packages.md) carries
+your checkout or source distribution. The [wheel](/skills/deepmd-install/references/packages.md) carries
 the same guide at `deepmd/_skills/deepmd-install/SKILL.md`. Keep the
 `references/` directory with it.
 

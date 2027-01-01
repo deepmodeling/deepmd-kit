@@ -2,8 +2,9 @@
 
 Use the LAMMPS sources and build directory for the executable that will
 run your job. The plugin is a separate project built against that host
-and the installed DeePMD-kit SDK. For the SDK and runtime setup, follow
-`dp skills read deepmd-install references/native.md`. The commands below
+and the installed DeePMD-kit SDK. Build the SDK following
+`dp skills read deepmd-install references/source.md`. For runtime libraries,
+see `dp skills read deepmd-install references/native.md`. The commands below
 use a POSIX shell on Linux, fresh build and installation directories
 and absolute paths.
 
@@ -92,12 +93,9 @@ printf 'plugin list\n' | lmp -log none
 ```
 
 Look for `pair style plugin deepmd`. To diagnose a missing style, start
-a fresh process with automatic loading disabled. Load the plugin explicitly
+a fresh process with automatic loading disabled. Follow the explicit
+loading procedure in `dp skills read deepmd-lammps references/model-deployment.md`
 and inspect the first loader error.
-
-```sh
-printf 'plugin load "%s"\nplugin list\n' "$PLUGIN/lib/deepmd_lmp/dpplugin.so" | lmp -log none
-```
 
 ## Check the pair style
 
@@ -107,8 +105,8 @@ Check the deployment description before running the calculation. An
 entry for a complete frame alone cannot accept external candidates.
 
 ```sh
-lmp -var tag cpu -log cpu.log -in deployment/lammps/in.lammps &&
-python -m deployment.lammps.check_water model.pt2 cpu
+lmp -var tag cpu -log cpu.log -in deployment/lammps/water/in.lammps &&
+python -m deployment.lammps.water.check model.pt2 cpu
 ```
 
 The input uses `units metal`, types 1 and 2 for O and H and a single

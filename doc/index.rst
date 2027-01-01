@@ -41,8 +41,10 @@ the type indices must already follow the model's element order.
    dp test -m model.pt -s data
 
 Check the reported frame count and errors for each system. To assess accuracy,
-:doc:`test on independent structures <test/test>` that cover
-the conditions of interest. For a :doc:`pretrained model <model/selection/pretrained>`
+:doc:`test on independent structures </skills/deepmd-predict/references/held-out-evaluation>` that cover
+the conditions of interest. For unlabeled structures, use
+:doc:`Python prediction </skills/deepmd-predict/references/model-artifacts>`.
+For a :doc:`pretrained model <model/selection/pretrained>`
 with multiple tasks, :doc:`select the task <model/selection/inspect>` before
 evaluation.
 
@@ -57,7 +59,7 @@ not exist. It runs offline.
    dp skills example water &&
    cd water
 
-Follow the :doc:`water example <getting-started/quick_start>` in
+Follow the :doc:`water example <examples/quickstart/README>` in
 ``quickstart/README.md``. Train for two CPU updates and compare the
 checkpoint predictions with both 192-atom training frames. The example
 also covers restart and deployment. Use independent configurations to
@@ -87,7 +89,7 @@ Plan a calculation
       Adapt a pretrained model to a new dataset or prediction task.
 
    .. grid-item-card:: Predict in Python
-      :link: inference/python
+      :link: skills/deepmd-predict/references/model-artifacts
       :link-type: doc
 
       Pass coordinates, cell vectors and atom types to an energy model.
@@ -115,7 +117,6 @@ a pull request. Follow its repository links from the root of your checkout.
    :hidden:
 
    install/index
-   getting-started/quick_start
 
 .. toctree::
    :maxdepth: 2
@@ -129,7 +130,6 @@ a pull request. Follow its repository links from the root of your checkout.
    freeze/index
    inference/index
    third-party/index
-   getting-started/distillation
    dpa_adapt/index
 
 .. toctree::
@@ -159,7 +159,6 @@ a pull request. Follow its repository links from the root of your checkout.
    examples/*/README
    examples/*/*/README
    examples/*/*/*/README
-   examples/training/water
 
 .. toctree::
    :maxdepth: 1
@@ -177,6 +176,7 @@ a pull request. Follow its repository links from the root of your checkout.
 
    development/cmake
    development/create-a-model
+   development/execution
    development/type-embedding
    development/cicd
 

@@ -4,9 +4,9 @@
 #include <torch/library.h>
 
 #include "batch.h"
-#include "device/nv/graph/frame.h"
-#include "device/nv/registration.h"
-#include "graph/canonical_frame.h"
+#include "device/nv/graph/frames/frame.h"
+#include "device/nv/registration/operators.h"
+#include "graph/frame_rows.h"
 
 namespace deepmd::training {
 namespace {

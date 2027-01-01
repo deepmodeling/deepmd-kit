@@ -33,7 +33,7 @@ write_dump all custom initial.dump id type x y z fx fy fz modify sort id format 
 - `units` applies to the structure and dynamics. `boundary p p p` repeats
   all three axes. For an isolated molecule, use `boundary f f f` with a
   box enclosing every atom and a model compatible with open boundaries.
-  Long-range models require three periodic axes or none.
+  Use three periodic axes or none, matching the deployment entry.
 - `atom_style atomic` reads rows of `id type x y z`. Enable the ID map
   before `read_data` so periodic images can be associated with their
   owners. The data file's first line is a title. Put counts, box bounds
@@ -47,9 +47,9 @@ write_dump all custom initial.dump id type x y z fx fy fz modify sort id format 
   through `type_map.raw` or a verified ordering. Give `pair_coeff` one
   model element name per **LAMMPS type** in increasing order. If type 1
   is H, put H first in `pair_coeff`, masses and dump labels. Omitting
-  element names assumes model index `i-1` for LAMMPS type `i`. The
-  `deepmd` style warns and ignores types beyond every model's map.
-  Use `NULL` for types handled exclusively by another potential.
+  element names requires every LAMMPS type `i` to match model index
+  `i-1`. With explicit names, use `NULL` for types handled exclusively
+  by another potential.
 - `pair_style` loads the compiled model. `run 0` evaluates it without
   advancing time. `thermo_style` selects the totals, and `thermo_modify`
   keeps total energy unnormalized with sufficient digits. `write_dump`
@@ -121,7 +121,8 @@ pair_coeff * * O H
 ```
 
 Set the condition once for the whole run and compare with a Python
-evaluation at the same state, e.g. `charge_spin=np.array([[1, 2]])`.
+evaluation at the same state. In `AtomicFrames`, pass
+`conditions={"charge_spin": np.array([[1, 2]])}` for this frame.
 See `dp skills read deepmd-predict references/model-artifacts.md`.
 Omit `charge_spin` for unconditioned models or fixed tables, even if the
 value matches the stored state. Each ensemble member uses its own default
@@ -139,10 +140,10 @@ training. Choose one source per parameter. For instance, if the scalar
 frame input is instantaneous temperature in K, define `compute bath all temp`
 before `pair_style deepmd temperature.pt2 fparam_from_compute bath`.
 
-Let `P` and `Q` be the frame and atomic widths returned by
-`model.get_dim_fparam()` and `model.get_dim_aparam()` in Python.
-For `deepmd/kk`, these parameters require a standard `graph` export.
-Check the layout with `dp show model.pt2 deployment`.
+Run `dp show model.pt2 deployment --json`. Find the `candidates` or
+`domain` entry for this job. In its `inputs`, the last `axes` value of
+`fparam` gives the frame width `P` and that of `aparam` gives the atomic
+width `Q`. Supply only inputs supported by this entry.
 
 | Option                       | Values used at each force evaluation                                                                     |
 | ---------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -221,7 +222,7 @@ In `water/`, save this input as `input.nvt.lammps` in a fresh copy of
 the example. The same input works for CPU and GPU runs.
 
 ```lammps
-include deployment/lammps/in.lammps
+include deployment/lammps/water/in.lammps
 
 velocity all create 300.0 743574
 fix integrate all nvt temp 300.0 300.0 0.1

@@ -8,15 +8,15 @@ from pathlib import (
 _KERNELS = {
     "neighbor_search": (
         "neighbors",
-        "tests/integration/packaging/test_neighbor_search.py::test_periodic_neighbor_search",
+        "tests/python/geometry/search/test_periodic_backends.py::test_periodic_neighbor_search",
     ),
     "prediction": (
         "scientific",
-        "tests/integration/packaging/test_cuda_checkpoint.py::test_cuda_checkpoint_workflow",
+        "tests/integration/workflows/test_cuda_checkpoint.py::test_cuda_checkpoint_workflow",
     ),
     "force_training": (
         "scientific",
-        "tests/integration/packaging/test_cuda_execution.py::test_cuda_force_training_and_prediction",
+        "tests/integration/packaging/wheel/test_cuda_execution.py::test_cuda_force_training_and_prediction",
     ),
 }
 
@@ -41,7 +41,7 @@ def select_suites(
         group = path.parts[2] if path.parts[1] == "integration" else "python"
         if group in dedicated:
             dedicated[group].append(file)
-        elif file == "tests/integration/packaging/test_neighbor_search.py":
+        elif file == "tests/python/geometry/search/test_periodic_backends.py":
             dedicated["nvalchemi"].append(file)
         elif group != "ci" or name == "portable":
             common.append(file)
@@ -57,7 +57,7 @@ def select_suites(
     suites = {"scientific": science}
     if name == "native-cpu":
         science["required"] = [
-            "tests/python/execution/kernels/dpa4c/test_selection.py::"
+            "tests/python/execution/kernels/dpa4c/descriptor/test_selection.py::"
             "test_operator_rejects_invalid_launch_inputs[cpu-8]"
         ]
         science["paths"] += dedicated["nvalchemi"]
@@ -66,7 +66,7 @@ def select_suites(
     if name == "cuda-wide":
         science["exclude_markers"] = [*excluded, "cuda_default_ci"]
         science["required"] = [
-            "tests/python/execution/kernels/dpa4c/test_selection.py::"
+            "tests/python/execution/kernels/dpa4c/descriptor/test_selection.py::"
             f"test_operator_rejects_invalid_launch_inputs[cuda-{width}]"
             for width in (8, 64)
         ]
@@ -87,8 +87,8 @@ def select_suites(
                 f"{name}: expected kernels {sorted(_KERNELS)}, got {kernels}"
             )
         registration = [
-            "tests/integration/packaging/test_operators.py::test_native_operator_registration",
-            "tests/integration/packaging/test_runtime_library_discovery.py::test_preloaded_sdk",
+            "tests/integration/packaging/wheel/test_operators.py::test_native_operator_registration",
+            "tests/integration/packaging/wheel/test_runtime_library_discovery.py::test_preloaded_sdk",
         ]
         suites["registration"] = {
             "resource": "gpu",
@@ -98,9 +98,9 @@ def select_suites(
         }
         science["include_markers"] = ["cuda_default_ci"]
         science["required"] = [
-            "tests/python/models/composition/test_dpa4c_zbl_bridging.py::TestCompressedDPA4CZBLBridging::test_automatic_compact_export[64]",
-            "tests/python/execution/kernels/dpa4c/test_selection.py::test_selective_compilation_preset_union_and_fallback[presets]",
-            "tests/python/execution/kernels/test_so2_value_train.py::test_unsupported_value_dtypes_are_rejected[fp64]",
+            "tests/python/models/composition/bridging/test_dpa4c_zbl.py::TestCompressedDPA4CZBLBridging::test_automatic_compact_export[64]",
+            "tests/python/execution/kernels/dpa4c/descriptor/test_selection.py::test_selective_compilation_preset_union_and_fallback[presets]",
+            "tests/python/execution/kernels/dpa4/rotation/test_so2_value_train.py::test_unsupported_value_dtypes_are_rejected[fp64]",
         ]
         distributed["required"].append(
             "tests/integration/distributed/test_nvalchemi.py::test_repartitioned_frames_match_single_domain"
@@ -126,7 +126,7 @@ def select_suites(
             "required": [],
         }
         if compiled:
-            path = "tests/python/train/test_training.py"
+            path = "tests/python/train/step/test_compiled_step.py"
             suites["compiled"] = {
                 "resource": "gpu",
                 "paths": [path],

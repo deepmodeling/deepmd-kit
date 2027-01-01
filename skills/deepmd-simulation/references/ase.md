@@ -24,7 +24,7 @@ from deepmd.integrations.ase import DP
 from quickstart.check_predictions import predict, read_frame
 
 atoms = read(
-    "deployment/lammps/water.lmp",
+    "deployment/lammps/water/water.lmp",
     format="lammps-data",
     atom_style="atomic",
     Z_of_type={1: 8, 2: 1},
@@ -183,7 +183,8 @@ widths and units. ASE initial atomic charges do not set the frame charge.
 For fixed charge tables, verify that any explicit state matches the stored state. See
 `dp skills read deepmd-predict references/model-artifacts.md`.
 
-ASE keeps per-atom arrays aligned during selection. If using
+ASE keeps per-atom arrays aligned during selection. Supply atomic
+parameters in only one place. If using
 `atoms.info["aparam"]` instead, apply the same selection manually.
 For `subset = atoms[indices]`, assign
 `subset.info["aparam"] = np.asarray(atoms.info["aparam"])[indices]`

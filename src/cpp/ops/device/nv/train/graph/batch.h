@@ -6,8 +6,8 @@
 #include <limits>
 #include <optional>
 
-#include "graph.h"
-#include "graph/tensor.h"
+#include "csr.h"
+#include "graph/edge_response.h"
 
 namespace deepmd::training {
 

@@ -18,7 +18,7 @@ from typing import (
 import dpdata
 import numpy as np
 
-from deepmd.integrations import (
+from deepmd.integrations.potential.outputs import (
     check_potential_outputs,
 )
 from deepmd.structures import (

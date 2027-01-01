@@ -8,7 +8,7 @@
 #include <cuda_runtime_api.h>
 #endif
 
-#include "api/error.h"
+#include "runtime/validation/error.h"
 
 namespace deepmd::runtime {
 

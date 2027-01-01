@@ -20,6 +20,9 @@ from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
     LinearEnergyAtomicModel,
 )
+from deepmd.dpmodel.charge_state import (
+    check_folded_charge_spin,
+)
 from deepmd.dpmodel.composition import (
     EnergyModel,
     LinearEnergyModel,
@@ -111,10 +114,9 @@ class FrameEnergy:
     def constants(self) -> tuple[torch.Tensor, ...]:
         desc = self.parts.learned.descriptor
         fitting = self.fitting.pack()
-        layout = [int(desc.lmax), fitting.activation]
+        layout = [int(desc.lmax), fitting.activation, node_tile()]
         extra = ()
         if desc.compress_data.is_cuda:
-            layout.append(node_tile())
             pair = self.parts.pair
             extra = (
                 desc.compress_blocks,
@@ -172,6 +174,11 @@ class FrameEnergy:
     def __call__(
         self, frames: AtomicFrames, *, candidates: CandidateRows | None = None
     ) -> DirectValues:
+        state = frames.conditions.get("charge_spin")
+        if state is not None and self.atomic.fixed_charge_spin is not None:
+            check_folded_charge_spin(
+                state.values, frames.nframes, self.atomic.fixed_charge_spin
+            )
         args = [frames.positions, frames.atom_types.long()]
         if frames.pbc:
             args.append(frames.cell)
@@ -259,6 +266,9 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
         operator_available(name, device=device) for name in _DESCRIPTOR
     ):
         bound = _bind_descriptor(evaluate)
+    conditions = set(evaluate.frame_requirements.conditions)
+    if evaluate.computation.fixed_charge_spin is not None:
+        conditions.discard("charge_spin")
     if (
         (evaluate.target.layout != "padded" and not cuda)
         or request.features
@@ -268,8 +278,7 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
         or atomic.atom_excl is not None
         or atomic.pair_excl is not None
         or learned.fitting_net.vacuum_ref
-        or set(evaluate.frame_requirements.conditions)
-        != ({"spin"} if magnetic else set())
+        or conditions != ({"spin"} if magnetic else set())
         or not fused_energy_force_enabled()
         or not operator_available(FrameEnergy.operator, device=device)
     ):
@@ -290,7 +299,11 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
                 vectors=False,
                 charge_input=False,
             )
-            if isinstance(readout, str) or evaluate.target.layout != "padded":
+            if (
+                isinstance(readout, str)
+                or evaluate.target.layout != "padded"
+                or (field.periodic and field.k_grid_mode != "pme")
+            ):
                 return bound
             charge = fitting_layout(field.charge_net, gated=False)
             if not isinstance(charge, FittingLayout):

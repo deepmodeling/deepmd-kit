@@ -679,6 +679,15 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """Select reduced precision for an internal part of the descriptor."""
         return None
 
+    def train(self, mode: bool = True) -> "BaseDescriptor":
+        """Keep frozen descriptors in inference mode across trainer mode switches."""
+        if mode and not getattr(self, "trainable", True):
+            # A resumed optimizer can retain active rows in a descriptor
+            # declared non-trainable. Partial freezing preserves training mode.
+            mode = any(parameter.requires_grad for parameter in self.parameters())
+        super().train(mode)
+        return self
+
     def bind_calibration_parameters(self, source: "BaseDescriptor") -> None:
         """Environment statistics use the input geometry alone by default."""
 

@@ -6,7 +6,7 @@ differ for a mixture, check the table order, the order of each pair and
 the treatment of virtual atoms.
 
 For a source checkpoint, inspect the learned tables without creating a
-frame. Use the [water example](../getting-started/quick_start.md) if you have no trained model. In the
+frame. Use the [water example](../examples/quickstart/README.md) if you have no trained model. In the
 directory containing `model.ckpt-2.pt`, run
 
 ```python

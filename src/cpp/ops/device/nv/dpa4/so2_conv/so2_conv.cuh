@@ -44,8 +44,8 @@
 
 #include <cuda_runtime.h>
 
-#include "device/nv/dpa4/sezm_mixer_layout.cuh"
-#include "device/nv/math/angular/sh_math.cuh"
+#include "device/nv/dpa4/rows/mixer_layout.cuh"
+#include "device/nv/math/angular/rotation.cuh"
 
 #define DPA4_DEV __device__ __forceinline__
 

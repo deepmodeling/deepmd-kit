@@ -6,6 +6,7 @@ from __future__ import (
 )
 
 import json
+import os
 import re
 import shutil
 from pathlib import (
@@ -37,12 +38,13 @@ _WATER = {
     "deployment/native": (
         "README.md",
         "CMakeLists.txt",
+        "check_water.py",
         "water.h",
         "infer_water.c",
         "infer_water_hpp.cpp",
         "infer_water_nlist.cpp",
     ),
-    "deployment/lammps": ("in.lammps", "water.lmp", "check_water.py"),
+    "deployment/lammps/water": ("in.lammps", "water.lmp", "check.py"),
     "deployment/ipi": ("README.md", "input.xml", "water.json", "conf.xyz"),
 }
 
@@ -75,19 +77,33 @@ def select(root: Path) -> dict[Path, Path]:
         if key in destinations:
             raise ValueError(f"Conflicting resource destination {target}")
         destinations.add(key)
-        if source.parts[0] == "skills":
-            _check_references(path, root, files)
+    installed = set(files.values())
+    for source, target in files.items():
+        if source.suffix != ".md":
+            continue
+        page = root / source
+        text = page.read_text(encoding="utf-8")
+        check_commands(text, str(page), installed)
+        for link in relative_links(text):
+            relative = Path(os.path.normpath(target.parent / link))
+            if relative not in installed:
+                raise ValueError(f"Unbundled resource {link!r} referenced by {page}")
     return files
 
 
-def _check_references(page: Path, root: Path, files: dict[Path, Path]) -> None:
-    """Reject links to guide pages that would be absent after installation."""
-    for link in re.findall(
-        r"\]\(([^:#?\s)]+\.md)(?:#[^)]*)?\)", page.read_text(encoding="utf-8")
+def relative_links(text: str) -> list[str]:
+    """Return local Markdown targets without fragments."""
+    return re.findall(r"\]\(([^:#?\s)]+)(?:#[^)]*)?\)", text)
+
+
+def check_commands(text: str, source: str, installed: set[Path]) -> None:
+    """Check concrete guide commands against the installed resource paths."""
+    for name, page in re.findall(
+        r"\bdp skills read ([\w-]+)(?:[ \t]+([\w./-]+\.md))?", text
     ):
-        target = (page.parent / link).resolve()
-        if not target.is_relative_to(root) or target.relative_to(root) not in files:
-            raise ValueError(f"Unbundled guide page {link!r} referenced by {page}")
+        target = Path("deepmd/_skills") / name / (page or "SKILL.md")
+        if target not in installed:
+            raise ValueError(f"Missing guide page {target} referenced by {source}")
 
 
 def _description(page: Path) -> str:

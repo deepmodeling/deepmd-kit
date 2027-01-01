@@ -1,16 +1,17 @@
 Build the documentation
 
 Use a separate environment with Python 3.13 and pip 25.1+. Make sure
-Doxygen and Make are on PATH. Run these commands from the repository root.
+Doxygen is on PATH. Run these commands from the repository root.
 
     python -m pip install --group docs -e .
-    make -C doc html
+    python -m sphinx -E -W --keep-going -c doc/sphinx -b html doc build/doc/html
 
 Open build/doc/html/index.html. To check external links, run
 
-    make -C doc linkcheck
+    python -m sphinx -E -W --keep-going -c doc/sphinx -b linkcheck doc build/doc/links
 
 Sphinx reads commands, training options and Python API documentation from
 the installed package. Doxygen reads the headers in src/cpp/include.
-Reinstall the package after changing Python sources. Run examples
+An editable installation picks up Python edits in a new process. Reinstall
+after changing dependencies, entry points or packaged resources. Run examples
 separately in a training environment to verify the commands and predictions.

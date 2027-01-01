@@ -9,7 +9,7 @@ python -m pip install 'ase>=3.29'
 
 ## Check a periodic cell
 
-In the `water` directory from the {doc}`quick start <../getting-started/quick_start>`,
+In the `water` directory from the {doc}`quick start <../examples/quickstart/README>`,
 read the same periodic configuration as [LAMMPS](lammps-command.md).
 The LAMMPS data file uses type 1 for oxygen and type 2 for hydrogen.
 `Z_of_type` converts these numbers to atomic numbers 8 and 1.
@@ -20,7 +20,7 @@ from ase.io import read
 from deepmd.integrations.ase import DP
 
 atoms = read(
-    "deployment/lammps/water.lmp",
+    "deployment/lammps/water/water.lmp",
     format="lammps-data",
     atom_style="atomic",
     Z_of_type={1: 8, 2: 1},
@@ -34,7 +34,7 @@ print(atoms.get_stress(voigt=False))
 
 Expect `H128O64` and three periodic axes. Compare the total potential
 energy in eV, all force components in eV/Å and the virial in eV with
-[Python inference](../inference/python.md) (for an automated assertion
+[Python inference](/skills/deepmd-predict/references/model-artifacts.md) (for an automated assertion
 check against the source checkpoint, see `dp skills read deepmd-simulation references/ase.md`). Forces have shape
 `(N, 3)` in ASE atom order. The calculator maps chemical symbols to zero-based
 model types. For custom type names, supply `type_dict` explicitly,
@@ -68,100 +68,17 @@ checkpoint on representative frames.
 
 Set `neighbor_skin` to a positive width in Å to allow candidate reuse
 on supporting targets. The default of zero disables reuse. The model
-cutoff remains fixed. See [Python prediction](../inference/python.md#choosing-a-neighbor-search)
-for memory and batching choices and [NVALCHEMI](nvalchemi.md)
+cutoff remains fixed. See [Python prediction](/skills/deepmd-predict/references/model-artifacts.md#choosing-a-neighbor-search)
+for memory and batching choices and [NVALCHEMI](/skills/deepmd-simulation/references/nvalchemi.md)
 for batched dynamics.
 
-## Run two NVE steps
+## Integrate or relax the structure
 
-Continue from the periodic cell above. Draw velocities from a 300 K
-Maxwell–Boltzmann distribution, remove center-of-mass motion and advance
-by 0.5 fs per step. The sampled temperature may differ from 300 K.
-
-```python
-import numpy as np
-from ase import units
-from ase.md.velocitydistribution import Stationary, thermalize_momenta
-from ase.md.verlet import VelocityVerlet
-
-thermalize_momenta(atoms, temperature_K=300, rng=np.random.default_rng(42))
-Stationary(atoms)
-dt = 0.5 * units.fs
-with VelocityVerlet(atoms, timestep=dt, trajectory="nve.traj", logfile="nve.log") as md:
-    md.run(2)
-print(atoms.get_total_energy())
-```
-
-Check `nve.log` for the initial state and two steps. Reuse the calculator
-to evaluate all three frames in `nve.traj`. For your own trajectory,
-choose a format that stores the cell and boundary conditions with each
-frame, such as extended XYZ.
-
-```python
-from ase.io import iread
-
-for index, frame in enumerate(iread("nve.traj", index=":")):
-    frame.calc = atoms.calc
-    print(index, frame.get_potential_energy())
-```
-
-This short run checks the interface. For physical MD, validate the
-potential on representative structures and check energy drift as you
-reduce the time step.
-
-### Control temperature or pressure
-
-For a validated model, replace the `VelocityVerlet` construction above
-with one of the following integrators, then call `md.run(2)`.
-Langevin dynamics uses a friction coefficient of 0.01 fs⁻¹.
-
-```python
-from ase.md.langevin import Langevin
-
-md = Langevin(
-    atoms,
-    timestep=dt,
-    temperature_K=300,
-    friction=0.01 / units.fs,
-    fixcm=False,
-    rng=np.random.default_rng(43),
-)
-```
-
-Isotropic NPT changes the volume at fixed cell shape. Use a fully
-periodic cell. ASE takes pressure in eV/Å³, so multiply a target in bar
-by `units.bar`.
-
-```python
-from ase.md.nose_hoover_chain import IsotropicMTKNPT
-
-md = IsotropicMTKNPT(
-    atoms,
-    timestep=dt,
-    temperature_K=300,
-    pressure_au=1.0 * units.bar,
-    tdamp=100 * dt,
-    pdamp=1000 * dt,
-)
-```
-
-## Relax a structure
-
-Run BFGS on `atoms` to vary the positions at fixed cell. The two-step
-example checks the optimizer interface. `False` means the optimization
-stopped without meeting the force criterion of 0.05 eV/Å. Use a validated
-model and check convergence before interpreting a relaxed structure.
-
-```python
-from ase.optimize import BFGS
-
-opt = BFGS(atoms, trajectory="positions.traj")
-print(opt.run(fmax=0.05, steps=2))
-```
-
-For a fully periodic structure, import `FrechetCellFilter` from `ase.filters` and pass `FrechetCellFilter(atoms)` to the
-optimizer to relax the lattice as well. The convergence check then also
-includes the generalized forces on the cell.
+Use the [ASE workflow](/skills/deepmd-simulation/references/ase.md#initialize-dynamics)
+to initialize velocities, run constant-energy, constant-temperature
+or constant-pressure dynamics and [relax a structure](/skills/deepmd-simulation/references/ase.md#relax-a-structure).
+Check energy drift at several time steps on representative structures
+before choosing a production time step.
 
 ## Supply model-specific inputs
 
@@ -173,13 +90,14 @@ to the training data.
 | --------------------------- | ---------------------------------- | ------------------------------------------------- |
 | `atoms.info["charge_spin"]` | Total charge and spin multiplicity | `[0, 1]` for a neutral singlet                    |
 | `atoms.info["fparam"]`      | One vector per frame               | `[1.0, 2.0]` for two parameters                   |
-| `atoms.info["aparam"]`      | One row per atom                   | `np.full((len(atoms), 1), 0.1)` for one parameter |
+| `atoms.arrays["aparam"]`    | One row per atom                   | `np.full((len(atoms), 1), 0.1)` for one parameter |
 
 For fixed charge tables, any explicit charge and multiplicity must match
 the stored state.
 
 Use `atoms.set_array("aparam", values)` to carry atomic parameters
-through selections. ASE keeps `info` unchanged when reordering atoms. For
+through selections. Alternatively, use `atoms.info["aparam"]` alone.
+Never supply both. ASE keeps `info` unchanged when reordering atoms. For
 `subset = atoms[indices]`, set
 `subset.info["aparam"] = np.asarray(atoms.info["aparam"])[indices]`
 before evaluating the subset. Even a permutation that preserves the

@@ -4,7 +4,7 @@ Use DPA4C {cite:p}`Li_2026_DPA4C` for compact local representations with tabulat
 
 ## Train and test a water model
 
-Follow the {ref}`water quickstart <water-example>` through the two-frame test using the {download}`DPA4C Nano input <../../../examples/quickstart/dpa4c.json>`. Keep `model.ckpt-2.pt` for compression. For a production fit, prepare [energy and force labels](../outputs/energy.md), set `type_map` to your elements and use separate training and validation systems.
+Follow the {doc}`water quickstart </examples/quickstart/README>` through the two-frame test using the {download}`DPA4C Nano input <../../../examples/quickstart/dpa4c.json>`. Keep `model.ckpt-2.pt` for compression. For a production fit, prepare [energy and force labels](../outputs/energy.md), set `type_map` to your elements and use separate training and validation systems.
 
 ## Presets
 
@@ -43,7 +43,7 @@ DPA4C takes every eligible neighbor within the cutoff. Omit `sel`. Even an expli
 
 ## Zone bridging
 
-For collisions or strongly compressed structures, use the {download}`water input with ZBL repulsion <../../../examples/training/bridging/input.json>`. The analytical potential uses the physical separation, and a smooth transformation limits short separations in the learned descriptor. Both the ZBL and NLH options follow the [zone bridging rules](dpa4.md#zone-bridging).
+For collisions or strongly compressed structures, use the {download}`water input with ZBL repulsion <../../../examples/training/water/bridging.json>`. The analytical potential uses the physical separation, and a smooth transformation limits short separations in the learned descriptor. Both the ZBL and NLH options follow the [zone bridging rules](dpa4.md#zone-bridging).
 
 With one training process, this example starts from scratch and uses one frame at each of two steps. No pair can fill the three distance intervals required by the default `bridging_support`, so each data edge stays at its covalent bond length.
 Test the repulsive wall with short-distance configurations. A model trained without bridging needs [fine-tuning](../../train/finetuning.md) when you add the analytical energy.
@@ -62,7 +62,7 @@ In `native:soc`, bond-projected moments describe anisotropic interactions. Produ
 
 Use a standard `float32` descriptor profile and keep
 `descriptor.exclude_types` empty. See the
-[compression guide](../../freeze/compress.md#choose-a-compatible-model)
+[compression guide](/skills/deepmd-freeze/references/compression.md#choose-a-compatible-model)
 for eligible shapes and target requirements. Custom degree channels
 prevent tabulation.
 
@@ -81,9 +81,9 @@ dp freeze -c model.ckpt-2.pt -o compressed.pt2 --compress &&
 dp test -m compressed.pt2 -s datasets/water/tiny
 ```
 
-Run the [Python prediction and export check](../../inference/python.md#check-the-export) with `compressed.pt2` in place of `model.pt2`. Compare its energy, forces and virial with those from the same checkpoint on identical frames and electronic states. Similar aggregate errors can hide changes in individual components.
+Run the [Python prediction and export check](/skills/deepmd-predict/references/model-artifacts.md#check-the-export) with `compressed.pt2` in place of `model.pt2`. Compare its energy, forces and virial with those from the same checkpoint on identical frames and electronic states. Similar aggregate errors can hide changes in individual components.
 
-Keep the checkpoint for [feature extraction](../../inference/embedding.md),
+Keep the checkpoint for [feature extraction](/skills/deepmd-predict/references/features.md),
 retraining and preparing another package.
 
 ## Run a simulation

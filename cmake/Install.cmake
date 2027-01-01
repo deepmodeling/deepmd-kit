@@ -59,6 +59,7 @@ function(install_native component directory data)
       "set(library [[$<TARGET_FILE:deepmd>]])
 set(stage [[${stage}]])
 set(import_library [[$<TARGET_LINKER_FILE_NAME:deepmd>]])
+set(sdk_files [[$<TARGET_PROPERTY:deepmd,DEEPMD_SDK_FILES>]])
 set(directory [[${directory}]])
 set(data [[${data}]])
 include([[${PROJECT_BINARY_DIR}/Native.cmake]])
@@ -95,6 +96,10 @@ function(install_sdk_files destination)
     get_filename_component(name "${source}" NAME)
     set(output "${PROJECT_BINARY_DIR}/sdk/${destination}/${name}")
     configure_file("${source}" "${output}" COPYONLY)
+    set_property(
+      TARGET deepmd
+      APPEND
+      PROPERTY DEEPMD_SDK_FILES "${destination}/${name}")
     install(
       FILES "${output}"
       DESTINATION "${destination}"
@@ -104,6 +109,12 @@ endfunction()
 install_sdk_files(include/deepmd src/cpp/include/deepmd/c_api.h
                   src/cpp/include/deepmd/deepmd.hpp)
 install_sdk_files(share/deepmd LICENSE src/cpp/third_party/json.LICENSE)
+set_property(
+  TARGET deepmd
+  APPEND
+  PROPERTY DEEPMD_SDK_FILES "${config_dir}/DeePMDTargets.cmake"
+           "${config_dir}/DeePMDConfig.cmake"
+           "${config_dir}/DeePMDConfigVersion.cmake")
 install(
   EXPORT DeePMDTargets
   NAMESPACE DeePMD::

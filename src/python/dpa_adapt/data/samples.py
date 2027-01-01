@@ -7,6 +7,7 @@ from __future__ import (
 
 from contextlib import (
     contextmanager,
+    nullcontext,
 )
 from dataclasses import (
     dataclass,
@@ -38,7 +39,7 @@ from deepmd.structures import (
 from dpa_adapt.data.labels import (
     metadata,
 )
-from dpa_adapt.data.loader import (
+from dpa_adapt.data.systems import (
     _column_batches,
     _column_source,
     _DataInput,
@@ -84,13 +85,14 @@ class Source:
     count: int
     system: dpdata.System | None = None
     npy: NpySource | None = None
+    dataset_index: int | None = None
 
     def frame_blocks(self) -> Iterator[tuple[object, slice]]:
         """Identify physical row ranges in the original files and set order."""
         if self.npy is not None:
             sets = zip(self.npy.set_paths, np.diff(self.npy.frame_offsets), strict=True)
         elif self.system is not None and (stored := _system_sets(self.system)):
-            sets = ((folder.path, size) for folder, size in stored)
+            sets = ((folder, size) for folder, size in stored)
         else:
             # Dataset assigns one path to every occurrence of an LMDB file.
             yield self.path if self.path is not None else self.system, slice(None)
@@ -109,38 +111,73 @@ class Source:
 
 @contextmanager
 def open_sources(
-    data: _DataInput, fmt: str | None = None
+    data: _DataInput | Dataset, fmt: str | None = None
 ) -> Iterator[tuple[list[Source], Dataset | None]]:
     """Open formal NPY and LMDB inputs without decoding unrelated columns."""
     from deepmd.data import (
         open_dataset,
     )
+    from deepmd.data.dataset import (
+        Dataset,
+    )
+    from deepmd.data.paths import (
+        process_systems,
+    )
 
     inputs = data if isinstance(data, list) else [data]
     if not inputs:
         raise ValueError("At least one system is required.")
-    if fmt in (None, "deepmd/npy", "deepmd/comp", "lmdb") and all(
+    if isinstance(data, Dataset):
+        opened = nullcontext(data)
+        order = range(len(data.paths))
+    elif fmt in (None, "deepmd/npy", "deepmd/comp", "lmdb") and all(
         isinstance(item, (str, Path)) for item in inputs
     ):
         paths = resolve_system_paths(inputs, "data")
-        with open_dataset(
-            paths[0] if len(paths) == 1 else paths, base=Path.cwd()
-        ) as dataset:
-            sources = [
-                Source(
-                    i, src.path, src.nframes, npy=src if src.format == "npy" else None
-                )
-                for i, src in enumerate(dataset.index)
-            ]
-            yield sources, dataset
-        return
+        opened = open_dataset(paths[0] if len(paths) == 1 else paths, base=Path.cwd())
+        order = range(len(opened.paths))
+    else:
+        # A single reader owns every disk occurrence, including repeated LMDB
+        # files. Its indices exclude the systems supplied directly in memory.
+        order = []
+        paths = []
+        for item in inputs:
+            if isinstance(item, (str, Path)) and fmt in (
+                None,
+                "deepmd/npy",
+                "deepmd/comp",
+                "lmdb",
+            ):
+                roots = resolve_system_paths([item], "data")
+                expanded = process_systems([str(root.absolute()) for root in roots])
+                if not expanded:
+                    raise ValueError(f"No NPY or LMDB sources in {item!r}")
+                order.extend(range(len(paths), len(paths) + len(expanded)))
+                paths.extend(map(Path, expanded))
+            else:
+                order.extend(load_data(item, fmt=fmt))
+        opened = Dataset(tuple(paths)) if paths else nullcontext(None)
 
-    sources = []
-    for i, system in enumerate(load_data(data, fmt=fmt)):
-        origin = _get_source(system)
-        path = Path(origin) if origin else None
-        sources.append(Source(i, path, len(system), system))
-    yield sources, None
+    with opened as dataset:
+        sources = []
+        for i, entry in enumerate(order):
+            if isinstance(entry, int):
+                src = dataset.index[entry]
+                npy = src if src.format == "npy" else None
+                sources.append(
+                    Source(
+                        i,
+                        dataset.paths[entry],
+                        src.nframes,
+                        npy=npy,
+                        dataset_index=entry,
+                    )
+                )
+            else:
+                origin = _get_source(entry)
+                path = Path(origin) if origin else None
+                sources.append(Source(i, path, len(entry), entry))
+        yield sources, dataset
 
 
 def check_condition_sources(
@@ -226,8 +263,9 @@ def source_batches(
 
     if include is not None and include.all():
         include = None
-    if dataset is not None:
-        src = dataset.index[source.index]
+    if source.dataset_index is not None:
+        assert dataset is not None
+        src = dataset.index[source.dataset_index]
         order = type_map if src.type_map else unnamed_types or type_map
         read = dataset.reader(type_map=order, frames=requirements, columns=columns)
 
@@ -246,7 +284,7 @@ def source_batches(
             rows = selection.frame_indices
             if selected is not None:
                 rows = selected[rows]
-            return read(FrameSelection(source.index, rows))
+            return read(FrameSelection(source.dataset_index, rows))
 
         yield from windows([index], read_window)
         return

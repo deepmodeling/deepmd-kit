@@ -100,7 +100,7 @@ components gives a frame with more atoms proportionally more weight.
 In each training or validation group, NPY systems must
 either all use `real_atom_types.npy` in every set or all omit it.
 To draw four frames in one batch, choosing a system independently for
-each frame, set [the batch size](../train/training-advanced.md#choose-batches)
+each frame, set [the batch size](../train/sampling.md#choose-batches)
 to `"mixed:4"` as in `examples/training/nonperiodic/input.json`. This works
 with either storage layout.
 
@@ -111,5 +111,5 @@ containing `data.mdb`, for example `datasets/water/lmdb/train.lmdb`.
 Each record carries its own atom types and coordinates, so frames can
 differ in length.
 The example in `examples/training/lmdb` uses two separate databases.
-See [storage formats](data-conv.md#lmdb) for metadata, arrays and missing
+See [storage formats](storage.md#lmdb) for metadata, arrays and missing
 labels.

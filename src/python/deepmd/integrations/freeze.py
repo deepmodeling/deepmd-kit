@@ -15,7 +15,7 @@ from urllib.parse import (
     quote,
 )
 
-from deepmd.integrations import (
+from deepmd.integrations.potential.outputs import (
     POTENTIAL_OUTPUTS,
 )
 

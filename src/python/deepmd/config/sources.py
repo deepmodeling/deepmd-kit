@@ -4,6 +4,9 @@
 from collections.abc import (
     Mapping,
 )
+from pathlib import (
+    Path,
+)
 from typing import (
     Any,
 )
@@ -24,3 +27,19 @@ def source_groups(config: DataConfig) -> list[Mapping[str, Any]]:
         if "systems" not in group:
             raise ValueError(f"Data group {index} is missing required field 'systems'.")
     return groups
+
+
+def training_sources(script: str | Path, task: str | None) -> list[Mapping[str, Any]]:
+    """Read the selected data section without expanding the model or its presets."""
+    from deepmd.options import (
+        read_json,
+    )
+
+    training = read_json(script).get("training", {})
+    if "data_dict" in training:
+        if task is None or task not in training["data_dict"]:
+            raise ValueError(f"Missing training data for task {task!r} in {script}")
+        training = training["data_dict"][task]
+    if "training_data" not in training:
+        raise ValueError(f"Expected training_data for task {task!r} in {script}")
+    return source_groups(training["training_data"])

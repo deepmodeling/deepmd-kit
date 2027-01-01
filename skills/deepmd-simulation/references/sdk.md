@@ -2,9 +2,10 @@
 
 Start in the writable `water/` copy from `dp skills example water`.
 Follow `quickstart/README.md` to train a DPA4C Nano model and freeze
-`model.pt2` for the CPU. Use `dp skills read deepmd-install references/native.md`
-to install the SDK, set `SDK` to its absolute prefix and make matching
-LibTorch libraries available.
+`model.pt2` for the CPU. Install the SDK following
+`dp skills read deepmd-install references/source.md`. Set `SDK` to its
+absolute prefix and use `dp skills read deepmd-install references/native.md`
+to make matching LibTorch libraries available.
 
 ## Build and run the examples
 
@@ -23,8 +24,8 @@ in a new directory after changing SDKs.
 Check `dp show model.pt2 deployment` for a periodic CPU entry accepting
 double-precision coordinates and a cell. It must provide energy, force
 and virial together. The first two clients use the `padded` layout.
-The third requires a `candidates` entry. Use a separate program for
-the same weights if the first program lacks that entry.
+The third requires a `candidates` entry. Check that both entries are
+present in the same program before comparing all three clients.
 
 Each client evaluates the H–O–H molecule from `deployment/native/water.h`
 in a periodic 10 Å cube. For model type order O, H, its indices are

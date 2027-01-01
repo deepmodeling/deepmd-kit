@@ -29,7 +29,9 @@ dp embed -m model.ckpt-2.pt -s datasets/water/tiny -o embedding.hdf5
 ```
 
 Use `-s` for a directory containing DeePMD NPY systems or LMDB
-databases, or list one source per line with `-f systems.txt`. Groups
+databases, or list one search root per nonempty line with `-f systems.txt`.
+Relative paths start at the working directory. Each root is searched
+recursively and repeated selections count again. Groups
 use source basenames and, where available, LMDB system IDs. Name
 collisions add a numeric suffix. Read the attributes `source_index`,
 `system` and `system_id` for the source identity and `frame` for the

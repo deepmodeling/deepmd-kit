@@ -1,6 +1,6 @@
 # Match a model to your data
 
-For a first interatomic potential, follow the {ref}`water quickstart <water-example>`.
+For a first interatomic potential, follow the {doc}`water quickstart </examples/quickstart/README>`.
 If you already have weights, [inspect the checkpoint](inspect.md) for the task and type order, then [check the pretrained model](pretrained.md) on your target system.
 
 ## Choose the prediction
@@ -61,12 +61,12 @@ The source tree includes training tasks beyond the packaged quickstart.
 Start in a fresh copy of `examples/`. The [hybrid example](../representations/hybrid.md) combines two descriptors using the same water data as the quickstart.
 
 ```sh
-dp train training/hybrid/input.json -o hybrid.out.json &&
+dp train training/water/hybrid.json -o hybrid.out.json &&
 dp test -m hybrid/model.ckpt-2.pt -s datasets/water/validation
 ```
 
 Check that `hybrid.out` reaches step 2 and that the test reports finite energy and force errors on the 80 validation frames.
-Use this task to try another local descriptor. In a fresh copy of `examples/`, replace only `model.descriptor` in `training/hybrid/input.json` with the object specified on the descriptor page.
+Use this task to try another local descriptor. In a fresh copy of `examples/`, replace only `model.descriptor` in `training/water/hybrid.json` with the object specified on the descriptor page.
 Repeat the two commands. The file names come from the training settings, so they keep the `hybrid` prefix.
 A short run checks data and model compatibility. Evaluate accuracy on an independent set of representative structures.
 
