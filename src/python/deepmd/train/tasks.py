@@ -262,7 +262,16 @@ def bind_task_data(task: TrainingTask, config: TrainingTaskConfig) -> None:
         model_supports_ragged_batches,
     )
 
-    labels = task.loss.label_requirement
+    # Retain the readout axes until the reader projects labels onto the
+    # training channels. A width of nine alone does not imply a matrix.
+    quantities = {
+        column: task.model.output_specs[name]
+        for name, column in getattr(task.model, "reference_columns", {}).items()
+    }
+    labels = [
+        replace(item, quantity=quantities.get(item.source or item.key, item.quantity))
+        for item in task.loss.label_requirement
+    ]
     atomic = task.model.atomic_model
     task.check_preset = preset_type_check(
         atomic.preset_out_bias,

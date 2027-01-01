@@ -31,6 +31,9 @@ from deepmd.dpmodel.precision import (
 from deepmd.files.paths import (
     DPPath,
 )
+from deepmd.quantities import (
+    QuantitySpec,
+)
 
 if TYPE_CHECKING:
     from deepmd.data.batch import (
@@ -85,6 +88,9 @@ class DataRequirementItem:
         within one batch.
     source : str, optional
         Literal storage name when the batch uses a different field key.
+    quantity : QuantitySpec, optional
+        Physical axes of the source values before projection onto flat
+        training channels.
     """
 
     key: str
@@ -100,6 +106,7 @@ class DataRequirementItem:
     special_shape: str | None = None
     source_policy: DataRequirementSourcePolicy = "tracked"
     source: str | None = None
+    quantity: QuantitySpec | None = None
 
     def __post_init__(self) -> None:
         if self.source_policy not in {"tracked", "default", "derived"}:

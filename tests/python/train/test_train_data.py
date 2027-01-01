@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Binding model inputs and labels to training tasks and losses."""
 
+from contextlib import (
+    closing,
+)
 from pathlib import (
     Path,
 )
@@ -49,6 +52,9 @@ from ...cases.data.columns import (
 )
 from ...cases.models.energy import (
     energy_model_params,
+)
+from ...cases.training.config import (
+    se_a_water_model,
 )
 
 
@@ -102,6 +108,26 @@ def test_property_training_observations(tmp_path: Path, name: str) -> None:
     inputs, labels = to_device(next_training_batch(data))
     np.testing.assert_array_equal(inputs["atype"].cpu(), [[0, 1]])
     np.testing.assert_array_equal(labels[name].cpu(), target)
+
+
+def test_polar_training_observations(training_config: dict) -> None:
+    """Training consumes the declared atom and frame matrices in channel order."""
+    model = se_a_water_model()
+    model["fitting_net"]["type"] = "polar"
+    training_config["model"] = model
+    training_config["loss"] = {"type": "tensor", "pref_atomic": 1, "pref": 1}
+    sites = np.arange(27, dtype=np.float64).reshape(3, 3, 3)
+    total = sites.sum(axis=0)
+    for directory in Path("data").glob("set.*"):
+        np.save(directory / "atomic_polarizability.npy", [sites, sites])
+        np.save(directory / "polarizability.npy", [total, total])
+    with closing(Trainer(*resolve_training(training_config))) as trainer:
+        (task,) = trainer.tasks.values()
+        _, labels = to_device(next_training_batch(task.training_data))
+    np.testing.assert_array_equal(
+        labels["atom_polarizability"].cpu(), sites.reshape(1, -1)
+    )
+    np.testing.assert_array_equal(labels["polarizability"].cpu(), total.reshape(1, -1))
 
 
 def test_checkpoint_directory_preserves_input_sets(training_config: dict) -> None:

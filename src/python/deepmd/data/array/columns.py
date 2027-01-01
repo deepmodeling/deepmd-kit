@@ -181,6 +181,8 @@ def batch_columns(
             spec = QuantitySpec(("atom", "xyz", "atom", "xyz"), "eV/Å²")
         elif requirement.special_shape == "frame_major":
             spec = QuantitySpec(("point", requirement.ndof))
+        elif requirement.quantity is not None:
+            spec = requirement.quantity
         elif requirement.atomic:
             if name == "force" and requirement.ndof == 3:
                 spec = FORCE
@@ -188,14 +190,14 @@ def batch_columns(
                 spec = MAGNETIC_FORCE
             else:
                 spec = QuantitySpec(("atom", requirement.ndof))
-            if requirement.type_sel is not None:
-                selected[name] = requirement.type_sel
         elif name == "energy" and requirement.ndof == 1:
             spec = ENERGY
         elif name == "virial" and requirement.ndof == 9:
             spec = VIRIAL
         else:
             spec = QuantitySpec((requirement.ndof,))
+        if requirement.atomic and requirement.type_sel is not None:
+            selected[name] = requirement.type_sel
         if name in {"fparam", "aparam", "spin", "charge_spin"} or (
             name == "grid" and requirement.special_shape == "frame_major"
         ):
