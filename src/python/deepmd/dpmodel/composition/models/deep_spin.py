@@ -26,8 +26,6 @@ from deepmd.dpmodel.composition.evaluation.atomic import (
 from deepmd.dpmodel.composition.evaluation.computation import (
     FeatureOutputs,
     Neighborhood,
-    RowExchange,
-    SiteExchange,
 )
 from deepmd.dpmodel.composition.evaluation.model import (
     BaseModel,
@@ -58,6 +56,10 @@ from deepmd.dpmodel.neighbor.local.graph import (
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
     CandidateSearch,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
+    SiteExchange,
 )
 from deepmd.dpmodel.neighbor.local.virtual_sites import (
     SiteIndex,

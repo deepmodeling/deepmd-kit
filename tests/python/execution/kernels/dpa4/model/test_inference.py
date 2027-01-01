@@ -14,8 +14,10 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
+from deepmd.dpmodel.descriptor.dpa4.convolution.mixing import (
     DynamicRadialDegreeMixer,
+)
+from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
     SO2Convolution,
 )
 from deepmd.dpmodel.descriptor.dpa4.equivariant.wigner import (

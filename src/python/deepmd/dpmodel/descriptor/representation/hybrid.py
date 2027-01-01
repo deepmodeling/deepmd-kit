@@ -17,14 +17,13 @@ from torch.nn import (
     ModuleList,
 )
 
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
+from deepmd.dpmodel.conditions.charge_state import (
+    require_calibration_charge_spin,
+    resolve_composition_charge_spin,
 )
 from deepmd.dpmodel.conditions.inputs import (
     collect_folded_charge_states,
     common_default,
-    require_calibration_charge_spin,
-    resolve_composition_charge_spin,
 )
 from deepmd.dpmodel.definition.names import (
     canonical_descriptor_type,
@@ -45,6 +44,9 @@ from deepmd.dpmodel.descriptor.representation.features import (
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     full_graph_views,

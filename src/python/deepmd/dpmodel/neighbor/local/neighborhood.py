@@ -75,14 +75,14 @@ if TYPE_CHECKING:
     from deepmd.atomistic.frames import (
         AtomicFrames,
     )
-    from deepmd.dpmodel.composition.evaluation.computation import (
-        FrameExchange,
-    )
     from deepmd.dpmodel.composition.terms.site import (
         BaseAtomicModel,
     )
     from deepmd.dpmodel.neighbor.local.graph import (
         ImageEdges,
+    )
+    from deepmd.dpmodel.neighbor.local.ownership import (
+        FrameExchange,
     )
     from deepmd.dpmodel.neighbor.topology.requirements import (
         Topology,

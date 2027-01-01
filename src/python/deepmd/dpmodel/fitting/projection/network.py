@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import math
 from abc import (
     abstractmethod,
 )
 from collections.abc import (
     Callable,
     Iterator,
-    Sequence,
 )
 from typing import (
     Any,
@@ -34,6 +32,16 @@ from deepmd.dpmodel.elements.type_map import (
     remap_type_rows,
     transfer_rows_and_has_new_types,
 )
+from deepmd.dpmodel.fitting.projection.by_element import (
+    ElementRows,
+    network_types,
+)
+from deepmd.dpmodel.fitting.projection.conditioning import (
+    fitting_input_width,
+    fold_case_columns,
+    normalize_condition,
+    resolve_default_fparam,
+)
 from deepmd.dpmodel.fitting.projection.readout import (
     BaseFitting,
 )
@@ -41,10 +49,8 @@ from deepmd.dpmodel.neighbor.local.exclusions import (
     AtomExclusions,
 )
 from deepmd.dpmodel.nn.experts.routing import (
-    SLOT_ROW_CHUNK,
     ExpertComponent,
     ExpertCondition,
-    RowLayout,
     UnitRoute,
     expert_parameter_roles,
 )
@@ -81,51 +87,7 @@ from deepmd.tensors.array_api import (
     Array,
     to_numpy_array,
     xp_asarray_nodetach,
-    xp_take_rows,
 )
-
-
-def fold_case_columns(layer: NativeLayer, case: np.ndarray) -> int:
-    """Absorb constant trailing input columns into a projection's bias."""
-    weight = to_numpy_array(layer.w)
-    kept = weight.shape[0] - case.size
-    offset = case.astype(np.float64) @ weight[kept:].astype(np.float64)
-    if layer.b is not None:
-        offset += to_numpy_array(layer.b).astype(np.float64)
-    layer.set_weight("b", offset.astype(weight.dtype))
-    layer.set_weight("w", weight[:kept].copy())
-    return kept
-
-
-def resolve_default_fparam(
-    configured: list[float] | None, stored: Array | None
-) -> list[float] | None:
-    """Retain the configured precision when it reproduces the stored values."""
-    if stored is not None:
-        values = to_numpy_array(stored)
-        if configured is None or not np.array_equal(
-            values, np.asarray(configured, dtype=values.dtype)
-        ):
-            return values.tolist()
-    return None if configured is None else list(configured)
-
-
-def fitting_input_width(
-    dim_descrpt: int,
-    numb_fparam: int,
-    numb_aparam: int,
-    dim_case_embd: int,
-    *,
-    use_aparam_as_mask: bool,
-    case_film_embd: bool,
-) -> int:
-    """Count the columns supplied to the first fitting projection."""
-    return (
-        dim_descrpt
-        + numb_fparam
-        + (0 if use_aparam_as_mask else numb_aparam)
-        + (0 if case_film_embd else dim_case_embd)
-    )
 
 
 def require_rotation_matrix(gr: Array | None, descriptor: Array, width: int) -> Array:
@@ -138,75 +100,6 @@ def require_rotation_matrix(gr: Array | None, descriptor: Array, width: int) -> 
         )
     xp = array_api_compat.array_namespace(descriptor)
     return xp.astype(gr, descriptor.dtype, copy=False)
-
-
-class ElementRows:
-    """Align atomic rows, references and affine maps by chemical element."""
-
-    def __init__(self, atype: Array, ntypes: int, *, expand: bool = False) -> None:
-        xp = array_api_compat.array_namespace(atype)
-        self.shape = atype.shape
-        types = xp.reshape(atype, (-1,))
-        self.layout: RowLayout | None = None
-        if expand:
-            self.group = types
-            self.chunk = 1
-            elements = xp.arange(
-                ntypes, dtype=types.dtype, device=array_api_compat.device(atype)
-            )
-            self.mask = (types[:, None] == elements)[:, None, :, None]
-        else:
-            self.layout = RowLayout.build(
-                types, ntypes, chunk=SLOT_ROW_CHUNK, static=True
-            )
-            self.group = self.layout.chunk_group
-            self.chunk = self.layout.chunk
-
-    def gather(self, x: Array) -> Array:
-        """Gather one row per atom or one shared reference per element."""
-        if x.ndim == 2:
-            return xp_take_rows(x, self.group)[:, None, :]
-        xp = array_api_compat.array_namespace(x)
-        if self.layout is None:
-            return xp.reshape(x, (self.group.shape[0], 1, x.shape[-1]))
-        rows = self.layout.to_chunks(xp.reshape(x, (-1, x.shape[-1])))
-        return xp.reshape(rows, (self.group.shape[0], self.chunk, x.shape[-1]))
-
-    def restore(self, x: Array) -> Array:
-        """Discard padding and restore frame and atom axes."""
-        xp = array_api_compat.array_namespace(x)
-        if self.layout is not None:
-            x = self.layout.from_chunks(xp.reshape(x, (-1, x.shape[-1])))
-        return xp.reshape(x, (*self.shape, x.shape[-1]))
-
-    def select(self, values: Sequence[Array]) -> Array:
-        """Select the weights of each chunk without detaching trainable arrays."""
-        xp = array_api_compat.array_namespace(self.group)
-        table = array_api_compat.array_namespace(values[0]).stack(values)
-        table = xp_asarray_nodetach(
-            xp, table, device=array_api_compat.device(self.group)
-        )
-        return xp_take_rows(table, self.group)
-
-    def project(self, x: Array, layers: list[NativeLayer]) -> Array:
-        """Apply each element's weights before the common layer operation."""
-        xp = array_api_compat.array_namespace(x)
-        first = layers[0]
-        weights = [layer.w for layer in layers]
-        if self.layout is None:
-            # Each row fills only its element's columns. Masking before the
-            # product avoids overflow in unrelated low-precision networks.
-            columns = xp.where(self.mask, x[:, :, None, :], 0.0)
-            inputs = xp.reshape(columns, (*x.shape[:2], len(layers) * x.shape[2]))
-            y = xp.matmul(inputs, xp.concat(weights, axis=0))
-        else:
-            y = xp.matmul(x, self.select(weights))
-        if first.b is not None:
-            y = y + self.select([layer.b for layer in layers])[:, None, :]
-        timestep = None
-        if first.idt is not None:
-            timestep = self.select([layer.idt for layer in layers])[:, None, :]
-        return first._activate(x, y, timestep)
 
 
 class GeneralFitting(ExpertComponent, BaseFitting):
@@ -793,9 +686,9 @@ class GeneralFitting(ExpertComponent, BaseFitting):
 
     def parameter_types(self) -> Iterator[tuple[Array, set[int], set[int]]]:
         """A type-specific projection is read only at its selected centers."""
-        selected = set(self.get_sel_type())
-        for index in range(1 if self.mixed_types else self.ntypes):
-            types = selected if self.mixed_types else selected & {index}
+        for index, types in network_types(
+            self.get_sel_type(), self.mixed_types, self.ntypes
+        ):
             for parameter in self.nets[index].parameters():
                 yield parameter, types, types
 
@@ -994,24 +887,6 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         device = array_api_compat.device(descriptor)
         dtype = get_xp_precision(xp, self.precision)
 
-        def normalize(
-            name: str,
-            values: Array,
-            avg: Array,
-            inv_std: Array,
-            shape: tuple[int, ...],
-        ) -> Array:
-            # Conditions can be integers, and a portable head can hold NumPy
-            # statistics while the descriptor belongs to a different backend.
-            values = xp_asarray_nodetach(xp, values, dtype=dtype, device=device)
-            if math.prod(values.shape) != math.prod(shape):
-                raise ValueError(
-                    f"Expected input {name} compatible with {shape}, got {values.shape}."
-                )
-            mean = xp_asarray_nodetach(xp, avg, dtype=dtype, device=device)
-            scale = xp_asarray_nodetach(xp, inv_std, dtype=dtype, device=device)
-            return (xp.reshape(values, shape) - mean) * scale
-
         columns = []
         if self.numb_fparam > 0:
             frames = nf
@@ -1022,7 +897,10 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                         "Missing fparam and no default_fparam is configured."
                     )
                 frames = 1
-            rows = normalize(
+            rows = normalize_condition(
+                xp,
+                dtype,
+                device,
                 "fparam",
                 fparam,
                 self.fparam_avg,
@@ -1034,7 +912,10 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             if aparam is None:
                 raise ValueError("Missing aparam for the conditioned fitting network.")
             columns.append(
-                normalize(
+                normalize_condition(
+                    xp,
+                    dtype,
+                    device,
                     "aparam",
                     aparam,
                     self.aparam_avg,

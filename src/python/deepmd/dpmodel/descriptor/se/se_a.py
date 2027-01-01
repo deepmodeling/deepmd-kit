@@ -9,9 +9,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
-)
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
@@ -30,12 +27,17 @@ from deepmd.dpmodel.descriptor.representation.features import (
 )
 from deepmd.dpmodel.descriptor.se.embedding import (
     RadialEmbeddingSE,
-    moment_input,
     se_embedding,
+)
+from deepmd.dpmodel.descriptor.se.moments import (
+    moment_input,
     se_graph_sum,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
 )
 from deepmd.tensors.array_api import (
     Array,

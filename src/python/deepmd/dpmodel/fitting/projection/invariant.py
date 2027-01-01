@@ -16,6 +16,9 @@ from deepmd.dpmodel.definition.precision import (
 from deepmd.dpmodel.definition.versions import (
     check_version_compatibility,
 )
+from deepmd.dpmodel.fitting.projection.by_element import (
+    network_types,
+)
 from deepmd.dpmodel.fitting.projection.network import (
     GeneralFitting,
 )
@@ -203,10 +206,10 @@ class InvarFitting(GeneralFitting):
 
     def parameter_types(self) -> Iterator[tuple[Array, set[int], set[int]]]:
         """Match each network to the atom types that read its projections."""
-        included = set(self.get_sel_type())
-        for index in range(1 if self.mixed_types else self.ntypes):
+        for index, types in network_types(
+            self.get_sel_type(), self.mixed_types, self.ntypes
+        ):
             network = self.nets[index]
-            types = included if self.mixed_types else included & {index}
             # Subtraction at a zero or isolated reference cancels every
             # additive term. Otherwise it is present in the value alone.
             referenced = self.vacuum_ref or (

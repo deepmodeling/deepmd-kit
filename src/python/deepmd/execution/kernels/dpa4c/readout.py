@@ -375,6 +375,8 @@ def composed_energy_force(
     """
     from deepmd.execution.kernels.graph.force_virial import (
         canonical_edge_force_virial,
+    )
+    from deepmd.execution.kernels.graph.frame_sum import (
         frame_scalar_sum,
     )
     from deepmd.execution.kernels.readout.fitting import (

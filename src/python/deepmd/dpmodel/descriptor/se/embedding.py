@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""State, species-resolved environment rows and graph reductions for SE descriptors."""
+"""Embedding networks and species-resolved environment rows for SE descriptors."""
 
 from __future__ import (
     annotations,
@@ -24,9 +24,6 @@ from deepmd.dpmodel.compression.records import (
     load_splines,
     spline_variables,
 )
-from deepmd.dpmodel.compression.tables import (
-    build_tables,
-)
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
@@ -45,7 +42,10 @@ from deepmd.dpmodel.descriptor.representation.backbone import (
     BaseDescriptor,
     CompressionSettings,
     EnvironmentDescriptor,
-    SelectableDescriptor,
+)
+from deepmd.dpmodel.descriptor.se.tabulation import (
+    TabulatedSE,
+    prepare_embedding_tables,
 )
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
@@ -67,7 +67,6 @@ from deepmd.dpmodel.nn.layers.network import (
     NetworkCollection,
 )
 from deepmd.dpmodel.nn.state.module import (
-    parameter_list,
     set_buffer,
 )
 from deepmd.dpmodel.nn.state.seed import (
@@ -79,13 +78,8 @@ from deepmd.dpmodel.stats.env_mat import (
 from deepmd.tensors.array_api import (
     Array,
     to_numpy_array,
-    xp_add_at,
-    xp_index_iota,
     xp_take_along_axis,
     xp_take_rows,
-)
-from deepmd.tensors.segments import (
-    segment_sum,
 )
 
 if TYPE_CHECKING:
@@ -354,69 +348,6 @@ def remap_type_embedding(
     refresh_type_table(descriptor, block)
 
 
-class TabulatedSE:
-    """Evaluate SE embeddings using frozen tables on graph edges or edge pairs."""
-
-    _angular = False
-
-    def validate_compression(self) -> None:
-        """Check that the model still holds uncompressed embeddings."""
-        if self.compress:
-            raise ValueError("Compression is already enabled.")
-
-    def tabulated_functions(self) -> Iterator[dict]:
-        """Identify stripped type gates and nonempty scalar spline networks."""
-        if getattr(self, "type_embd_data", None) is not None:
-            yield {"buffer": "type_embd_data", "function": "type_embedding"}
-        for index, bounds in enumerate(getattr(self, "compress_info", ())):
-            if not self.compress_data[index].numel():
-                continue
-            lower, upper, end, fine, coarse = bounds[:5].tolist()
-            yield {
-                "buffer": f"compress_data.{index}",
-                "function": "angular_embedding"
-                if self._angular
-                else "radial_embedding",
-                "grid": {
-                    "start": -end if self._angular else lower,
-                    "end": end,
-                    "fine_bounds": [lower, upper],
-                    "fine_stride": fine,
-                    "coarse_stride": coarse,
-                },
-            }
-
-    def _bind_splines(self, data: list, info: list) -> None:
-        """Keep coefficients with the model and grid metadata on the host."""
-        self.compress_data = parameter_list(self, data, trainable=False).train(
-            self.training
-        )
-        bounds = (torch.as_tensor(row, device="cpu") for row in info)
-        self.compress_info = parameter_list(self, bounds, trainable=False).train(
-            self.training
-        )
-
-
-class AttentionDescriptor(TabulatedSE, SelectableDescriptor):
-    """Bind the type table and optional radial splines of a stripped embedding."""
-
-    _check_compression_exclusions = False
-
-    def validate_compression(self) -> None:
-        """Check the tabulation prerequisites without binding weights."""
-        super().validate_compression()
-        block = self._compression_block()
-        block.validate_compression(check_exclusions=self._check_compression_exclusions)
-
-    @torch.no_grad()
-    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
-        """Precompute type gates and tabulate radial embeddings without attention."""
-        block = self._compression_block()
-        return prepare_embedding_tables(
-            self, block, settings, tabulate=block.tabulates_radial_embedding()
-        )
-
-
 class SpeciesSE(TabulatedSE, EnvironmentDescriptor):
     """Species-indexed scalar networks and normalized slots of SE-A, SE-R and SE-T."""
 
@@ -651,33 +582,6 @@ class SpeciesSE(TabulatedSE, EnvironmentDescriptor):
         return prepare_embedding_tables(self, self, settings, angular=self._angular)
 
 
-def prepare_embedding_tables(
-    descriptor: BaseDescriptor,
-    block: SpeciesSE | TypeEmbeddingBlock,
-    settings: CompressionSettings,
-    *,
-    angular: bool = False,
-    tabulate: bool = True,
-) -> Callable[[], None]:
-    """Prepare splines and optional stripped type gates on the weight device."""
-    tables = build_tables(block, *settings, angular=angular) if tabulate else None
-    gates = None
-    if isinstance(block, TypeEmbeddingBlock):
-        gates = block.strip_type_table(descriptor.type_embedding())
-
-    def bind() -> None:
-        if tables is not None:
-            data, info = tables
-            load_splines(descriptor, {"compress_data": data, "compress_info": info})
-        if gates is not None:
-            set_buffer(descriptor, "type_embd_data", gates)
-            if not angular:
-                descriptor.geo_compress = tabulate
-        descriptor.compress = True
-
-    return bind
-
-
 class RadialEmbeddingSE(SpeciesSE):
     """SE-A and SE-R embed radial inputs indexed by neighbor or center-neighbor type."""
 
@@ -822,158 +726,3 @@ def se_embedding(
         angular=angular,
     )
     return xp.reshape(values, shape)
-
-
-def _embed(
-    descriptor: RadialEmbeddingSE,
-    species: int,
-    group: SeGraphEnv,
-    atype: Array,
-    lookup: Callable,
-) -> tuple[Array, Array]:
-    """Evaluate each vacant row once, in the same network call as the real edges."""
-    xp = array_api_compat.array_namespace(group.env)
-    slots = group.vacant[..., :1]
-    radial = group.env[:, :1]
-    ntypes, width, _ = slots.shape
-    ng = descriptor.neuron[-1]
-    if descriptor.type_one_side:
-        size = ntypes * width
-        inputs = xp.concat((xp.reshape(slots, (size, 1)), radial), axis=0)
-        values = se_embedding(descriptor, (species,), inputs, lookup=lookup)
-        # The explicit stop keeps the data-dependent edge count in the
-        # slice bounds used by the graph compiler.
-        real = values[size : values.shape[0], :]
-        return xp.reshape(values[:size, :], (ntypes, width, ng)), real
-
-    centers = xp_take_rows(atype, group.dst)
-    real = xp.zeros(
-        (centers.shape[0], ng),
-        dtype=radial.dtype,
-        device=array_api_compat.device(radial),
-    )
-    vacant = []
-    # Keep a fixed edge axis to avoid synchronizing on per-species counts.
-    for ti in range(ntypes):
-        selected = centers == ti
-        inputs = xp.concat((slots[ti, :, :], radial), axis=0)
-        values = se_embedding(descriptor, (ti, species), inputs, lookup=lookup)
-        vacant.append(values[:width, :])
-        occupied = values[width : values.shape[0], :]
-        real = xp.where(selected[:, None], occupied, real)
-    return xp.stack(vacant, axis=0), real
-
-
-def moment_input(value: Array) -> Array:
-    """Accumulate products and sums in at least single precision before normalization."""
-    xp = array_api_compat.array_namespace(value)
-    return xp.astype(value, xp.result_type(value.dtype, xp.float32), copy=False)
-
-
-def _vacant_sum(vacant: Array, atype: Array, count: Array) -> Array:
-    """Sum the suffix of unoccupied slots for each center."""
-    xp = array_api_compat.array_namespace(vacant)
-    ntypes, width = vacant.shape[:2]
-    # A center with k real neighbors uses slots [k, width) of its type.
-    # The initial zero accounts for a completely filled block.
-    rows = xp.flip(vacant, axis=1)
-    sums = xp.cumulative_sum(rows, axis=1, include_initial=True)
-    shape = (ntypes * (width + 1), *vacant.shape[2:])
-    sums = xp.reshape(sums, shape)
-    return xp_take_rows(sums, atype * (width + 1) + (width - count))
-
-
-def project_edges(
-    dst: Array,
-    count: Array,
-    env: Array,
-    embedding: Array,
-    missing: Array | None = None,
-) -> Array:
-    """Sum outer products over the neighbors of each center.
-
-    For E edges in ``dst`` order, ``count`` gives the number of rows at each
-    of N centers. The product of ``env`` with shape (E, D) and ``embedding``
-    with shape (E, ng) reduces the edge axis within each block. An optional
-    vacancy contribution initializes the result with shape (N, D, ng).
-    """
-    xp = array_api_compat.array_namespace(embedding)
-    edges, ng = embedding.shape
-    # Direct accumulation avoids padding and intermediate reductions for
-    # small neighborhoods. Block contraction bounds the number of outer
-    # products held at once when the edge axis is large or symbolic.
-    terms = edges * env.shape[1] * ng
-    if isinstance(terms, int) and terms <= 1 << 20:
-        centers = dst
-        product = env[:, :, None] * embedding[:, None, :]
-    else:
-        centers, product = _project_blocks(dst, count, env, embedding)
-    if missing is None:
-        return segment_sum(product, centers, count.shape[0])
-    return xp_add_at(missing, centers, xp.astype(product, missing.dtype, copy=False))
-
-
-def _project_blocks(
-    dst: Array, count: Array, env: Array, embedding: Array
-) -> tuple[Array, Array]:
-    """Return center IDs and partial moments for blocks of adjacent edges."""
-    xp = array_api_compat.array_namespace(embedding)
-    edges, ng = embedding.shape
-    block = 8
-    # Edges are grouped by center. Each center requires at most block - 1
-    # trailing zeros, so the allocation needs no device-side count readback.
-    blocks = (edges + (block - 1) * count.shape[0]) // block
-    # Each occupied block also needs an edge. Concrete lengths permit
-    # this tighter bound for sparse species without guarding symbolic sizes.
-    if isinstance(edges, int) and isinstance(blocks, int):
-        blocks = min(blocks, edges)
-    padding = (-count) % block
-    offsets = xp.cumulative_sum(padding) - padding
-    slot = xp_index_iota(dst) + xp_take_rows(offsets, dst)
-
-    # Slot indices are unique. The first occupied row identifies the center
-    # of each block, and unused blocks contribute a zero matrix to center zero.
-    size = blocks * block
-    centers = segment_sum(dst, slot, size)[:size:block]
-    g = xp.reshape(segment_sum(embedding, slot, size), (blocks, block, ng))
-    r = xp.reshape(segment_sum(env, slot, size), (blocks, block, env.shape[1]))
-    return centers, xp.matmul(xp.matrix_transpose(r), g)
-
-
-def _species_sum(
-    descriptor: RadialEmbeddingSE,
-    species: int,
-    group: SeGraphEnv,
-    atype: Array,
-    radial_only: bool,
-    lookup: Callable,
-) -> Array:
-    """Accumulate occupied rows into each center's vacant-slot contribution."""
-    vacant, real = _embed(descriptor, species, group, atype, lookup)
-    vacant, real = moment_input(vacant), moment_input(real)
-    if radial_only:
-        return xp_add_at(_vacant_sum(vacant, atype, group.count), group.dst, real)
-
-    product = moment_input(group.vacant)[..., :, None] * vacant[..., None, :]
-    missing = _vacant_sum(product, atype, group.count)
-    return project_edges(group.dst, group.count, moment_input(group.env), real, missing)
-
-
-def se_graph_sum(
-    descriptor: RadialEmbeddingSE,
-    graph: NeighborGraph,
-    atype: Array,
-    *,
-    radial_only: bool,
-    lookup: Callable,
-) -> Array:
-    """Accumulate G for SE-R or GᵀR for SE-A before normalizing by slot count."""
-    groups = se_graph_env(descriptor, graph, atype, radial_only=radial_only)
-    total = sum(
-        _species_sum(descriptor, tt, group, atype, radial_only, lookup)
-        for tt, group in enumerate(groups)
-    )
-    if radial_only:
-        return total
-    xp = array_api_compat.array_namespace(total)
-    return xp.matrix_transpose(total)

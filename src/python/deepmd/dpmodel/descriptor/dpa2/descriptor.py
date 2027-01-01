@@ -14,9 +14,6 @@ import array_api_compat
 from deepmd.dpmodel.assembly.sharing import (
     DESCRIPTOR_SHARING,
 )
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
-)
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
@@ -50,11 +47,13 @@ from deepmd.dpmodel.descriptor.representation.features import (
     GraphFeatures,
 )
 from deepmd.dpmodel.descriptor.se.embedding import (
-    AttentionDescriptor,
     refresh_type_table,
 )
 from deepmd.dpmodel.descriptor.se.se_t_tebd import (
     DescrptBlockSeTTebd,
+)
+from deepmd.dpmodel.descriptor.se.tabulation import (
+    AttentionDescriptor,
 )
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
@@ -68,6 +67,9 @@ from deepmd.dpmodel.neighbor.environment.matrix import (
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     TypeSlots,

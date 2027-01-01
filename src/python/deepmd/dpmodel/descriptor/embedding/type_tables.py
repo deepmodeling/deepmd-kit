@@ -15,7 +15,7 @@ import array_api_compat
 import numpy as np
 import torch
 
-from deepmd.atomistic.charge_state import (
+from deepmd.dpmodel.conditions.charge_state import (
     CHARGE_OFFSET,
     CHARGE_TABLE_ROWS,
     MULTIPLICITY_TABLE_ROWS,

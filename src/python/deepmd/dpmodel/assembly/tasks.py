@@ -35,8 +35,10 @@ from deepmd.dpmodel.composition.models.native_spin import (
     NativeSpinModelBase,
 )
 from deepmd.dpmodel.composition.terms.linear import (
-    DPZBLLinearEnergyAtomicModel,
     learned_atomic_models,
+)
+from deepmd.dpmodel.composition.terms.switch import (
+    DPZBLLinearEnergyAtomicModel,
 )
 from deepmd.dpmodel.definition.constraints import (
     TASK_OPTIONS,

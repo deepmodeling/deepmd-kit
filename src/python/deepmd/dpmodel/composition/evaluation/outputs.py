@@ -23,8 +23,10 @@ from deepmd.execution.binding.samples import (
     next_safe_prime,
 )
 from deepmd.execution.compile.capture import (
-    StateSlot,
     TensorProgram,
+)
+from deepmd.execution.compile.state import (
+    StateSlot,
     bind_state,
     slot_values,
 )

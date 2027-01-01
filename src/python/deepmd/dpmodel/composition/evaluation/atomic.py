@@ -30,10 +30,8 @@ from deepmd.dpmodel.composition.evaluation.computation import (
     Computation,
     DirectValues,
     FeatureOutputs,
-    FrameExchange,
     Neighborhood,
     Response,
-    RowExchange,
 )
 from deepmd.dpmodel.composition.evaluation.model import (
     model_output_kind,
@@ -79,6 +77,10 @@ from deepmd.dpmodel.neighbor.local.neighborhood import (
     AtomicNeighborhood,
     prepare_graph_fields,
     restore_model_output,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    FrameExchange,
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     needs_ranked_view,

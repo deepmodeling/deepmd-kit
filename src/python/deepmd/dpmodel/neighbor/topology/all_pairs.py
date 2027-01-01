@@ -49,11 +49,11 @@ from deepmd.tensors.segments import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.composition.evaluation.computation import (
-        FrameExchange,
-    )
     from deepmd.dpmodel.neighbor.local.exclusions import (
         PairExclusions,
+    )
+    from deepmd.dpmodel.neighbor.local.ownership import (
+        FrameExchange,
     )
     from deepmd.tensors.array_api import (
         Array,

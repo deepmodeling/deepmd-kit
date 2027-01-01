@@ -22,11 +22,9 @@ import torch
 
 from deepmd.atomistic.charge_state import (
     CHARGE_STATE_WIDTH,
-    canonicalize_charge_spin,
 )
 from deepmd.dpmodel.composition.evaluation.computation import (
     FeatureOutputs,
-    has_local_mapping,
     sample_mat,
 )
 from deepmd.dpmodel.composition.terms.site import (
@@ -39,8 +37,9 @@ from deepmd.dpmodel.composition.terms.vacuum import (
     requires_fp64_reference,
     static_vacuum_bias,
 )
-from deepmd.dpmodel.conditions.inputs import (
+from deepmd.dpmodel.conditions.charge_state import (
     bind_model_charge_spin,
+    canonicalize_charge_spin,
 )
 from deepmd.dpmodel.definition.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
@@ -87,6 +86,9 @@ from deepmd.dpmodel.neighbor.local.graph import (
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
     extend_graph_aparam,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    has_local_mapping,
 )
 from deepmd.dpmodel.neighbor.topology.all_pairs import (
     ALL_PAIRS,

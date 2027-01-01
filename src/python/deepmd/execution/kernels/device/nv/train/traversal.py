@@ -17,7 +17,7 @@ from typing import (
 
 import torch
 
-from deepmd.atomistic.charge_state import (
+from deepmd.dpmodel.conditions.charge_state import (
     CHARGE_OFFSET,
 )
 from deepmd.execution.kernels.matching.registration import (

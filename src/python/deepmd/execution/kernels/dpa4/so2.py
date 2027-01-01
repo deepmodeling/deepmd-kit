@@ -29,8 +29,10 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
         EdgeCache,
     )
-    from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
+    from deepmd.dpmodel.descriptor.dpa4.convolution.mixing import (
         DynamicRadialDegreeMixer,
+    )
+    from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
         SO2Convolution,
     )
 

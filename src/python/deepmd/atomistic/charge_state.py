@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Frame charge and spin multiplicity for DPA3, DPA4 and DPA4C.
-
-Each condition selects one row of each embedding table. Host-side validation
-prevents fractional indices from being truncated and out-of-bounds gathers
-in compiled kernels. Configured defaults and input batches use the same
-limits before tensor conversion, without device synchronization.
-"""
+"""Layout, validation and broadcasting of frame charge and spin multiplicity."""
 
 from typing import (
     Any,
@@ -16,7 +10,6 @@ import numpy as np
 
 from deepmd.tensors.array_api import (
     Array,
-    xp_asarray_nodetach,
     xp_check_all,
 )
 from deepmd.tensors.dtypes import (
@@ -24,21 +17,11 @@ from deepmd.tensors.dtypes import (
     is_real_scalar,
 )
 
-#: Rows of the charge table, covering integer charges in ``[-100, 99]``.
-CHARGE_TABLE_ROWS = 200
+#: Half-open range of total charges in units of the elementary charge.
+CHARGE_RANGE = (-100, 100)
 
-#: Index of the neutral charge row, so row ``CHARGE_OFFSET + Q`` holds ``Q``.
-CHARGE_OFFSET = 100
-
-#: Rows of the spin table, covering integer multiplicities below this bound.
-MULTIPLICITY_TABLE_ROWS = 100
-
-#: Half-open range of representable total charges, in units of the elementary
-#: charge.
-CHARGE_RANGE = (-CHARGE_OFFSET, CHARGE_TABLE_ROWS - CHARGE_OFFSET)
-
-#: Half-open range of representable spin multiplicities.
-MULTIPLICITY_RANGE = (0, MULTIPLICITY_TABLE_ROWS)
+#: Half-open range of spin multiplicities.
+MULTIPLICITY_RANGE = (0, 100)
 
 #: Name of each value of a charge state, in order, for diagnostics.
 CHARGE_STATE_FIELDS = ("charge", "multiplicity")
@@ -274,52 +257,8 @@ def check_charge_state_cast(values: np.ndarray, dtype: np.dtype) -> None:
         validate_charge_states(values)
 
 
-def canonicalize_charge_spin(
-    charge_spin: Array | None,
-    default: list[float] | None,
-    *,
-    nf: int,
-    ref: Array,
-    cast: bool = True,
-) -> Array:
-    """Broadcast a validated charge and spin multiplicity to the frame axis.
-
-    Parameters
-    ----------
-    charge_spin
-        One pair or one pair per frame, on the same device as ``ref``.
-    default
-        Pair used when ``charge_spin`` is absent.
-    nf
-        Number of frames.
-    ref
-        Array that sets the namespace, dtype and device for the default.
-    cast
-        Whether to convert explicit pairs to the dtype of ``ref``.
-
-    Returns
-    -------
-    Array
-        Conditions with shape (nf, CHARGE_STATE_WIDTH).
-
-    Raises
-    ------
-    ValueError
-        If no condition is available or the pairs do not match the frame axis.
-    """
-    xp = array_api_compat.array_namespace(ref)
-    if charge_spin is None:
-        if default is None:
-            raise ValueError(
-                "This descriptor requires a frame `charge_spin` pair. "
-                "Provide [charge, multiplicity] or set `default_chg_spin`."
-            )
-        charge_spin = xp_asarray_nodetach(
-            xp, default, dtype=ref.dtype, device=array_api_compat.device(ref)
-        )
-    elif cast:
-        charge_spin = xp.astype(charge_spin, ref.dtype, copy=False)
-
+def broadcast_charge_spin(charge_spin: Array, nf: int, xp: Any) -> Array:
+    """Align a validated pair or flat sequence of pairs with the frame axis."""
     if charge_spin.ndim == 2 and charge_spin.shape == (nf, CHARGE_STATE_WIDTH):
         return charge_spin
     if charge_spin.shape in ((1, CHARGE_STATE_WIDTH), (CHARGE_STATE_WIDTH,)):

@@ -40,9 +40,11 @@ from deepmd.execution.compile.fx import (
     stop_gradient,
 )
 from deepmd.execution.kernels.graph.force_virial import (
+    try_csr_force_virial,
+)
+from deepmd.execution.kernels.graph.frame_sum import (
     frame_scalar_sum,
     frame_scalar_sum_available,
-    try_csr_force_virial,
 )
 from deepmd.execution.kernels.matching.composition import (
     fused_operators_enabled,

@@ -36,11 +36,13 @@ from torch.nn import (
 
 from deepmd.atomistic.charge_state import (
     CHARGE_STATE_WIDTH,
-    canonicalize_charge_spin,
     validate_charge_state,
 )
 from deepmd.dpmodel.composition.models.spin_types import (
     validate_spin_mode,
+)
+from deepmd.dpmodel.conditions.charge_state import (
+    canonicalize_charge_spin,
 )
 from deepmd.dpmodel.definition.precision import (
     PRECISION_DICT,
@@ -56,6 +58,9 @@ from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
     _edge_cache_from_arrays,
     edge_cache_to_dtype,
     restrict_edge_cache,
+)
+from deepmd.dpmodel.descriptor.dpa4.convolution.radial_projection import (
+    RadialMLP,
 )
 from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
     attention_layout,
@@ -101,6 +106,7 @@ from deepmd.dpmodel.neighbor.environment.contact_clamp import (
     ContactClamp,
 )
 from deepmd.dpmodel.neighbor.environment.cutoff import (
+    C3CutoffEnvelope,
     resolve_block_cutoffs,
 )
 from deepmd.dpmodel.neighbor.environment.matrix import (
@@ -174,11 +180,11 @@ if TYPE_CHECKING:
         Iterator,
     )
 
-    from deepmd.dpmodel.composition.evaluation.computation import (
-        RowExchange,
-    )
     from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
+    )
+    from deepmd.dpmodel.neighbor.local.ownership import (
+        RowExchange,
     )
     from deepmd.dpmodel.nn.experts.routing import (
         ExpertCondition,
@@ -1154,7 +1160,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         # embeddings use the first cutoff, and each block retains its own degrees.
         radial_out_dim = (self.node_init_lmax + 1) * self.channels
         radial_mlp_layers = [self.n_radial, *self.radial_mlp, radial_out_dim]
-        self.radial_embedding = radial.RadialMLP(
+        self.radial_embedding = RadialMLP(
             radial_mlp_layers,
             activation_function=self.activation_function,
             precision=self.compute_precision,  # force fp32+
@@ -1164,9 +1170,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         )
 
         # === C^3 cutoff envelope for edge weight ===
-        self.edge_envelope = radial.C3CutoffEnvelope(
-            rcut=self.rcut, exponent=edge_env_exp
-        )
+        self.edge_envelope = C3CutoffEnvelope(rcut=self.rcut, exponent=edge_env_exp)
 
         # === Edge-aligned Wigner-D calculator ===
         self.wigner_calc = WignerDCalculator(

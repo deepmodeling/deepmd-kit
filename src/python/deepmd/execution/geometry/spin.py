@@ -4,12 +4,23 @@
 from dataclasses import (
     replace,
 )
+from typing import (
+    TYPE_CHECKING,
+)
 
 import array_api_compat
+import numpy as np
 import torch
 
 from deepmd.atomistic.cell import (
     cell_indices,
+)
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+    FrameRequirements,
+)
+from deepmd.atomistic.quantities import (
+    QuantitySpec,
 )
 from deepmd.dpmodel.composition.models.deep_spin import (
     SpinModelBase,
@@ -30,6 +41,7 @@ from deepmd.dpmodel.neighbor.local.virtual_sites import (
 )
 from deepmd.dpmodel.neighbor.local.virtual_sites import (
     site_selection,
+    virtual_site_types,
 )
 from deepmd.execution.compile.fx import (
     stop_gradient,
@@ -49,6 +61,46 @@ from deepmd.execution.search.method import (
 from deepmd.tensors.array_api import (
     Array,
 )
+
+if TYPE_CHECKING:
+    from deepmd.dpmodel.composition.evaluation.model import (
+        BaseModel,
+    )
+
+
+def distance_inputs(model: "BaseModel") -> FrameRequirements:
+    """Select only the columns needed to locate the descriptor's sites."""
+    if isinstance(model, SpinModelBase):
+        return FrameRequirements(
+            conditions={"spin": QuantitySpec(("atom", "xyz"), "μB")}
+        )
+    return FrameRequirements()
+
+
+def tabulation_sites(
+    model: "BaseModel", frames: AtomicFrames
+) -> tuple[np.ndarray, np.ndarray]:
+    """Expand active virtual sites and mask placeholders for distance statistics."""
+    positions = frames.positions
+    types = frames.atom_types
+    if isinstance(model, SpinModelBase):
+        spin = frames.conditions["spin"]
+        if spin is None or (
+            spin.frame_present is not None and not spin.frame_present.all()
+        ):
+            raise ValueError(
+                "DeepSpin tabulation requires spin for every selected frame"
+            )
+        active = (types >= 0) & model.spin.get_use_spin()[types]
+        if spin.row_present is not None and np.any(active & ~spin.row_present):
+            raise ValueError("Missing spin on a magnetic site for DeepSpin tabulation")
+        offsets = model.virtual_displacement(
+            spin.values, types, model.spin.get_virtual_scale_mask()
+        )
+        virtual = virtual_site_types(types, model.ntypes_real)
+        types = np.concatenate((types, np.where(active, virtual, -1)), axis=1)
+        positions = np.concatenate((positions, positions + offsets), axis=1)
+    return positions, types
 
 
 def wrap_site_centers(graph: NeighborGraph, box: torch.Tensor) -> None:

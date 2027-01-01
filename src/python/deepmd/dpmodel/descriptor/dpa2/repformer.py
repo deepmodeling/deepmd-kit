@@ -12,9 +12,6 @@ from torch.nn import (
     ModuleList,
 )
 
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
-)
 from deepmd.dpmodel.definition.precision import (
     PRECISION_DICT,
     get_xp_precision,
@@ -67,6 +64,9 @@ from deepmd.dpmodel.neighbor.local.exclusions import (
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
     apply_pair_exclusion,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     TypeSlots,

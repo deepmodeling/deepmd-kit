@@ -16,9 +16,6 @@ import torch
 from deepmd.dpmodel.assembly.sharing import (
     DESCRIPTOR_SHARING,
 )
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
-)
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
@@ -42,11 +39,16 @@ from deepmd.dpmodel.descriptor.representation.features import (
     GraphFeatures,
 )
 from deepmd.dpmodel.descriptor.se.embedding import (
-    AttentionDescriptor,
     remap_type_embedding,
+)
+from deepmd.dpmodel.descriptor.se.tabulation import (
+    AttentionDescriptor,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     mixed_slots,

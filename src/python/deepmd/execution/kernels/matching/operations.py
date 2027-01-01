@@ -76,7 +76,7 @@ def choose(
         )
         return partial(implementation, component)
     if type(component) is DescrptDPA3:
-        from deepmd.execution.kernels.matching.repflow import (
+        from deepmd.execution.kernels.device.nv.graph.gather import (
             gather_features,
         )
 

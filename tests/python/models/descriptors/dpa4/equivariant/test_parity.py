@@ -12,7 +12,7 @@ import torch
 from deepmd.dpmodel import (
     build,
 )
-from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
+from deepmd.dpmodel.descriptor.dpa4.convolution.mixing import (
     SO2Linear,
 )
 from deepmd.dpmodel.descriptor.dpa4.grid.network import (

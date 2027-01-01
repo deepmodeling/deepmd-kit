@@ -21,9 +21,6 @@ import torch
 from deepmd.dpmodel.assembly.sharing import (
     DESCRIPTOR_SHARING,
 )
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
-)
 from deepmd.dpmodel.definition.precision import (
     cast_precision,
     get_xp_precision,
@@ -53,6 +50,9 @@ from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
     expand_node_values,
     frame_id_from_n_node,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
 )
 from deepmd.dpmodel.nn.layers.network import (
     NativeLayer,

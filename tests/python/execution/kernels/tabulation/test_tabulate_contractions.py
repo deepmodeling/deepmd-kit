@@ -16,7 +16,7 @@ from deepmd.dpmodel.descriptor.dpa1.descriptor import (
 from deepmd.dpmodel.descriptor.se.angles import (
     AngularPairs,
 )
-from deepmd.dpmodel.descriptor.se.embedding import (
+from deepmd.dpmodel.descriptor.se.moments import (
     project_edges,
 )
 from deepmd.dpmodel.descriptor.se.se_a import (

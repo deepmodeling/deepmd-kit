@@ -83,9 +83,6 @@ if TYPE_CHECKING:
     from deepmd.atomistic.frames import (
         AtomicFrames,
     )
-    from deepmd.dpmodel.composition.evaluation.computation import (
-        FrameExchange,
-    )
     from deepmd.dpmodel.composition.terms.site import (
         BaseAtomicModel,
     )
@@ -94,6 +91,9 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.neighbor.local.neighborhood import (
         GraphSearch,
+    )
+    from deepmd.dpmodel.neighbor.local.ownership import (
+        FrameExchange,
     )
     from deepmd.execution.binding.evaluator import (
         Evaluator,

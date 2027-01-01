@@ -44,9 +44,11 @@ from deepmd.dpmodel.descriptor.dpa1.attention import (
 )
 from deepmd.dpmodel.descriptor.se.embedding import (
     TypeEmbeddingBlock,
+    vacant_neighbor_types,
+)
+from deepmd.dpmodel.descriptor.se.moments import (
     moment_input,
     project_edges,
-    vacant_neighbor_types,
 )
 from deepmd.dpmodel.math.cartesian_harmonics import (
     harmonic_blocks,

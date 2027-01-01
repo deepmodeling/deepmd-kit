@@ -6,9 +6,6 @@ from collections.abc import (
 
 import array_api_compat
 
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
-)
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
@@ -36,6 +33,9 @@ from deepmd.dpmodel.descriptor.se.embedding import (
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
 )
 from deepmd.tensors.array_api import (
     Array,

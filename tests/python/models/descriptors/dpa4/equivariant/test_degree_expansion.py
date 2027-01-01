@@ -4,7 +4,7 @@
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
+from deepmd.dpmodel.descriptor.dpa4.convolution.mixing import (
     DynamicRadialDegreeMixer,
 )
 from deepmd.dpmodel.descriptor.dpa4.equivariant.gating import (

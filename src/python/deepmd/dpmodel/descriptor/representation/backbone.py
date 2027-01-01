@@ -24,9 +24,6 @@ from typing import (
 import array_api_compat
 import torch
 
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
-)
 from deepmd.dpmodel.conditions.inputs import (
     common_default,
     folded_charge_state,
@@ -56,6 +53,9 @@ from deepmd.dpmodel.elements.type_map import (
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
 )
 from deepmd.dpmodel.nn.layers.type_embed import (
     validate_econf_types,

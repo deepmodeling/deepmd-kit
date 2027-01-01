@@ -47,6 +47,12 @@ if TYPE_CHECKING:
         Iterator,
     )
 
+    from deepmd.atomistic.frames import (
+        AtomicFrames,
+    )
+    from deepmd.dpmodel.composition.evaluation.model import (
+        BaseModel,
+    )
     from deepmd.tensors.array_api import (
         Array,
     )
@@ -303,6 +309,26 @@ class NeighborStatOP(NativeOP):
         )
         assert max_nnei is not None
         return min_rr2, max_nnei
+
+
+def minimum_distances(model: BaseModel, frames: AtomicFrames) -> np.ndarray:
+    """Find the closest pair per padded host frame, including periodic self-images.
+
+    Distances are in Å. An isolated site has no finite neighbor. DeepSpin
+    placeholders coincide with their owners and are excluded from every pair
+    by the descriptor. Active virtual sites participate at their displaced
+    positions, including their distances to their own real sites.
+    """
+    from deepmd.execution.geometry.spin import (
+        tabulation_sites,
+    )
+
+    positions, types = tabulation_sites(model, frames)
+    # The counting radius does not restrict the nearest-image search.
+    squared, _ = NeighborStatOP(1, 1e-6, mixed_types=True)(
+        positions, types, frames.cell
+    )
+    return np.sqrt(squared.min(axis=1, initial=np.inf))
 
 
 class NeighborStatDP:

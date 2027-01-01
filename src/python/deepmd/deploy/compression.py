@@ -70,8 +70,10 @@ def _distance_windows(
     from deepmd.data.reading.batch import (
         FrameSelection,
     )
-    from deepmd.execution.geometry.distance import (
+    from deepmd.execution.geometry.spin import (
         distance_inputs,
+    )
+    from deepmd.execution.geometry.statistics import (
         minimum_distances,
     )
 

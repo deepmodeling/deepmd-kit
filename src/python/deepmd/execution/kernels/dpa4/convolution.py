@@ -23,9 +23,7 @@ from deepmd.dpmodel.definition.precision import (
     get_xp_precision,
 )
 from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
-    DynamicRadialDegreeMixer,
     SO2Convolution,
-    SO2Linear,
     destination_operand,
 )
 from deepmd.execution.kernels.device.nv.launch.policy import (
@@ -56,6 +54,10 @@ if TYPE_CHECKING:
 
     from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
         EdgeCache,
+    )
+    from deepmd.dpmodel.descriptor.dpa4.convolution.mixing import (
+        DynamicRadialDegreeMixer,
+        SO2Linear,
     )
     from deepmd.dpmodel.descriptor.dpa4.network.functions import (
         DPA4Functions,

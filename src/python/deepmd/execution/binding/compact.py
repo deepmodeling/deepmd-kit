@@ -10,7 +10,7 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.dpmodel.conditions.inputs import (
+from deepmd.dpmodel.conditions.charge_state import (
     bind_model_charge_spin,
 )
 from deepmd.dpmodel.neighbor.topology.requirements import (

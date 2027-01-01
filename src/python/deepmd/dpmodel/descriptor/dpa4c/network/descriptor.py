@@ -48,11 +48,11 @@ from torch.nn import (
 
 from deepmd.atomistic.charge_state import (
     CHARGE_STATE_WIDTH,
-    canonicalize_charge_spin,
     validate_charge_state,
 )
-from deepmd.dpmodel.conditions.inputs import (
+from deepmd.dpmodel.conditions.charge_state import (
     bind_model_charge_spin,
+    canonicalize_charge_spin,
 )
 from deepmd.dpmodel.definition.precision import (
     DEFAULT_PRECISION,
@@ -111,6 +111,7 @@ from deepmd.dpmodel.neighbor.environment.contact_clamp import (
     ContactClamp,
 )
 from deepmd.dpmodel.neighbor.environment.cutoff import (
+    C3CutoffEnvelope,
     resolve_block_cutoffs,
 )
 from deepmd.dpmodel.neighbor.local.exclusions import (
@@ -156,11 +157,11 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from deepmd.dpmodel.composition.evaluation.computation import (
-        RowExchange,
-    )
     from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
+    )
+    from deepmd.dpmodel.neighbor.local.ownership import (
+        RowExchange,
     )
     from deepmd.dpmodel.stats.samples import (
         StatCache,
@@ -540,7 +541,7 @@ class DescrptDPA4C(BaseDescriptor):
             if self.radial_modes > 0
             else None
         )
-        self.edge_envelope = radial.C3CutoffEnvelope(
+        self.edge_envelope = C3CutoffEnvelope(
             rcut=self.rcut,
             exponent=self._ENVELOPE_EXPONENT,
         )
@@ -609,7 +610,7 @@ class DescrptDPA4C(BaseDescriptor):
         )
         self.block_envelopes = ModuleList(
             [
-                radial.C3CutoffEnvelope(
+                C3CutoffEnvelope(
                     rcut=block_cutoff,
                     exponent=self._ENVELOPE_EXPONENT,
                 )

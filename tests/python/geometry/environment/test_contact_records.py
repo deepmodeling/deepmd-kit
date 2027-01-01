@@ -14,7 +14,7 @@ from deepmd.dpmodel.neighbor.environment.contact_clamp import (
     CONTACT_RESOLUTION,
     ContactClamp,
 )
-from deepmd.execution.kernels.matching.contact import (
+from deepmd.execution.kernels.graph.contact import (
     record_contacts,
     record_edges,
 )

@@ -15,10 +15,6 @@ from torch.nn import (
     ModuleList,
 )
 
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
-    has_local_mapping,
-)
 from deepmd.dpmodel.definition.precision import (
     PRECISION_DICT,
 )
@@ -58,6 +54,10 @@ from deepmd.dpmodel.neighbor.local.exclusions import (
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
+    has_local_mapping,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     mixed_slots,

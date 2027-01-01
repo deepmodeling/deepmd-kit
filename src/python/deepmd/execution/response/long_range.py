@@ -23,17 +23,19 @@ from deepmd.execution.binding.samples import (
     next_safe_prime,
 )
 from deepmd.execution.compile.capture import (
-    StateSlot,
     TensorProgram,
     _trace_mode,
-    bind_state,
-    module_slots,
     pme_mesh_regimes,
-    slot_values,
     topology_inputs,
 )
 from deepmd.execution.compile.fx import (
     stop_gradient,
+)
+from deepmd.execution.compile.state import (
+    StateSlot,
+    bind_state,
+    module_slots,
+    slot_values,
 )
 from deepmd.execution.geometry.topology import (
     flatten_topologies,

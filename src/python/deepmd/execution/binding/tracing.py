@@ -35,13 +35,14 @@ from deepmd.execution.binding.samples import (
     build_graph_sample,
 )
 from deepmd.execution.compile.capture import (
-    StateSlot,
     TensorProgram,
-    bind_state,
     has_module_hooks,
-    module_slots,
-    slot_values,
     topology_inputs,
+)
+from deepmd.execution.compile.state import (
+    StateSlot,
+    bind_state,
+    slot_values,
 )
 from deepmd.execution.geometry.frames import (
     GraphCall,
@@ -231,60 +232,6 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
         type(model),
         composition,
         contact_clamps,
-    )
-
-
-# A bias adjustment can replace a tensor even in a single-task model. A
-# composition can carry statistics on both the parent and its learned child.
-_TASK_BUFFER_NAMES = frozenset(
-    {
-        "out_bias",
-        "out_std",
-        "bias_atom_e",
-        "case_embd",
-        "vacuum_charge_spin",
-        "vacuum_spin",
-        "reference_charge_spin",
-    }
-)
-
-
-def branch_state_paths(models: tuple[torch.nn.Module, ...]) -> frozenset[str]:
-    """Find the parameter and buffer slots that differ across compatible branches."""
-    if len(models) < 2:
-        return frozenset()
-    bindings = [
-        {slot.path: slot.storage[slot.name] for slot in module_slots(model)[0]}
-        for model in models
-    ]
-    return frozenset(
-        name
-        for name in set().union(*bindings)
-        if any(branch.get(name) is not bindings[0].get(name) for branch in bindings[1:])
-    )
-
-
-def task_slots(
-    model: torch.nn.Module,
-    *,
-    joint: bool,
-    branch_paths: frozenset[str] = frozenset(),
-) -> tuple[StateSlot, ...]:
-    """Pass task-local state or every tensor for a joint derivative trace."""
-    slots, _ = module_slots(model)
-    if joint:
-        return slots
-    return tuple(
-        slot
-        for slot in slots
-        if slot.path in branch_paths
-        or slot.name in _TASK_BUFFER_NAMES
-        or (
-            slot.name in ("edges", "start")
-            and isinstance(
-                model.get_submodule(slot.path.rpartition(".")[0]), ContactClampDP
-            )
-        )
     )
 
 

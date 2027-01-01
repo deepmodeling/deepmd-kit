@@ -18,9 +18,11 @@ import numpy as np
 from deepmd.dpmodel.composition.evaluation.computation import (
     FeatureOutputs,
 )
+from deepmd.dpmodel.conditions.charge_state import (
+    require_calibration_charge_spin,
+)
 from deepmd.dpmodel.conditions.inputs import (
     folded_charge_state,
-    require_calibration_charge_spin,
 )
 from deepmd.dpmodel.definition.precision import (
     GLOBAL_NP_FLOAT_PRECISION,

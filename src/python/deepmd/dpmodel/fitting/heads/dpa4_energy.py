@@ -22,13 +22,15 @@ from deepmd.dpmodel.definition.precision import (
 from deepmd.dpmodel.definition.versions import (
     check_version_compatibility,
 )
-from deepmd.dpmodel.fitting.projection.invariant import (
-    InvarFitting,
-)
-from deepmd.dpmodel.fitting.projection.network import (
+from deepmd.dpmodel.fitting.projection.by_element import (
     ElementRows,
+)
+from deepmd.dpmodel.fitting.projection.conditioning import (
     fitting_input_width,
     fold_case_columns,
+)
+from deepmd.dpmodel.fitting.projection.invariant import (
+    InvarFitting,
 )
 from deepmd.dpmodel.nn.experts.configuration import (
     expert_counts,

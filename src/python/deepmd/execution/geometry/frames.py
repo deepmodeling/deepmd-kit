@@ -24,10 +24,12 @@ from deepmd.dpmodel.composition.evaluation.model import (
     model_output_kind,
     model_uses_bounded_neighbors,
 )
+from deepmd.dpmodel.conditions.charge_state import (
+    bind_model_charge_spin,
+)
 from deepmd.dpmodel.conditions.inputs import (
     _check_atom_conditions,
     bind_frame_parameters,
-    bind_model_charge_spin,
 )
 from deepmd.dpmodel.definition.precision import (
     coordinate_dtype,
@@ -72,6 +74,8 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.composition.evaluation.computation import (
         DirectValues,
+    )
+    from deepmd.dpmodel.neighbor.local.ownership import (
         RowExchange,
     )
     from deepmd.dpmodel.neighbor.topology.requirements import (

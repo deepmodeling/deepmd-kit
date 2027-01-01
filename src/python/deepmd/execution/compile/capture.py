@@ -29,6 +29,10 @@ from deepmd.execution.compile.fx import (
     differentiable_graph,
     graph_decompositions,
 )
+from deepmd.execution.compile.state import (
+    StateSlot,
+    module_slots,
+)
 from deepmd.execution.geometry.topology import (
     flatten_topologies,
 )
@@ -56,14 +60,6 @@ if TYPE_CHECKING:
 retain_saved_tensors = config.patch(donated_buffer=False)
 
 
-class StateSlot(NamedTuple):
-    """One live parameter or buffer, bound once per owning module."""
-
-    path: str
-    storage: dict[str, torch.Tensor]
-    name: str
-
-
 def has_module_hooks(*modules: torch.nn.Module) -> bool:
     """Whether any module carries a forward or backward autograd hook."""
     return any(
@@ -73,48 +69,6 @@ def has_module_hooks(*modules: torch.nn.Module) -> bool:
         or module._backward_pre_hooks
         for module in modules
     )
-
-
-def module_slots(
-    module: torch.nn.Module,
-) -> tuple[tuple[StateSlot, ...], tuple[str, ...]]:
-    """Bind every parameter and buffer slot on unique child modules.
-
-    Traversing ``named_modules`` visits each submodule once even when a
-    collection exposes multiple views, while ``remove_duplicate=False``
-    retains tied parameter and buffer attributes on distinct slots.
-    """
-    slots: list[StateSlot] = []
-    parameter_names: list[str] = []
-    for path, sub in module.named_modules():
-        for name, _ in sub.named_parameters(recurse=False, remove_duplicate=False):
-            qualified = f"{path}.{name}" if path else name
-            slots.append(StateSlot(qualified, sub._parameters, name))
-            parameter_names.append(qualified)
-        for name, _ in sub.named_buffers(recurse=False, remove_duplicate=False):
-            qualified = f"{path}.{name}" if path else name
-            slots.append(StateSlot(qualified, sub._buffers, name))
-    return tuple(slots), tuple(parameter_names)
-
-
-def slot_values(slots: tuple[StateSlot, ...]) -> tuple[torch.Tensor, ...]:
-    """Read the active branch after contact observation and bias updates."""
-    return tuple(slot.storage[slot.name] for slot in slots)
-
-
-@contextmanager
-def bind_state(
-    slots: tuple[StateSlot, ...], values: tuple[torch.Tensor, ...]
-) -> Iterator[None]:
-    """Bind FX inputs to the same module slots that supply runtime values."""
-    originals = slot_values(slots)
-    try:
-        for slot, value in zip(slots, values, strict=True):
-            slot.storage[slot.name] = value
-        yield
-    finally:
-        for slot, value in zip(slots, originals, strict=True):
-            slot.storage[slot.name] = value
 
 
 @contextmanager

@@ -12,17 +12,16 @@ import array_api_compat
 import torch
 
 from deepmd.atomistic.charge_state import (
-    CHARGE_OFFSET,
-    CHARGE_TABLE_ROWS,
-    MULTIPLICITY_TABLE_ROWS,
-    canonicalize_charge_spin,
     validate_charge_state,
 )
 from deepmd.dpmodel.assembly.sharing import (
     DESCRIPTOR_SHARING,
 )
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
+from deepmd.dpmodel.conditions.charge_state import (
+    CHARGE_OFFSET,
+    CHARGE_TABLE_ROWS,
+    MULTIPLICITY_TABLE_ROWS,
+    canonicalize_charge_spin,
 )
 from deepmd.dpmodel.definition.precision import (
     cast_precision,
@@ -52,6 +51,9 @@ from deepmd.dpmodel.elements.type_map import (
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
     frame_id_from_n_node,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
 )
 from deepmd.dpmodel.nn.layers.activation import (
     get_activation_fn,

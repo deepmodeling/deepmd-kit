@@ -18,7 +18,7 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.conditions.inputs import (
+from deepmd.dpmodel.conditions.charge_state import (
     bind_model_charge_spin,
 )
 from deepmd.dpmodel.fitting.projection.site_outputs import (
@@ -77,11 +77,11 @@ from deepmd.tensors.array_api import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.composition.evaluation.computation import (
-        RowExchange,
-    )
     from deepmd.dpmodel.composition.models.deep_spin import (
         SpinModelBase,
+    )
+    from deepmd.dpmodel.neighbor.local.ownership import (
+        RowExchange,
     )
     from deepmd.execution.geometry.frames import (
         GraphInputs,

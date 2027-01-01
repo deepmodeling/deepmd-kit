@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from deepmd.dpmodel.composition.evaluation.computation import (
+from deepmd.dpmodel.neighbor.local.ownership import (
     SiteExchange,
 )
 from deepmd.execution.exchange.local import (

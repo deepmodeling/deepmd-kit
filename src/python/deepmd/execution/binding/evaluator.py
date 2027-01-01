@@ -45,8 +45,10 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.composition.evaluation.computation import (
         Computation,
         DirectValues,
-        FrameExchange,
         Model,
+    )
+    from deepmd.dpmodel.neighbor.local.ownership import (
+        FrameExchange,
     )
     from deepmd.execution.binding.entry import (
         Program,
@@ -528,7 +530,7 @@ def _resolve(
     if observe is not None and observe == getattr(
         getattr(model, "atomic_model", None), "observe_contacts", None
     ):
-        from deepmd.execution.kernels.matching.contact import (
+        from deepmd.execution.kernels.graph.contact import (
             record_edges,
         )
 

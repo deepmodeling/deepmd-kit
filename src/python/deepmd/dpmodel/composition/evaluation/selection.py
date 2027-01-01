@@ -37,11 +37,13 @@ from deepmd.dpmodel.composition.terms.learned import (
     DPAtomicModel,
 )
 from deepmd.dpmodel.composition.terms.linear import (
-    DPZBLLinearEnergyAtomicModel,
     LinearEnergyAtomicModel,
 )
 from deepmd.dpmodel.composition.terms.pairtab import (
     PairTabAtomicModel,
+)
+from deepmd.dpmodel.composition.terms.switch import (
+    DPZBLLinearEnergyAtomicModel,
 )
 from deepmd.dpmodel.nn.state.module import (
     Module,

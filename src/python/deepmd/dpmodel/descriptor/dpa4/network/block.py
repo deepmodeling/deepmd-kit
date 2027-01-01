@@ -88,11 +88,11 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from deepmd.dpmodel.composition.evaluation.computation import (
-        RowExchange,
-    )
     from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
         EdgeCache,
+    )
+    from deepmd.dpmodel.neighbor.local.ownership import (
+        RowExchange,
     )
     from deepmd.dpmodel.nn.experts.routing import (
         UnitRoute,

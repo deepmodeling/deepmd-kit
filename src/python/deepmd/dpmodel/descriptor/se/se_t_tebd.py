@@ -16,9 +16,6 @@ import torch
 from deepmd.dpmodel.assembly.sharing import (
     DESCRIPTOR_SHARING,
 )
-from deepmd.dpmodel.composition.evaluation.computation import (
-    RowExchange,
-)
 from deepmd.dpmodel.compression.records import (
     load_splines,
     spline_variables,
@@ -52,17 +49,22 @@ from deepmd.dpmodel.descriptor.se.angles import (
     has_angular_mean,
 )
 from deepmd.dpmodel.descriptor.se.embedding import (
-    TabulatedSE,
     TypeEmbeddingBlock,
-    prepare_embedding_tables,
     remap_type_embedding,
     vacant_neighbor_types,
+)
+from deepmd.dpmodel.descriptor.se.tabulation import (
+    TabulatedSE,
+    prepare_embedding_tables,
 )
 from deepmd.dpmodel.neighbor.environment.matrix import (
     slot_env_mat,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.local.ownership import (
+    RowExchange,
 )
 from deepmd.dpmodel.neighbor.local.selection import (
     TypeSlots,

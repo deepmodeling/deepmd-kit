@@ -29,10 +29,12 @@ from deepmd.dpmodel.descriptor.dpa4.convolution.edge_cache import (
     EdgeCache,
     _edge_cache_from_arrays,
 )
-from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
+from deepmd.dpmodel.descriptor.dpa4.convolution.mixing import (
     DynamicRadialDegreeMixer,
-    SO2Convolution,
     SO2Linear,
+)
+from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
+    SO2Convolution,
 )
 from deepmd.dpmodel.descriptor.dpa4.equivariant.gating import (
     GatedActivation,

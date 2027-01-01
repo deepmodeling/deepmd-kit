@@ -23,11 +23,9 @@ from deepmd.dpmodel.composition.terms.linear import (
 )
 from deepmd.execution.binding.tracing import (
     GraphArguments,
-    branch_state_paths,
     model_program,
     model_structure_key,
     needs_joint_trace,
-    task_slots,
 )
 from deepmd.execution.compile.capture import (
     GraphCompiler,
@@ -35,8 +33,12 @@ from deepmd.execution.compile.capture import (
     input_signature,
     pme_mesh_regimes,
     retain_saved_tensors,
-    slot_values,
     trace_precision,
+)
+from deepmd.execution.compile.state import (
+    branch_state_paths,
+    slot_values,
+    task_slots,
 )
 from deepmd.execution.geometry.frames import (
     GraphCall,

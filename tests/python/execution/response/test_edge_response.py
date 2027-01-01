@@ -32,7 +32,7 @@ from deepmd.execution.kernels.device.nv.graph.triton_force import (
 from deepmd.execution.kernels.device.nv.launch.cutile_configs import (
     CUTILE_AVAILABLE,
 )
-from deepmd.execution.kernels.graph.force_virial import (
+from deepmd.execution.kernels.graph.frame_sum import (
     frame_scalar_sum,
     frame_scalar_sum_available,
 )

@@ -8,7 +8,7 @@ from typing import (
 import array_api_compat
 import torch
 
-from deepmd.dpmodel.descriptor.se.embedding import (
+from deepmd.dpmodel.descriptor.se.moments import (
     moment_input,
 )
 from deepmd.dpmodel.neighbor.local.edge_pairs import (

@@ -18,9 +18,11 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.dpmodel.descriptor.dpa4.convolution.mixing import (
+    SO2Linear,
+)
 from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
     SO2Convolution,
-    SO2Linear,
 )
 from deepmd.dpmodel.descriptor.dpa4.equivariant.gating import (
     GatedActivation,
@@ -798,7 +800,7 @@ def test_native_spin_magnetic_loss_matches_dense(
     not is_nvidia(backend_device_type()), reason="Requires an NVIDIA GPU"
 )
 def test_block_kernels_under_fp16_autocast(monkeypatch: pytest.MonkeyPatch) -> None:
-    from deepmd.dpmodel.descriptor.dpa4.convolution.so2 import (
+    from deepmd.dpmodel.descriptor.dpa4.convolution.mixing import (
         SO2Linear,
     )
     from deepmd.execution.kernels.device.nv.dpa4.triton.mixing.so2_block_gemm import (
