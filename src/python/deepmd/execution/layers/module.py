@@ -6,6 +6,9 @@ from collections.abc import (
     Iterable,
     Iterator,
 )
+from copy import (
+    deepcopy,
+)
 from itertools import (
     chain,
 )
@@ -213,12 +216,10 @@ def _weights(module: torch.nn.Module) -> dict[str, torch.Tensor]:
     return weights
 
 
-def share_parameters(target: torch.nn.Module, source: torch.nn.Module) -> None:
-    """Bind the registered weights of matching modules, preserving local state.
-
-    Each parameter slot keeps its position in the target. Replacing a module
-    instead would also replace its buffers, training mode and execution caches.
-    """
+def matching_weights(
+    target: torch.nn.Module, source: torch.nn.Module
+) -> dict[str, torch.Tensor]:
+    """Check the actual shared slots, including non-trainable weights."""
     weights = _weights(source)
     local = _weights(target)
     if weights.keys() != local.keys():
@@ -241,6 +242,24 @@ def share_parameters(target: torch.nn.Module, source: torch.nn.Module) -> None:
                 f"{tuple(current.shape)}, {current.dtype}, "
                 f"requires_grad={current.requires_grad}."
             )
+    return weights
+
+
+def share_parameters(target: torch.nn.Module, source: torch.nn.Module) -> None:
+    """Bind the registered weights of matching modules, preserving local state.
+
+    Each parameter slot keeps its position in the target. Replacing a module
+    instead would also replace its buffers, training mode and execution caches.
+    """
+    _bind_weights(target, matching_weights(target, source))
+
+
+def unshare_parameters(target: torch.nn.Module) -> None:
+    """Give a snapshot independent weights, retaining aliases within the snapshot."""
+    _bind_weights(target, deepcopy(_weights(target)))
+
+
+def _bind_weights(target: torch.nn.Module, weights: dict[str, torch.Tensor]) -> None:
     for module in target.modules():
         if isinstance(module, Module):
             module._clear_inference_weights()

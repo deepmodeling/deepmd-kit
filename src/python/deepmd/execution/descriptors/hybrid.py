@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from collections.abc import (
+    Iterator,
+)
 from typing import (
     Any,
     ClassVar,
@@ -46,6 +49,35 @@ class DescrptHybrid(DescriptorModule, DescrptHybridDP):
             self._child_cutoffs = bool(state_dict.pop(prefix + "_child_cutoffs", False))
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
+    def _shared_children(
+        self, source: "DescrptHybrid", level: int
+    ) -> Iterator[tuple[DescriptorModule, DescriptorModule]]:
+        """Pair child descriptors at corresponding positions in the hierarchy."""
+        if type(self) is not type(source):
+            raise TypeError("Only descriptors of the same type can share parameters.")
+        if level != 0:
+            raise NotImplementedError(
+                f"Hybrid descriptors support only shared_level=0, got {level}."
+            )
+        if len(self.descrpt_list) != len(source.descrpt_list):
+            raise ValueError(
+                "Shared hybrids require the same number of descriptors, "
+                f"got {len(self.descrpt_list)} and {len(source.descrpt_list)}."
+            )
+        return zip(self.descrpt_list, source.descrpt_list, strict=True)
+
+    def validate_sharing(self, source: "DescrptHybrid", level: int) -> None:
+        """Validate each child before sampling any task statistics."""
+        for child, base in self._shared_children(source, level):
+            validate = getattr(child, "validate_sharing", None)
+            if validate is not None:
+                validate(base, level)
+
+    def bind_calibration_parameters(self, source: "DescrptHybrid") -> None:
+        """Use each shared feature map for the corresponding child's calibration."""
+        for child, base in self._shared_children(source, 0):
+            child.bind_calibration_parameters(base)
+
     def share_params(
         self,
         base_class: Any,
@@ -54,11 +86,5 @@ class DescrptHybrid(DescriptorModule, DescrptHybridDP):
         resume: bool = False,
     ) -> None:
         """Share all child parameters in descriptor order."""
-        if type(self) is not type(base_class):
-            raise TypeError("Only descriptors of the same type can share parameters.")
-        if shared_level != 0:
-            raise NotImplementedError(
-                f"Hybrid descriptors support only shared_level=0, got {shared_level}."
-            )
-        for child, base in zip(self.descrpt_list, base_class.descrpt_list, strict=True):
+        for child, base in self._shared_children(base_class, shared_level):
             child.share_params(base, shared_level, model_prob=model_prob, resume=resume)

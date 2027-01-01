@@ -234,8 +234,14 @@ def ase_candidates(
     dst, src, images, shifts, distance
         Center indices, local neighbor indices, periodic source coordinates,
         integer cell shifts and search distances in ASE order within each row.
-        Phantom and out-of-cutoff candidates have infinite distance.
+        Padded atoms are absent. Out-of-cutoff candidates have infinite distance.
     """
+    # ASE tracks the maximum displacement of all cached positions. A
+    # nonfinite placeholder would prevent subsequent displacement rebuilds.
+    keep = None
+    if np.any(atype < 0):
+        keep = np.flatnonzero(atype >= 0)
+        positions = positions[keep]
     natoms = positions.shape[0]
     cell_3x3 = (
         np.zeros((3, 3), dtype=np.float64) if cell is None else cell.reshape(3, 3)
@@ -287,8 +293,9 @@ def ase_candidates(
         images += shifts @ cell_3x3
     dx, dy, dz = (images - positions.take(dst, axis=0)).T
     distance = np.sqrt(dx * dx + dy * dy + dz * dz)
-    valid = (atype[dst] >= 0) & (atype[src] >= 0) & (distance <= rcut)
-    distance[~valid] = np.inf
+    distance[~(distance <= rcut)] = np.inf
+    if keep is not None:
+        dst, src = keep[dst], keep[src]
     return dst, src, images, shifts, distance
 
 
@@ -323,6 +330,9 @@ def ase_image_edges(
         limit = None
     nf, nloc = atype.shape
     coords = np.asarray(coords, dtype=np.float64).reshape(nf, nloc, 3)
+    if not nf:
+        empty = np.empty(0, dtype=np.int64)
+        return ImageEdges(coords.reshape(0, 3), empty, empty, coords.reshape(0, 3))
     if box is not None:
         # Image priority is relative to the wrapped owners. Wrap in the
         # search precision to distinguish near ties before site expansion.

@@ -57,6 +57,9 @@ class GraphBatch:
     transient_neighbors: bool = False
     active_outputs: tuple[str, ...]
     domain: Domain | None = None
+    # Slices of a partially filled batch are transient. Validation follows
+    # the persistent cell and periodicity buffers that own those rows.
+    lattice_storage: tuple[torch.Tensor, torch.Tensor | None] | None = None
 
     def empty_domain(self) -> GraphBatch:
         """Keep one masked endpoint so a vacant rank joins every feature exchange."""
@@ -157,7 +160,7 @@ class MatrixGraph:
             for t in (self.n_node, *self.args[:-1])
         )
         if domain is not None:
-            self.generation += (self.n_local.data_ptr(), domain.n_global)
+            self.generation += (self.n_local.data_ptr(),)
 
     def initial_edge_count(self) -> int:
         return self.capacity

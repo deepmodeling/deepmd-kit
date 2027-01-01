@@ -64,8 +64,10 @@ def learning_rate_exp() -> list[Argument]:
         "steps otherwise."
     )
     doc_decay_rate = (
-        "Multiplier per interval in (0, 1]. Omit it to derive the multiplier "
-        "from the starting and target learning rates."
+        "Multiplier per interval in (0, 1]. With an explicit multiplier, "
+        "``stop_lr`` sets a lower bound. Otherwise the schedule derives the "
+        "multiplier using a target of at least ``min(1e-10, start_lr)``. A zero "
+        "target therefore does not force the last update's rate to zero."
     )
     doc_smooth = (
         "Apply exponential decay at every step, with ``decay_steps`` as the time "

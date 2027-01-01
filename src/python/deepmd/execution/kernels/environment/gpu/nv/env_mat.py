@@ -94,6 +94,26 @@ if TRITON_AVAILABLE:
         return w, dw
 
     @triton.jit
+    def _slot_geometry(coord, nlist, pid, n, nmask, nloc, nnei, nall):
+        """Mask both endpoints before subtracting vacant or virtual coordinates."""
+        f = pid // nloc
+        ci = (f * nall + pid % nloc) * 3
+        jj = tl.load(nlist + pid * nnei + n, mask=nmask, other=-1)
+        occupied = jj >= 0
+        cj = (f * nall + tl.where(occupied, jj, 0)) * 3
+        dx = tl.load(coord + cj, mask=occupied, other=0.0) - tl.where(
+            occupied, tl.load(coord + ci), 0.0
+        )
+        dy = tl.load(coord + cj + 1, mask=occupied, other=0.0) - tl.where(
+            occupied, tl.load(coord + ci + 1), 0.0
+        )
+        dz = tl.load(coord + cj + 2, mask=occupied, other=0.0) - tl.where(
+            occupied, tl.load(coord + ci + 2), 0.0
+        )
+        length = tl.sqrt(dx * dx + dy * dy + dz * dz)
+        return ci, cj, occupied, dx, dy, dz, tl.where(occupied, length, 1.0)
+
+    @triton.jit
     def _env_mat_fwd_kernel(
         coord_ptr,  # (nf, nall, 3)
         nlist_ptr,  # (nf, nloc, nnei) int
@@ -117,31 +137,12 @@ if TRITON_AVAILABLE:
     ):
         """One program per center; a lane per neighbor slot (padded to BLOCK_N)."""
         pid = tl.program_id(0)
-        f = pid // nloc
-        i = pid % nloc
         n = tl.arange(0, BLOCK_N)
         nmask = n < nnei
-
-        ci = (f * nall + i) * 3
-        cix = tl.load(coord_ptr + ci + 0)
-        ciy = tl.load(coord_ptr + ci + 1)
-        ciz = tl.load(coord_ptr + ci + 2)
-        ti = tl.load(atype_ptr + f * nloc + i)
-
-        jj = tl.load(nlist_ptr + pid * nnei + n, mask=nmask, other=-1)
-        m = jj >= 0
-        js = tl.where(m, jj, 0)
-        cj = (f * nall + js) * 3
-        cjx = tl.load(coord_ptr + cj + 0, mask=nmask, other=0.0)
-        cjy = tl.load(coord_ptr + cj + 1, mask=nmask, other=0.0)
-        cjz = tl.load(coord_ptr + cj + 2, mask=nmask, other=0.0)
-        dx = cjx - cix
-        dy = cjy - ciy
-        dz = cjz - ciz
-        length = tl.sqrt(dx * dx + dy * dy + dz * dz)
-        # invalid slots take L=1 to keep q finite; the zero switch nulls the raw
-        # quartet and the diff, so their contribution vanishes regardless.
-        lsafe = tl.where(m, length, 1.0)
+        ti = tl.load(atype_ptr + pid)
+        ci, cj, m, dx, dy, dz, lsafe = _slot_geometry(
+            coord_ptr, nlist_ptr, pid, n, nmask, nloc, nnei, nall
+        )
         q = lsafe + protection
         sw_raw, _ = _switch(lsafe, rcut_smth, rcut, sw_c, USE_EXP)
         w = tl.where(m, sw_raw, 0.0)
@@ -158,10 +159,9 @@ if TRITON_AVAILABLE:
         tl.store(sw_ptr + pid * nnei + n, w, mask=nmask)
 
         db = pid * nnei * 3 + n * 3
-        mf = tl.where(m, 1.0, 0.0)
-        tl.store(diff_ptr + db + 0, dx * mf, mask=nmask)
-        tl.store(diff_ptr + db + 1, dy * mf, mask=nmask)
-        tl.store(diff_ptr + db + 2, dz * mf, mask=nmask)
+        tl.store(diff_ptr + db + 0, dx, mask=nmask)
+        tl.store(diff_ptr + db + 1, dy, mask=nmask)
+        tl.store(diff_ptr + db + 2, dz, mask=nmask)
 
         if not RADIAL:
             inv_q2 = inv_q * inv_q
@@ -203,26 +203,12 @@ if TRITON_AVAILABLE:
         the slots, to the center coordinate (``-``).
         """
         pid = tl.program_id(0)
-        f = pid // nloc
-        i = pid % nloc
         n = tl.arange(0, BLOCK_N)
         nmask = n < nnei
-
-        ci = (f * nall + i) * 3
-        cix = tl.load(coord_ptr + ci + 0)
-        ciy = tl.load(coord_ptr + ci + 1)
-        ciz = tl.load(coord_ptr + ci + 2)
-        ti = tl.load(atype_ptr + f * nloc + i)
-
-        jj = tl.load(nlist_ptr + pid * nnei + n, mask=nmask, other=-1)
-        m = jj >= 0
-        js = tl.where(m, jj, 0)
-        cj = (f * nall + js) * 3
-        dx = tl.load(coord_ptr + cj + 0, mask=nmask, other=0.0) - cix
-        dy = tl.load(coord_ptr + cj + 1, mask=nmask, other=0.0) - ciy
-        dz = tl.load(coord_ptr + cj + 2, mask=nmask, other=0.0) - ciz
-        length = tl.sqrt(dx * dx + dy * dy + dz * dz)
-        lsafe = tl.where(m, length, 1.0)
+        ti = tl.load(atype_ptr + pid)
+        ci, cj, m, dx, dy, dz, lsafe = _slot_geometry(
+            coord_ptr, nlist_ptr, pid, n, nmask, nloc, nnei, nall
+        )
         q = lsafe + protection
         sw_raw, dsw_raw = _switch(lsafe, rcut_smth, rcut, sw_c, USE_EXP)
         w = tl.where(m, sw_raw, 0.0)
@@ -265,16 +251,13 @@ if TRITON_AVAILABLE:
         gdfx = tl.load(gdiff_ptr + db + 0, mask=nmask, other=0.0)
         gdfy = tl.load(gdiff_ptr + db + 1, mask=nmask, other=0.0)
         gdfz = tl.load(gdiff_ptr + db + 2, mask=nmask, other=0.0)
-        mf = tl.where(m, 1.0, 0.0)
-        gdx = (coef * dx + wq2 * gvx + gdfx) * mf
-        gdy = (coef * dy + wq2 * gvy + gdfy) * mf
-        gdz = (coef * dz + wq2 * gvz + gdfz) * mf
+        gdx = tl.where(m, coef * dx + wq2 * gvx + gdfx, 0.0)
+        gdy = tl.where(m, coef * dy + wq2 * gvy + gdfy, 0.0)
+        gdz = tl.where(m, coef * dz + wq2 * gvz + gdfz, 0.0)
         # scatter d(d = r_j - r_i): +grad to the neighbor row, -sum to the center.
-        smask = nmask & m
-        cj = (f * nall + js) * 3
-        tl.atomic_add(grad_ptr + cj + 0, gdx, mask=smask)
-        tl.atomic_add(grad_ptr + cj + 1, gdy, mask=smask)
-        tl.atomic_add(grad_ptr + cj + 2, gdz, mask=smask)
+        tl.atomic_add(grad_ptr + cj + 0, gdx, mask=m)
+        tl.atomic_add(grad_ptr + cj + 1, gdy, mask=m)
+        tl.atomic_add(grad_ptr + cj + 2, gdz, mask=m)
         tl.atomic_add(grad_ptr + ci + 0, -tl.sum(gdx, axis=0))
         tl.atomic_add(grad_ptr + ci + 1, -tl.sum(gdy, axis=0))
         tl.atomic_add(grad_ptr + ci + 2, -tl.sum(gdz, axis=0))
@@ -448,7 +431,10 @@ def _geometry(coord: Tensor, nlist: Tensor) -> tuple[Tensor, Tensor, Tensor, Ten
     cj = torch.gather(
         coord, 1, j.reshape(nf, nloc * nnei, 1).expand(-1, -1, 3)
     ).reshape(nf, nloc, nnei, 3)
-    d, length = edge_geometry(cj - ci[:, :, None, :])
+    occupied = mask[..., None]
+    d, length = edge_geometry(
+        torch.where(occupied, cj, 0.0) - torch.where(occupied, ci[:, :, None, :], 0.0)
+    )
     length = length.squeeze(-1)
     length_safe = torch.where(mask, length, torch.ones_like(length))
     return mask, j, d, length_safe
@@ -488,7 +474,7 @@ def _env_mat_reference(
     std = torch.where(real, stddev[safe_type], 1.0)
     return (
         (raw.to(coord.dtype) * occupied - avg) / std,
-        d.to(coord.dtype) * occupied,
+        d.to(coord.dtype),
         sw.to(coord.dtype) * occupied,
     )
 

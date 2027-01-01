@@ -5,9 +5,8 @@ The CUDA operator ``deepmd::dpa4_wigner_dense`` (see
 ``cpp/ops/torch/dpa4/gpu/nv/wigner_dense.cu``) turns edge quaternions into the packed
 block-diagonal pair ``(D_full, Dt_full)`` in one kernel. Every element of the
 packed matrix is a homogeneous polynomial of degree ``2 l`` in the unit
-quaternion; the tables built here fit those polynomials once per degree
-against the reference calculator and store them as one sparse element-major
-list, which the kernel evaluates in registers against a per-edge power table.
+quaternion. The kernel evaluates the reference coefficients in registers
+from a sparse element-major list and a per-edge power table.
 
 The kernel builds both outputs of shape (E, D, D) without materializing
 the monomial basis or an intermediate block matrix.
@@ -26,8 +25,13 @@ from typing import (
     Any,
 )
 
+import numpy as np
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
+    generate_monomials,
+    wigner_monomial_coefficients,
+)
 from deepmd.execution.kernels.dispatch import (
     bind_operator,
 )
@@ -36,9 +40,6 @@ from deepmd.execution.kernels.dpa4.gpu.nv import (
 )
 from deepmd.execution.kernels.dpa4.wigner_tables import (
     WignerTables,
-    monomial_exponents,
-    monomials,
-    wigner_samples,
 )
 
 __all__ = [
@@ -68,8 +69,8 @@ def wigner_dense_tables(lmax: int) -> WignerTables:
     """
     Sparse element-major polynomial tables of the packed Wigner pair.
 
-    Every block-diagonal element ``(l, r, c)`` is fitted on its own degree
-    ``2 l`` monomial basis and pruned to its structural nonzeros.
+    Every block-diagonal element ``(l, r, c)`` uses its own degree
+    ``2 l`` monomial basis, pruned to structural nonzeros.
 
     Parameters
     ----------
@@ -88,36 +89,27 @@ def wigner_dense_tables(lmax: int) -> WignerTables:
     cached = _DENSE_TABLE_CACHE.get(lmax)
     if cached is not None:
         return cached
-    q, d_full = wigner_samples(lmax, monomial_exponents(2 * lmax).shape[0])
-    n_fit = q.shape[0]
     dim = (lmax + 1) ** 2
-    elem_ptr = [0]
-    elem_pos: list[int] = []
-    coeffs: list[float] = []
-    monos: list[int] = []
-    for l in range(lmax + 1):
-        start = l * l
-        size = 2 * l + 1
-        block = d_full[:, start : start + size, start : start + size]
-        exps = monomial_exponents(2 * l)
-        sol = torch.linalg.lstsq(
-            monomials(q, exps), block.reshape(n_fit, -1)
-        ).solution.cpu()  # (M_2l, size * size)
-        for r in range(size):
-            for c in range(size):
-                column = sol[:, r * size + c]
-                for m in torch.nonzero(column.abs() > _PRUNE_TOL).flatten().tolist():
-                    a, b, cc, d = (int(v) for v in exps[m])
-                    coeffs.append(float(column[m]))
-                    monos.append(a | (b << 8) | (cc << 16) | (d << 24))
-                elem_pos.append((start + r) * dim + (start + c))
-                elem_ptr.append(len(coeffs))
+    counts = []
+    positions = []
+    coeffs = []
+    monos = []
+    for degree in range(lmax + 1):
+        block = wigner_monomial_coefficients(degree)
+        rows, terms = np.nonzero(np.abs(block) > _PRUNE_TOL)
+        counts.append(np.bincount(rows, minlength=len(block)))
+        axes = np.arange(degree**2, (degree + 1) ** 2, dtype=np.int32)
+        positions.append((axes[:, None] * dim + axes).ravel())
+        coeffs.append(block[rows, terms])
+        powers = np.asarray(generate_monomials(4, 2 * degree), dtype=np.int32)
+        packed = powers @ np.array([1, 1 << 8, 1 << 16, 1 << 24], dtype=np.int32)
+        monos.append(packed[terms])
 
     tables = WignerTables(
-        torch.tensor(elem_ptr, dtype=torch.int32, device="cpu"),
-        torch.tensor(elem_pos, dtype=torch.int32, device="cpu"),
-        torch.tensor(coeffs, dtype=torch.float32, device="cpu"),
-        torch.tensor(monos, dtype=torch.int32, device="cpu"),
+        torch.from_numpy(np.cumsum(np.concatenate([[0], *counts]), dtype=np.int32)),
+        torch.from_numpy(np.concatenate(positions)),
+        torch.from_numpy(np.concatenate(coeffs, dtype=np.float32)),
+        torch.from_numpy(np.concatenate(monos)),
     )
     if tables.cacheable:
         _DENSE_TABLE_CACHE[lmax] = tables

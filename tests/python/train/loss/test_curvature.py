@@ -62,6 +62,12 @@ def test_projected_hessian_matches_full_mse() -> None:
         actual_grad = torch.autograd.grad(value, h, retain_graph=True)[0]
         torch.testing.assert_close(actual_grad, expected_grad)
 
+        labels["frame_mask"] = torch.zeros_like(mask[:, 0])
+        value, metrics = loss(5e-4, 3 if flat else 2, pred, labels)
+        assert value == 0 and metrics["rmse_hvp"].isnan()
+        (gradient,) = torch.autograd.grad(value, h, retain_graph=True)
+        torch.testing.assert_close(gradient, torch.zeros_like(h))
+
 
 @pytest.mark.parametrize("loss_func", ["mse", "mae"])
 def test_full_hessian_excludes_both_pair_axes(loss_func: str) -> None:

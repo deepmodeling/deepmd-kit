@@ -67,7 +67,7 @@ def _period_of_z(z: int) -> int:
 
 
 def _group_of_z(z: int) -> int:
-    """Return the IUPAC group, assigning all lanthanides and actinides to 3."""
+    """Encode La-Lu and Ac-Lr as group 3 for this prior."""
     period = _period_of_z(z)
     if period == 1:
         return 1 if z == 1 else 18
@@ -148,7 +148,7 @@ def element_descriptors(type_map: Sequence[str]) -> np.ndarray:
 def standardize_descriptors(
     descriptors: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Standardize descriptor columns over the elements of a type map.
+    """Standardize descriptor columns over the supplied rows.
 
     Parameters
     ----------

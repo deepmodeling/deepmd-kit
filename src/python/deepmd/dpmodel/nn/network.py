@@ -22,6 +22,7 @@ from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
     to_numpy_array,
+    xp_asarray_nodetach,
     xp_erf,
     xp_sigmoid,
 )
@@ -33,6 +34,9 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
     ExpertWeights,
+)
+from deepmd.dpmodel.nn.experts import (
+    expert_counts,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -117,6 +121,23 @@ def softplus_t(x: Array) -> Array:
     exp_neg_abs = xp.exp(xp.where(positive, -x, x))
     tail = xp.log1p(exp_neg_abs)
     return xp.where(positive, x + tail, tail)
+
+
+def split_pair(pair: Any) -> tuple[Any, Any]:
+    """Split equal channel groups with a single backward concatenation."""
+    xp = array_api_compat.array_namespace(pair)
+    shape = (*pair.shape[:-1], 2, pair.shape[-1] // 2)
+    left, right = xp.unstack(xp.reshape(pair, shape), axis=-2)
+    return left, right
+
+
+class SwiGLU(NativeOP):
+    """Point-wise SwiGLU on the last feature axis."""
+
+    def call(self, inputs: Any) -> Any:
+        # Split the 2H channels into equal gate and value groups.
+        gate, value = split_pair(inputs)
+        return gate * xp_sigmoid(gate) * value
 
 
 class Identity(NativeOP):
@@ -224,7 +245,10 @@ class NativeLayer(WeightedLayer):
         self.activation_function = (
             activation_function if activation_function is not None else "none"
         )
-        if canonical_activation(self.activation_function) not in VALID_ACTIVATION:
+        activation = canonical_activation(self.activation_function)
+        if activation == "silut":
+            silu_transition(self.activation_function)
+        if activation not in VALID_ACTIVATION:
             raise ValueError(
                 f"Unsupported activation function {self.activation_function!r}."
             )
@@ -322,15 +346,24 @@ class NativeLayer(WeightedLayer):
             )
         xp = array_api_compat.array_namespace(x)
         device = array_api_compat.device(x)
-        w = xp.asarray(self.w[...], device=device)
+        w = xp_asarray_nodetach(xp, self.w[...], device=device)
         y = xp.matmul(x, w)
         if self.b is not None:
-            y = y + xp.asarray(self.b[...], device=device)
+            y = y + xp_asarray_nodetach(xp, self.b[...], device=device)
         return self._activate(x, y)
 
-    def _activate(self, x: Array, y: Array) -> Array:
+    def _activate(self, x: Array, y: Array, timestep: Array | None = None) -> Array:
         """Apply the activation, timestep, and residual to the affine output."""
-        return self.add_residual(x, self._activated_branch(x, y))
+        branch = self._activated_branch(x, y)
+        if self.idt is not None:
+            if timestep is None:
+                timestep = xp_asarray_nodetach(
+                    array_api_compat.array_namespace(x),
+                    self.idt,
+                    device=array_api_compat.device(x),
+                )
+            branch = branch * timestep
+        return self.add_residual(x, branch)
 
     def add_residual(self, x: Array, y: Array) -> Array:
         """Add the identity or duplicated input to the scaled activated branch."""
@@ -349,17 +382,20 @@ class NativeLayer(WeightedLayer):
         if y.dtype != x.dtype:
             # NumPy matrix multiplication can promote bfloat16 inputs.
             y = xp.astype(y, x.dtype)
-        y = get_activation_fn(self.activation_function)(y)
-        if self.idt is not None:
-            y = y * xp.asarray(self.idt, device=array_api_compat.device(x))
-        return y
+        return get_activation_fn(self.activation_function)(y)
 
 
 def silu_transition(name: str) -> tuple[float, float, float]:
     """Return the threshold, slope and value for a smooth SiLU-to-tanh join."""
     _, separator, value = name.partition(":")
-    threshold = float(value) if separator else 3.0
-    sigmoid = 1.0 / (1.0 + math.exp(-threshold))
+    try:
+        threshold = float(value) if separator else 3.0
+    except ValueError as exc:
+        raise ValueError(f"Expected a numeric SiLU threshold in {name!r}.") from exc
+    if not math.isfinite(threshold):
+        raise ValueError(f"Expected a finite SiLU threshold in {name!r}.")
+    tail = math.exp(-abs(threshold))
+    sigmoid = (1.0 if threshold >= 0 else tail) / (1.0 + tail)
     value = threshold * sigmoid
     return threshold, sigmoid + value * (1.0 - sigmoid), value
 
@@ -483,7 +519,7 @@ class LayerNorm(WeightedLayer):
     def __init__(
         self,
         num_in: int,
-        eps: float = 1e-5,
+        eps: float | None = 1e-5,
         uni_init: bool = True,
         trainable: bool = True,
         precision: str = DEFAULT_PRECISION,
@@ -492,7 +528,9 @@ class LayerNorm(WeightedLayer):
         _variables: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(trainable, precision)
-        self.eps = eps
+        self.eps = 1e-5 if eps is None else eps
+        if not np.isfinite(self.eps) or self.eps <= 0:
+            raise ValueError(f"LayerNorm requires a finite positive eps, got {eps}.")
         self.num_in = num_in
         prec = PRECISION_DICT[precision.lower()]
         if _variables is not None:
@@ -554,8 +592,12 @@ class LayerNorm(WeightedLayer):
         return self.w.shape[0]
 
     def call(self, x: Array) -> Array:
-        """Normalize the last axis and apply learned scale and shift."""
+        """Normalize half-precision features in FP32 and round after the affine map."""
         xp = array_api_compat.array_namespace(x)
+        dtype = x.dtype
+        promote = is_half_precision(dtype)
+        if promote:
+            x = xp.astype(x, xp.float32)
         # An empty batch has no moments to compute. Keep the affine map
         # connected so that its parameters receive empty sums as gradients.
         if any(isinstance(d, int) and d == 0 for d in x.shape[:-1]):
@@ -564,7 +606,8 @@ class LayerNorm(WeightedLayer):
             mean = xp.mean(x, axis=-1, keepdims=True)
             var = xp.var(x, axis=-1, keepdims=True)
             x_normalized = (x - mean) / xp.sqrt(var + self.eps)
-        return x_normalized * self.w + self.b
+        result = x_normalized * self.w + self.b
+        return xp.astype(result, dtype) if promote else result
 
 
 class NativeNet(NativeOP):
@@ -810,7 +853,6 @@ class FittingNet(EmbeddingNet):
             _layers=_layers,
         )
         self.out_dim = out_dim
-        self.bias_out = bias_out
         if _layers is None:
             self.layers.append(
                 self._make_layer(
@@ -825,6 +867,11 @@ class FittingNet(EmbeddingNet):
                     trainable=flags[-1],
                 )
             )
+
+    @property
+    def bias_out(self) -> bool:
+        """Whether the final projection includes a bias."""
+        return self.layers[-1].b is not None
 
     def serialize(self) -> dict:
         """Preserve the fitting network's configured precision alias."""
@@ -923,7 +970,7 @@ class ExpertFittingNet(ExpertContainer, FittingNet):
     layer_cls = ExpertLayer
 
     def __init__(self, *args: Any, experts: Sequence[int], **kwargs: Any) -> None:
-        self.experts = [int(n) for n in experts]
+        self.experts = expert_counts(experts)
         super().__init__(*args, **kwargs)
 
     def _make_layer(self, num_in: int, num_out: int, **kwargs: Any) -> ExpertLayer:

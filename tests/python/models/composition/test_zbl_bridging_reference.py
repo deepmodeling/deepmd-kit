@@ -61,6 +61,7 @@ def test_bridged_energies_and_portable_records(tmp_path: Path) -> None:
     """Check the analytical energy against all open-boundary pairs and reload .dp."""
     from deepmd.dpmodel.serialization import (
         save_dp_model,
+        serialize_model,
     )
     from deepmd.infer import (
         DeepPot,
@@ -127,7 +128,7 @@ def test_bridged_energies_and_portable_records(tmp_path: Path) -> None:
     )
 
     path = str(tmp_path / "bridged.dp")
-    save_dp_model(path, {"model": model.serialize()})
+    save_dp_model(path, serialize_model(model))
     with DeepPot(path) as potential:
         total, _, _, atomic_energy, _ = potential.eval(
             coord, box, atype[0], atomic=True

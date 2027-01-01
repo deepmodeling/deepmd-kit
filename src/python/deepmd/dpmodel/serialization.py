@@ -42,8 +42,8 @@ def model_constants(model: Any) -> dict[str, Any]:
     values alongside the dimensions, so consumers can use the interface
     without constructing the model or transferring weights.
     """
-    from deepmd.dpmodel.array_api import (
-        to_numpy_array,
+    from deepmd.dpmodel.conditions import (
+        frame_default_values,
     )
     from deepmd.dpmodel.model.base_model import (
         get_property_var_name,
@@ -53,11 +53,6 @@ def model_constants(model: Any) -> dict[str, Any]:
     from deepmd.dpmodel.neighbor.graph.selection import (
         needs_ranked_view,
     )
-
-    def values(default: Any) -> list[float] | None:
-        if default is None:
-            return None
-        return to_numpy_array(default).tolist()
 
     variable = get_property_var_name(model)
     metadata = {
@@ -71,12 +66,12 @@ def model_constants(model: Any) -> dict[str, Any]:
         "dim_fparam": model.get_dim_fparam(),
         "dim_aparam": model.get_dim_aparam(),
         "has_default_fparam": model.has_default_fparam(),
-        "default_fparam": values(model.get_default_fparam()),
+        "default_fparam": frame_default_values(model.get_default_fparam()),
         "is_spin": model.has_spin(),
         "has_grid": model.has_grid(),
         "dim_chg_spin": model.get_dim_chg_spin(),
         "has_chg_spin_ebd": model.has_chg_spin_ebd(),
-        "default_chg_spin": values(model.get_default_chg_spin()),
+        "default_chg_spin": frame_default_values(model.get_default_chg_spin()),
         "var_name": variable,
         "task_dim": model.get_task_dim() if variable is not None else None,
         "intensive": model.get_intensive() if variable is not None else False,
@@ -180,6 +175,31 @@ def read_saved_min_nbor_dist(model: Any | None, model_dict: dict) -> float | Non
         if source is not None and (value := source.get("min_nbor_dist")) is not None:
             return float(value)
     return None
+
+
+def serialize_model(model: "BaseModel", model_def_script: dict | None = None) -> dict:
+    """Record a live model's weights, neighborhood and minimum neighbor distance.
+
+    Pass the returned record to :func:`save_dp_model` or :func:`deserialize_model`.
+    The inner weights alone omit the choice between a full neighborhood and
+    selection limits. Unmarked records retain the legacy neighborhood.
+    """
+    from deepmd.dpmodel.model.base_model import (
+        model_uses_bounded_neighbors,
+    )
+
+    if model_def_script is None and (script := model.get_model_def_script()):
+        model_def_script = json.loads(script)
+    record = {
+        "model": model.serialize(),
+        "model_def_script": model_def_script,
+        "lower_input_kind": "graph",
+        "bounded_neighbors": model_uses_bounded_neighbors(model),
+    }
+    minimum = model.get_min_nbor_dist()
+    if minimum is not None:
+        record["min_nbor_dist"] = float(minimum)
+    return record
 
 
 def deserialize_model(record: dict) -> "BaseModel":
@@ -314,13 +334,19 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
         raise ValueError(f"Unknown filename extension: {filename_extension}")
 
 
-def load_dp_model(filename: str) -> dict:
+def load_dp_model(
+    filename: str, *, metadata_only: Callable[[dict], bool] | None = None
+) -> dict:
     """Load a DP model from a file in the native format.
 
     Parameters
     ----------
     filename : str
         The filename to load from.
+    metadata_only : callable, optional
+        Called with the HDF5 declaration before reading any arrays. If true,
+        the record retains dataset paths in place of variable values. YAML
+        records always include their inline weights.
 
     Returns
     -------
@@ -331,7 +357,10 @@ def load_dp_model(filename: str) -> dict:
     if filename_extension == ".dp":
         with h5py.File(filename, "r") as f:
             model_dict = json.loads(f.attrs["json"])
-            model_dict = traverse_model_dict(model_dict, lambda x: _read_variable(f[x]))
+            if metadata_only is None or not metadata_only(model_dict):
+                model_dict = traverse_model_dict(
+                    model_dict, lambda x: _read_variable(f[x])
+                )
     elif filename_extension in {".yaml", ".yml"}:
         with open(filename) as f:
             model_dict = yaml.safe_load(f)

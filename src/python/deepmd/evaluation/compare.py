@@ -9,6 +9,9 @@ import logging
 from contextlib import (
     nullcontext,
 )
+from dataclasses import (
+    replace,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -73,6 +76,18 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 
+def _readout_name(model: DeepEval) -> str:
+    kind = model.output_kind
+    if kind == "ener":
+        return "energy"
+    if kind in ("density", "population"):
+        return kind
+    readout = model.output_def.readout(kind)
+    if readout is None:
+        raise ValueError(f"Expected a reduced output for {kind!r}.")
+    return readout.field.name
+
+
 def build_tester(
     model: DeepEval, *, atomic: bool, symm_virial: bool = False
 ) -> ModelTester:
@@ -89,36 +104,29 @@ def build_tester(
     inputs: dict[str, Any] = {
         "predict": model.predict,
         "conditions": model_conditions(model),
-        "atomic": atomic,
-        "model": model.model_path,
-        "source_file": model.session.source_file,
-        "head": model.head,
-        "uniform_charge_spin": model.requires_uniform_charge_spin,
-        "output_kind": kind,
     }
     if kind == "ener":
         return EnergyTester(
             **inputs,
-            readout="energy",
+            atomic=atomic,
             has_spin=model.has_spin,
-            has_hessian=model.has_hessian,
             available_outputs=model.available_outputs,
             symm_virial=symm_virial,
         )
     if kind == "density":
-        return DensityTester(**inputs, readout="density")
+        return DensityTester(**inputs)
     if kind == "population":
-        return PopulationTester(**inputs, readout="population")
+        return PopulationTester(**inputs)
 
     readout = model.output_def.readout(kind)
     if readout is None:
         raise ValueError(f"Expected a reduced output for {kind!r}.")
     field, site, frame = readout
-    inputs["readout"] = field.name
     if kind in ("dipole", "polar"):
         tensor = DipoleTester if kind == "dipole" else PolarTester
         return tensor(
             **inputs,
+            atomic=atomic,
             label=f"atom_{field.name}" if atomic else field.name,
             output=site if atomic else frame,
             ndof=field.size,
@@ -127,7 +135,13 @@ def build_tester(
         )
     if kind in ("dos", "property"):
         vector = DosTester if kind == "dos" else PropertyTester
-        return vector(**inputs, label=frame, atomic_label=site, width=field.size)
+        return vector(
+            **inputs,
+            atomic=atomic,
+            label=frame,
+            atomic_label=site,
+            width=field.size,
+        )
     raise ValueError(f"Testing is not supported for output kind {kind!r}.")
 
 
@@ -198,10 +212,20 @@ def evaluate_dataset(
         tester = build_tester(evaluator, atomic=atomic, symm_virial=symm_virial)
         if symm_virial:
             log.info("Comparing the symmetric parts of the virial and stress tensors.")
-        return tester.evaluate(
+        result = tester.evaluate(
             systems,
             type_map=evaluator.get_type_map(),
             shuffle_test=shuffle_test,
             numb_test=numb_test,
             detail_file=detail_file,
+            uniform_charge_spin=evaluator.requires_uniform_charge_spin,
+            hessian_output=evaluator.has_hessian,
+            model_input=evaluator.session.source_file or evaluator.model_path,
+        )
+        return replace(
+            result,
+            model=evaluator.model_path,
+            head=evaluator.head,
+            output_kind=evaluator.output_kind,
+            readout=_readout_name(evaluator),
         )

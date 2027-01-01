@@ -1,14 +1,21 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """DPA4 models with active projections and their inversion symmetry."""
 
+import numpy as np
 import torch
 
+from deepmd.execution.descriptors.dpa4 import (
+    DescrptDPA4,
+)
 from deepmd.execution.runtime import (
     env,
 )
 
 from ...cases.data.neighbor_lists import (
     TestCaseSingleFrameWithNlist,
+)
+from ...cases.models.dpa4 import (
+    jitter_zero_arrays,
 )
 
 
@@ -28,6 +35,15 @@ class DPA4Frame(TestCaseSingleFrameWithNlist):
             torch.tensor(self.nlist, dtype=torch.int64, device=self.device),
             torch.tensor(self.mapping, dtype=torch.int64, device=self.device),
         )
+
+
+def message_sensitive_descriptor(
+    descriptor: DescrptDPA4, seed: int = 99
+) -> DescrptDPA4:
+    """Perturb zero-initialized residuals so predictions respond to neighbor edges."""
+    device = next(descriptor.parameters()).device
+    data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(seed))
+    return DescrptDPA4.deserialize(data).to(device).train(descriptor.training)
 
 
 @torch.no_grad()

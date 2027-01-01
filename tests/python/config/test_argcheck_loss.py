@@ -51,6 +51,8 @@ def test_hvp_options() -> None:
 
 def test_residual_weights_and_scales() -> None:
     schema = loss_args()
+    with pytest.raises(ValueError, match=r"loss_func.*mse"):
+        schema.check({"loss": {"loss_func": "mae", "use_huber": True}})
     for key, invalid in (
         ("start_pref_e", -1.0),
         ("limit_pref_f", False),

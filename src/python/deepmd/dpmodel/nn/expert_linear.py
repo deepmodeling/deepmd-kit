@@ -51,6 +51,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.binding import (
     set_parameter,
 )
+from deepmd.dpmodel.nn.experts import (
+    expert_counts,
+)
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
 )
@@ -61,24 +64,28 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-#: Attributes that only a map with element increments or experts holds.
-MAP_EXPERT_ATTRS: tuple[str, ...] = (
-    "element_weight",
-    "element_bias",
-    "expert_weight",
-    "expert_bias",
-)
+#: An expert map retains the plain map's keys. Task increments are indexed
+#: by map within the component. Only routed experts use a task embedding.
+_TASK_ATTRS = ("task_weight", "task_bias")
+_ELEMENT_ATTRS = ("element_weight", "element_bias")
+_ROUTED_ATTRS = ("expert_weight", "expert_bias")
+MAP_EXPERT_ATTRS = (*_ELEMENT_ATTRS, *_ROUTED_ATTRS)
+_ROUTER_ATTRS = (*_ROUTED_ATTRS, "adam_task_embedding", "expert_router")
 
-#: An MoE model retains the plain model's keys and adds parameters identified
-#: by these path segments. An index follows task_weight or task_bias and a
-#: parameter name follows expert_router.
-EXPERT_PARAMETER_NAMES: tuple[str, ...] = (
-    "task_weight",
-    "task_bias",
-    *MAP_EXPERT_ATTRS,
-    "adam_task_embedding",
-    "expert_router",
-)
+
+def expert_parameter_names(moe: dict[str, Any] | None) -> set[str]:
+    """Return parameter path segments declared by a normalized MoE configuration."""
+    if moe is None:
+        return set()
+    names = set(_TASK_ATTRS)
+    if moe["element"]:
+        names.update(_ELEMENT_ATTRS)
+    if moe["n_experts"]:
+        names.update(_ROUTER_ATTRS)
+    return names
+
+
+EXPERT_PARAMETER_NAMES = (*_TASK_ATTRS, *_ELEMENT_ATTRS, *_ROUTER_ATTRS)
 
 
 def is_expert_parameter(name: str) -> bool:
@@ -132,10 +139,9 @@ def chunk_weights(
     """
     Weights of the expert maps of one unit for every chunk of rows.
 
-    The shared weights, the task increments and the element increments of all
-    maps are joined into one table with a row per element slot, so the terms
-    of a slot are summed once for the unit; every map then takes the rows of
-    its chunks and adds its experts at the coefficients of the chunks.
+    Each map gathers only the element increments of the requested chunks.
+    The shared and task terms broadcast over chunks. Expert coefficients
+    multiply the flattened expert bank in a single product per parameter.
 
     Parameters
     ----------
@@ -164,68 +170,40 @@ def chunk_weights(
     def parameter(value: Any) -> Any:
         return xp_asarray_nodetach(xp, value[...], device=device)
 
-    def joined(values: list[Any], leading: int) -> Any:
-        """Arrays flattened behind their leading axes and joined along the last."""
-        return xp.concat(
-            [xp.reshape(v, (*v.shape[:leading], -1)) for v in values], axis=-1
-        )
+    if chunk_slot is not None:
+        # Slot zero has no increment. Its gather index must still be valid.
+        indices = xp.clip(chunk_slot, min=1) - 1
+        active = chunk_slot != 0
 
-    # === Step 1. Terms of every weight and bias, in the order of the maps ===
-    terms = []
-    for layer, (task_weight, task_bias) in zip(maps, task, strict=True):
-        terms.append(
-            (
-                parameter(layer._plain_weight()),
-                task_weight,
-                layer.element_weight,
-                layer.expert_weight,
+    def combine(shared: Any, increment: Any, elements: Any, experts: Any) -> Any:
+        shared = parameter(shared)
+        value = (shared + increment)[None, ...]
+        if chunk_slot is not None and elements is not None:
+            mask = xp.reshape(active, active.shape + (1,) * shared.ndim)
+            value = xp.where(
+                mask, value + xp.take(parameter(elements), indices, axis=0), value
             )
-        )
-        if layer.has_bias():
-            terms.append(
-                (
-                    parameter(layer._plain_bias()),
-                    task_bias,
-                    layer.element_bias,
-                    layer.expert_bias,
-                )
-            )
-
-    # === Step 2. Shared, task and element terms of every element slot ===
-    table = (joined([t[0] for t in terms], 0) + joined([t[1] for t in terms], 0))[
-        None, :
-    ]
-    by_slot = chunk_slot is not None and terms[0][2] is not None
-    if by_slot:
-        # Slot 0 adds no increment; the other slots take their own.
-        own = joined([parameter(t[2]) for t in terms], 1)
-        table = table + xp.concat([xp.zeros_like(own[:1, :]), own], axis=0)
-
-    # === Step 3. Terms of every chunk ===
-    values = []
-    offset = 0
-    for shared, _, _, experts in terms:
-        size = math.prod(shared.shape)
-        value = table[:, offset : offset + size]
-        offset += size
-        if by_slot:
-            value = xp.take(value, chunk_slot, axis=0)
         if experts is not None:
-            bank = xp.reshape(parameter(experts), (experts.shape[0], size))
-            value = value + xp_matmul(
-                xp.astype(chunk_coeff, bank.dtype, copy=False), bank
-            )
-        if value.dtype != shared.dtype:
-            value = xp.astype(value, shared.dtype)
-        values.append(xp.reshape(value, (value.shape[0], *shared.shape)))
+            bank = xp.reshape(parameter(experts), (experts.shape[0], -1))
+            mixed = xp_matmul(xp.astype(chunk_coeff, bank.dtype, copy=False), bank)
+            value = value + xp.reshape(mixed, (mixed.shape[0], *shared.shape))
+        return xp.astype(value, shared.dtype, copy=False)
 
-    remaining = iter(values)
-    return [
-        ChunkWeights(
-            next(remaining), next(remaining) if layer.has_bias() else None, chunk
+    weights = []
+    for layer, (task_weight, task_bias) in zip(maps, task, strict=True):
+        weight = combine(
+            layer._plain_weight(),
+            task_weight,
+            layer.element_weight,
+            layer.expert_weight,
         )
-        for layer in maps
-    ]
+        bias = None
+        if layer.has_bias():
+            bias = combine(
+                layer._plain_bias(), task_bias, layer.element_bias, layer.expert_bias
+            )
+        weights.append(ChunkWeights(weight, bias, chunk))
+    return weights
 
 
 class ExpertWeights:
@@ -267,31 +245,24 @@ class ExpertWeights:
         self, *args: Any, n_experts: int = 0, n_elements: int = 0, **kwargs: Any
     ) -> None:
         super().__init__(*args, **kwargs)
-        self._init_experts(n_experts, n_elements, kwargs.get("_variables"))
+        self.n_experts, self.n_elements = expert_counts((n_experts, n_elements))
+        self._bind_increments(kwargs.get("_variables"))
 
-    def _init_experts(
-        self,
-        n_experts: int,
-        n_elements: int,
-        variables: dict[str, Any] | None,
-    ) -> None:
-        """Bind each declared increment from a record or initialize it to zero."""
-        self.n_experts = int(n_experts)
-        self.n_elements = int(n_elements)
-        if self.n_experts < 0 or self.n_elements < 0:
-            raise ValueError(
-                "`n_experts` and `n_elements` are non-negative; got "
-                f"{self.n_experts} and {self.n_elements}"
-            )
+    def _bind_increments(self, variables: dict[str, Any] | None) -> None:
+        """Only freshly initialized maps start with zero increments."""
         shapes = expert_shapes(self.n_experts, self.n_elements, *self.task_shapes())
         dtype = PRECISION_DICT[self.precision.lower()]
         for name in MAP_EXPERT_ATTRS:
+            if variables is not None and (name in shapes) != (name in variables):
+                problem = "Missing" if name in shapes else "Unexpected"
+                raise ValueError(f"{problem} increment {type(self).__name__}.{name}.")
             value = None
             if name in shapes:
-                if variables is not None and name in variables:
-                    value = self._expert_array(name, variables[name], shapes[name])
-                else:
-                    value = np.zeros(shapes[name], dtype=dtype)
+                value = (
+                    np.zeros(shapes[name], dtype=dtype)
+                    if variables is None
+                    else self._expert_array(name, variables[name], shapes[name])
+                )
             self._set_expert_weight(name, value)
 
     def _expert_array(
@@ -512,21 +483,12 @@ class ExpertWeights:
         """Restore a complete expert map, including every declared increment."""
         if data["@class"] != cls.__name__:
             raise ValueError(f"Invalid class for {cls.__name__}: {data['@class']}")
-        layer = super().deserialize({**data, "@class": cls.PLAIN.__name__})
-        for name in MAP_EXPERT_ATTRS:
-            if getattr(layer, name) is not None and name not in data["@variables"]:
-                raise ValueError(f"Missing declared increment {cls.__name__}.{name}.")
-        return layer
+        return super().deserialize({**data, "@class": cls.PLAIN.__name__})
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        """Load declared increments present in the record and leave others intact."""
+        """Restore the shared map and its declared increments together."""
         super()._load_variables(variables)
-        for name in MAP_EXPERT_ATTRS:
-            current = getattr(self, name)
-            if current is not None and name in variables:
-                self._set_expert_weight(
-                    name, self._expert_array(name, variables[name], current.shape)
-                )
+        self._bind_increments(variables)
 
 
 class ExpertContainer:

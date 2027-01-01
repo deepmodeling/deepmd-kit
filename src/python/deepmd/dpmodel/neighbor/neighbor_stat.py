@@ -244,6 +244,9 @@ def iter_neighbor_stat_batches(
 class NeighborStatOP(NativeOP):
     """Compute per-frame neighbor statistics in the input array namespace.
 
+    Counts include only distances strictly below the cutoff. A bounded
+    search can also return candidates at the cutoff itself.
+
     Parameters
     ----------
     ntypes

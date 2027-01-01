@@ -84,7 +84,7 @@ from deepmd.train.prepare.weights import (
     aligned_finetune_state,
 )
 from deepmd.train.progress.checkpoint import (
-    check_expert_state,
+    TrainingSource,
 )
 from deepmd.train.update.hybrid_muon import (
     parameter_roles,
@@ -262,9 +262,10 @@ def test_parity_with_dpmodel_and_forces() -> None:
     shifted[0][0, 4] += step
     shifted[1][0, 4] -= step
     upper, lower = (model(c, atype, box)["energy"][0, 0].item() for c in shifted)
-    assert out["force"].abs().max().item() > 1e-6
+    derivative = (lower - upper) / (2 * step)
+    assert abs(derivative) > 1e-6
     np.testing.assert_allclose(
-        -(upper - lower) / (2 * step),
+        derivative,
         out["force"][0, 1, 1].item(),
         rtol=1e-5,
         atol=1e-8,
@@ -298,17 +299,25 @@ def test_absent_elements_train_no_row(
     atype[:, -1] = -1
     out = model(coord, atype, box)
     (out["energy"].sum() + out["force"].square().sum()).backward()
-    components = element_banks(model)
-    assert len(components) == (descriptor is not None) + (fitting is not None)
-    trained = 0
-    for banks, slots in components:
-        for bank in banks:
-            rows = bank.grad.reshape(bank.shape[0], -1).abs().amax(dim=1)
-            kept = torch.zeros_like(rows, dtype=torch.bool)
-            kept[slots[2] - 1] = True
-            assert not rows[~kept].any()
-            trained += int(rows[kept].any())
-    assert trained
+    oxygen_rows = [
+        config.get("element", ["H", "C", "O"]).index("O")
+        for config in (descriptor, fitting)
+        if config is not None
+    ]
+    for (banks, _), oxygen in zip(element_banks(model), oxygen_rows, strict=True):
+        peaks = (
+            torch.stack(
+                [
+                    bank.grad.reshape(bank.shape[0], -1).abs().amax(dim=1)
+                    for bank in banks
+                ]
+            )
+            .amax(dim=0)
+            .cpu()
+        )
+        assert torch.isfinite(peaks).all()
+        expected = torch.arange(len(peaks), device="cpu") == oxygen
+        torch.testing.assert_close(peaks > 0, expected)
 
 
 def test_merge_aware_training_acts_in_training_only(
@@ -600,15 +609,16 @@ def test_branches_share_networks_and_keep_their_task() -> None:
 def test_frame_states_compile_once_for_several_frames() -> None:
     """One compiled graph of the frame states serves every count of several frames."""
     frames = torch.tensor(
-        [[0, 1], [0, 1], [1, 2], [1, 2], [2, 1], [2, 1], [2, 3]],
+        [[2, 1], [0, 1], [2, 1], [1, 2], [0, 1], [2, 3], [1, 2]],
         dtype=torch.float64,
         device="cpu",
     )
     traced = make_fx(
         frame_states, tracing_mode="symbolic", _allow_non_fake_inputs=True
     )(frames)
-    compiled = torch.compile(traced, backend="eager", dynamic=True)
-    compiled(frames.clone())
+    compiled = torch.compile(traced, backend="eager", dynamic=True, fullgraph=True)
+    state, representative = compiled(frames.clone())
+    torch.testing.assert_close(frames[representative[state]], frames)
     with torch.compiler.set_stance("fail_on_recompile"):
         for count in (5, 3, 2):
             batch = frames[:count].clone()
@@ -681,38 +691,76 @@ def test_task_increments_take_the_adam_path() -> None:
 
 
 @pytest.mark.parametrize(
-    "source",
-    [None, {"n_experts": 0, "element": False}, {"n_experts": 0}],
+    ("source", "trainable"),
+    [
+        (None, [False, True]),
+        ({"n_experts": 0, "element": False}, False),
+        ({"n_experts": 0}, True),
+    ],
     ids=["plain", "task", "element"],
 )
-def test_growing_experts_preserves_energy_and_force(source: dict | None) -> None:
+def test_growing_experts_preserves_energy_and_force(
+    source: dict | None, trainable: bool | list[bool], tmp_path: Path
+) -> None:
     """Only the extra expert increments start at zero during weight transfer."""
     batch = _inputs()
-    original = trained_like(get_model(model_params(source, source)).to(DEVICE)).eval()
+    params = model_params(source, source)
+    target_params = model_params(EXPERTS, EXPERTS)
+    for config in (params, target_params):
+        config["fitting_net"]["trainable"] = trainable
+    original = trained_like(get_model(copy.deepcopy(params)).to(DEVICE)).eval()
     with torch.no_grad():
         original.atomic_model.fitting_net.nets[()].output_layer.w.add_(0.25)
-    state = original.state_dict()
     expected = original(*batch)
-    target = get_model(model_params(EXPERTS, EXPERTS)).to(DEVICE).eval()
+    target = get_model(copy.deepcopy(target_params)).to(DEVICE).eval()
     assert not torch.allclose(target(*batch)["energy"], expected["energy"])
     with pytest.raises(RuntimeError, match="Missing key"):
-        copy.deepcopy(target).load_state_dict(state)
-    missing, unexpected = target.load_state_dict(state, strict=False)
+        copy.deepcopy(target).load_state_dict(original.state_dict())
+    path = tmp_path / "source.pt"
+    save_checkpoint(path, original, params)
+    record = TrainingSource.load(init_model=str(path))
+    record.restore_weights(ModelState(target))
+    state = target.state_dict()
+    missing = state.keys() - original.state_dict().keys()
     assert missing
-    check_expert_state(missing, unexpected)
-    for name, parameter in target.named_parameters():
-        if name in missing and ".expert_router." not in name:
-            assert not torch.count_nonzero(parameter), name
+    for name in missing:
+        if ".expert_router." not in name:
+            assert not torch.count_nonzero(state[name]), name
     assert_same_output(target(*batch), expected)
 
     if source is None:
+        save_checkpoint(path, target, target_params)
         with pytest.raises(ValueError, match="entries absent from the target model"):
-            check_expert_state(
-                *original.load_state_dict(target.state_dict(), strict=False)
+            TrainingSource.load(init_model=str(path)).restore_weights(
+                ModelState(original)
             )
-        state.pop(next(iter(dict(original.named_parameters()))))
-        with pytest.raises(ValueError, match="missing required non-MoE entries"):
-            check_expert_state(*target.load_state_dict(state, strict=False))
+        key = next(iter(dict(original.named_parameters())))
+    else:
+        key = "atomic_model.fitting_net.task_weight.1"
+    record.model_state.pop(f"model.Default.{key}")
+    with pytest.raises(ValueError, match=key):
+        record.restore_weights(ModelState(target))
+
+
+def test_existing_experts_require_complete_weights(tmp_path: Path) -> None:
+    """A missing router or task increment must not fall back to its initial value."""
+    params = _hybrid_expert_params(EXPERTS, EXPERTS)
+    original = trained_like(get_model(copy.deepcopy(params)).to(DEVICE)).eval()
+    path = tmp_path / "experts.pt"
+    save_checkpoint(path, original, params)
+    record = TrainingSource.load(init_model=str(path))
+    target = get_model(copy.deepcopy(params)).to(DEVICE).eval()
+    record.restore_weights(ModelState(target))
+    assert_same_output(target(*_inputs()), original(*_inputs()))
+    for suffix in (
+        "descriptor.descrpt_list.0.expert_router.adamw_head",
+        "fitting_net.task_weight.1",
+    ):
+        key = f"model.Default.atomic_model.{suffix}"
+        saved = record.model_state.pop(key)
+        with pytest.raises(ValueError, match=suffix):
+            record.restore_weights(ModelState(target))
+        record.model_state[key] = saved
 
 
 def _hybrid_expert_params(

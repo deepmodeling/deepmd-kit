@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Differentiable interaction kernels on the pair graph."""
 
+from typing import (
+    Any,
+)
+
 import torch
 
 from deepmd.dpmodel.long_range import (
@@ -36,6 +40,14 @@ class BaseInteractionKernel(
 
 class LESKernel(BaseInteractionKernel, kernel.LESKernel):
     """Gaussian charge interaction with a positive inverse width."""
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        key = prefix + "log_alpha"
+        if key in state_dict and state_dict[key].ndim == 0:
+            state_dict[key] = state_dict[key].reshape(1)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
 class SOGKernel(BaseInteractionKernel, kernel.SOGKernel):

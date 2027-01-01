@@ -27,6 +27,7 @@ import torch
 
 from deepmd.execution.kernels.dispatch import (
     bind_operator,
+    native_atom_types,
     operator_available,
 )
 from deepmd.execution.runtime.device import (
@@ -58,7 +59,15 @@ _DEFAULT_TILE = 131072
 def node_tile() -> int:
     """Return the configured node tile of the tiled inference pipeline."""
     value = os.environ.get("DP_NODE_TILE")
-    return _DEFAULT_TILE if value is None else int(value)
+    if value is None:
+        return _DEFAULT_TILE
+    try:
+        tile = int(value)
+    except ValueError:
+        raise ValueError(f"DP_NODE_TILE must be an integer, got {value!r}") from None
+    if tile < 0:
+        raise ValueError(f"DP_NODE_TILE must be a nonnegative integer, got {value!r}")
+    return tile
 
 
 def op_available(*, backward: bool = True) -> bool:
@@ -127,12 +136,23 @@ def fitting_layout(fit: Any, *, gated: bool | None = None) -> FittingLayout | st
     from deepmd.dpmodel.fitting.dpa4_ener import (
         GLUFittingNet,
     )
+    from deepmd.execution.heads import (
+        BaseFitting,
+        LatentChargeFitting,
+    )
+    from deepmd.execution.programs.compiler import (
+        has_module_hooks,
+    )
 
+    if type(fit) not in (*BaseFitting._implementations.values(), LatentChargeFitting):
+        return "the fitting network uses a custom subclass"
+    if has_module_hooks(*fit.modules()):
+        return "the fitting network carries module hooks"
     if fit.numb_fparam or fit.numb_aparam or fit.dim_case_embd:
         return "the network requires frame, atomic or case inputs"
     if getattr(fit, "exclude_types", None):
         return "the network excludes atom types"
-    if getattr(fit, "remove_vaccum_contribution", None) is not None:
+    if getattr(fit, "zero_reference_mask", ()):
         return "the network subtracts its value at the zero descriptor"
     if fit.has_experts():
         return "the network uses expert weights"
@@ -393,7 +413,7 @@ def fitting_energy_and_gradient(
     seed = ownership.to(torch.float64).reshape(-1).contiguous()
     energy = torch.ops.deepmd.graph_fitting_energy_gradient(
         descriptor,
-        atype,
+        native_atom_types(atype),
         network.weights,
         network.biases,
         network.residuals,
@@ -428,7 +448,7 @@ def graph_fitting(
     descriptor : torch.Tensor
         Flat descriptor with shape (N, nd).
     atype : torch.Tensor
-        Flat node atom types with shape (N,), int64.
+        Flat node atom types with shape (N,), int32 or int64.
     atom_bias : torch.Tensor
         Per-type energy bias added to the network output, shape (ntypes, 1).
     layout : FittingLayout, optional
@@ -443,7 +463,7 @@ def graph_fitting(
     arguments = fitting_operator_arguments(fit) if layout is None else layout.pack()
     e, _saved = torch.ops.deepmd.graph_fitting(
         descriptor.to(torch.float32).contiguous(),
-        atype.contiguous(),
+        native_atom_types(atype),
         arguments.weights,
         arguments.biases,
         arguments.residuals,

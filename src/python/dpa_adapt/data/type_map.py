@@ -5,7 +5,9 @@ from __future__ import (
     annotations,
 )
 
-import os
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
 )
@@ -23,6 +25,8 @@ from dpa_adapt.data.errors import (
 )
 
 if TYPE_CHECKING:
+    import os
+
     import dpdata
 
 
@@ -55,12 +59,12 @@ def read_checkpoint_type_map(
         resolve_model_path,
     )
 
-    path = resolve_model_path(os.fspath(pretrained), suffixes=TORCH_MODEL_SUFFIXES)
+    path = resolve_model_path(pretrained, suffixes=TORCH_MODEL_SUFFIXES)
     if not path.endswith(TORCH_MODEL_SUFFIXES):
         raise ValueError(
             f"Unsupported model file {path!r}. Expected a .pt, .pt2 or .pte file."
         )
-    tasks = inspect_model(path, ("type-map",), head=branch or None)["tasks"]
+    tasks = inspect_model(Path(path), ("type-map",), head=branch or None)["tasks"]
     if not tasks:
         raise ValueError(f"No model task found in {path!r}.")
     return list(next(iter(tasks.values()))["type-map"])

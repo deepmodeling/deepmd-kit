@@ -24,13 +24,14 @@ from deepmd.execution.bindings.factory import (
     checkpoint_descriptor,
 )
 from deepmd.execution.descriptors.base_descriptor import (
-    GraphLowerState,
+    NeighborSelectionState,
 )
 from deepmd.execution.runtime import (
     env,
 )
 from deepmd.train.prepare.inheritance import (
     FinetuneRuleItem,
+    match_learned_paths,
 )
 from deepmd.train.prepare.spin import (
     get_native_spin_finetune_state,
@@ -51,6 +52,7 @@ class FreshReadouts:
 
     fitting: tuple[torch.nn.Module, ...]
     long_range: tuple[torch.nn.Module, ...]
+    kernel_changed: bool
 
 
 def finetune_definition(
@@ -67,13 +69,17 @@ def finetune_definition(
         if "descriptor" in part
     }
 
+    targets = {
+        index: part
+        for index, part in enumerate(params.get("models", [params]))
+        if "descriptor" in part
+    }
+    paths = match_learned_paths(targets, children)
+
     def term(index: int, target: dict[str, Any]) -> dict[str, Any]:
         if "descriptor" not in target:
             return target
-        if len(children) == 1:
-            index = next(iter(children))
-        if index not in children:
-            raise ValueError(f"No learned source model at sub-model index {index}.")
+        index = paths[index]
         child = children[index]
         key = prefix
         if "models" in script or "use_srtab" in script:
@@ -108,7 +114,7 @@ def prepare_finetune_layout(
     policies = {
         name: layer
         for name, layer in target.named_modules()
-        if isinstance(layer, GraphLowerState)
+        if isinstance(layer, NeighborSelectionState)
     }
     if not policies:
         return
@@ -119,15 +125,15 @@ def prepare_finetune_layout(
     def policy_path(name: str) -> str:
         return name.partition(".descriptor")[2] if single else name
 
-    disabled = {
+    ranked = {
         policy_path(name)
-        for name in GraphLowerState.disabled_paths(
+        for name in NeighborSelectionState.ranked_paths(
             source.model_state, rule.model_branch
         )
     }
     for name, layer in policies.items():
-        if policy_path(name) in disabled:
-            layer.disable_graph_lower()
+        if policy_path(name) in ranked:
+            layer.select_ranked_neighbors()
 
 
 def _pretrained_model(
@@ -140,19 +146,11 @@ def _pretrained_model(
     pretrained, script = source.restore_finetune_model(rule.model_branch)
     pretrained = pretrained.to(env.DEVICE)
     rule.warn_config_mismatch(params, script)
-    # A type change mutates the descriptor, statistics and fitting in place.
-    # Each target starts with the original source order, including when it
-    # restores a type that a different target drops.
-    if rule.has_new_type:
-        if learned_parts(target).keys() != learned_parts(pretrained).keys():
-            raise ValueError(
-                "Adding elements during fine-tuning requires matching learned "
-                "sub-model paths."
-            )
-    # A composition transfers its learned terms and parent statistics
-    # independently. Its source tables need not cover new target elements.
-    if rule.indices is not None and not isinstance(
-        pretrained.atomic_model, LinearEnergyAtomicModel
+    # Compositions project the parent statistics separately from each
+    # learned term. A child may need rows outside the parent's type map.
+    if rule.indices is not None and not any(
+        isinstance(model.atomic_model, LinearEnergyAtomicModel)
+        for model in (pretrained, target)
     ):
         pretrained.change_type_map(
             rule.type_map,
@@ -197,19 +195,18 @@ def transfer_finetune_weights(
                     map(id, part.descriptor.branch_local_parameters())
                 )
 
-    weights = (
-        get_native_spin_finetune_state(
+    if rule.convert_to_native_spin:
+        weights = get_native_spin_finetune_state(
             target, pretrained, random_fitting=bool(fresh_fitting)
         )
-        if rule.convert_to_native_spin
-        else aligned_finetune_state(
+        fresh_long_range = ()
+        kernel_changed = False
+    else:
+        weights, fresh_long_range, kernel_changed = aligned_finetune_state(
             pretrained, target, fresh_fitting=set(fresh_fitting)
         )
-    )
-    # Parameter identity protects every alias of a task-local increment and
-    # distinguishes missing learned weights from task-local grid buffers.
+    # Parameter identity protects every alias of a task-local increment.
     state = target.state_dict(keep_vars=True)
-    fresh_long_range: dict[str, torch.nn.Module] = {}
     # The fitting, its charge network and their statistics belong to the
     # same readout. Each analytical sibling retains its own element mapping.
     fresh_keys = tuple(
@@ -219,9 +216,6 @@ def transfer_finetune_weights(
     )
     for key, value in iter_finetune_weights(state, target=target):
         if id(value) in local or key.startswith(fresh_keys) or key not in weights:
-            if ".long_range." in key and isinstance(value, torch.nn.Parameter):
-                owner = key.partition(".long_range.")[0]
-                fresh_long_range[owner] = target.get_submodule(owner)
             continue
         weight = weights[key]
         if weight.shape != value.shape:
@@ -232,5 +226,5 @@ def transfer_finetune_weights(
         state[key] = weight
     target.load_state_dict(state)
     return FreshReadouts(
-        tuple(fresh_fitting.values()), tuple(fresh_long_range.values())
+        tuple(fresh_fitting.values()), fresh_long_range, kernel_changed
     )

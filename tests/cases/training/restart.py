@@ -42,6 +42,9 @@ from ..data.lmdb import (
     training_array,
     write_lmdb,
 )
+from ..models.dpa4c import (
+    water_model,
+)
 
 
 def _write_directory(path: Path, *, group: str = "") -> None:
@@ -87,9 +90,10 @@ def _write_lmdb(
                 frame["cells"] = training_array(np.eye(3) * 8)
             if mixed:
                 frame["virials"] = training_array(np.eye(3) * 0.05)
-                frame["hessian"] = training_array(
-                    np.eye(nloc * 3, dtype=np.float32).ravel()
-                )
+                # Each pair contributes a harmonic spring with frame-specific stiffness.
+                springs = (nloc * np.eye(nloc) - 1) * (index + 1) * 0.01
+                hessian = np.kron(springs, np.eye(3)).astype(np.float32)
+                frame["hessian"] = training_array(hessian.ravel())
             yield frame
 
     write_lmdb(path, metadata, frames())
@@ -101,24 +105,10 @@ def _config(
     mode: str,
     multitask: bool = True,
     task_sampling: str | None = None,
+    model: dict | None = None,
 ) -> dict:
-    descriptor = {
-        "type": "se_e2_a",
-        "sel": [4, 4],
-        "rcut_smth": 0.5,
-        "rcut": 3.0,
-        "neuron": [4, 8],
-        "axis_neuron": 2,
-        "seed": 1,
-    }
-    if mode == "ragged":
-        descriptor.update(type="dpa1", sel=8, attn_layer=0)
-    model = {
-        "type_map": ["O", "H"],
-        "descriptor": descriptor,
-        "fitting_net": {"neuron": [4], "seed": 1},
-        "data_stat_nbatch": 1,
-    }
+    if model is None:
+        model = water_model(precision="float64")
     loss = {
         "type": "ener",
         "start_pref_e": 1,
@@ -160,9 +150,36 @@ def _config(
         training["data_dict"] = {key: deepcopy(task_data) for key in keys}
         training["model_prob"] = {"first": 0.5, "second": 0.5}
     else:
-        config.update(model=model, loss=loss)
+        config.update(model=deepcopy(model), loss=loss)
         training.update(task_data)
     return resolve_training(config)[0]
+
+
+def _snapshot_update(trainer: Trainer, result: TrainStepResult) -> dict:
+    """Match each rank's gradients and optimizer slots by model parameter name."""
+    assert result.step_applied
+    model = trainer._unwrapped
+    parameters = dict(model.named_parameters())
+    return {
+        "learning_rate": result.learning_rate,
+        "weights": {
+            name: value.detach().clone()
+            for name, value in (parameters | dict(model.named_buffers())).items()
+        },
+        "gradients": {
+            name: value.grad.detach().clone()
+            for name, value in parameters.items()
+            if value.grad is not None
+        },
+        "optimizer": {
+            name: deepcopy(trainer.optimizer.state[value])
+            for name, value in parameters.items()
+            if value in trainer.optimizer.state
+        },
+        "ema": trainer.model_ema.state_dict()
+        if trainer.model_ema is not None
+        else None,
+    }
 
 
 def _record_training(

@@ -38,7 +38,7 @@ from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
 )
 from deepmd.dpmodel.math.safe_gradient import (
-    safe_for_sqrt,
+    safe_for_vector_norm,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -240,6 +240,15 @@ class DescrptUniMol(BaseDescriptor):
             self.encoder = self._encoder_cls.deserialize(
                 {**layer_records["encoder"], "max_seq_len": max_seq_len}
             )
+            if (
+                self.encoder.embed_dim != encoder_embed_dim
+                or self.encoder.attention_heads != encoder_attention_heads
+                or self.encoder.encoder_layers != encoder_layers
+                or self.encoder.no_final_head_layer_norm != no_final_head_layer_norm
+            ):
+                raise ValueError(
+                    "Encoder layout conflicts with the Uni-Mol descriptor."
+                )
             return
 
         self.embed_tokens = layers(self).NativeLayer(
@@ -454,7 +463,11 @@ class DescrptUniMol(BaseDescriptor):
         dev = array_api_compat.device(coord)
         nf, nloc = atype.shape
         if self.virtual_token_position == "centroid":
-            position = xp.sum(coord, axis=1) / xp.astype(n_real, coord.dtype)[:, None]
+            dtype = xp.result_type(coord.dtype, xp.float32)
+            center = (
+                xp.sum(coord, axis=1, dtype=dtype) / xp.astype(n_real, dtype)[:, None]
+            )
+            position = xp.astype(center, coord.dtype, copy=False)
         else:
             position = xp.zeros((nf, 3), dtype=coord.dtype, device=dev)
 
@@ -495,7 +508,9 @@ class DescrptUniMol(BaseDescriptor):
         self, coord_ext: Array, atype_ext: Array, nlist: Array | None = None
     ) -> dict[str, Array]:
         """Return features for all tokens and pairs, plus both norm penalties."""
-        return self._encode_tokens(*self._frame_inputs(coord_ext, atype_ext, nlist))
+        return self._encode_tokens(
+            *self._frame_inputs(coord_ext, atype_ext, nlist), return_tokens=True
+        )
 
     @cast_precision
     def _encode_tokens(
@@ -505,8 +520,10 @@ class DescrptUniMol(BaseDescriptor):
         n_real: Array,
         positions: Array,
         rows: Array,
-    ) -> dict[str, Array]:
-        """Compute all token and pair features of the padded molecular batch."""
+        *,
+        return_tokens: bool,
+    ) -> Array | dict[str, Array]:
+        """Return physical atom features or the complete pretraining sequence."""
         xp = array_api_compat.array_namespace(coord)
         seq = self._pack_tokens(coord, atype, n_real, positions, rows)
         tokens, coord, padding_mask = seq["tokens"], seq["coord"], seq["padding_mask"]
@@ -520,7 +537,7 @@ class DescrptUniMol(BaseDescriptor):
         diff = coord[:, :, None, :] - coord[:, None, :, :]
         # Self pairs and the two coincident virtual tokens have identically
         # zero distance. Their derivatives vanish at every order.
-        dist = safe_for_sqrt(xp.sum(diff**2, axis=-1))
+        dist = safe_for_vector_norm(diff, axis=-1)
         if self.single_precision_distance:
             # Narrow Gaussians are sensitive to rounding of precomputed distances.
             dist = xp.astype(xp.astype(dist, xp.float32), dist.dtype)
@@ -530,9 +547,16 @@ class DescrptUniMol(BaseDescriptor):
         bias = xp.reshape(xp.permute_dims(bias, (0, 3, 1, 2)), (-1, nt, nt))
 
         # The NumPy reference always evaluates without dropout.
-        x, pair_rep, delta_pair_rep, x_norm, delta_pair_norm = self.encoder(
-            emb, bias, padding_mask, training=bool(getattr(self, "training", False))
+        encoded = self.encoder(
+            emb,
+            bias,
+            padding_mask,
+            training=bool(getattr(self, "training", False)),
+            return_pairs=return_tokens,
         )
+        if not return_tokens:
+            return gather_atom_rows(encoded[:, 1:-1, :], rows)
+        x, pair_rep, delta_pair_rep, x_norm, delta_pair_norm = encoded
         # Clear infinite logits on masked pairs before the prediction heads.
         pair_rep = xp.where(xp.isinf(pair_rep), xp.zeros_like(pair_rep), pair_rep)
         return {
@@ -582,11 +606,9 @@ class DescrptUniMol(BaseDescriptor):
             counts,
             positions,
             rows,
+            return_tokens=return_tokens,
         )
-        if return_tokens:
-            return out
-        node = gather_atom_rows(out["node_ebd"][:, 1:-1, :], out["atom_rows"])
-        return GraphFeatures.for_fitting(node)
+        return out if return_tokens else GraphFeatures.for_fitting(out)
 
     def call(
         self,
@@ -604,8 +626,9 @@ class DescrptUniMol(BaseDescriptor):
         ``None``. Use :meth:`forward_tokens` for pretraining features.
         """
         del mapping, fparam, comm_dict, charge_spin
-        out = self.forward_tokens(coord_ext, atype_ext, nlist)
-        node = gather_atom_rows(out["node_ebd"][:, 1:-1, :], out["atom_rows"])
+        node = self._encode_tokens(
+            *self._frame_inputs(coord_ext, atype_ext, nlist), return_tokens=False
+        )
         return node, None, None, None, None
 
     def structure_signature(self) -> dict:

@@ -31,6 +31,7 @@ else:
         {"update_style": "res_residual", "update_residual_init": "const"},
         {
             "smooth": False,
+            "trainable": True,
             "exclude_types": [[0, 1]],
             "add_tebd_to_repinit_out": False,
             "use_econf_tebd": True,

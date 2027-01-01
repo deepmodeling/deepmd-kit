@@ -121,19 +121,16 @@ def _calibration_buffers(
         for key, tensor in state.items()
         if key not in persistent and torch.is_tensor(tensor)
     }
-    fields = {
-        "out_bias",
-        "out_std",
-        "fparam_avg",
-        "fparam_inv_std",
-        "aparam_avg",
-        "aparam_inv_std",
-    }
-    for key, value in persistent.items():
-        if key.rpartition(".")[2] in fields:
+    for path, component in task.named_modules(remove_duplicate=False):
+        for name in getattr(component, "calibration_buffers", ()):
+            key = f"{path}.{name}"
             target = state.get(key)
-            if target is not None and target.data_ptr() not in shared:
-                yield target, value
+            if (
+                target is not None
+                and key in persistent
+                and target.data_ptr() not in shared
+            ):
+                yield target, persistent[key]
 
 
 def _bias_labels(atomic_model: Any) -> list[DataRequirementItem]:
@@ -287,9 +284,7 @@ def change_bias(
         data.add_data_requirements(
             get_additional_data_requirement(model_to_change, selected.params)
         )
-        sampled_data = make_stat_input(
-            data, numb_batch, one_pass=True, include_undeclared=False
-        )
+        sampled_data = make_stat_input(data, numb_batch or None)
         if not sampled_data:
             raise ValueError(
                 "No frames available for bias fitting. Check --numb-batch "

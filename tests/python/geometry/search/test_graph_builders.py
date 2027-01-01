@@ -19,12 +19,16 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.execution.neighbor import (
     cell_graph_builder,
 )
+from deepmd.execution.neighbor.graph_builder import (
+    build_inference_graph,
+)
 from deepmd.execution.neighbor.nvalchemi import graph as nv_graph_builder
 from deepmd.execution.neighbor.nvalchemi.runtime import (
     is_nv_available,
 )
 from deepmd.execution.neighbor.vesin import graph as vesin_graph_builder
 from deepmd.execution.neighbor.vesin.search import (
+    VesinNeighborSearch,
     is_vesin_torch_available,
 )
 
@@ -119,6 +123,48 @@ def test_cell_pair_identity() -> None:
         )
         assert graph.edge_index.shape == (2, 2 * count)
         assert not graph.edge_mask.any()
+        assert not graph.edge_index.any()
+        assert not graph.edge_vec.any()
+
+
+@requires_cell
+def test_cell_cutoff_preserves_cartesian_endpoints_across_frames() -> None:
+    """The endpoint difference rounds to 12 before subtracting a cell of 10."""
+    for frames, width in ((1, 2), (2, 2), (1, 3)):
+        coord = torch.zeros((frames, width, 3), dtype=torch.float64)
+        coord[:, 0, 0] = 1.0 - 2**-51
+        coord[:, 1, 0] = 13.0
+        coord.requires_grad_()
+        types = torch.zeros((frames, width), dtype=torch.int64)
+        types[:, 2:] = -1
+        box = (
+            (10 * torch.eye(3, dtype=coord.dtype)).repeat(frames, 1, 1).requires_grad_()
+        )
+        graph = build_inference_graph(
+            "cell",
+            coord,
+            types,
+            box,
+            2.0,
+            None,
+            automatic=False,
+            canonical=False,
+            with_source_csr=True,
+            edge_dtype=coord.dtype,
+            has_padding=width > 2,
+            search=VesinNeighborSearch(),
+        )
+        assert edge_multiset(graph) == [
+            (start + i, start + 1 - i, (2.0 if i else -2.0, 0.0, 0.0))
+            for start in range(0, frames * width, width)
+            for i in (0, 1)
+        ]
+        if frames > 1 or width > 2:
+            gradient, strain = torch.autograd.grad(
+                graph.edge_vec[graph.edge_mask].square().sum(), (coord, box)
+            )
+            assert gradient[:, :2, 0].tolist() == [[-8.0, 8.0]] * frames
+            assert strain[:, 0, 0].tolist() == [-8.0] * frames
 
 
 @searches

@@ -20,6 +20,9 @@ from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
 from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
     BaseGridNet,
 )
+from deepmd.dpmodel.fitting.base_fitting import (
+    BaseFitting,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
@@ -31,6 +34,7 @@ from deepmd.execution.contract import (
 )
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
+    has_trainable_parameters,
 )
 from deepmd.execution.kernels.dispatch import (
     cuda_infer_level,
@@ -98,15 +102,41 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
     _contact_clamp_cls = ContactClamp
     _pair_exclusions_cls = PairExclusions
 
-    @property
-    def may_have_unused_parameters(self) -> bool:
-        # The first depth-attention query and key see only one source. Their
-        # parameters occupy fixed checkpoint slots but do not enter the graph.
-        return (
-            self.use_full_attn_res
-            or self.use_block_attn_res
-            or any(block.so2_conv.so2_layer_attn_res for block in self.blocks)
-        )
+    def equation_signature(self) -> dict[str, Any]:
+        """Identify the physical operations captured with shared weights.
+
+        Version 1.1 changes the normalization floor and radial envelope.
+        Two branches can also feed different magnetic species through the
+        same embedding weights.
+        """
+        return {
+            **self.structure_signature(),
+            "version": self.version,
+            "rcut": self.block_rcut,
+            "spin_mode": self.spin_mode,
+            "use_spin": self.use_spin,
+        }
+
+    def may_have_unused_parameters(self, fitting: BaseFitting) -> bool:
+        # Without blocks the final depth aggregation is bypassed. The radial
+        # basis can still feed the scalar seed without its learned projection.
+        if not self.blocks:
+            return has_trainable_parameters(
+                self.final_full_attn_res,
+                self.final_block_attn_res,
+                self.radial_embedding if not self.uses_radial_projection else None,
+                self.radial_basis if not self.use_env_seed else None,
+            )
+        # The first attention in each depth history has only one source and
+        # returns it unchanged, bypassing the query and key parameters.
+        first = self.blocks[0]
+        if has_trainable_parameters(first.full_attn_res_so2, first.block_attn_res_so2):
+            return True
+        for block in self.blocks:
+            attention = block.so2_conv.so2_layer_attn_res
+            if attention and has_trainable_parameters(attention[0]):
+                return True
+        return False
 
     def set_export_device(self, device: torch.device) -> None:
         """Select fused edge geometry for the deployed device during tracing."""
@@ -119,11 +149,16 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
         inference = not self.training and supports_block_kernels(self.training)
         target = self._force_fused_geometry
         fused = inference and (edge_vec.is_cuda if target is None else target)
-        wigner = self._cuda_wigner_fn if fused else None
+        wigner = None
+        if self._build_full_wigner():
+            wigner = (
+                self._cuda_wigner_fn
+                if fused and self._cuda_wigner_fn is not None
+                else self.wigner_calc
+            )
         cache = _edge_cache_from_arrays(
             edge_vec=edge_vec,
-            wigner_calc=self.wigner_calc if wigner is None else wigner,
-            build_wigner=self._build_full_wigner(),
+            wigner_calc=wigner,
             fused_radial=self._cuda_radial_fn if fused else None,
             **kwargs,
         )
@@ -196,9 +231,9 @@ class DescrptDPA4(DescriptorModule, DescrptDPA4DP):
             if isinstance(module, BaseGridNet):
                 prepare_sphere_grid(module)
 
-        # The local m=0,+1,-1 stream contains (3L+1) channels per focus
-        # feature. At 2048 or more floats per edge, early realization reduces
-        # overlapping buffer lifetimes in the coordinate adjoint.
+        # Estimate the edge width at mmax=1 for all angular schedules. This
+        # empirical threshold controls overlapping buffer lifetimes in the
+        # coordinate adjoint.
         focus_width = self.focus_dim or self.channels
         edge_width = (3 * self.lmax + 1) * self.n_focus * focus_width
         return CUDAFreezeProfile(

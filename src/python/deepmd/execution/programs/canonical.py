@@ -10,14 +10,14 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.dpmodel.conditions import (
+    bind_model_charge_spin,
+)
 from deepmd.dpmodel.model.ener_model import (
     EnergyOutput,
 )
 from deepmd.dpmodel.neighbor.graph import (
     has_periodic_topology,
-)
-from deepmd.dpmodel.precision import (
-    get_xp_precision,
 )
 from deepmd.execution.contract import (
     CanonicalRoute,
@@ -28,8 +28,18 @@ from deepmd.execution.contract import (
 from deepmd.execution.geometry.batch import (
     check_owned_frames,
 )
+from deepmd.execution.neighbor.canonical_graph import (
+    neighbor_graph_from_canonical,
+    validate_canonical_graph_shapes,
+)
 from deepmd.execution.programs.graph import (
     GraphInputs,
+)
+from deepmd.execution.programs.layout import (
+    CanonicalInputs,
+)
+from deepmd.execution.runtime.communication import (
+    BorderPlan,
 )
 from deepmd.execution.vacuum import (
     fused_atom_bias,
@@ -66,7 +76,7 @@ class CanonicalEnergy(EnergyOutput):
         :func:`~deepmd.execution.contract.resolve_canonical_lower`
         selects either a fused engine or the model's graph forward on a
         ``NeighborGraph`` view of the compact graph. The deployment order
-        follows :class:`~deepmd.execution.contract.CanonicalInputs`.
+        follows :class:`~deepmd.execution.programs.layout.CanonicalInputs`.
 
         Parameters
         ----------
@@ -128,19 +138,19 @@ class CanonicalEnergy(EnergyOutput):
         dict[str, torch.Tensor]
             Public energy-model outputs on the flat node axis.
         """
-        return self._evaluate_canonical_graph(
-            resolve_canonical_lower(self, device=edge_vec.device, live=True),
+        inputs = CanonicalInputs(
             atype,
-            n_node=n_node,
-            n_local=n_local,
-            source=source,
-            edge_vec=edge_vec,
-            destination_row_ptr=destination_row_ptr,
-            source_row_ptr=source_row_ptr,
-            source_order=source_order,
-            do_atomic_virial=do_atomic_virial,
+            n_node,
+            n_local,
+            source,
+            edge_vec,
+            destination_row_ptr,
+            source_row_ptr,
+            source_order,
             spin=spin,
-            charge_spin=charge_spin,
+            charge_spin=bind_model_charge_spin(
+                self.atomic_model, n_node.shape[0], charge_spin
+            ),
             coord=coord,
             communicator=communicator,
             box=box,
@@ -148,34 +158,22 @@ class CanonicalEnergy(EnergyOutput):
             halo_swaps=halo_swaps,
             n_global=n_global,
         )
+        return self._evaluate_canonical_graph(
+            resolve_canonical_lower(self, device=edge_vec.device, live=True),
+            inputs,
+            do_atomic_virial=do_atomic_virial,
+        )
 
     def _evaluate_canonical_graph(
         self,
         route: CanonicalRoute,
-        atype: torch.Tensor,
+        inputs: CanonicalInputs,
         *,
         do_atomic_virial: bool,
-        spin: torch.Tensor | None = None,
-        charge_spin: torch.Tensor | None = None,
-        coord: torch.Tensor | None = None,
-        communicator: torch.Tensor | None = None,
-        box: torch.Tensor | None = None,
-        halo_send: torch.Tensor | None = None,
-        halo_swaps: torch.Tensor | None = None,
         atom_bias: torch.Tensor | None = None,
-        **graph_inputs: torch.Tensor | None,
     ) -> dict[str, torch.Tensor]:
         """Evaluate a bound route on its compact graph and optional frame inputs."""
-        from deepmd.execution.neighbor.canonical_graph import (
-            CanonicalGraph,
-            neighbor_graph_from_canonical,
-            validate_canonical_graph_shapes,
-        )
-        from deepmd.execution.runtime.communication import (
-            BorderPlan,
-        )
-
-        if (halo_send is None) != (halo_swaps is None):
+        if (inputs.halo_send is None) != (inputs.halo_swaps is None):
             raise ValueError("Pass halo_send and halo_swaps together.")
         if route.status is CanonicalStatus.REJECTED:
             raise ValueError(route.reason)
@@ -184,19 +182,26 @@ class CanonicalEnergy(EnergyOutput):
                 route.reason
                 or "This model is not eligible for a compact canonical graph."
             )
-        graph = CanonicalGraph(**graph_inputs)
+        graph = inputs.graph()
+        atype = inputs.atype
         validate_canonical_graph_shapes(graph, atype.shape[0])
+        communicator = inputs.communicator
         border = None
-        if halo_send is not None and halo_swaps is not None:
+        if inputs.halo_send is not None and inputs.halo_swaps is not None:
             if communicator is None:
                 communicator = torch.zeros(1, dtype=torch.int64, device="cpu")
-            border = BorderPlan(halo_send, halo_swaps, communicator)
+            border = BorderPlan(inputs.halo_send, inputs.halo_swaps, communicator)
         if route.engine is None:
             # The graph forward differentiates the energy with respect to the
             # edge vectors and assembles the force over both CSR views.
             view = neighbor_graph_from_canonical(graph, atype.shape[0])
             model_ret = self.forward_common_lower_graph(
-                GraphInputs(view, atype, spin=spin, charge_spin=charge_spin),
+                GraphInputs(
+                    view,
+                    atype,
+                    spin=inputs.spin,
+                    charge_spin=inputs.charge_spin,
+                ),
                 do_atomic_virial=do_atomic_virial,
                 comm_dict=border,
             )
@@ -205,6 +210,8 @@ class CanonicalEnergy(EnergyOutput):
             )
         assert route.parts is not None
         learned = route.parts.learned
+        coord = inputs.coord
+        box = inputs.box
         if learned.has_long_range():
             if coord is None:
                 raise ValueError("Long-range evaluation requires coord.")
@@ -231,8 +238,8 @@ class CanonicalEnergy(EnergyOutput):
                 atype,
                 atom_bias,
                 do_atomic_virial=do_atomic_virial,
-                spin=spin,
-                charge_spin=charge_spin,
+                spin=inputs.spin,
+                charge_spin=inputs.charge_spin,
                 coord=coord,
                 communicator=communicator,
                 box=box,
@@ -246,7 +253,7 @@ class CanonicalEnergy(EnergyOutput):
             "virial": virial,
             "mask": mask,
         }
-        if spin is not None and (force_mag is None or force_mag.ndim != 2):
+        if inputs.spin is not None and (force_mag is None or force_mag.ndim != 2):
             raise RuntimeError(
                 "canonical native-spin inference did not return a "
                 "per-node magnetic force"
@@ -288,19 +295,6 @@ class CanonicalEnergy(EnergyOutput):
         if ("spin" in inputs) != self.has_spin():
             raise ValueError("Compact graph moments must match the model's spin input.")
 
-        # The condition has a fixed FP64 interface. A native-spin model
-        # may consume it at the precision of its moments and geometry.
-        cast_condition = False
-        if "spin" in inputs and "charge_spin" in inputs:
-            descriptor = self.get_descriptor()
-            cast_condition = (
-                descriptor.has_additive_spin_energy()
-                and not getattr(descriptor, "use_amp_infer", False)
-                and get_xp_precision(torch, descriptor.precision) == torch.float32
-                and get_xp_precision(torch, self.get_fitting_net().precision.lower())
-                == torch.float32
-            )
-
         # The isolated-site energy is evaluated in FP64 on the host before
         # make_fx installs the proxy mode that traces live model arithmetic.
         atom_bias = None
@@ -313,10 +307,11 @@ class CanonicalEnergy(EnergyOutput):
 
         def lower(*values: torch.Tensor) -> dict[str, torch.Tensor]:
             tensors = dict(zip(inputs, values, strict=True))
-            if cast_condition:
-                tensors["charge_spin"] = tensors["charge_spin"].float()
             return self._evaluate_canonical_graph(
-                route, **tensors, do_atomic_virial=do_atomic_virial, atom_bias=atom_bias
+                route,
+                CanonicalInputs(**tensors),
+                do_atomic_virial=do_atomic_virial,
+                atom_bias=atom_bias,
             )
 
         module = make_fx(lower, **make_fx_kwargs)(*inputs.values())

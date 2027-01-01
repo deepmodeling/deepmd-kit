@@ -146,15 +146,11 @@ def descrpt_dpa4c_args() -> list[Argument]:
                 "the ordered type-pair encoder on the frame. " + fields.CHARGE_SPIN
             ),
         ),
-        field(
-            "default_chg_spin",
-            list[float],
-            doc=(
-                fields.DEFAULT_CHG_SPIN
-                + " The default also applies to isolated atoms without an explicit "
-                "reference condition. Compression requires a default and supports "
-                "one condition per request."
-            ),
+        fields.default_chg_spin(
+            field,
+            " The default also applies to isolated atoms without an explicit "
+            "reference condition. Compression requires a default and supports "
+            "one condition per request.",
         ),
         field(
             "density_floor",
@@ -261,7 +257,9 @@ def descrpt_se_zm_args() -> list[Argument]:
             "density_floor",
             [float, None],
             doc=_DENSITY_FLOOR
-            + "Each cutoff has its own mean. Use ``null`` for a fixed floor at each cutoff.",
+            + "Each cutoff has its own mean. The measured floor initializes the "
+            "trainable attention null mass, with ``eps`` added in the denominator. "
+            "Use ``null`` for a fixed geometric floor at each cutoff.",
         ),
         field(
             "use_env_seed",
@@ -422,7 +420,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             "n_atten_head",
             int,
             doc=(
-                "Use zero for an envelope-weighted sum. A positive head count enables "
+                "Use zero for a mass-normalized envelope-weighted sum. A positive head count enables "
                 "gated softmax attention and must divide the width of one focus "
                 "stream, or the combined width when ``atten_f_mix`` is enabled. "
                 "A ``focus_dim`` of zero selects ``channels``."
@@ -556,11 +554,11 @@ def descrpt_se_zm_args() -> list[Argument]:
             extra_check_errmsg="must be two booleans [so2_enabled, ffn_enabled]",
             doc=(
                 "Set ``[so2_enabled, ffn_enabled]`` for spherical-grid activations. "
-                "The first flag selects SiLU for the SO(2) gate. The second selects "
-                "SiLU and GLU in the block FFN. With ``ffn_so3_grid`` enabled, the "
-                "block FFN ignores the second flag, uses GLU and keeps "
-                "``activation_function``. Grid sizes are automatic. The final scalar "
-                "FFN is unchanged."
+                "The first flag multiplies two intermediate SO(2) fields on the "
+                "sphere. The second selects the grid operation for the block FFN "
+                "unless ``ffn_so3_grid`` is enabled. The scalar channels supply a "
+                "sigmoid gate on all coefficients and a SwiGLU addition to degree zero. "
+                "Grid sizes are automatic. The final scalar FFN is unchanged."
             ),
         ),
         field(
@@ -660,11 +658,8 @@ def descrpt_se_zm_args() -> list[Argument]:
             bool,
             doc="Add the frame condition to the type embedding. " + fields.CHARGE_SPIN,
         ),
-        field(
-            "default_chg_spin",
-            list[float],
-            doc=fields.DEFAULT_CHG_SPIN
-            + " The default also applies during ``.pt2`` inference.",
+        fields.default_chg_spin(
+            field, " The default also applies during ``.pt2`` inference."
         ),
         Argument(
             "exclude_types",

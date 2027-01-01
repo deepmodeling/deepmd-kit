@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Label selection and streaming reduction of prediction errors."""
 
+import math
 from collections.abc import (
     Iterable,
     Mapping,
@@ -20,10 +21,29 @@ from deepmd.dpmodel.array_api import (
     Array,
 )
 
+Reduction = Literal["mean", "rms"]
+
+
+def _check_reduction(reduction: str) -> Reduction:
+    if reduction not in ("mean", "rms"):
+        raise ValueError(
+            f"Metric reduction must be 'mean' or 'rms', got {reduction!r}."
+        )
+    return reduction
+
+
+def _check_weight(weight: Any) -> float:
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError(
+            f"Metric weight must be finite and nonnegative, got {weight!r}."
+        )
+    value = float(weight)
+    return 0.0 if value == 0.0 else value
+
 
 @dataclass(frozen=True)
 class Diagnostic:
-    """Sampling unit and optional labels for one loss diagnostic.
+    """Sampling unit, optional labels and pooling rule for one loss diagnostic.
 
     A frame contributes once to a frame mean. Normalization by the number
     of sites requires a populated frame. Atomic and magnetic means use
@@ -31,12 +51,41 @@ class Diagnostic:
     atoms in frames with at least one observed term. A step diagnostic
     reports a batch objective with no per-observation decomposition.
     The convention distinguishes quantities sharing a display name, such
-    as ordinary and relative force errors.
+    as ordinary and relative force errors. The reduction states whether
+    pooled validation averages values linearly (``"mean"``) or pools mean
+    squares before taking one square root at display (``"rms"``).
     """
 
     sample: Literal["frame", "populated", "atom", "magnetic", "step", "objective"]
     labels: tuple[str, ...] = ()
     convention: float | bool | tuple | None = None
+    reduction: Reduction = "mean"
+
+    def __post_init__(self) -> None:
+        _check_reduction(self.reduction)
+
+
+@dataclass(frozen=True)
+class MetricTotal:
+    """One additive error sum, its effective denominator and final reduction.
+
+    For ``"mean"``, ``total`` is a weighted sum of values (which may be
+    negative for signed quantities) and finalization computes
+    ``total / weight``. For ``"rms"``, ``total`` is a weighted sum of
+    squared errors and finalization computes ``sqrt(total / weight)``.
+    """
+
+    total: float
+    weight: float
+    reduction: Reduction = "mean"
+
+    def __post_init__(self) -> None:
+        _check_reduction(self.reduction)
+        _check_weight(self.weight)
+        if self.reduction == "rms" and self.weight > 0 and self.total < 0:
+            raise ValueError(
+                f"Squared error total must be nonnegative, got {self.total!r}."
+            )
 
 
 def as_mask(value: Array | float) -> Array | bool:
@@ -78,51 +127,99 @@ def accumulate_weighted(
     """Ignore absent labels without discarding NaNs from labeled samples."""
     total, count = previous
     if isinstance(weight, (int, float, np.generic, np.ndarray)):
+        _check_weight(weight)
         if not weight:
             return previous
         contribution = value if weight == 1 else weight * value
-    else:
-        xp = array_api_compat.array_namespace(weight)
-        contribution = xp.where(weight != 0, weight * value, 0.0)
-    return total + contribution, count + weight
+        return total + contribution, count + weight
+    xp = array_api_compat.array_namespace(weight)
+    if xp.isdtype(weight.dtype, "bool"):
+        product = weight * value
+        return total + xp.where(weight, product, xp.zeros_like(product)), count + weight
+    # Keep device accumulation sync-free; invalid weights poison count with NaN.
+    numeric = (
+        weight
+        if xp.isdtype(weight.dtype, "real floating")
+        else xp.astype(weight, xp.float64, copy=False)
+    )
+    safe = xp.where(
+        xp.isfinite(numeric) & (numeric >= 0), numeric, xp.full_like(numeric, xp.nan)
+    )
+    product = safe * value
+    return total + xp.where(numeric != 0, product, xp.zeros_like(product)), count + safe
+
+
+def finalize_weighted(
+    total: Any, count: Any, *, reduction: Reduction = "mean"
+) -> tuple[float, float]:
+    """Read a weighted sum and denominator at the display boundary."""
+    _check_reduction(reduction)
+    weight = _check_weight(float(count))
+    mean = float(total) / weight if weight else float("nan")
+    if reduction == "rms":
+        if mean < 0:
+            raise ValueError(f"Squared error mean must be nonnegative, got {mean!r}.")
+        mean = math.sqrt(0.0 if mean == 0.0 else mean)
+    return mean, weight
 
 
 class WeightedMetrics:
-    """Pool sums and counts, taking the root of a mean square only at display."""
+    """Pool weighted statistics and apply each metric's declared reduction at display."""
 
     def __init__(self) -> None:
-        self._totals: dict[str, tuple[Any, Any]] = {}
+        self._entries: dict[str, tuple[Any, Any, Reduction]] = {}
 
-    def add(self, name: str, value: Any, weight: Any) -> None:
-        """Add a batch statistic with its observation count or total weight."""
-        if name.startswith("rmse"):
+    def _entry(self, name: str, reduction: Reduction) -> tuple[Any, Any]:
+        checked = _check_reduction(reduction)
+        existing = self._entries.get(name)
+        if existing is None:
+            return 0.0, 0
+        total, count, kind = existing
+        if kind != checked:
+            raise ValueError(
+                f"Conflicting reductions for metric {name!r}: {kind!r} vs {checked!r}."
+            )
+        return total, count
+
+    def add_batch(
+        self,
+        name: str,
+        value: Any,
+        weight: Any,
+        *,
+        reduction: Reduction = "mean",
+    ) -> None:
+        """Pool a batch mean or batch RMS weighted by its observation count."""
+        previous = self._entry(name, reduction)
+        if reduction == "rms":
             value = value * value
-        self._totals[name] = accumulate_weighted(
-            self._totals.get(name, (0.0, 0)), value, weight
-        )
+        total, count = accumulate_weighted(previous, value, weight)
+        self._entries[name] = (total, count, reduction)
 
-    def merge(self, batch: Mapping[str, tuple[float, float]]) -> None:
-        """Combine unnormalized absolute or squared errors and their weights."""
-        for name, (value, weight) in batch.items():
-            if not weight:
-                continue
-            total, count = self._totals.get(name, (0.0, 0))
-            self._totals[name] = total + value, count + weight
+    def merge(self, batch: Mapping[str, MetricTotal]) -> None:
+        """Combine additive error totals and their effective weights."""
+        updates: dict[str, tuple[Any, Any, Reduction]] = {}
+        for name, entry in batch.items():
+            if not isinstance(entry, MetricTotal):
+                raise TypeError(
+                    f"Expected MetricTotal for {name!r}, got {type(entry).__name__}."
+                )
+            total, count = self._entry(name, entry.reduction)
+            if entry.weight:
+                total, count = total + entry.total, count + entry.weight
+            updates[name] = (total, count, entry.reduction)
+        self._entries.update(updates)
 
     def result(self) -> dict[str, tuple[float, float]]:
-        """Read the weighted means and their denominators at the display boundary."""
-        result = {}
-        for name, (total, count) in self._totals.items():
-            weight = float(count)
-            mean = float(total) / weight if weight else float("nan")
-            if name.startswith("rmse"):
-                mean = mean**0.5
-            result[name] = mean, weight
-        return result
+        """Read the reduced metrics and their denominators at the display boundary."""
+        return {
+            name: finalize_weighted(total, count, reduction=reduction)
+            for name, (total, count, reduction) in self._entries.items()
+        }
 
 
 def merge_weighted_errors(
-    errors: Iterable[dict[str, tuple[float, float]]],
+    errors: Iterable[Mapping[str, MetricTotal]],
 ) -> dict[str, tuple[float, float]]:
     """Finalize streamed sums and denominators, omitting unobserved errors."""
     metrics = WeightedMetrics()
@@ -132,7 +229,7 @@ def merge_weighted_errors(
 
 
 def weighted_average(
-    errors: Iterable[dict[str, tuple[float, float]]],
+    errors: Iterable[Mapping[str, MetricTotal]],
 ) -> dict[str, float]:
     """Return the final error values across systems, omitting empty selections."""
     return {key: value for key, (value, _) in merge_weighted_errors(errors).items()}

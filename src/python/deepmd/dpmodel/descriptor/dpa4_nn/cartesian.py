@@ -78,6 +78,7 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     get_promoted_dtype,
+    is_half_precision,
     precision_name,
 )
 
@@ -89,9 +90,6 @@ from .indexing import (
 )
 from .so3 import (
     SO3Linear,
-)
-from .utils import (
-    safe_norm,
 )
 from .variables import (
     collect_module_variables,
@@ -221,8 +219,6 @@ class _CartesianTensorProduct(NativeOP):
         ``n_focus * focus_dim``.
     n_layers : int
         Number of stacked tensor-product layers.
-    parity : bool
-        Whether to enforce inversion parity.
     activation_function : str
         Activation function for the intermediate gated nonlinearities.
     mlp_bias : bool
@@ -266,7 +262,7 @@ class _CartesianTensorProduct(NativeOP):
         self.n_layers = int(n_layers)
         if self.n_layers < 0:
             raise ValueError("`n_layers` must be >= 0")
-        self.ebed_dim = get_so3_dim_of_lmax(self.lmax)
+        self.n_coeff = get_so3_dim_of_lmax(self.lmax)
         self.c_wide = self.n_focus * self.focus_dim
         self.precision = precision
         self.compute_precision = str(
@@ -346,7 +342,7 @@ class _CartesianTensorProduct(NativeOP):
         """
         xp = array_api_compat.array_namespace(h)
         n = h.shape[0]
-        d, f, cf, cw = self.ebed_dim, self.n_focus, self.focus_dim, self.c_wide
+        d, f, cf, cw = self.n_coeff, self.n_focus, self.focus_dim, self.c_wide
         for linear, activation in zip(self.linears, self.activations, strict=True):
             y = xp.reshape(linear(xp.reshape(h, (n, d, f, cf))), (n, d, cw))
             m = apply_product(y)
@@ -415,6 +411,8 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
     ----------
     lmax : int
         Message-passing degree, must be 1 or 2.
+    parity : bool
+        Use the half-sum ``(Y T + T Y) / 2`` to preserve inversion parity.
     focus_dim : int
         Channel width per focus stream.
     n_focus : int
@@ -490,6 +488,7 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
         x: Any,
         edge_vec: Any,
         rad_feat: Any,
+        edge_len: Any = None,
     ) -> Any:
         """
         Parameters
@@ -503,6 +502,10 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
         rad_feat : Array
             Per-degree radial weights with shape ``(E, lmax + 1, C_wide)``,
             already projected to the hidden width.
+        edge_len : Array, optional
+            Regularized edge lengths with shape ``(E, 1)``, in Å. When
+            omitted, computed from ``edge_vec`` and ``self.eps`` in at least
+            float32 precision.
 
         Returns
         -------
@@ -511,7 +514,7 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
         """
         xp = array_api_compat.array_namespace(x)
         device = array_api_compat.device(x)
-        d = self.ebed_dim
+        d = self.n_coeff
         proj = xp.astype(
             xp_asarray_nodetach(xp, self.right_mult_proj[...], device=device),
             x.dtype,
@@ -523,8 +526,18 @@ class EdgeCartesianTensorProduct(_CartesianTensorProduct):
         # components of equal magnitude. Each is projected into a packed
         # right-multiply operator of shape (E, D, D), shared by all channels; the
         # identity component reduces to the scalar ``c_iso`` rescaling in Step 3.
-        r_hat = edge_vec / safe_norm(edge_vec, self.eps)  # (E, 3)
-        a0, s0 = build_edge_cartesian_tensors(xp.astype(r_hat, x.dtype))
+        if edge_len is None:
+            vec = (
+                xp.astype(edge_vec, xp.float32)
+                if is_half_precision(edge_vec.dtype)
+                else edge_vec
+            )
+            eps_sq = self.eps * self.eps
+            norm = xp.sqrt(xp.sum(vec * vec, axis=-1, keepdims=True) + eps_sq)
+            r_hat = vec / norm  # (E, 3)
+        else:
+            r_hat = edge_vec / edge_len  # (E, 3)
+        a0, s0 = build_edge_cartesian_tensors(xp.astype(r_hat, x.dtype, copy=False))
         projection = xp.permute_dims(xp.reshape(proj, (d * d, 9)), (1, 0))
 
         def project(component: Any) -> Any:
@@ -667,7 +680,7 @@ class NodeCartesianTensorProduct(_CartesianTensorProduct):
             message.dtype,
         )
 
-        basis_flat = xp.reshape(basis, (self.ebed_dim, 9))
+        basis_flat = xp.reshape(basis, (self.n_coeff, 9))
         inverse = xp.permute_dims(basis_flat, (1, 0))
 
         def to_cartesian(packed: Any) -> Any:

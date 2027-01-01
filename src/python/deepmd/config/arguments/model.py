@@ -162,7 +162,7 @@ def _term_fields() -> list[Argument]:
             list[str],
             optional=True,
             doc=(
-                "List elements in type-index order. All training tasks must resolve "
+                "List distinct type names in type-index order. All tasks must resolve "
                 "to the same nonempty list, supplied directly, by a preset or through "
                 "``shared_dict``. A linear term inherits the parent order by default. "
                 "A custom list must cover every parent type."
@@ -204,7 +204,10 @@ def _stat_protection(*, default: float | None = None) -> Argument:
         float,
         optional=True,
         doc=(
-            "Lower bound on the standard deviations used to normalize fitting inputs. "
+            "Finite, nonnegative lower bound on the standard deviations used to "
+            "normalize fitting inputs. Zero disables the lower bound. The resulting "
+            "standard deviations must be positive and their reciprocals must be "
+            "finite and nonzero in the fitting precision. "
             "A learned term in a linear model inherits the model setting by default. "
             "For an analytical bridge, the two levels must agree if both specify "
             "non-default values."
@@ -223,7 +226,12 @@ def _model_fields() -> list[Argument]:
             int,
             optional=True,
             default=defaults["data_stat_nbatch"],
-            doc="Maximum batches sampled per system for model statistics.",
+            doc=(
+                "Sample up to this many nonempty batches per system for input "
+                "statistics. LMDB systems use a separate quota for each stored "
+                "atom count. For an output with no labels in the sample, bias "
+                "fitting can use its first labeled batch from the remaining frames."
+            ),
         ),
         _stat_protection(default=defaults["data_stat_protect"]),
         Argument(
@@ -440,7 +448,7 @@ def standard_model_args() -> Argument:
     return _learned_model_args("standard")
 
 
-@model_args_plugin.register("dpa4")
+@model_args_plugin.register("dpa4", alias=DESCRIPTOR_TYPE_ALIASES["dpa4"])
 def sezm_model_args() -> Argument:
     return _learned_model_args("dpa4")
 

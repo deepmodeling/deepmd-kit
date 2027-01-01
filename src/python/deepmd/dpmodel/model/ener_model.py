@@ -8,6 +8,7 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_rows,
+    xp_type_indices,
 )
 from deepmd.dpmodel.fitting.invar_fitting import (
     InvarFitting,
@@ -70,6 +71,7 @@ class MagneticEnergyOutput:
         The result has shape ``atype.shape + (1,)``.
         """
         xp = array_api_compat.array_namespace(atype)
+        atype = xp_type_indices(atype)
         real = atype >= 0
         indices = xp.reshape(xp.where(real, atype, 0), (-1,))
         mask = xp.asarray(self.spin_mask, device=array_api_compat.device(atype))

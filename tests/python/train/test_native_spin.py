@@ -2,6 +2,7 @@
 """Native-spin data requirements and magnetic-force supervision."""
 
 import copy
+import math
 from contextlib import (
     closing,
 )
@@ -26,6 +27,7 @@ from deepmd.train.run import (
 )
 from deepmd.train.workflow import (
     resolve_training,
+    train_from_config,
 )
 
 from ...cases.models.native_spin import (
@@ -103,3 +105,18 @@ def test_magnetic_force_training(
                 assert "rmse_e" not in metrics and "rmse_fr" not in metrics
         assert any(p.grad is not None and p.grad.count_nonzero() for p in weights)
         assert any(not torch.equal(p, initial) for p, initial in weights.items())
+
+
+def test_nonmagnetic_batch_reports_no_magnetic_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Magnetic labels without magnetic sites do not represent an exact fit."""
+    monkeypatch.chdir(tmp_path)
+    config = native_spin_training_config(1)
+    config["model"]["spin"]["use_spin"] = [False, False]
+    train_from_config(config)
+    lines = (tmp_path / "lcurve.out").read_text().splitlines()
+    row = dict(zip(lines[0].split()[1:], map(float, lines[-1].split()), strict=True))
+    for phase in ("trn", "val"):
+        assert math.isnan(row[f"rmse_fm_{phase}"])
+        assert math.isfinite(row[f"rmse_fr_{phase}"])

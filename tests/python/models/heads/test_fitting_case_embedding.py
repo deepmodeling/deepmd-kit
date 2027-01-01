@@ -13,6 +13,7 @@ import pytest
 
 from deepmd.dpmodel.fitting import (
     InvarFitting,
+    SeZMEnergyFittingNet,
 )
 
 NF, NLOC, NTYPES, NCASE = 2, 5, 2, 3
@@ -87,3 +88,31 @@ def test_a_residual_over_the_case_columns_keeps_the_case_embedding(
 
     assert fitting.dim_case_embd == NCASE
     assert fitting.nets[0][0].w.shape == (dim_input, 16)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_bias_free_linear_case_fold(gated: bool) -> None:
+    """A constant case supplies the sole bias of a linear readout."""
+    options = {
+        "neuron": [],
+        "bias_out": False,
+        "dim_case_embd": NCASE,
+        "precision": "bfloat16",
+        "seed": 3,
+    }
+    fitting = (
+        SeZMEnergyFittingNet(NTYPES, 4, **options)
+        if gated
+        else InvarFitting("energy", NTYPES, 4, 1, **options)
+    )
+    fitting.set_case_embd(1)
+    descriptor = np.zeros((1, 2, 4))
+    atype = np.array([[0, 1]])
+    expected = fitting(descriptor, atype)["energy"]
+    fitting.fold_case_embedding()
+    for model in (fitting, type(fitting).deserialize(fitting.serialize())):
+        net = model.nets[0]
+        assert net.bias_out
+        layer = net.output_layer if gated else net[-1]
+        assert layer.b.dtype == layer.w.dtype
+        np.testing.assert_array_equal(model(descriptor, atype)["energy"], expected)

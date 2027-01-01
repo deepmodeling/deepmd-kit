@@ -329,6 +329,7 @@ def test_dpa4_frozen_model_and_dpmodel(
     _assert_embeddings_close(numpy_embeddings, expected, rtol=1e-10, atol=1e-12)
 
 
+@pytest.mark.usefixtures("isolated_logging")
 def test_feature_files_preserve_inputs(dpa4_models: dict, tmp_path: Path) -> None:
     """HDF5 group paths and descriptor targets retain the original files."""
     container = tmp_path / "sample.h5"
@@ -348,6 +349,7 @@ def test_feature_files_preserve_inputs(dpa4_models: dict, tmp_path: Path) -> Non
     assert manifest.read_text() == f"{container}#/water\n"
 
 
+@pytest.mark.usefixtures("isolated_logging")
 def test_dpa4_command_reads_the_conditions_of_the_system(
     dpa4_models: dict, tmp_path: Path
 ) -> None:
@@ -578,7 +580,7 @@ def test_bounded_embedding_round_trip(descriptor: dict, tmp_path: Path) -> None:
             restored.eval_embedding(*args, dtype="native"), expected
         )
 
-    model.get_descriptor().disable_graph_lower()
+    model.get_descriptor().select_ranked_neighbors()
     disabled = DeepEval(serialize_model(model, params))
     _assert_embeddings_close(disabled.eval_embedding(*args, dtype="native"), expected)
     np.testing.assert_allclose(disabled.eval_descriptor(*args), expected[0])

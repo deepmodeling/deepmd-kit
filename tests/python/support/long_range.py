@@ -21,6 +21,9 @@ from ...cases.models.long_range import (
     _config,
     long_range_config,
 )
+from .model_checks import (
+    assert_derivative,
+)
 
 
 def _model(kernel: str = "les", **kwargs: object) -> torch.nn.Module:
@@ -61,15 +64,15 @@ def _batch(seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     return _tensor(coord), _tensor(atype, torch.int64)
 
 
-def _set_constant_charges(atomic: torch.nn.Module, charges: list[float]) -> None:
-    """Isolate the pair energy by fixing the first charge channel by type."""
+def _set_constant_charges(atomic: torch.nn.Module, charges: np.ndarray) -> None:
+    """Isolate the pair energy with a charge vector for each atom type."""
     with torch.no_grad():
         for name, parameter in atomic.named_parameters():
             if ".kernel." not in f".{name}":
                 parameter.zero_()
         bias = atomic.long_range.charge_net.bias_atom_e
-        bias.zero_()
-        bias[:, 0] = bias.new_tensor(charges)
+        assert bias.shape == charges.shape
+        bias.copy_(bias.new_tensor(charges))
 
 
 def _vacuum_model() -> torch.nn.Module:
@@ -174,17 +177,28 @@ def _assert_energy_derivatives(
         minus, plus = samples.detach().chunk(2)
         return ((minus - plus) / (2 * step)).cpu().numpy()
 
-    def displace(step: float) -> dict[str, torch.Tensor]:
+    def displace(step: float, *fields: str) -> dict[str, torch.Tensor]:
         delta = np.eye(coord.size).reshape(coord.size, -1, 3) * step
         positions = np.concatenate((coord - delta, coord + delta))
         cells = None if cell is None else cell.repeat(len(positions), 1, 1)
-        return model(_tensor(positions), types.repeat(len(positions), 1), box=cells)
+        return model(
+            _tensor(positions),
+            types.repeat(len(positions), 1),
+            box=cells,
+            request=frozenset(fields),
+        )
 
-    displaced = displace(step)
+    shared = hessian_atol is not None and hessian_step in (None, step)
+    displaced = (
+        displace(step, "energy", "force") if shared else displace(step, "energy")
+    )
     force_fd = negative_slope(displaced["energy"], step).reshape(coord.shape)
-    assert np.isfinite(force_fd).all() and np.any(force_fd)
-    np.testing.assert_allclose(
-        out["force"].detach().cpu().numpy(), force_fd, atol=force_atol
+    assert_derivative(
+        "force",
+        out["force"].detach().cpu().numpy(),
+        force_fd,
+        atol=force_atol,
+        rtol=1e-7,
     )
 
     if virial_atol is not None:
@@ -197,13 +211,15 @@ def _assert_energy_derivatives(
             _tensor(coord @ transform),
             types.repeat(len(strain), 1),
             box=None if box is None else _tensor(box @ transform),
+            request=frozenset({"energy"}),
         )
         virial_fd = negative_slope(samples["energy"], step)
-        assert np.isfinite(virial_fd).all() and np.any(virial_fd)
-        np.testing.assert_allclose(
+        assert_derivative(
+            "virial",
             out["virial"].detach().cpu().numpy().reshape(3, 3),
             virial_fd.reshape(3, 3),
             atol=virial_atol,
+            rtol=1e-7,
         )
 
     if hessian_atol is not None:
@@ -213,9 +229,8 @@ def _assert_energy_derivatives(
         hessian = hessian.detach().cpu().numpy().reshape(coord.size, coord.size)
         if hessian_step is not None and hessian_step != step:
             step = hessian_step
-            displaced = displace(step)
+            displaced = displace(step, "force")
         hessian_fd = negative_slope(displaced["force"], step)
         hessian_fd = hessian_fd.reshape(coord.size, coord.size).T
-        assert np.isfinite(hessian_fd).all() and np.any(hessian_fd)
-        np.testing.assert_allclose(hessian, hessian_fd, atol=hessian_atol)
+        assert_derivative("hessian", hessian, hessian_fd, atol=hessian_atol, rtol=1e-7)
         np.testing.assert_allclose(hessian, hessian.T, atol=1e-10)

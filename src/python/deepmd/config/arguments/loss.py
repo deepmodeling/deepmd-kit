@@ -14,8 +14,9 @@ from dargs import (
 )
 
 from deepmd.config.loss import (
+    DEFAULT_HUBER_DELTA,
     HVPConfig,
-    check_huber_delta,
+    check_huber,
     check_loss_weight,
     check_relative_f,
     check_smooth_l1_beta,
@@ -148,7 +149,9 @@ def loss_ener() -> list[Argument]:
             optional=True,
             doc=(
                 "Project full Hessian labels from LMDB onto random probe vectors. "
-                "Set `start_pref_h` or `limit_pref_h` to a positive value. "
+                "This option only applies when `start_pref_h` or `limit_pref_h` "
+                "is positive. Projections always use mean squared error, "
+                "including with `loss_func=mae` or `use_huber`. "
                 "Omit `hvp` to compare full Hessian matrices."
             ),
             extra_check=_check_hvp,
@@ -196,7 +199,8 @@ def loss_ener() -> list[Argument]:
             int,
             optional=True,
             default=0,
-            doc="Number of generalized coordinates. Must be positive for generalized forces.",
+            doc="Number of generalized coordinates. Must be positive for generalized "
+            "forces, which use mean squared error even with `loss_func=mae`.",
         ),
         Argument(
             "use_huber",
@@ -205,8 +209,9 @@ def loss_ener() -> list[Argument]:
             default=False,
             doc=(
                 "Use a quadratic penalty up to `huber_delta` and a linear "
-                "penalty beyond it. Incompatible with atom-weighted, generalized "
-                "or relative forces and full Hessian supervision."
+                "penalty beyond it. Requires `loss_func` set to `mse`. "
+                "Incompatible with atom-weighted, generalized or relative "
+                "forces and full Hessian supervision."
             ),
         ),
         _loss_function(),
@@ -224,7 +229,7 @@ def loss_ener() -> list[Argument]:
             "huber_delta",
             [float, list[float]],
             optional=True,
-            default=0.01,
+            default=DEFAULT_HUBER_DELTA,
             doc="Positive Huber threshold, shared or listed in energy, force and virial order.",
         ),
         _intensive_energy_virial(),
@@ -321,9 +326,13 @@ def _smooth_l1_beta(terms: str) -> Argument:
 @loss_args_plugin.register(
     "property",
     doc="Fit invariant properties. For extensive properties, first divide "
-    "predictions and labels by the atom count. For ``mape``, both the objective "
-    "and the metric use the mean absolute value of "
-    "``(prediction - label) / (label + 0.001)``.",
+    "predictions and labels by the number of contributing atoms in each frame. "
+    "The ``smooth_mae``, ``mae`` and ``mse`` objectives sum errors over valid frames "
+    "and components. Their reported metrics use means. For both the objective "
+    "and the metric, ``rmse`` takes the square root of the mean squared error "
+    "and ``mape`` uses the mean absolute value of "
+    "``(prediction - label) / (label + 0.001)``. MAPE is undefined for a label "
+    "of -0.001 after any per-atom reduction.",
 )
 def loss_property() -> list[Argument]:
     choices = "``smooth_mae``, ``mae``, ``mse``, ``rmse`` and ``mape``"
@@ -515,8 +524,11 @@ def loss_args(*, multi_task: bool = False) -> Argument:
 
     def check_loss(data: dict[str, Any]) -> bool:
         for options in data.values() if multi_task else (data,):
-            if options.get("use_huber") and "huber_delta" in options:
-                check_huber_delta(options["huber_delta"])
+            if options.get("use_huber"):
+                check_huber(
+                    options.get("loss_func", "mse"),
+                    options.get("huber_delta", DEFAULT_HUBER_DELTA),
+                )
         return True
 
     doc_loss = (

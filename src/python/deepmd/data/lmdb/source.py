@@ -16,6 +16,7 @@ import numpy as np
 
 from deepmd.data.fields import (
     model_indices_for_source_types,
+    validate_stored_types,
 )
 
 from .availability import (
@@ -37,16 +38,6 @@ from .storage import (
 )
 
 
-def validate_stored_types(stored: list[str] | tuple[str, ...], path: str) -> None:
-    """Validate an explicit LMDB type map for reading or publication."""
-    if not isinstance(stored, (list, tuple)) or any(
-        not isinstance(name, str) or not name for name in stored
-    ):
-        raise ValueError(
-            f"Invalid LMDB type_map in {path!r}: expected non-empty element names"
-        )
-
-
 @dataclass(frozen=True)
 class LmdbSource:
     """File-wide frame identity and type mapping, independent of field selection."""
@@ -65,7 +56,7 @@ class LmdbSource:
         count, fmt, counts = _parse_metadata(metadata, source=path)
         stored = metadata.get("type_map")
         if stored is not None:
-            validate_stored_types(stored, path)
+            validate_stored_types(stored, f"LMDB type_map in {path!r}")
         return cls(
             path=path,
             nframes=count,
@@ -97,6 +88,12 @@ class LmdbSource:
 
     def decoder(self, model_types: list[str] | None) -> LmdbDecodeConfig:
         """Map stored types to model rows, retaining unused types in the counts."""
+        if self.nframes and not model_types and not self.ntypes:
+            raise ValueError(
+                f"Cannot determine the number of atom types in {self.path!r}. "
+                "Provide type_map or system_info.natoms in the LMDB metadata "
+                "or supply a model type_map when reading."
+            )
         stored = list(self.stored_types) if self.stored_types is not None else None
         remap = model_indices_for_source_types(stored, model_types)
         if remap is not None:
@@ -164,7 +161,7 @@ class LmdbIndex:
         periodic = _is_periodic(frame.get("box"))
         names = frame.get("atom_names")
         if names is not None and self.source.stored_types is None:
-            validate_stored_types(names, path)
+            validate_stored_types(names, f"atom_names in frame {index} of {path!r}")
             if self.source.ntypes and len(names) != self.source.ntypes:
                 raise ValueError(
                     f"LMDB frame {index} in {path!r} has {len(names)} atom_names "

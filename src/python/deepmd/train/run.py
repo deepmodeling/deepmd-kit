@@ -81,6 +81,7 @@ from deepmd.loggers import (
     activate_file_logging,
     is_node_main_process,
     log_destinations,
+    validate_training_ranks,
 )
 from deepmd.train.batches import (
     Batch,
@@ -130,9 +131,10 @@ from deepmd.train.reporting.metrics import (
     MetricResults,
     TrainingMetricAccumulator,
     ValidationMetricAccumulator,
-    metric_availability,
     metric_values,
+    metric_weights,
     observed_metrics,
+    step_metrics,
 )
 from deepmd.train.reporting.profiling import (
     TraceOutput,
@@ -207,8 +209,8 @@ class TrainStepResult:
     this clock but contributes no training metrics. The learning rate is the
     value supplied to the loss on that batch. The detached scalar
     ``train_results`` describe the forward pass before the parameter update.
-    Display reporting and interval averaging use ``labels`` for per-metric
-    availability. Neither requires a host read until display.
+    Display reporting and interval averaging retain only the per-metric
+    availability flags. Neither requires a host read until display.
     """
 
     task_key: str
@@ -216,7 +218,7 @@ class TrainStepResult:
     learning_rate: float
     train_results: Mapping[str, Any] | None = None
     step_applied: bool = True
-    labels: Mapping[str, Any] | None = None
+    available: Mapping[str, Any] | None = None
 
     def display_metrics(self) -> Mapping[str, Any]:
         """Return detached metrics when the current batch needs reporting."""
@@ -360,6 +362,7 @@ class Trainer:
         self.is_distributed = dist.is_available() and dist.is_initialized()
         self.rank = dist.get_rank() if self.is_distributed else 0
         self.world_size = dist.get_world_size() if self.is_distributed else 1
+        validate_training_ranks(self.rank, self.world_size)
         self.trace_output = TraceOutput.from_config(
             training_params, self.rank, self.world_size
         )
@@ -497,13 +500,24 @@ class Trainer:
 
         # Statistics and setup can read batches. Resume the consumed stream
         # only after every speculative read has completed.
-        restore_training_data_progress(training_readers(self.tasks), data_progress)
+        with self._restore_rank_data(data_progress):
+            restore_training_data_progress(training_readers(self.tasks), data_progress)
         restore_model_rng(
             progress.data_progress,
             env.DEVICE,
             rank=self.rank,
             world_size=self.world_size,
         )
+
+    def _run_files(self, bindings: TrainingBindings) -> list[Path]:
+        """Resolve the run outputs independent of the measured step schedule."""
+        outputs = self.trace_output.destinations()
+        if bindings.output is not None:
+            outputs.append(Path(bindings.output))
+        if self.display_in_training:
+            outputs.append(Path(self.disp_file))
+        outputs.extend(log_destinations())
+        return outputs
 
     def _check_statistics_paths(
         self,
@@ -528,15 +542,19 @@ class Trainer:
                 caches.append(path)
                 if spec.mode == "update":
                     writable.append(path)
-        if writable and not self.restart_training:
-            self._run_on_chief(
-                partial(
-                    check_output_paths,
-                    writable,
-                    chain(protected, system_files(systems, outputs=writable)),
-                ),
-                operation="checking statistics caches",
+
+        def check_paths() -> None:
+            # Calibration can publish caches before checkpoint names are known.
+            # Check the known outputs together on the chief before that write.
+            outputs = self._run_files(bindings)
+            check_output_paths(outputs, caches)
+            outputs.extend(writable)
+            check_output_paths(
+                outputs, chain(protected, system_files(systems, outputs=outputs))
             )
+
+        if writable and not self.restart_training:
+            self._run_on_chief(check_paths, operation="checking statistics caches")
         return protected + caches
 
     def _prepare_outputs(
@@ -555,12 +573,7 @@ class Trainer:
                 reserved.append(final)
         if self.ckpt_store.pointer_file is not None:
             reserved.append(self.ckpt_store.pointer_file)
-        outputs = self.trace_output.destinations()
-        if bindings.output is not None:
-            outputs.append(Path(bindings.output))
-        if self.display_in_training:
-            outputs.append(Path(self.disp_file))
-        outputs.extend(log_destinations())
+        outputs = self._run_files(bindings)
         validators = [
             validator
             for validator in (self.full_validator, self.ema_full_validator)
@@ -613,12 +626,15 @@ class Trainer:
         )
         self.num_steps = schedule.num_steps
         self.training_amp.bind_steps(self.num_steps)
-        self.select_task = bind_task_selection(
-            self.tasks,
-            schedule.model_prob,
-            self._task_rng,
-            saved=progress.get("task_probabilities") if progress is not None else None,
-        )
+        with self._restore_rank_data(progress):
+            self.select_task = bind_task_selection(
+                self.tasks,
+                schedule.model_prob,
+                self._task_rng,
+                saved=progress.get("task_probabilities")
+                if progress is not None
+                else None,
+            )
 
         # The retention ratio depends on the resolved step count.
         self.ckpt_store, self.ema_ckpt_store = build_checkpoint_stores(
@@ -872,6 +888,31 @@ class Trainer:
             sampling, self._configured_data_seed, self._task_rng, ranks
         )
 
+    @contextmanager
+    def _restore_rank_data(self, progress: Mapping[str, Any] | None) -> Iterator[None]:
+        """Agree on rank-local resume checks before the next collective.
+
+        Reader cursors and sampling weights can fail on just one rank.
+        Keep its original exception and tell peers which rank rejected
+        the checkpoint. Only a distributed restart needs this agreement.
+        """
+        if progress is None or not self.is_distributed:
+            yield
+            return
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            failed = torch.tensor(
+                self.world_size if completed else self.rank,
+                device=env.DEVICE,
+                dtype=torch.int64,
+            )
+            dist.all_reduce(failed, op=dist.ReduceOp.MIN)
+            if completed and (rank := int(failed)) < self.world_size:
+                raise ValueError(f"Rank {rank} failed to restore training data.")
+
     def _prepare_data_progress(
         self, progress: Mapping[str, Any] | None, *, reset: bool = False
     ) -> Mapping[str, Any] | None:
@@ -906,7 +947,8 @@ class Trainer:
             rank=self.rank,
         )
         local_progress = ranks[self.rank]
-        prepare_training_data_schedule(training_readers(self.tasks), local_progress)
+        with self._restore_rank_data(local_progress):
+            prepare_training_data_schedule(training_readers(self.tasks), local_progress)
         self._task_rng = task_rng
         return local_progress
 
@@ -1150,10 +1192,8 @@ class Trainer:
                 validator.run(display_step=display_step, prepare_checkpoint=prepare)
 
     def on_train_begin(self) -> None:
-        """Start reporting and optional asynchronous batch preparation."""
+        """Enter training mode and start optional profiling and batch prefetching."""
         self.wrapper.train()
-        self.tensorboard.open(self.start_step)
-        _close_on_exit(self._step_resources, self.tensorboard.close, "TensorBoard")
         self.profiler = self.trace_output.create_profiler(
             self.num_steps - self.start_step, device=env.DEVICE
         )
@@ -1220,12 +1260,17 @@ class Trainer:
             and self._can_prefetch(step)
         ):
             self._prefetch.submit()
+        report = self.rank == 0 and (
+            self.metric_accumulator is not None or self._should_display(step + 1)
+        )
+        write = self.tensorboard.should_write(step + 1)
         with self._training_context(task_key):
-            loss, train_metrics, _ = self.wrapper(
+            loss, train_metrics, masks = self.wrapper(
                 **batch.inputs,
                 cur_lr=cur_lr_sched,
                 label=batch.labels,
                 task_key=task_key,
+                return_masks=report or write,
             )
             scaler = self.training_amp.scaler
             (loss if scaler is None else scaler.scale(loss)).backward()
@@ -1241,21 +1286,28 @@ class Trainer:
             self._prefetch.observe_overlap()
         if self.is_distributed and self._contact_clamps:
             synchronize_contact_edges(self._contact_clamps)
-        if step_applied and self.tensorboard.should_write(step + 1):
-            available = metric_availability(task.loss.training_metrics, batch.labels)
-            event = {
-                key: float(value)
-                for key, value in train_metrics.items()
-                if available[key]
-            }
-            self.tensorboard.write_train(task_key, step + 1, event, cur_lr_sched)
-        report = self.metric_accumulator is not None or self._should_display(step + 1)
+        available = None
+        if step_applied and (report or write):
+            available = metric_weights(
+                task.loss.training_metrics,
+                batch.inputs,
+                labels=batch.labels,
+                masks=masks,
+                per_step=True,
+            )
+            if write:
+                event = {
+                    key: float(value)
+                    for key, value in train_metrics.items()
+                    if available[key]
+                }
+                self.tensorboard.write_train(task_key, step + 1, event, cur_lr_sched)
         return TrainStepResult(
             task_key=task_key,
             step=step,
             learning_rate=cur_lr_sched,
             step_applied=step_applied,
-            labels=batch.labels if step_applied and report else None,
+            available=available,
             train_results=train_metrics if step_applied and report else None,
         )
 
@@ -1282,6 +1334,7 @@ class Trainer:
                 cur_lr=learning_rate,
                 label=val_label,
                 task_key=task.key,
+                return_masks=True,
             )
             metrics.add(
                 {
@@ -1292,7 +1345,7 @@ class Trainer:
                 labels=val_label,
                 masks=masks,
             )
-            del _vloss, validation_metrics, masks
+            del _vloss, validation_metrics, masks, val_input, val_label
         valid_results = metrics.result()
         self.tensorboard.write_validation(
             task.key, step + 1, observed_metrics(valid_results)
@@ -1303,7 +1356,7 @@ class Trainer:
         """Advance the consumed-batch clock, including rejected AMP updates."""
         start_step, num_steps = self.start_step, self.num_steps
         self.on_train_begin()
-        fout = self._open_learning_curve()
+        fout = self._open_reports()
         timer = TrainingTimer(
             start_step=start_step,
             num_steps=num_steps,
@@ -1317,7 +1370,7 @@ class Trainer:
                 self.metric_accumulator.add(
                     task.key,
                     step_result.display_metrics(),
-                    labels=step_result.labels,
+                    available=step_result.available,
                 )
             display_step = step + 1
 
@@ -1329,7 +1382,7 @@ class Trainer:
                 if self.metric_accumulator is not None:
                     self.metric_accumulator.reset()
 
-            # Release batch storage before validation or the next forward.
+            # Release the scalar diagnostics before full validation.
             del step_result
             self.run_full_validation(display_step=display_step)
 
@@ -1379,22 +1432,13 @@ class Trainer:
                 train_metrics[key] = self.metric_accumulator.result(key)
                 continue
             if key == step_result.task_key and step_result.step_applied:
-                current = step_result.display_metrics()
-                available = metric_availability(
-                    task.loss.training_metrics, step_result.labels
+                train_metrics[key] = step_metrics(
+                    task.loss.training_metrics,
+                    step_result.display_metrics(),
+                    available=step_result.available,
                 )
-                train_metrics[key] = {
-                    name: (
-                        (float(current.get(name, math.nan)), 1.0)
-                        if observed
-                        else (math.nan, 0.0)
-                    )
-                    for name, observed in available.items()
-                }
             else:
-                train_metrics[key] = dict.fromkeys(
-                    task.loss.training_metrics, (math.nan, 0.0)
-                )
+                train_metrics[key] = step_metrics(task.loss.training_metrics)
 
         # Validation samples every configured task, including those with no
         # successful optimizer update in the training window.
@@ -1441,21 +1485,28 @@ class Trainer:
         finally:
             self.wrapper.train(was_training)
 
-    def _open_learning_curve(self) -> TextIO | None:
-        """Keep peers out of the first forward if the chief cannot open the file."""
-        if not self.display_in_training:
+    def _open_reports(self) -> TextIO | None:
+        """Propagate writer failures to every rank before the first forward."""
+        if not self.display_in_training and self.tensorboard.directory is None:
             return None
         stream = None
 
-        def open_curve() -> None:
+        def open_writers() -> None:
             nonlocal stream
+            if self.tensorboard.directory is not None:
+                self.tensorboard.open(self.start_step)
+                _close_on_exit(
+                    self._step_resources, self.tensorboard.close, "TensorBoard"
+                )
+            if not self.display_in_training:
+                return
             stream = self.lcurve_writer.open(
                 Path(self.disp_file),
                 append=self.restart_training or self.start_step > 0,
             )
             _close_on_exit(self._step_resources, stream.close, "learning curve")
 
-        self._run_on_chief(open_curve, operation="opening the learning curve")
+        self._run_on_chief(open_writers, operation="opening training reports")
         return stream
 
     def _should_display(self, display_step: int) -> bool:

@@ -7,6 +7,9 @@ from typing import (
 
 import torch
 
+from deepmd.execution.geometry.hessian import (
+    assemble_hessian,
+)
 from deepmd.execution.programs.compat import (
     configure_inductor,
 )
@@ -25,14 +28,14 @@ class _HessianLower(torch.nn.Module):
         self.graph = graph
         self.direction_arg = direction_arg
 
-    def forward(self, *inputs: torch.Tensor | None) -> dict[str, torch.Tensor]:
+    def forward(
+        self, *inputs: torch.Tensor | None
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         dims = tuple(0 if i == self.direction_arg else None for i in range(len(inputs)))
         evaluate = torch.vmap(
             self.graph, in_dims=dims, out_dims=(None, -1), randomness="same"
         )
-        values, products = evaluate(*inputs)
-        values["hessian"] = products
-        return values
+        return evaluate(*inputs)
 
 
 def _split_hessian(
@@ -73,43 +76,55 @@ def _split_hessian(
     return torch.fx.GraphModule(graph, prepare), torch.fx.GraphModule(graph, pullback)
 
 
-class _SplitHessian(torch.nn.Module):
-    """Run the model once and share its saved tensors across Cartesian directions."""
+class _CompiledHessian(torch.nn.Module):
+    """Bind Cartesian directions at the compiled force pullback boundary."""
 
     def __init__(
         self, graph: torch.fx.GraphModule, direction_arg: int, options: dict[str, Any]
     ) -> None:
         super().__init__()
-        prepare, pullback = _split_hessian(graph, direction_arg)
+        self.prepare = None
+        if any(node.meta.get("unbacked_bindings") for node in graph.graph.nodes):
+            prepare, graph = _split_hessian(graph, direction_arg)
+            self.prepare = torch.compile(prepare, dynamic=True, options=options)
+            direction_arg = 0
         self.direction_arg = direction_arg
-        self.prepare = torch.compile(prepare, dynamic=True, options=options)
         self.project = torch.compile(
-            _HessianLower(pullback, 0), dynamic=True, fullgraph=True, options=options
+            _HessianLower(graph, direction_arg),
+            dynamic=True,
+            fullgraph=True,
+            options=options,
         )
 
-    def forward(self, *inputs: torch.Tensor | None) -> dict[str, torch.Tensor]:
+    def forward(
+        self,
+        *inputs: torch.Tensor | None,
+        node_index: torch.Tensor,
+        nf: int,
+        nloc: int,
+        dtype: torch.dtype,
+    ) -> dict[str, torch.Tensor]:
+        values, tape = ({}, inputs) if self.prepare is None else self.prepare(*inputs)
         i = self.direction_arg
-        values, tape = self.prepare(*inputs[:i], *inputs[i + 1 :])
-        directions = inputs[i]
-        assert directions is not None
-        width = directions.shape[0]
-        block_size = 32
-        # A training backward retains all direction-dependent intermediates.
-        # During evaluation only the current projection needs to stay live.
-        if torch.is_grad_enabled() or width <= block_size:
-            values.update(self.project(directions, *tape))
-            return values
 
-        # Inductor specializes the vmap batch size. Pad the final block to
-        # avoid recompiling the pullback for each Cartesian remainder.
-        products = []
-        for block in directions.split(block_size):
-            if block.shape[0] < block_size:
-                block = torch.nn.functional.pad(
-                    block, (0, 0, 0, 0, 0, 0, 0, block_size - block.shape[0])
-                )
-            products.append(self.project(block, *tape)["hessian"])
-        values["hessian"] = torch.cat(products, dim=-1)[..., :width]
+        def project(block: torch.Tensor) -> torch.Tensor:
+            outputs, product = self.project(*tape[:i], block.unsqueeze(-1), *tape[i:])
+            values.update(outputs)
+            return product
+
+        # Only the separated evaluation graph can reuse a single forward
+        # without retaining the backward intermediates of every projection.
+        training = torch.is_grad_enabled()
+        values["hessian"] = assemble_hessian(
+            project,
+            node_index,
+            nf,
+            nloc,
+            dtype,
+            create_graph=training,
+            split=self.prepare is not None and not training,
+            pad=True,
+        )
         return values
 
 
@@ -141,19 +156,11 @@ def compile_inductor(
             # Dynamic threading keeps scatter-add as an ordered ATen reduction.
             inductor_options["cpp.dynamic_threads"] = True
 
-    if direction_arg is not None and any(
-        node.meta.get("unbacked_bindings") for node in traced_lower.graph.nodes
-    ):
-        return _SplitHessian(traced_lower, direction_arg, inductor_options)
-    lower = (
-        traced_lower
-        if direction_arg is None
-        else _HessianLower(traced_lower, direction_arg)
-    )
+    if direction_arg is not None:
+        return _CompiledHessian(traced_lower, direction_arg, inductor_options)
     return torch.compile(
-        lower,
+        traced_lower,
         backend="inductor",
-        fullgraph=direction_arg is not None,
         dynamic=True,
         options=inductor_options,
     )

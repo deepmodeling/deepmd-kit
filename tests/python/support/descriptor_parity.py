@@ -59,7 +59,7 @@ class DescriptorTest(PortableRecordTest):
         conditions = {}
         if self.charge_spin is not None:
             conditions["charge_spin"] = asarray(self.charge_spin)
-        full = model.requires_full_neighbor_list()
+        full = model.requires_full_neighbors()
         if array_api_compat.is_torch_array(coord):
             from deepmd.execution.runtime.env import (
                 PRECISION_DICT,

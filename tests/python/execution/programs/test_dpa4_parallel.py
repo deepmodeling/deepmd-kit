@@ -113,6 +113,12 @@ def _check_outputs(
         rtol=force_tolerance,
         atol=force_tolerance,
     )
+    owned = reference["atom_energy"].shape[0]
+    for key in ("atom_energy", "mask"):
+        torch.testing.assert_close(
+            actual[key][:owned], reference[key], rtol=1e-12, atol=1e-12
+        )
+        assert not actual[key][owned:].any()
     for key in ("force", "force_mag", "atom_virial"):
         if key == "force_mag" and key not in reference:
             continue
@@ -147,7 +153,7 @@ def test_bridged_exchange(gap: float, monkeypatch: pytest.MonkeyPatch) -> None:
         images.evaluate(model, {}, comm_dict=comm, do_atomic_virial=True),
         owner,
     )
-    monkeypatch.setattr(block, "exchange_ghost_features", lambda x, comm_dict: x)
+    monkeypatch.setattr(block, "exchange_graph_rows", lambda rows, comm_dict: rows)
     stale = images.evaluate(model, {}, comm_dict=comm)
     assert (stale["energy"] - reference["energy"]).abs().max() > 1e-6
 

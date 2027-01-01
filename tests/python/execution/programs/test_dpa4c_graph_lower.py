@@ -103,6 +103,34 @@ def test_ragged_padded_and_single_frames_agree() -> None:
         )
 
 
+def test_ragged_full_graph_validates_real_atoms_and_empty_frames() -> None:
+    """Full-graph ragged calls reject negative types and preserve empty-frame offsets."""
+    model = get_model(_config()).to(env.DEVICE).eval()
+    coord = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.0, 1.5, 0.0]],
+        dtype=torch.float64,
+        device=env.DEVICE,
+    )
+    placeholder = torch.tensor([0, -1, 1], dtype=torch.int64, device=env.DEVICE)
+    counts = torch.tensor([2, 1], dtype=torch.int64, device=env.DEVICE)
+    with pytest.raises(ValueError, match="real atoms only"):
+        model.forward_ragged(coord, placeholder, counts)
+
+    real = torch.tensor([0, 1, 1], dtype=torch.int64, device=env.DEVICE)
+    with_empty = torch.tensor([2, 0, 1], dtype=torch.int64, device=env.DEVICE)
+    actual = model.forward_ragged(coord, real, with_empty)
+    first = model(coord[None, :2], real[None, :2])
+    last = model(coord[None, 2:3], real[None, 2:3])
+    expected_energy = torch.cat(
+        (first["energy"], torch.zeros_like(first["energy"]), last["energy"])
+    )
+    expected_force = torch.cat((first["force"][0], last["force"][0]))
+    torch.testing.assert_close(
+        actual["energy"], expected_energy, atol=1e-12, rtol=1e-12
+    )
+    torch.testing.assert_close(actual["force"], expected_force, atol=1e-12, rtol=1e-12)
+
+
 @pytest.mark.parametrize("vacuum_ref", [False, True])  # isolated-atom reference
 def test_compiled_lower_accepts_a_compacted_node_axis(vacuum_ref: bool) -> None:
     """One rectangular trace serves different node counts and force-loss gradients."""
@@ -398,7 +426,8 @@ def test_vacuum_descriptor_matches_reference_graph() -> None:
 
 def test_full_graph_preserves_precision_and_magnetic_gradients() -> None:
     """The evaluation graph and direct inference share the physical input contract."""
-    model = get_model(native_spin_config()).to(env.DEVICE).eval()
+    with torch.inference_mode():
+        model = get_model(native_spin_config()).to(env.DEVICE).eval()
     with torch.no_grad():
         model.get_descriptor().spin.spin_gate.fill_(1.0)
     coord = torch.tensor(
@@ -422,7 +451,7 @@ def test_full_graph_preserves_precision_and_magnetic_gradients() -> None:
 
 def test_graph_force_loss_trains_descriptor() -> None:
     model = get_model(_config()).to(env.DEVICE).train()
-    assert model.get_descriptor().uses_graph_lower()
+    assert model.get_descriptor().uses_full_neighbors()
     sample = graph_example(
         model, nframes=2, nloc=7, dtype=torch.float64, device=env.DEVICE
     )
@@ -556,27 +585,26 @@ def test_compressed_level_two_matches_autograd(
         model, nframes=2, nloc=7, dtype=torch.float32, device=env.DEVICE
     )
 
-    def evaluate() -> dict[str, torch.Tensor]:
-        return graph_from_sample(sample).evaluate(
-            model, {}, internal=True, do_atomic_virial=True
-        )
+    inputs = graph_from_sample(sample)
+    sliced = inputs._replace(atype=inputs.atype.int().repeat_interleave(2)[::2])
 
     # CPU fusion is independent of the CUDA level. Disable only the end-to-end
     # composition so both routes use the same compressed descriptor.
     with monkeypatch.context() as patch:
         patch.setattr(make_model, "fused_energy_force_enabled", lambda: False)
-        reference = evaluate()
+        reference = inputs.evaluate(model, {}, internal=True, do_atomic_virial=True)
     # An autograd fallback cannot differentiate the energy in inference mode.
     with torch.inference_mode():
-        actual = evaluate()
-    for key in (
-        "energy",
-        "energy_redu",
-        "energy_derv_r",
-        "energy_derv_c",
-        "energy_derv_c_redu",
-    ):
-        torch.testing.assert_close(actual[key], reference[key])
+        for batch in (inputs, sliced):
+            actual = batch.evaluate(model, {}, internal=True, do_atomic_virial=True)
+            for key in (
+                "energy",
+                "energy_redu",
+                "energy_derv_r",
+                "energy_derv_c",
+                "energy_derv_c_redu",
+            ):
+                torch.testing.assert_close(actual[key], reference[key])
 
 
 @_GPU

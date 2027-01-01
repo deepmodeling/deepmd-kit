@@ -32,6 +32,10 @@ def test_invalid_compression_preserves_training_model(tmp_path: Path) -> None:
     for step in (float("inf"), float("nan"), 0.0):
         with pytest.raises(ValueError, match="finite positive table stride"):
             compression.compress_model(model, str(tmp_path / "model.pte"), stride=step)
+    with pytest.raises(ValueError, match="Unsupported lower_kind"):
+        compression.compress_model(
+            model, str(tmp_path / "model.pte"), lower_kind="unknown"
+        )
     assert model.training and not model.get_descriptor().compress
 
 
@@ -63,7 +67,7 @@ def test_unsupported_compression(
     config = _config("dpa4c")
     config["descriptor"].update(options)
     model = get_model(config).eval()
-    assert not compression.can_auto_compress(model)
+    assert snapshot.select_auto_export(model) is False
     assert "Freezing without compression" in caplog.text
     assert error in caplog.text
     output = tmp_path / "explicit.pt2"
@@ -78,14 +82,14 @@ def test_compression_respects_required_vectors(monkeypatch: pytest.MonkeyPatch) 
     config = _config("dpa4c")
     config.update(bridging_method="ZBL", long_range={"type": "latent_charge"})
     scalar = get_model(config).eval()
-    assert compression.can_auto_compress(scalar)
+    assert snapshot.select_auto_export(scalar)
     scalar.enable_compression()
     record = {"model": scalar.serialize()}
 
     model = get_model(config).eval()
     learned, _ = model.atomic_model.fused_decomposition()
     monkeypatch.setattr(type(learned.long_range), "requires_l1", lambda self: True)
-    assert not compression.can_auto_compress(model)
+    assert snapshot.select_auto_export(model) is False
     with pytest.raises(NotImplementedError, match="degree-one"):
         model.enable_compression()
     assert not learned.descriptor.compress

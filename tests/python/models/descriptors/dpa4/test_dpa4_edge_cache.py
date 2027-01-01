@@ -224,3 +224,220 @@ def test_restrict_edge_cache_empty_graph_guards(
     assert restricted.deg.shape == (n_nodes,)
     assert not restricted.edge_env.any()
     assert not restricted.edge_rbf.any()
+
+
+def test_segment_envelope_gated_softmax_tiny_envelope_derivatives() -> None:
+    """Near-cutoff FP32 envelopes retain exact first and second derivatives."""
+    import math
+
+    import torch
+
+    from deepmd.dpmodel.descriptor.dpa4_nn.attention import (
+        segment_envelope_gated_softmax,
+    )
+
+    dst = torch.tensor([0], dtype=torch.int64)
+    z_raw = torch.tensor([[math.log(math.e - 1.0)]], dtype=torch.float32)
+    for logit_val in (0.0, 2.0):
+        for env_val in (1e-20, 3.62e-24, 8.84e-28):
+            env = torch.tensor([env_val], dtype=torch.float32, requires_grad=True)
+            logits = torch.tensor(
+                [[[logit_val]]], dtype=torch.float32, requires_grad=True
+            )
+            alpha = segment_envelope_gated_softmax(logits, env, dst, 1, z_raw, eps=1e-7)
+            g1_e, g1_l = torch.autograd.grad(
+                alpha.sum(), (env, logits), create_graph=True
+            )
+            (g2_e,) = torch.autograd.grad(g1_e.sum() + g1_l.sum(), env)
+
+            env64 = torch.tensor([env_val], dtype=torch.float64, requires_grad=True)
+            log64 = torch.tensor(
+                [[[logit_val]]], dtype=torch.float64, requires_grad=True
+            )
+            a64 = segment_envelope_gated_softmax(
+                log64, env64, dst, 1, z_raw.double(), eps=1e-7
+            )
+            r1_e, r1_l = torch.autograd.grad(
+                a64.sum(), (env64, log64), create_graph=True
+            )
+            (r2_e,) = torch.autograd.grad(r1_e.sum() + r1_l.sum(), env64)
+            torch.testing.assert_close(g1_e.double(), r1_e, rtol=1e-5, atol=0)
+            torch.testing.assert_close(g2_e.double(), r2_e, rtol=1e-5, atol=0)
+
+    # Muted edges keep zero weight and zero finite derivatives.
+    zero_env = torch.tensor([0.0], dtype=torch.float32, requires_grad=True)
+    logits = torch.tensor([[[1.0]]], dtype=torch.float32, requires_grad=True)
+    alpha0 = segment_envelope_gated_softmax(logits, zero_env, dst, 1, z_raw, eps=1e-7)
+    (g1_0,) = torch.autograd.grad(alpha0.sum(), zero_env, create_graph=True)
+    (g2_0,) = torch.autograd.grad(g1_0.sum(), zero_env)
+    assert alpha0.item() == 0.0 and g1_0.item() == 0.0 and g2_0.item() == 0.0
+
+    # Compiled tracing preserves the shift stop-gradient in both the dpmodel
+    # path and the Triton reference fallback so scatter_reduce stays out of
+    # compiled first- and second-order graphs.
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.segment_softmax import (
+        _segment_softmax_reference,
+    )
+    from deepmd.execution.programs.compiler import (
+        TensorProgram,
+    )
+    from deepmd.execution.programs.executor import (
+        ModelExecutor,
+    )
+    from deepmd.execution.programs.graph import (
+        forward_graph,
+    )
+
+    from .....cases.models.dpa4 import (
+        single_block_config,
+    )
+
+    dst2 = torch.tensor([0, 0], dtype=torch.int64)
+    z_low = torch.tensor([[-5.0]], dtype=torch.float32, requires_grad=True)
+    env2 = torch.tensor([1e-17, 1e-18], dtype=torch.float32, requires_grad=True)
+    log2 = torch.tensor([[[80.0]], [[70.0]]], dtype=torch.float32, requires_grad=True)
+
+    def traced_dpmodel(
+        lg: torch.Tensor, ev: torch.Tensor, zr: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        alpha = segment_envelope_gated_softmax(lg, ev, dst2, 1, zr, eps=1e-7)
+        ge, gl = torch.autograd.grad(alpha.sum(), (ev, lg), create_graph=True)
+        return alpha, ge, gl
+
+    def traced_triton_ref(
+        lg: torch.Tensor, ev: torch.Tensor, zr: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        null_logit = torch.log(torch.nn.functional.softplus(zr).reshape(1) + 1e-7)
+        alpha, _ = _segment_softmax_reference(lg.reshape(2, 1), ev, null_logit, dst2, 1)
+        ge, gl = torch.autograd.grad(alpha.sum(), (ev, lg), create_graph=True)
+        return alpha, ge, gl
+
+    def identity_compiler(
+        graph: torch.fx.GraphModule,
+        /,
+        *,
+        device: torch.device,
+        training: bool,
+        direction_arg: int | None,
+    ) -> torch.fx.GraphModule:
+        return graph
+
+    for fn in (traced_dpmodel, traced_triton_ref):
+        diff_graph = TensorProgram(fn, (log2, env2, z_low), joint=False).compile(
+            identity_compiler,
+            device=log2.device,
+            training=True,
+        )
+        assert any(
+            n.op == "call_function" and n.target is torch.ops.aten.detach.default
+            for n in diff_graph.graph.nodes
+        )
+        _, ge_e, gl_e = fn(log2, env2, z_low)
+        _, ge_c, gl_c = diff_graph(log2, env2, z_low)
+        g2_e = torch.autograd.grad(ge_e.sum() + gl_e.sum(), (env2, z_low))
+        g2_c = torch.autograd.grad(ge_c.sum() + gl_c.sum(), (env2, z_low))
+        torch.testing.assert_close(g2_c, g2_e, rtol=0, atol=0)
+
+    # Real compiled DPA4 force training must keep ScatterReduceBackward0 out of
+    # the force-loss autograd graph, matching eager execution.
+    cfg = single_block_config()
+    cfg["descriptor"]["precision"] = "float32"
+    cfg["fitting_net"]["precision"] = "float32"
+    model = get_model(cfg).cpu().train(True)
+    with torch.no_grad():
+        for param in model.parameters():
+            if param.abs().max() == 0:
+                param.fill_(0.05)
+    coord3 = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.2]]], dtype=torch.float64
+    )
+    atype3 = torch.tensor([[0, 1, 0]], dtype=torch.int64)
+    executor = ModelExecutor(model, compiler=identity_compiler)
+    out_comp = forward_graph(
+        model,
+        coord3,
+        atype=atype3,
+        request=frozenset({"energy", "force"}),
+        executor=executor,
+    )
+    visited: set[Any] = set()
+    stack = [out_comp["force"].grad_fn]
+    while stack:
+        node = stack.pop()
+        if node is None or node in visited:
+            continue
+        visited.add(node)
+        assert "ScatterReduce" not in type(node).__name__
+        for nxt, _ in node.next_functions:
+            if nxt is not None:
+                stack.append(nxt)
+
+
+def test_edge_cartesian_float16_small_eps_stays_finite() -> None:
+    """Half-precision blocks retain compute-precision edge_vec and avoid NaN norms."""
+    import torch
+
+    from deepmd.dpmodel.neighbor.graph import (
+        build_neighbor_graph,
+    )
+    from deepmd.execution.descriptors.dpa4 import (
+        DescrptDPA4,
+    )
+
+    cache = _edge_cache_from_arrays(
+        type_ebed=np.zeros((2, 4), dtype=np.float32),
+        edge_index=np.array([[1, 0], [0, 1]], dtype=np.int64),
+        edge_vec=np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], dtype=np.float32),
+        edge_mask=np.array([True, True]),
+        compute_dtype=np.float32,
+        eps=1e-8,
+        deg_norm_floor=0.25,
+        read_distance=None,
+        edge_envelope=lambda r: np.ones_like(r),
+        radial_basis=lambda r: np.ones((r.shape[0], 2), dtype=r.dtype),
+        random_gamma=False,
+        wigner_calc=None,
+    )
+    assert edge_cache_to_dtype(cache, np.float16).edge_vec.dtype == np.float32
+
+    desc = (
+        DescrptDPA4(
+            rcut=4.0,
+            ntypes=2,
+            channels=8,
+            lmax=1,
+            n_blocks=1,
+            edge_cartesian=True,
+            precision="float16",
+            eps=1e-8,
+            seed=7,
+        )
+        .cpu()
+        .eval()
+    )
+    for separation in (0.0, 1e-9):
+        coord = torch.tensor(
+            [[[0.0, 0.0, 0.0], [separation, 0.0, 0.0]]],
+            dtype=torch.float64,
+            requires_grad=True,
+        )
+        atype = torch.tensor([[0, 1]], dtype=torch.int64)
+        graph = build_neighbor_graph(coord, atype, None, 4.0)
+        out = desc.call_graph(graph, atype.reshape(-1)).invariant
+        (grad,) = torch.autograd.grad(out.sum(), coord)
+        assert torch.isfinite(out).all()
+        assert torch.isfinite(grad).all()
+
+
+def test_wigner_monomial_coefficients_rejects_out_of_range_degree() -> None:
+    """Monomial Wigner tables reject degrees outside their supported range."""
+    from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
+        wigner_monomial_coefficients,
+    )
+
+    for bad_degree in (-1, 11):
+        with pytest.raises(ValueError, match="Monomial Wigner tables"):
+            wigner_monomial_coefficients(bad_degree)

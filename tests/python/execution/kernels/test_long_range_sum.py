@@ -3,7 +3,8 @@
 
 For non-periodic frames the CUDA kernel evaluates every pair in float32 from
 positions relative to the first valid node of each frame, carried as float32 head
-and tail, and sums in compensated float32 before a float64 reduction; the
+and tail, and accumulates signed pair terms with float32 compensation
+before reducing the partial sums in float64. The
 total-charge constraint and the per-frame reductions sum in float64 in a fixed
 order. It is held to the float64 evaluation over the explicit pairs, at a
 tolerance relative to the scale of each output, and to the exact invariants of
@@ -81,9 +82,9 @@ _requires_multipoles = pytest.mark.skipif(
 )
 
 KERNELS = {
-    "les": lambda: LESKernel(alpha=0.8),
-    "sog": lambda: SOGKernel(
-        amplitude=[0.7, -0.2, 0.1], width=[0.8, 1.7, 3.2], precision="float32"
+    "les": lambda precision="default": LESKernel(alpha=0.8, precision=precision),
+    "sog": lambda precision="float32": SOGKernel(
+        amplitude=[0.7, -0.2, 0.1], width=[0.8, 1.7, 3.2], precision=precision
     ),
 }
 
@@ -178,7 +179,7 @@ NAMES = ("atom_energy", "charge_gradient", "force", "atom_virial", "virial")
         ("sog", [37, 1, 0, 300], 1, 5, -1),
         ("les", [2048], 3, 0, -1),
         ("sog", [5, 129], 8, 3, 2),
-        # The frame occupies 47 owner blocks of 24 chunks, reaching the
+        # The frame occupies 47 owner blocks of 12 chunks, reaching the
         # wide pair tiles on devices of up to 3384 resident block slots.
         ("les", [6000], 2, 4, 1),
         ("sog", [6000], 2, 4, 1),
@@ -211,6 +212,35 @@ def test_les_preserves_far_pair_displacement() -> None:
     actual, expected = _evaluate(system, LESKernel(alpha=1.0), -1)
     _assert_close(actual, expected)
     torch.testing.assert_close(actual[2][1], -actual[2][33], atol=0, rtol=0)
+
+
+@_requires_cuda
+def test_les_cancellation_at_symmetry_center() -> None:
+    """Odd reflections in x and y cancel the potential and field at the origin."""
+    # Each quadrant occupies a contiguous group of rows. Originating the
+    # coordinate split at the first charge gives mirrored pairs different
+    # head and residual coordinates. The probe is the final charged node.
+    signs = np.array([[1, 1, 1], [-1, 1, 1], [1, -1, 1], [-1, -1, 1]])
+    octant = 0.3 + 0.6 * np.indices((4, 4, 4)).reshape(3, -1).T
+    positions = (signs[:, None, :] * octant).reshape(-1, 3)
+    charges = np.repeat(signs[:, 0] * signs[:, 1], len(octant))
+    n = len(positions) + 1
+    _, potential, force, _, _ = latent_charge_sum(
+        torch.tensor(
+            np.vstack([positions, np.zeros(3)]), device="cuda", dtype=torch.float64
+        ),
+        torch.tensor(
+            np.append(charges, 1)[:, None], device="cuda", dtype=torch.float32
+        ),
+        torch.ones(n, device="cuda", dtype=torch.bool),
+        torch.tensor([n], device="cuda", dtype=torch.int64),
+        torch.zeros(1, device="cuda", dtype=torch.float64),
+        LESKernel(alpha=0.8),
+        -1,
+        COULOMB_CONSTANT,
+    )
+    assert potential[-1].abs().item() < 1e-7
+    assert force[-1].abs().max().item() < 1e-7
 
 
 @pytest.mark.parametrize(("alpha", "channel"), [(1e-3, 0), (0.03, -1), (0.3, 0)])
@@ -494,11 +524,16 @@ def test_mesh_orders(order: int) -> None:
 
 
 @pytest.mark.parametrize(
-    ("order", "cell", "spacing", "mesh_shape", "knot"),
+    ("kernel_name", "order", "cell", "spacing", "mesh_shape", "knot"),
     [
-        pytest.param(5, None, 0.8, None, None, id="nonperiodic"),
-        pytest.param(5, _cells(1, 7.5), 0.8, (8, 10, 12), None, id="triclinic"),
+        pytest.param("les", 5, None, 0.8, None, None, id="nonperiodic"),
+        pytest.param("sog", 5, None, 0.8, None, None, id="sog-nonperiodic"),
+        pytest.param("les", 5, _cells(1, 7.5), 0.8, (8, 10, 12), None, id="triclinic"),
         pytest.param(
+            "sog", 5, _cells(1, 7.5), 0.8, (8, 10, 12), None, id="sog-triclinic"
+        ),
+        pytest.param(
+            "les",
             2,
             torch.tensor([[9, 0, 0, 5, 8, 0, 0, 0, 8]], dtype=torch.float64),
             1.2,
@@ -507,13 +542,14 @@ def test_mesh_orders(order: int) -> None:
             id="linear-spline-knot",
         ),
         pytest.param(
+            "les",
             5,
             torch.tensor(
-                [[69, 0, 0, 3, 53, 0, -1, 2, 69], [68, 0, 0, -2, 53, 0, 1, 1, 68]],
+                [[69, 0, 0, 3, 53, 0, -1, 2, 53], [68, 0, 0, -2, 53, 0, 1, 1, 52]],
                 dtype=torch.float64,
             ),
             1.0,
-            (70, 54, 70),
+            (70, 54, 54),
             None,
             id="factored-transform",
         ),
@@ -521,6 +557,7 @@ def test_mesh_orders(order: int) -> None:
 )
 @_requires_multipoles
 def test_external_multipoles(
+    kernel_name: str,
     order: int,
     cell: torch.Tensor | None,
     spacing: float,
@@ -551,7 +588,7 @@ def test_external_multipoles(
         coord[1] = coord.new_tensor(knot)
     coord.requires_grad_()
     source = moments.double().requires_grad_()
-    kernel = LESKernel(alpha=0.8, precision="float64").to(coord.device)
+    kernel = KERNELS[kernel_name](precision="float64").to(coord.device)
     code, coefficient = kernel_operator_arguments(kernel)
     frame = torch.arange(frames, device=coord.device).repeat_interleave(9)
     topologies = build_topologies(

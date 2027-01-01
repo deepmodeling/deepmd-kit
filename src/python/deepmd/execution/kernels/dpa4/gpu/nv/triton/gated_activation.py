@@ -692,8 +692,10 @@ if TRITON_AVAILABLE:
         g_row = g_ptr + fid * n_edge * ROW + offs_m * ROW
         z_row = z_ptr + (layer * n_focus + fid) * n_edge * ROW + offs_m * ROW
         gz_row = gz_ptr + fid * n_edge * ROW + offs_m * ROW
-        sig_row = sig_ptr + (fid * n_edge + offs_m) * LG
-        gl_row = gl_ptr + (fid * n_edge + offs_m) * LG
+        if not RECOMPUTE_SIG:
+            sig_row = sig_ptr + (fid * n_edge + offs_m) * LG
+        if GLOGIT_STORE:
+            gl_row = gl_ptr + (fid * n_edge + offs_m) * LG
         un_row = un_ptr + fid * n_edge * ROW + offs_m * ROW
         up_row = up_ptr + fid * n_edge * ROW + offs_m * ROW
 
@@ -877,14 +879,28 @@ def _point_backward_schedule(
     )
 
 
+def _sigmoid_workspace(
+    z: Tensor, gate_width: int, schedule: _PointBackwardSchedule
+) -> Tensor | None:
+    """Allocate one gate buffer only for a separate projection."""
+    if schedule[0]:
+        return None
+    return z.new_empty((*z.shape[-3:-1], gate_width), dtype=torch.float32)
+
+
+def _project_gate(z: Tensor, weight: Tensor, sig: Tensor) -> None:
+    """Reproduce the forward projection and sigmoid rounding in the adjoint."""
+    torch.sigmoid(torch.bmm(z[:, :, : weight.shape[1]], weight), out=sig)
+
+
 def _launch_stack_point_backward(
     grad: Tensor,
     z_all: Tensor,
     gw_all: Tensor,
     gwt_all: Tensor,
-    sig: Tensor,
+    sig: Tensor | None,
     grad_z: Tensor,
-    grad_logit: Tensor,
+    grad_logit: Tensor | None,
     n_edge: int | torch.SymInt,
     layer: int,
     *,
@@ -905,11 +921,9 @@ def _launch_stack_point_backward(
     """
     recompute_sigmoid, point_cfg, recompute_cfg = schedule
     if not recompute_sigmoid:
+        assert sig is not None
         if use_bmm:
-            torch.sigmoid(
-                torch.bmm(z_all[layer, :, :, :focus_dim], gw_all[layer]).float(),
-                out=sig,
-            )
+            _project_gate(z_all[layer], gw_all[layer], sig)
         else:
             block_m, warps, stages = recompute_cfg
             wrap_triton(_stack_recompute_kernel)[
@@ -962,7 +976,7 @@ def _launch_gate(
     n_focus, n_edge = u.shape[:2]
     use_bmm = focus_dim >= GATE_BMM_MIN_FOCUS_DIM
     if use_bmm:
-        torch.sigmoid(torch.bmm(z_all[layer, :, :, :focus_dim], gw_all[layer]), out=sig)
+        _project_gate(z_all[layer], gw_all[layer], sig)
     block_m, warps, stages = config
     wrap_triton(_stack_gate_kernel)[(triton.cdiv(n_edge, block_m), n_focus)](
         u,
@@ -984,10 +998,10 @@ def _launch_gate(
 def _launch_point(
     grad: Tensor,
     z_all: Tensor,
-    sig: Tensor,
+    sig: Tensor | None,
     gwt_all: Tensor,
     grad_z: Tensor,
-    grad_logit: Tensor,
+    grad_logit: Tensor | None,
     n_edge: int | torch.SymInt,
     layer: int,
     *,
@@ -1158,7 +1172,7 @@ def _point_backward(
         z.unsqueeze(0),
         gw.unsqueeze(0),
         gwt.unsqueeze(0),
-        torch.empty_like(grad_logit),
+        _sigmoid_workspace(z, gate_width, schedule),
         grad_z,
         grad_logit,
         n_edge,
@@ -1215,7 +1229,9 @@ def _gated_act_backward(ctx, grad):
     )
     # The gate weight reduces the whole edge axis, which cuBLAS handles well;
     # expressed in ATen it stays differentiable for the second order.
-    grad_gw = torch.bmm(z[:, :, :focus_dim].transpose(1, 2), grad_logit.to(z.dtype))
+    grad_gw = None
+    if ctx.needs_input_grad[1]:
+        grad_gw = torch.bmm(z[:, :, :focus_dim].transpose(1, 2), grad_logit.to(z.dtype))
     return grad_z, grad_gw, None, None, None
 
 

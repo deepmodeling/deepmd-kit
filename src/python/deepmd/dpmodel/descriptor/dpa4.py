@@ -72,6 +72,9 @@ from deepmd.dpmodel.nn.expert_route import (
 from deepmd.dpmodel.nn.network import (
     resolve_swiglu_hidden_width,
 )
+from deepmd.dpmodel.nn.parameters import (
+    variables_with_prefix,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -133,7 +136,7 @@ from .dpa4_nn.utils import (
 from .dpa4_nn.variables import (
     collect_module_variables,
     restore_module_variables,
-    variables_with_prefix,
+    restore_weights,
 )
 from .dpa4_nn.wignerd import (
     WignerDCalculator,
@@ -169,38 +172,43 @@ DEFAULT_SANDWICH_NORM = (False, True, True, False)
 DEFAULT_S2_ACTIVATION = (False, True)
 
 
+def _integer(name: str, value: int) -> int:
+    """Reject truncation of fractional widths, degrees and depths."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"`{name}` must be an integer, got {value!r}")
+    return int(value)
+
+
+def _flag(name: str, value: bool) -> bool:
+    if not isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"`{name}` must be a boolean, got {value!r}")
+    return bool(value)
+
+
 def _flags(
     name: str,
     value: list[bool],
     labels: tuple[str, ...],
 ) -> list[bool]:
     """Validate the length and type of positional flags."""
-    if (
-        not isinstance(value, list)
-        or len(value) != len(labels)
-        or any(not isinstance(flag, bool) for flag in value)
-    ):
+    if not isinstance(value, list) or len(value) != len(labels):
         raise ValueError(
             f"`{name}` must be a list[bool] of length {len(labels)}: "
             f"[{', '.join(labels)}]"
         )
-    return list(value)
+    return [_flag(name, flag) for flag in value]
 
 
 def _block_depths(
     name: str, value: int | list[int], count: int, minimum: int
 ) -> tuple[int | list[int], list[int]]:
     """Keep the configured scalar or list and resolve a depth for each block."""
-    if isinstance(value, int) and not isinstance(value, bool):
-        if value < minimum:
+    if not isinstance(value, (list, tuple)):
+        depth = _integer(name, value)
+        if depth < minimum:
             raise ValueError(f"`{name}` must be >= {minimum}")
-        depth = int(value)
         return depth, [depth] * count
-    if not isinstance(value, (list, tuple)) or any(
-        not isinstance(depth, int) or isinstance(depth, bool) for depth in value
-    ):
-        raise ValueError(f"`{name}` must be an integer or a list of integers")
-    schedule = list(value)
+    schedule = [_integer(name, depth) for depth in value]
     if len(schedule) != count:
         raise ValueError(
             f"`{name}` must be an integer or hold one entry per block, "
@@ -319,10 +327,11 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         Floor ``f`` of every neighborhood normalization in units of the mean
         envelope mass of the training neighborhoods, or ``None`` for the
         absolute defaults (``f = 1/4`` and an attention null mass of about
-        one). The neighborhood sums of the initial embedding are scaled by
-        ``(m + f)^(-1/2)``, with ``m`` the sum of the squared cutoff envelopes
-        of the atom's neighbors, and the attention denominators start with the
-        null mass ``f``. :meth:`compute_input_stats` measures the mean mass
+        one). The geometric normalization uses ``(m + f)^(-1/2)``, where
+        ``m`` is the sum of the squared cutoff envelopes of an atom's neighbors.
+        Each attention head adds ``softplus(b) + eps`` to its denominator.
+        With a measured floor, ``softplus(b)`` starts at ``f`` and can change
+        during training. :meth:`compute_input_stats` measures the mean mass
         ``m_bar`` at every block cutoff, so a block reads ``f = density_floor *
         m_bar``. A floor of the order of the training mass keeps a sparse
         neighborhood a small perturbation of the isolated atom, where a small
@@ -411,8 +420,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         ``focus_dim=0`` means using ``channels``.
     n_atten_head
         Number of attention heads when aggregating messages in SO(2) convolution.
-        0 applies a plain envelope-weighted scatter-sum; >0 enables
-        envelope-gated grouped softmax attention with output-side head gate.
+        Zero selects an envelope-weighted sum normalized by the local
+        envelope mass and floor. A positive count enables envelope-gated
+        grouped softmax attention with an output-side head gate.
         Attention uses ``w**2 * exp(logit)`` in the numerator and
         ``zeta + sum(w**2 * exp(logit))`` in the denominator.
     atten_f_mix
@@ -500,10 +510,10 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         ``"dependent"``. Cannot be enabled together with `full_attn_res`.
     s2_activation
         Two booleans ``[so2_enabled, ffn_enabled]``.
-        ``so2_enabled=True`` makes the SO(2) gated activation path use
-        ``activation_function="silu"``.
-        ``ffn_enabled=True`` makes the block-internal FFN path use
-        ``activation_function="silu"`` and ``glu_activation=True``.
+        The first flag multiplies two intermediate SO(2) fields on the
+        sphere. The second selects the block FFN's spherical grid operation.
+        In both cases, scalar inputs gate all coefficients and add a
+        SwiGLU term to the scalar output.
         S2-grid resolutions are resolved automatically per block. The
         SO(2) tensor-product grid uses the smallest even azimuthal count
         of at least ``2 * mmax + 4`` and strictly above ``3 * mmax``, with
@@ -718,16 +728,16 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         self.version = float(self.LATEST_VERSION)
         if env_exp is None:
             env_exp = list(DEFAULT_ENV_EXP)
-        if isinstance(env_exp, int):
-            self.env_exp = env_exp
-            edge_env_exp = env_exp
+        if not isinstance(env_exp, (list, tuple)):
+            self.env_exp = _integer("env_exp", env_exp)
+            edge_env_exp = self.env_exp
         else:
             if len(env_exp) != 2:
                 raise ValueError(
                     "`env_exp` must be an integer or a list of two integers: "
                     "[rbf_env_exp, edge_env_exp]"
                 )
-            self.env_exp = [int(x) for x in env_exp]
+            self.env_exp = [_integer("env_exp", x) for x in env_exp]
             edge_env_exp = self.env_exp[1]
         # Ratio of the neighborhood-normalization floor to the measured mean
         # envelope mass of the training data (``_density_floor``).
@@ -737,8 +747,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             )
         self.density_floor = None if density_floor is None else float(density_floor)
 
-        self.ntypes = int(ntypes)
-        self.type_map = type_map
+        self.ntypes = _integer("ntypes", ntypes)
+        self.type_map = None if type_map is None else list(type_map)
+        if self.type_map is not None and len(self.type_map) != self.ntypes:
+            raise ValueError(
+                f"`type_map` holds {len(self.type_map)} elements for {self.ntypes} types"
+            )
         # Numeric selection metadata is retained for model records. A full
         # neighborhood has no capacity to infer from an automatic setting.
         if isinstance(sel, str):
@@ -748,16 +762,21 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
 
             parse_auto_sel_ratio(sel)
             sel = DEFAULT_SEL
-        self.sel = [sel] if isinstance(sel, int) else [int(x) for x in sel]
+        self.sel = [
+            _integer("sel", count)
+            for count in (sel if isinstance(sel, (list, tuple)) else [sel])
+        ]
 
-        self.channels = int(channels)
-        self.n_focus = int(n_focus)
-        self.focus_dim = int(focus_dim)
+        self.channels = _integer("channels", channels)
+        self.n_focus = _integer("n_focus", n_focus)
+        self.focus_dim = _integer("focus_dim", focus_dim)
         self.basis_type = str(basis_type).lower()
-        self.n_radial = int(n_radial)
+        self.n_radial = _integer("n_radial", n_radial)
         if radial_mlp is None:
             radial_mlp = list(DEFAULT_RADIAL_MLP)
-        self.radial_mlp = [self.channels if x == 0 else int(x) for x in radial_mlp]
+        self.radial_mlp = [
+            _integer("radial_mlp", x) or self.channels for x in radial_mlp
+        ]
         if isinstance(edge_norm, bool):
             edge_norm = [edge_norm] * 3
         elif isinstance(edge_norm, tuple):
@@ -774,30 +793,27 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             sandwich_norm,
             ("so2_pre", "so2_post", "ffn_pre", "ffn_post"),
         )
-        (
-            self.so2_pre_norm,
-            self.so2_post_norm,
-            self.ffn_pre_norm,
-            self.ffn_post_norm,
-        ) = self.sandwich_norm
+        so2_pre_norm, so2_post_norm, ffn_pre_norm, ffn_post_norm = self.sandwich_norm
         self.s2_activation = _flags(
             "s2_activation",
             list(DEFAULT_S2_ACTIVATION) if s2_activation is None else s2_activation,
             ("so2_activation", "ffn_activation"),
         )
-        self.ffn_so3_grid = bool(ffn_so3_grid)
-        self.node_wise_s2 = bool(node_wise_s2)
-        self.node_wise_so3 = bool(node_wise_so3)
-        self.message_node_s2 = bool(message_node_s2)
-        self.message_node_so3 = bool(message_node_so3)
+        self.ffn_so3_grid = _flag("ffn_so3_grid", ffn_so3_grid)
+        self.node_wise_s2 = _flag("node_wise_s2", node_wise_s2)
+        self.node_wise_so3 = _flag("node_wise_so3", node_wise_so3)
+        self.message_node_s2 = _flag("message_node_s2", message_node_s2)
+        self.message_node_so3 = _flag("message_node_so3", message_node_so3)
         self.so3_readout = normalize_mode("so3_readout", so3_readout, SO3_READOUT_MODES)
-        self.readout_layers = int(readout_layers)
-        self.use_readout_norm = bool(readout_norm)
+        self.readout_layers = _integer("readout_layers", readout_layers)
+        self.use_readout_norm = _flag("readout_norm", readout_norm)
         if self.readout_layers < 1:
             raise ValueError("`readout_layers` must be >= 1")
-        if readout_kmax is not None and int(readout_kmax) < 0:
+        self.readout_kmax = (
+            None if readout_kmax is None else _integer("readout_kmax", readout_kmax)
+        )
+        if self.readout_kmax is not None and self.readout_kmax < 0:
             raise ValueError(f"`readout_kmax` must be non-negative, got {readout_kmax}")
-        self.readout_kmax = None if readout_kmax is None else int(readout_kmax)
         if lebedev_quadrature is None:
             lebedev_quadrature = [True, True]
         elif isinstance(lebedev_quadrature, bool):
@@ -808,23 +824,20 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             ("so2_quadrature", "ffn_quadrature"),
         )
         self.activation_function = str(activation_function)
-        self.glu_activation = bool(glu_activation)
+        self.glu_activation = _flag("glu_activation", glu_activation)
 
         # === Split effective activation config by branch ===
-        self.so2_s2_activation = self.s2_activation[0]
-        self.ffn_s2_activation = False if self.ffn_so3_grid else self.s2_activation[1]
-        self.so2_lebedev_quadrature = self.lebedev_quadrature[0]
-        self.ffn_lebedev_quadrature = self.lebedev_quadrature[1]
-        self.so2_activation_function = (
-            "silu" if self.so2_s2_activation else self.activation_function
+        so2_s2_activation, ffn_s2_activation = self.s2_activation
+        ffn_s2_activation = ffn_s2_activation and not self.ffn_so3_grid
+        so2_lebedev_quadrature, ffn_lebedev_quadrature = self.lebedev_quadrature
+        so2_activation_function = (
+            "silu" if so2_s2_activation else self.activation_function
         )
-        self.ffn_activation_function = (
-            "silu" if self.ffn_s2_activation else self.activation_function
+        ffn_activation_function = (
+            "silu" if ffn_s2_activation else self.activation_function
         )
-        self.ffn_glu_activation = (
-            True
-            if (self.ffn_s2_activation or self.ffn_so3_grid)
-            else self.glu_activation
+        ffn_glu_activation = (
+            ffn_s2_activation or self.ffn_so3_grid or self.glu_activation
         )
         self.precision = precision_name(str(precision))
         self.compute_precision = str(
@@ -839,14 +852,14 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 f"`eps` must be positive with a finite, nonzero square in "
                 f"{self.compute_precision}, got {eps}"
             )
-        self.mlp_bias = bool(mlp_bias)
-        self.layer_scale = bool(layer_scale)
-        self.trainable = bool(trainable)
+        self.mlp_bias = _flag("mlp_bias", mlp_bias)
+        self.layer_scale = _flag("layer_scale", layer_scale)
+        self.trainable = _flag("trainable", trainable)
         self.seed = seed
-        self.random_gamma = bool(random_gamma)
-        self.edge_cartesian = bool(edge_cartesian)
+        self.random_gamma = _flag("random_gamma", random_gamma)
+        self.edge_cartesian = _flag("edge_cartesian", edge_cartesian)
         self.node_cartesian = str(node_cartesian)
-        self.add_chg_spin_ebd = bool(add_chg_spin_ebd)
+        self.add_chg_spin_ebd = _flag("add_chg_spin_ebd", add_chg_spin_ebd)
         self.default_chg_spin = (
             None
             if default_chg_spin is None
@@ -860,8 +873,10 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         # === Native per-atom spin embedding ===
         # Moments enter through time-even on-site and pair scalars. Per-type
         # ``use_spin`` flags enable the native spin embedding.
-        self.use_spin = None if use_spin is None else [bool(x) for x in use_spin]
-        self.parity = bool(parity) or self.use_spin is not None
+        self.use_spin = (
+            None if use_spin is None else [_flag("use_spin", flag) for flag in use_spin]
+        )
+        self.parity = _flag("parity", parity) or self.use_spin is not None
         self.spin_mode = validate_spin_mode(spin_mode)
 
         # === Contact clamp of a bridged descriptor ===
@@ -877,19 +892,20 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             None
             if contact_clamp is None
             else self._contact_clamp_cls(
-                list(type_map), inner=contact_clamp, support=contact_support
+                self.type_map, inner=contact_clamp, support=contact_support
             )
         )
 
         # === Env seed parameters ===
-        self.use_env_seed = bool(use_env_seed)
+        self.use_env_seed = _flag("use_env_seed", use_env_seed)
         if self.use_spin is not None and not self.use_env_seed:
             raise ValueError(
                 "Native spin requires use_env_seed=True for neighbor spin correlations."
             )
+        env_seed_embed_dim = _integer("env_seed_embed_dim", env_seed_embed_dim)
         if env_seed_embed_dim < 0:
             raise ValueError("env_seed_embed_dim must be non-negative")
-        self.env_seed_embed_dim = int(env_seed_embed_dim) or min(self.channels, 128)
+        self.env_seed_embed_dim = env_seed_embed_dim or min(self.channels, 128)
 
         # === Split deterministic seeds at the descriptor top-level ===
         seed_type_embedding = child_seed(self.seed, 0)
@@ -928,15 +944,15 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             # Number of atoms the measured mass averages; it weights the masses
             # of replicas merged by ``share_params``.
             self.envelope_count = 0.0
-        self.kmax = int(kmax)
+        self.kmax = _integer("kmax", kmax)
         if self.kmax < 0:
             raise ValueError("`kmax` must be non-negative")
         if self.kmax > self.lmax:
             raise ValueError("`kmax` must be <= `lmax`")
         self._init_node_l_schedules(extra_node_l)
-        self.rad_sizes_per_block = [l + 1 for l in self.l_schedule]
+        self.rad_sizes_per_block = [degree + 1 for degree in self.l_schedule]
 
-        self.so2_norm = bool(so2_norm)
+        self.so2_norm = _flag("so2_norm", so2_norm)
         self.mixing_layers, self.mixing_schedule = _block_depths(
             "mixing_layers", mixing_layers, self.n_blocks, 0
         )
@@ -945,14 +961,14 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         )
         self.so2_attn_res_mode = normalize_mode("so2_attn_res", so2_attn_res)
         self.radial_so2_mode, self.radial_so2_rank = radial_mixing(
-            radial_so2_mode, radial_so2_rank
+            radial_so2_mode, _integer("radial_so2_rank", radial_so2_rank)
         )
-        self.ffn_neurons = int(ffn_neurons)
-        self.block_ffn_neurons = self._resolve_ffn_neurons(
+        self.ffn_neurons = _integer("ffn_neurons", ffn_neurons)
+        block_ffn_neurons = self._resolve_ffn_neurons(
             self.ffn_neurons,
-            glu_activation=self.ffn_glu_activation,
+            glu_activation=ffn_glu_activation,
         )
-        self.out_ffn_neurons = self._resolve_ffn_neurons(
+        out_ffn_neurons = self._resolve_ffn_neurons(
             self.ffn_neurons,
             glu_activation=self.glu_activation,
         )
@@ -968,30 +984,19 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 "`grid_branch` must be an int or a list[int] of length 3: "
                 "[node_wise, message_node, ffn]"
             )
-        self.grid_branch = [int(entry) for entry in grid_branch]
+        self.grid_branch = [_integer("grid_branch", entry) for entry in grid_branch]
         if min(self.grid_branch) < 0:
             raise ValueError("`grid_branch` entries must be non-negative")
-        (
-            self.node_wise_grid_mlp,
-            self.message_node_grid_mlp,
-            self.ffn_grid_mlp,
-        ) = self.grid_mlp
-        (
-            self.node_wise_grid_branch,
-            self.message_node_grid_branch,
-            self.ffn_grid_branch,
-        ) = self.grid_branch
-        self.use_element_prior = bool(use_element_prior)
+        node_wise_grid_mlp, message_node_grid_mlp, ffn_grid_mlp = self.grid_mlp
+        node_wise_grid_branch, message_node_grid_branch, ffn_grid_branch = (
+            self.grid_branch
+        )
+        self.use_element_prior = _flag("use_element_prior", use_element_prior)
         if self.use_element_prior:
             if not self.type_map:
                 raise ValueError(
                     "`use_element_prior` reads the periodic table of the types, "
                     "so it needs a `type_map` of element symbols"
-                )
-            if len(self.type_map) != self.ntypes:
-                raise ValueError(
-                    "`use_element_prior` needs one element per type, but the "
-                    f"`type_map` holds {len(self.type_map)} for {self.ntypes} types"
                 )
         self.full_attn_res_mode, self.block_attn_res_mode = parse_depth_attn_res(
             full_attn_res, block_attn_res
@@ -1007,10 +1012,10 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 "`full_attn_res` and `block_attn_res` to be 'none'; got "
                 f"l_schedule={self.l_schedule}"
             )
-        self.n_atten_head = int(n_atten_head)
-        self.atten_f_mix = bool(atten_f_mix)
-        self.use_atten_v_proj = bool(atten_v_proj)
-        self.use_atten_o_proj = bool(atten_o_proj)
+        self.n_atten_head = _integer("n_atten_head", n_atten_head)
+        self.atten_f_mix = _flag("atten_f_mix", atten_f_mix)
+        self.use_atten_v_proj = _flag("atten_v_proj", atten_v_proj)
+        self.use_atten_o_proj = _flag("atten_o_proj", atten_o_proj)
         if not self.n_blocks:
             attention_layout(
                 self.channels,
@@ -1206,40 +1211,40 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                     radial_so2_rank=self.radial_so2_rank,
                     edge_cartesian=self.edge_cartesian and l_b in (1, 2),
                     node_cartesian=self.node_cartesian if l_b in (1, 2) else "none",
-                    ffn_neurons=self.block_ffn_neurons,
-                    node_wise_grid_mlp=self.node_wise_grid_mlp,
-                    node_wise_grid_branch=self.node_wise_grid_branch,
-                    message_node_grid_mlp=self.message_node_grid_mlp,
-                    message_node_grid_branch=self.message_node_grid_branch,
-                    ffn_grid_mlp=self.ffn_grid_mlp,
-                    ffn_grid_branch=self.ffn_grid_branch,
+                    ffn_neurons=block_ffn_neurons,
+                    node_wise_grid_mlp=node_wise_grid_mlp,
+                    node_wise_grid_branch=node_wise_grid_branch,
+                    message_node_grid_mlp=message_node_grid_mlp,
+                    message_node_grid_branch=message_node_grid_branch,
+                    ffn_grid_mlp=ffn_grid_mlp,
+                    ffn_grid_branch=ffn_grid_branch,
                     ffn_blocks=self.ffn_block_schedule[block_idx],
                     layer_scale=self.layer_scale,
                     full_attn_res=self.full_attn_res_mode,
                     block_attn_res=self.block_attn_res_mode,
-                    so2_s2_activation=self.so2_s2_activation,
+                    so2_s2_activation=so2_s2_activation,
                     node_wise_s2=self.node_wise_s2,
                     node_wise_so3=self.node_wise_so3,
                     message_node_s2=self.message_node_s2,
                     message_node_so3=self.message_node_so3,
-                    ffn_s2_activation=self.ffn_s2_activation,
+                    ffn_s2_activation=ffn_s2_activation,
                     ffn_so3_grid=self.ffn_so3_grid,
                     kmax=k_b,
-                    so2_lebedev_quadrature=self.so2_lebedev_quadrature,
-                    ffn_lebedev_quadrature=self.ffn_lebedev_quadrature,
+                    so2_lebedev_quadrature=so2_lebedev_quadrature,
+                    ffn_lebedev_quadrature=ffn_lebedev_quadrature,
                     n_atten_head=self.n_atten_head,
                     atten_null_mass=self._initial_null_mass(block_idx),
                     atten_f_mix=self.atten_f_mix,
                     atten_v_proj=self.use_atten_v_proj,
                     atten_o_proj=self.use_atten_o_proj,
-                    so2_pre_norm=self.so2_pre_norm,
-                    so2_post_norm=self.so2_post_norm,
+                    so2_pre_norm=so2_pre_norm,
+                    so2_post_norm=so2_post_norm,
                     so2_post_norm_eps=1.0e-5 if self.radial_norm else 1.0,
-                    so2_activation_function=self.so2_activation_function,
-                    ffn_pre_norm=self.ffn_pre_norm,
-                    ffn_post_norm=self.ffn_post_norm,
-                    ffn_activation_function=self.ffn_activation_function,
-                    ffn_glu_activation=self.ffn_glu_activation,
+                    so2_activation_function=so2_activation_function,
+                    ffn_pre_norm=ffn_pre_norm,
+                    ffn_post_norm=ffn_post_norm,
+                    ffn_activation_function=ffn_activation_function,
+                    ffn_glu_activation=ffn_glu_activation,
                     mlp_bias=self.mlp_bias,
                     eps=self.eps,
                     precision=self.precision,
@@ -1266,7 +1271,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         readout_ffn_kwargs = {
             "lmax": 0 if self.so3_readout == "none" else self.node_readout_lmax,
             "channels": self.channels,
-            "hidden_channels": self.out_ffn_neurons,
+            "hidden_channels": out_ffn_neurons,
             "kmax": min(
                 self.kmax if self.readout_kmax is None else self.readout_kmax,
                 self.node_readout_lmax,
@@ -1572,6 +1577,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             edge_envelope=self.edge_envelope,
             radial_basis=self.radial_basis,
             random_gamma=random_gamma,
+            need_quaternion=self.use_gie or self._need_full_wigner,
             gamma=self._rotation_angles(edge_vec) if random_gamma else None,
         )
 
@@ -1614,6 +1620,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             scale = 1.0 + scale_strength * xp.tanh(scale_hat)  # (N, C)
             shift = shift_strength * xp.tanh(shift_hat)  # (N, C)
             scalar = type_ebed * scale + shift
+        elif not self.blocks:
+            scalar = type_ebed + xp.astype(graph.zero_edge_response(), type_ebed.dtype)
 
         # === Step 6. Build backbone l=0 features ===
         x = xp.concat(
@@ -1630,6 +1638,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
 
         # === Step 7. Geometric initialization of the nonscalar channels ===
         if self.use_gie:
+            assert radial_feat is not None
             zonal_coupling = self._build_gie_zonal_coupling(edge_cache)
             x = (
                 x
@@ -1647,6 +1656,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         routes = self._expert_route(atype_flat, condition)
         if self.blocks:
             for radius, (cache, radial) in by_cutoff.items():
+                assert radial is not None
                 block_cache = edge_cache_to_dtype(cache, dtype)
                 features = (
                     xp.astype(radial, dtype, copy=False)
@@ -1669,8 +1679,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """Construct edge geometry with dense rotations for local-frame messages."""
         return _edge_cache_from_arrays(
             edge_vec=edge_vec,
-            wigner_calc=self.wigner_calc,
-            build_wigner=self._need_full_wigner,
+            wigner_calc=self.wigner_calc if self._need_full_wigner else None,
             **kwargs,
         )
 
@@ -1696,9 +1705,14 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         ratio = self.block_rcut[block_idx] / self.rcut
         return None if ratio == 1.0 else ratio**3
 
+    @property
+    def uses_radial_projection(self) -> bool:
+        """The scalar environment seed consumes the unprojected radial basis."""
+        return self.use_gie or self.n_blocks > 0
+
     def _cutoff_features(
         self, graph_cache: EdgeCache, atype: Array, spin: Array | None
-    ) -> dict[float, tuple[EdgeCache, Array]]:
+    ) -> dict[float, tuple[EdgeCache, Array | None]]:
         """Build one geometry cache and radial projection per distinct cutoff.
 
         Every restriction starts from the full graph. This preserves edge order
@@ -1721,6 +1735,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                 cache.edge_rbf = cache.edge_rbf + self.spin_embedding.edge_features(
                     xp.reshape(spin, (-1, 3)), atype, cache
                 )
+            if not self.uses_radial_projection:
+                features[radius] = cache, None
+                continue
             radial = xp.reshape(
                 self.radial_embedding(cache.edge_rbf),
                 (cache.src.shape[0], self.node_init_lmax + 1, self.channels),
@@ -1966,37 +1983,34 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         the configured ``lmax``/``mmax`` instead of the schedule endpoints.
         """
         # === L schedule ===
+        lmax = _integer("lmax", lmax)
+        if mmax is not None:
+            mmax = _integer("mmax", mmax)
         if l_schedule is None:
-            if (
-                not isinstance(n_blocks, int)
-                or isinstance(n_blocks, bool)
-                or n_blocks < 0
-            ):
-                raise ValueError(
-                    f"`n_blocks` must be a non-negative integer, got {n_blocks}."
-                )
-            self.l_schedule = [int(lmax)] * n_blocks
+            n_blocks = _integer("n_blocks", n_blocks)
+            if n_blocks < 0:
+                raise ValueError(f"`n_blocks` must be non-negative, got {n_blocks}.")
+            self.l_schedule = [lmax] * n_blocks
         else:
-            self.l_schedule = [int(x) for x in l_schedule]
+            self.l_schedule = [_integer("l_schedule", x) for x in l_schedule]
         if any(x < 0 for x in self.l_schedule):
             raise ValueError("`l_schedule` entries must be non-negative")
 
         # The largest entry sets the working degree; with zero blocks the
         # backbone degree falls back to the configured ``lmax``.
-        self.lmax = int(max(self.l_schedule)) if self.l_schedule else int(lmax)
+        self.lmax = max(self.l_schedule) if self.l_schedule else lmax
         self.n_blocks = len(self.l_schedule)
 
         # === M schedule ===
         if m_schedule is None:
             if mmax is None:
-                self.m_schedule = [int(l) for l in self.l_schedule]
+                self.m_schedule = list(self.l_schedule)
             else:
-                mmax_i = int(mmax)
-                if mmax_i < 0:
+                if mmax < 0:
                     raise ValueError("`mmax` must be non-negative")
-                self.m_schedule = [min(mmax_i, int(l)) for l in self.l_schedule]
+                self.m_schedule = [min(mmax, degree) for degree in self.l_schedule]
         else:
-            self.m_schedule = [int(x) for x in m_schedule]
+            self.m_schedule = [_integer("m_schedule", x) for x in m_schedule]
         if len(self.m_schedule) != len(self.l_schedule):
             raise ValueError("`m_schedule` must have the same length as `l_schedule`")
         if any(x < 0 for x in self.m_schedule):
@@ -2007,9 +2021,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             )
 
         self.mmax = (
-            int(max(self.m_schedule))
+            max(self.m_schedule)
             if self.m_schedule
-            else (int(mmax) if mmax is not None else int(self.lmax))
+            else (mmax if mmax is not None else self.lmax)
         )
 
     def _init_node_l_schedules(self, extra_node_l: int) -> None:
@@ -2034,21 +2048,21 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         hands on: the rows the later blocks and the read-out still read. Rows
         above the block's own degree pass through it unchanged.
         """
-        self.extra_node_l = int(extra_node_l)
+        self.extra_node_l = _integer("extra_node_l", extra_node_l)
         if self.extra_node_l < 0:
             raise ValueError("`extra_node_l` must be non-negative")
         self.node_l_schedule = [
-            int(l_value) + self.extra_node_l for l_value in self.l_schedule
+            l_value + self.extra_node_l for l_value in self.l_schedule
         ]
         self.node_ebed_dims = [
             get_so3_dim_of_lmax(l_value) for l_value in self.node_l_schedule
         ]
 
         # === Canonical backbone degrees (valid for any block count) ===
-        self.mp_init_lmax = int(self.lmax)
-        self.node_init_lmax = int(self.lmax) + self.extra_node_l
+        self.mp_init_lmax = self.lmax
+        self.node_init_lmax = self.lmax + self.extra_node_l
         self.node_readout_lmax = (
-            int(self.node_l_schedule[-1]) if self.n_blocks > 0 else self.node_init_lmax
+            self.node_l_schedule[-1] if self.n_blocks > 0 else self.node_init_lmax
         )
         self.mp_init_dim = get_so3_dim_of_lmax(self.mp_init_lmax)
         self.node_init_dim = get_so3_dim_of_lmax(self.node_init_lmax)
@@ -2105,9 +2119,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             trainable=self.trainable,
         )
 
-    def get_type_map(self) -> list[str]:
-        """Return the element names in model order, or [] when unspecified."""
-        return self.type_map if self.type_map is not None else []
+    def get_type_map(self) -> list[str] | None:
+        """Return the element names in model order, or None when unspecified."""
+        return self.type_map
 
     def has_chg_spin_ebd(self) -> bool:
         """Return whether a frame charge/spin condition is configured."""
@@ -2174,16 +2188,12 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         """Remote messages require the intermediate features of their owners."""
         return self.has_message_passing()
 
-    def requires_full_neighbor_list(self) -> bool:
+    def supports_full_neighbors(self) -> bool:
         """Every neighbor inside the cutoff contributes independently of ``sel``."""
         return True
 
     def supports_graph_vacuum(self) -> bool:
         """The dense adapter uses the same graph core; native spin needs it."""
-        return True
-
-    def uses_graph_lower(self) -> bool:
-        """All conditioning inputs and contact clamping use the graph lower."""
         return True
 
     def supports_long_range(self) -> bool:
@@ -2212,12 +2222,8 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         return False
 
     def supports_native_spin(self) -> bool:
-        """Accept magnetic moments on the flat node axis."""
-        return True
-
-    def supports_charge_spin(self) -> bool:
-        """Accept frame charge and multiplicity shifts of scalar type features."""
-        return True
+        """Return whether magnetic moments condition the node and edge features."""
+        return self.spin_embedding is not None
 
     def need_sorted_nlist_for_lower(self) -> bool:
         return False
@@ -2279,6 +2285,32 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
         else:
             setattr(owner, name, source)
 
+    def validate_sharing(self, base_class: Any, shared_level: int) -> None:
+        """Check the layout before collecting or merging task statistics."""
+        if self.__class__ != base_class.__class__:
+            raise TypeError("Only DPA4 descriptors can share parameters.")
+        if shared_level != 0:
+            raise NotImplementedError("DPA4 supports only shared_level=0.")
+        signature = self.structure_signature()
+        base_signature = base_class.structure_signature()
+        if signature != base_signature:
+            differing = sorted(
+                key
+                for key in signature.keys() | base_signature.keys()
+                if signature.get(key) != base_signature.get(key)
+            )
+            raise ValueError(
+                "DPA4 parameter sharing requires identical structural parameters; "
+                f"they differ in {differing}"
+            )
+        if self.use_spin is not None and (
+            base_class.use_spin is None or base_class.spin_mode != self.spin_mode
+        ):
+            raise ValueError(
+                f"A native-spin branch with spin_mode={self.spin_mode!r} requires "
+                "an owner with the same spin mode."
+            )
+
     def share_params(
         self,
         base_class: Any,
@@ -2315,29 +2347,7 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             If the structural configurations differ, or a native-spin replica
             has a spin-free base or a base of another spin mode.
         """
-        if self.__class__ != base_class.__class__:
-            raise TypeError("Only DPA4 descriptors can share parameters.")
-        if shared_level != 0:
-            raise NotImplementedError("DPA4 supports only shared_level=0.")
-        signature = self.structure_signature()
-        base_signature = base_class.structure_signature()
-        if signature != base_signature:
-            differing = sorted(
-                key
-                for key in signature.keys() | base_signature.keys()
-                if signature.get(key) != base_signature.get(key)
-            )
-            raise ValueError(
-                "DPA4 parameter sharing requires identical structural parameters; "
-                f"they differ in {differing}"
-            )
-        if self.use_spin is not None and (
-            base_class.use_spin is None or base_class.spin_mode != self.spin_mode
-        ):
-            raise ValueError(
-                f"Place a native-spin branch with spin_mode={self.spin_mode!r} "
-                "first in this descriptor-sharing group."
-            )
+        self.validate_sharing(base_class, shared_level)
         if self.density_floor is not None and not resume:
             base_class._merge_envelope_mass(self, model_prob)
         for name in self._SHARED_ATTRIBUTES:
@@ -2351,6 +2361,29 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
                         self._bind_shared_member(member, layer, getattr(source, layer))
             else:
                 self._bind_shared_member(self, name, source)
+
+    def validate_spin_transfer(self, source: DescrptDPA4) -> None:
+        """Check the geometry consumed by the native-spin conversion.
+
+        Parity is projected by the conversion. Expert routes have their own
+        transfer contract, and numerical precision and trainability do not
+        change the layout of the geometric operators.
+        """
+        if source.n_blocks != self.n_blocks:
+            raise ValueError(
+                "Spin transfer requires matching DPA4 descriptor.n_blocks, "
+                f"got {source.n_blocks} in the source and {self.n_blocks} in the target."
+            )
+        old = source.structure_signature()
+        new = self.structure_signature()
+        independent = {"parity", "moe", "precision", "trainable"}
+        for key in sorted((old.keys() | new.keys()) - independent):
+            if old.get(key) != new.get(key):
+                raise ValueError(
+                    f"Spin transfer requires matching DPA4 descriptor.{key}, "
+                    f"got {old.get(key)!r} in the source and {new.get(key)!r} "
+                    "in the target."
+                )
 
     def structure_signature(self) -> dict[str, Any]:
         """Compare the configuration that fixes the meaning of shared weights.
@@ -2567,13 +2600,9 @@ class DescrptDPA4(ExpertComponent, BaseDescriptor):
             self._VARIABLE_LISTS,
         )
         if self.use_env_seed:
-            for name in ("film_scale_strength_log", "film_shift_strength_log"):
-                set_parameter(
-                    self,
-                    name,
-                    np.asarray(variables[name], dtype=compute_prec),
-                    trainable=self.trainable,
-                )
+            restore_weights(
+                self, variables, "film_scale_strength_log", "film_shift_strength_log"
+            )
         self.radial_embedding._load_variables(
             variables_with_prefix(variables, "radial_embedding.net.")
         )

@@ -11,11 +11,17 @@ import array_api_compat
 import numpy as np
 
 from deepmd.config.loss import (
+    DEFAULT_HUBER_DELTA,
     HVPConfig,
-    check_huber_delta,
+    check_huber,
     check_relative_f,
 )
 from deepmd.data.fields import (
+    ATOM_ENER_COEFF,
+    ENERGY_LABEL,
+    FORCE_LABEL,
+    MAGNETIC_FORCE_LABEL,
+    VIRIAL_LABEL,
     DataRequirementItem,
 )
 from deepmd.dpmodel.array_api import (
@@ -27,21 +33,17 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
 )
-from deepmd.evaluation.inputs import (
-    ATOM_ENER_COEFF,
-    ENERGY_LABEL,
-    FORCE_LABEL,
-    MAGNETIC_FORCE_LABEL,
-    VIRIAL_LABEL,
-)
 from deepmd.metrics.errors import (
-    ENERGY_FULL_VALIDATION_PROFILE,
     symmetrize_virial,
 )
 from deepmd.metrics.reduction import (
     Diagnostic,
+    Reduction,
     has_labels,
     label_frames,
+)
+from deepmd.metrics.validation import (
+    ENERGY_FULL_VALIDATION_PROFILE,
 )
 from deepmd.train.loss.base import (
     Loss,
@@ -160,6 +162,7 @@ class EnergyLoss(ScheduledLoss):
         Assign unit weight to atoms without an ``atom_pref`` label.
     use_huber : bool
         Apply the Huber penalty to the energy, force and virial residuals.
+        Requires ``loss_func="mse"``.
     huber_delta : float | list[float]
         Transition point shared by all terms or specified separately in
         energy, force and virial order.
@@ -176,6 +179,7 @@ class EnergyLoss(ScheduledLoss):
         Compare only the symmetric part of predicted and labeled virials.
     """
 
+    output_kind = "ener"
     force_metric = "f"
     validation_profile = ENERGY_FULL_VALIDATION_PROFILE
 
@@ -200,7 +204,7 @@ class EnergyLoss(ScheduledLoss):
         start_pref_h: float = 0.0,
         limit_pref_h: float = 0.0,
         use_huber: bool = False,
-        huber_delta: float | list[float] = 0.01,
+        huber_delta: float | list[float] = DEFAULT_HUBER_DELTA,
         loss_func: str = "mse",
         f_use_norm: bool = False,
         use_default_pf: bool = False,
@@ -269,7 +273,7 @@ class EnergyLoss(ScheduledLoss):
                 "f_use_norm can only be True when use_huber or loss_func='mae'."
             )
         if use_huber:
-            check_huber_delta(huber_delta)
+            check_huber(loss_func, huber_delta)
             deltas = huber_delta if isinstance(huber_delta, list) else [huber_delta] * 3
             (
                 self._huber_delta_energy,
@@ -290,13 +294,14 @@ class EnergyLoss(ScheduledLoss):
                 "Set use_huber to false."
             )
 
+        curvature = self.loss_func if self.has_h else None
         self._objective = (
             starter_learning_rate,
             weights,
             intensive_ener_virial,
             f_use_norm,
             tuple(deltas) if use_huber else None,
-            astuple(self.hvp) if self.hvp is not None else None,
+            astuple(self.hvp) if self.hvp is not None else curvature,
         )
 
         # Bind all fields needed over the complete weight schedule.
@@ -368,10 +373,11 @@ class EnergyLoss(ScheduledLoss):
         r"""Calculate the weighted energy-model objective.
 
         This evaluates the objective and learning-rate-dependent prefactors
-        defined in :class:`EnergyLoss`.  The diagnostics contain per-term RMSE
-        values in MSE/Huber mode and per-term MAE values when ``loss_func`` is
-        ``"mae"`` or ``mae=True``.  RMSE diagnostics remain ordinary residual
-        RMSEs when the optimized objective uses Huber loss.  The aggregate
+        defined in :class:`EnergyLoss`. MSE and Huber objectives report RMSE.
+        In MAE mode, generalized forces and full and projected Hessians retain
+        RMSE diagnostics. Passing ``mae=True`` requests componentwise absolute
+        errors for energy, Cartesian and magnetic forces, virial and the full
+        Hessian independently of the optimized penalty. The aggregate
         ``rmse`` entry is :math:`\sqrt{L}` for the fully weighted objective,
         including all enabled prefactors and any configured Huber terms.
         """
@@ -389,8 +395,18 @@ class EnergyLoss(ScheduledLoss):
         reference = model_dict[self._reference_key]
         xp = array_api_compat.array_namespace(reference)
         mask = model_dict.get("mask")
+        # Homogeneous atomic labels already follow the flat node axis.
         frame_id = None
-        if n_node is not None:
+        if n_node is not None and (
+            self.has_e
+            or self.has_v
+            or self.has_h
+            or any(
+                getattr(value, "ndim", 0)
+                for key, value in label_dict.items()
+                if key == "frame_mask" or key.startswith("find_")
+            )
+        ):
             frame_id = frame_id_from_n_node(
                 n_node, n_total=mask.shape[0] if mask is not None else natoms
             )
@@ -507,10 +523,10 @@ class EnergyLoss(ScheduledLoss):
         prediction = work_precision(prediction)
         target = work_precision(target)
         ncomp = 1 if name == "e" else 9
-        if name == "v" and self.symm_virial:
-            prediction = symmetrize_virial(prediction)
-            target = symmetrize_virial(target)
         diff = xp.reshape(target, (-1, ncomp)) - xp.reshape(prediction, (-1, ncomp))
+        if name == "v" and self.symm_virial:
+            # Project in the common precision so an exact fit has zero residual.
+            diff = symmetrize_virial(diff)
         diff = mask_rows(diff, valid)
         if mae or self.loss_func == "mae":
             absolute = xp.mean(absolute_error(diff), axis=1)
@@ -680,7 +696,9 @@ class EnergyLoss(ScheduledLoss):
             else:
                 per_frame = xp.sum(xp.reshape(per_node, (-1, natoms)), axis=1)
             mse = observed_mean(per_frame * (inverse / 3) ** 2 / k, valid)
-            metrics["rmse_hvp"] = xp.sqrt(mse)
+            metrics["rmse_hvp"] = self.display_if_exist(
+                xp.sqrt(mse), has_labels(frames)
+            )
             return mse
 
         hessian = work_precision(model["hessian"])
@@ -717,34 +735,52 @@ class EnergyLoss(ScheduledLoss):
     def training_metrics(self) -> dict[str, Diagnostic]:
         """Declare sampling units after per-frame normalization of extensive terms."""
         prefix = "rmse" if self.loss_func == "mse" else "mae"
-        metrics = {"rmse": Diagnostic("objective", convention=self._objective)}
+        reduction: Reduction = "rms" if self.loss_func == "mse" else "mean"
+        metrics = {
+            "rmse": Diagnostic("objective", convention=self._objective, reduction="rms")
+        }
         if self.has_e:
             metrics[f"{prefix}_e"] = Diagnostic(
-                "populated", ("energy",), self.enable_atom_ener_coeff
+                "populated",
+                ("energy",),
+                self.enable_atom_ener_coeff,
+                reduction=reduction,
             )
         if self.has_f:
             metrics[f"{prefix}_{self.force_metric}"] = Diagnostic(
-                "atom", ("force",), (self.relative_f, self.f_use_norm)
+                "atom",
+                ("force",),
+                (self.relative_f, self.f_use_norm),
+                reduction=reduction,
             )
         if self.has_fm:
-            metrics[f"{prefix}_fm"] = Diagnostic("magnetic", ("force_mag",))
+            metrics[f"{prefix}_fm"] = Diagnostic(
+                "magnetic", ("force_mag",), reduction=reduction
+            )
         if self.has_v:
             metrics[f"{prefix}_v"] = Diagnostic(
-                "populated", ("virial",), self.symm_virial
+                "populated", ("virial",), self.symm_virial, reduction=reduction
             )
         if self.has_ae:
-            metrics[f"{prefix}_ae"] = Diagnostic("atom", ("atom_ener",))
+            metrics[f"{prefix}_ae"] = Diagnostic(
+                "atom", ("atom_ener",), reduction=reduction
+            )
         if self.has_pf:
             metrics[f"{prefix}_pf"] = Diagnostic(
-                "atom", self._pf_labels, self.relative_f
+                "atom", self._pf_labels, self.relative_f, reduction=reduction
             )
         if self.has_gf:
-            metrics["rmse_gf"] = Diagnostic("frame", ("force", "drdq"))
+            metrics["rmse_gf"] = Diagnostic(
+                "frame",
+                ("force", "drdq"),
+                self.numb_generalized_coord,
+                reduction="rms",
+            )
         if self.hvp is not None:
             # Projection requires a Hessian on every real frame.
-            metrics["rmse_hvp"] = Diagnostic("populated")
+            metrics["rmse_hvp"] = Diagnostic("populated", reduction="rms")
         elif self.has_h:
-            metrics["rmse_h"] = Diagnostic("populated", ("hessian",))
+            metrics["rmse_h"] = Diagnostic("populated", ("hessian",), reduction="rms")
         return metrics
 
     def frame_transform(

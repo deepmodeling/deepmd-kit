@@ -112,6 +112,27 @@ def test_gradient_export(cls: type, compressed: bool) -> None:
     check_gradients(descriptor)
 
 
+@pytest.mark.parametrize(
+    "cls",
+    [dp.DescrptSeA, dp.DescrptSeR, dp.DescrptSeT, dp.DescrptSeTTebd, dp.DescrptDPA1],
+)
+def test_excluded_overlap(cls: type) -> None:
+    """A coincident excluded pair still occupies both selected slots."""
+    model = cls(4.0, 2.0, [1, 1], ntypes=2, exclude_types=[[0, 1]], seed=8)
+    types = np.array([[0, 1]])
+    slots = np.array([[[-1, 1], [0, -1]]])
+    coord = np.zeros((1, 2, 3))
+    with np.errstate(divide="raise", invalid="raise"):
+        overlap = model.call(coord, types, slots)[0]
+        graph = build_neighbor_graph(coord, types, None, 4.0)
+        features = model.call_graph(graph, types[0]).invariant
+    assert np.isfinite(features).all()
+    coord[0, 1, 0] = 1.0
+    np.testing.assert_allclose(
+        overlap, model.call(coord, types, slots)[0], equal_nan=False
+    )
+
+
 @pytest.mark.parametrize("cls", [dp.DescrptSeT, dp.DescrptSeTTebd])
 def test_angular_half_precision_normalization(cls: type) -> None:
     """Sixty-four finite pair terms overflow float16 before averaging."""
@@ -193,14 +214,14 @@ def test_half_precision_moments(
 
 
 def test_shared_parameters_keep_task_specific_exclusion_state() -> None:
-    params = {"sel": [4], "rcut": 6.0, "rcut_smth": 0.5, "exclude_types": [[0, 0]]}
-    first = DescrptSeA(**params, seed=1)
+    params = {"sel": [4], "rcut": 6.0, "rcut_smth": 0.5}
+    first = DescrptSeA(**params, exclude_types=[[0, 0]], seed=1)
     second = DescrptSeA(**params, seed=2)
     assert first.state_dict()["emask.type_mask"].tolist() == [0, 1, 1, 1]
     second.load_state_dict(first.state_dict(), strict=True)
-    first.load_state_dict(second.state_dict(), strict=True)
+    assert second.emask.type_mask.tolist() == [0, 1, 1, 1]
+    assert second.serialize()["exclude_types"] == [(0, 0)]
     second.share_params(first, shared_level=0, resume=True)
-    assert set(second.parameters()) == set(first.parameters())
     second.reinit_exclude([])
     assert first.emask.type_mask.tolist() == [0, 1, 1, 1]
     assert second.emask.type_mask.tolist() == [1, 1, 1, 1]

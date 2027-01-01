@@ -30,7 +30,7 @@ from deepmd.dpmodel.nn.network import (
     residual_copies,
 )
 from deepmd.train.prepare.weights import (
-    check_element_slots,
+    check_expert_layout,
     learned_parts,
 )
 from deepmd.train.progress.checkpoint import (
@@ -103,7 +103,7 @@ def get_native_spin_finetune_state(
             "native-spin target descriptor."
         )
 
-    check_element_slots(learned, source, path, fresh_fitting=random_fitting)
+    check_expert_layout(learned, source, path, fresh_fitting=random_fitting)
     if not random_fitting:
         _validate_fitting_networks(source.fitting_net, learned.fitting_net)
     expanded = _expanded_spin_state(
@@ -274,12 +274,13 @@ def _expanded_spin_state(
 
 @_expanded_spin_state.register(DescrptDPA4)
 def _expanded_dpa4_state(
-    descriptor: object,
+    descriptor: DescrptDPA4,
     source: torch.nn.Module,
     target: torch.nn.Module,
     *,
     random_fitting: bool,
 ) -> dict[str, torch.Tensor]:
+    descriptor.validate_spin_transfer(source.descriptor)
     # The target uses the reflection-even part of each local SO(2) map.
     # SO(2) stores [A, B] per focus, whereas O(2) stores A alone. Projecting
     # a spin-free source preserves its allowed weights, but its energy can

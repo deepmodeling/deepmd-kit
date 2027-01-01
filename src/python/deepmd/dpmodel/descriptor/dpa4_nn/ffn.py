@@ -18,9 +18,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.components import (
-    check_version_compatibility,
-)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
@@ -35,6 +32,12 @@ from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
     linear_with_experts,
     map_args,
+)
+from deepmd.dpmodel.nn.experts import (
+    expert_counts,
+)
+from deepmd.dpmodel.nn.network import (
+    split_pair,
 )
 from deepmd.dpmodel.nn.seed import (
     child_seed,
@@ -63,6 +66,7 @@ from .so3 import (
 )
 from .variables import (
     collect_module_variables,
+    read_layer_record,
     restore_module_variables,
 )
 
@@ -171,7 +175,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
     ) -> None:
         self.parity = bool(parity)
         self.lmax = int(lmax)
-        self.experts = None if experts is None else [int(n) for n in experts]
+        self.experts = None if experts is None else expert_counts(experts)
         self.channels = int(channels)
         self.hidden_channels = int(hidden_channels)
         self.kmax = int(kmax)
@@ -357,11 +361,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
                 else self.act(x, route=act_route)
             )
         elif self.glu_activation:
-            # Split into value and gate branches along channel dimension
-            nc = self.hidden_channels
-            x_val = x[..., :nc]
-            x_gate = x[..., nc:]
-            # Pass gate to GatedActivation for GLU-style gating
+            x_val, x_gate = split_pair(x)
             x = self.act(x_val, gate=x_gate, route=act_route)
         else:
             x = self.act(x, route=act_route)
@@ -562,15 +562,8 @@ class EquivariantFFN(ExpertContainer, NativeOP):
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> EquivariantFFN:
         """Deserialize an EquivariantFFN from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "EquivariantFFN":
-            raise ValueError(f"Invalid class for EquivariantFFN: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = dict(data.pop("config"))
-        variables = data.pop("@variables")
-        config["precision"] = str(config.pop("precision"))
+        config, variables = read_layer_record(data, "EquivariantFFN")
+        config = {**config, "precision": str(config["precision"])}
         obj = cls(**config)
         obj._load_variables(variables)
         return obj

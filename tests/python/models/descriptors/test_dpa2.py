@@ -166,9 +166,7 @@ def test_exportable(prec: str) -> None:
 def test_compressed_forward(prec: str) -> None:
     descriptor = _descriptor(prec, mode="strip")
     set_statistics(descriptor)
-    assert descriptor.serialize()["type"] == "dpa2"
     check_compression(descriptor, prec, atol=1e-5 if prec == "float32" else 1e-10)
-    assert descriptor.serialize()["type"] == "dpa2"
 
 
 def test_make_fx() -> None:

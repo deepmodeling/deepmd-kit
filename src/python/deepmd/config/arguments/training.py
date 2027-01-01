@@ -13,10 +13,14 @@ from deepmd.config.precision import (
     AmpSchedule,
 )
 from deepmd.config.training import (
+    EPOCH_ALIASES,
     MODEL_PROB_POLICIES,
+    STEP_ALIASES,
     TASK_SAMPLING_MODES,
+    tensorboard_frequency,
     training_budget,
     validate_ema_stage,
+    validate_zero_stage,
 )
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
@@ -40,11 +44,11 @@ def _check_enable_amp(spec: str | None) -> bool:
 def training_args(multi_task: bool = False) -> Argument:
     epoch_field = "num_epoch_dict" if multi_task else "numb_epoch"
     doc_numb_steps = (
-        "Number of training steps. Each step uses one batch per process. "
+        "Nonnegative number of training steps. Each step uses one batch per process. "
         f"Omit ``{epoch_field}`` when specifying a step count."
     )
     doc_num_epoch = (
-        "Number of epochs for a single task. Fractional epochs are allowed. "
+        "Positive number of epochs for a single task. Fractional epochs are allowed. "
         "Multiply this target by the nominal number of batches per epoch on "
         "each process and round up to obtain the step count. Random sampling "
         "can repeat frames. Omit ``numb_steps`` when using this option."
@@ -59,7 +63,10 @@ def training_args(multi_task: bool = False) -> Argument:
     )
     doc_seed = "Random seed for sampling tasks and training data."
     doc_disp_file = "Learning curve file."
-    doc_disp_freq = "Training steps between learning curve entries."
+    doc_disp_freq = (
+        "Training steps between learning curve entries. Values below one "
+        "disable periodic entries."
+    )
     doc_save_freq = (
         "Training steps between checkpoints. Values below one disable periodic "
         "saves. Training always saves the final step."
@@ -220,10 +227,16 @@ def training_args(multi_task: bool = False) -> Argument:
                 extra_check=lambda x: x in MODEL_PROB_POLICIES,
                 doc=doc_model_prob_policy,
             ),
-            Argument("model_prob", dict, optional=True, default={}, doc=doc_model_prob),
+            Argument(
+                "model_prob",
+                dict[str, float],
+                optional=True,
+                default={},
+                doc=doc_model_prob,
+            ),
             Argument(
                 "num_epoch_dict",
-                dict,
+                dict[str, float],
                 optional=True,
                 default={},
                 doc=doc_num_epoch_dict,
@@ -238,7 +251,7 @@ def training_args(multi_task: bool = False) -> Argument:
                 [int, float],
                 optional=True,
                 doc=doc_num_epoch,
-                alias=["num_epochs", "num_epoch", "numb_epochs"],
+                alias=EPOCH_ALIASES,
             ),
         ]
 
@@ -248,12 +261,7 @@ def training_args(multi_task: bool = False) -> Argument:
             int,
             optional=True,
             doc=doc_numb_steps,
-            alias=[
-                "stop_batch",
-                "num_step",
-                "num_steps",
-                "numb_step",
-            ],
+            alias=STEP_ALIASES,
         ),
         Argument("seed", [int, None], optional=True, doc=doc_seed),
         Argument(
@@ -301,7 +309,7 @@ def training_args(multi_task: bool = False) -> Argument:
             optional=True,
             default=0.999,
             doc=doc_ema_decay,
-            extra_check=lambda x: 0.0 <= x < 1.0,
+            extra_check=lambda x: is_finite_number(x) and 0.0 <= x < 1.0,
             extra_check_errmsg="must be greater than or equal to 0 and less than 1",
         ),
         Argument(
@@ -310,7 +318,7 @@ def training_args(multi_task: bool = False) -> Argument:
             optional=True,
             default=None,
             doc=doc_ema_ckpt_keep,
-            extra_check=lambda x: x is None or x > 0,
+            extra_check=lambda x: x is None or (type(x) is int and x > 0),
             extra_check_errmsg="must be greater than 0",
         ),
         Argument(
@@ -444,9 +452,10 @@ def training_args(multi_task: bool = False) -> Argument:
     def training_extra_check(data: dict[str, Any]) -> bool:
         tasks = data.get("data_dict", {})
         training_budget(data, multi_task=multi_task, tasks=tasks)
-        validate_ema_stage(
-            int(data.get("zero_stage", 0)), enable_ema=data.get("enable_ema", False)
-        )
+        stage = data.get("zero_stage", 0)
+        validate_zero_stage(stage)
+        validate_ema_stage(stage, enable_ema=data.get("enable_ema", False))
+        tensorboard_frequency(data)
         if multi_task:
             for key, task in tasks.items():
                 _validate_stat_file_mode(task, f"training.data_dict[{key!r}]")

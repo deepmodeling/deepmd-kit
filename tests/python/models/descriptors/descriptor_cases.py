@@ -200,7 +200,7 @@ def check_attention_compression(descriptor: torch.nn.Module, precision: str) -> 
     torch.testing.assert_close(
         descriptor.call_graph(*selected).invariant, reference, rtol=1e-7, atol=atol
     )
-    assert descriptor.uses_graph_lower()
+    assert descriptor.uses_full_neighbors()
     compressed = descriptor.call_graph(*full)
     torch.testing.assert_close(
         compressed.invariant, original.invariant, rtol=atol, atol=atol

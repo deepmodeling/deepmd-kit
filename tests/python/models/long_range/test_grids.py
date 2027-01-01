@@ -348,10 +348,15 @@ def test_fixed_k_grid_stats_size_the_grid() -> None:
     atype = np.zeros(9, dtype=np.int64)
     with pytest.raises(ValueError, match="compute_input_stats"):
         _module_topologies(long_range, coord, np.array([4, 5]), _cells(), atype)
+    absent = np.zeros((1, 9))
     with pytest.raises(ValueError, match="No sampled frame contains a cell"):
-        long_range.compute_input_stats([{"coord": np.zeros((1, 3))}])
+        long_range.compute_input_stats([{"coord": np.zeros((1, 3))}, {"box": absent}])
+    for invalid in (np.ones((1, 9)), np.full((1, 9), np.nan)):
+        with pytest.raises(ValueError, match="nonfinite or nearly singular"):
+            long_range.compute_input_stats([{"box": invalid}])
     box = _axis_maxima_cells()
-    long_range.compute_input_stats([{"box": box[:1].reshape(1, 9)}, {"box": box[1:]}])
+    first = np.concatenate([absent, box[:1].reshape(1, 9)])
+    long_range.compute_input_stats([{"box": first}, {"box": box[1:]}])
     # ceil(2 alpha sqrt(log(1 / tolerance)) * length / (2 pi)).
     expected = np.array([7, 6, 5])
     np.testing.assert_array_equal(long_range.k_grid_bounds, expected)
@@ -501,6 +506,7 @@ def test_pme_mesh_dims_resolve_every_cell() -> None:
 
     box = _axis_maxima_cells()
     for spacing in (0.37, 0.5, 1.1):
+        assert mesh_dims_of_cells(box[:0], spacing) == (2, 2, 2)
         dims = mesh_dims_of_cells(box, spacing)
         assert dims == mesh_dims_of_cells(box[::-1], spacing)
         for size, length in zip(dims, (16, 14, 12), strict=True):
@@ -518,7 +524,7 @@ def test_pme_energy_converges_to_direct_reference() -> None:
     charge -= charge.mean(axis=0, keepdims=True)
     reference = _kspace_reference(
         coord, charge, box[0], "les", tolerance=1e-10, alpha=0.3
-    )
+    ).sum()
     frame_id = np.zeros(len(coord), dtype=np.int64)
     errors = []
     for spacing in (2.0, None):

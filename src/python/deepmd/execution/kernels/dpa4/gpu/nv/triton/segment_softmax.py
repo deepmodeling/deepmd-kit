@@ -77,12 +77,18 @@ import torch
 from torch import (
     Tensor,
 )
+from torch._subclasses.fake_tensor import (
+    is_fake,
+)
 from torch.library import (
     wrap_triton,
 )
 
 from deepmd.execution.runtime.device import (
     is_nvidia,
+)
+from deepmd.execution.runtime.fx import (
+    stop_gradient,
 )
 
 from . import (
@@ -127,6 +133,12 @@ def _segment_softmax_reference(
         Normalized edge and null weights with shapes (E, C) and (N, C).
     """
     n_edge, n_channel = logits.shape
+    dtype = torch.promote_types(
+        logits.dtype, torch.promote_types(edge_env.dtype, null_logit.dtype)
+    )
+    logits = logits.to(dtype=dtype)
+    edge_env = edge_env.to(dtype=dtype)
+    null_logit = null_logit.to(dtype=dtype)
     positive = edge_env > 0.0
     safe_env = torch.where(positive, edge_env, torch.ones_like(edge_env))
     eff = torch.where(
@@ -141,12 +153,13 @@ def _segment_softmax_reference(
     )
     # Form the square last so that autograd retains the slope and curvature
     # when the envelope itself is representable but its square underflows.
-    relative = logits - group_max.detach().index_select(0, dst)
+    shift = stop_gradient(group_max)
+    relative = logits - shift.index_select(0, dst)
     scale = torch.exp(0.5 * torch.where(positive[:, None], relative, -torch.inf))
     edge_exp = (scale * safe_env[:, None]).square()
-    denom = torch.zeros(n_nodes, n_channel, dtype=logits.dtype, device=logits.device)
+    denom = torch.zeros(n_nodes, n_channel, dtype=dtype, device=logits.device)
     denom = torch.scatter_add(denom, 0, dst_index, edge_exp)
-    null_mass = torch.exp(null_logit.unsqueeze(0) - group_max.detach())
+    null_mass = torch.exp(null_logit.unsqueeze(0) - shift)
     denom = denom + null_mass
     return edge_exp / denom.index_select(0, dst), null_mass / denom
 
@@ -402,20 +415,39 @@ if TRITON_AVAILABLE:
             dlogit = alpha * q + 2.0 * weighted_env * residual
             tl.store(dlogit_ptr + edge[:, None] * C + nc[None, :], dlogit, mask=em)
 
-            # In the cutoff tail, h_env * (alpha / env) can underflow before
-            # division. The recovered scale is already alpha / env**2.
-            env_safe = tl.where(env > 0.0, env, 1.0)
+            # A small h_env can underflow in weighted_env before division.
+            # Form alpha / env**2 first unless that ratio would overflow.
+            env_safe = tl.where(env > 0.0, env, 1.0)[:, None]
+            factor = tl.where(tiny, scale, ratio / env_safe)
             curvature = tl.where(
-                tiny, henv[:, None] * scale, weighted_env / env_safe[:, None]
+                factor < float("inf"), henv[:, None] * factor, weighted_env / env_safe
             )
             denv = 2.0 * tl.sum(ratio * q + curvature * residual, axis=1)
             tl.store(denv_ptr + edge, denv, mask=e_mask)
 
 
-def _use_triton(tensor: Tensor) -> bool:
-    """Return whether the fused path serves this tensor's device and dtype."""
+def _use_triton(
+    logits: Tensor,
+    edge_env: Tensor,
+    null_logit: Tensor,
+    order: Tensor,
+    row_ptr: Tensor,
+    *,
+    target_device: torch.device | None = None,
+) -> bool:
+    """Return whether the fused path serves these operands' device and dtype."""
+    device = logits.device if target_device is None else target_device
     return (
-        TRITON_AVAILABLE and is_nvidia(tensor.device) and tensor.dtype is torch.float32
+        TRITON_AVAILABLE
+        and is_nvidia(device)
+        and (is_nvidia(logits.device) or is_fake(logits))
+        and edge_env.device == logits.device
+        and null_logit.device == logits.device
+        and order.device == logits.device
+        and row_ptr.device == logits.device
+        and logits.dtype is torch.float32
+        and edge_env.dtype is torch.float32
+        and null_logit.dtype is torch.float32
     )
 
 
@@ -605,6 +637,8 @@ def _seg_softmax_setup_context(ctx, inputs, output):
 
 def _seg_softmax_backward(ctx, galpha, _galpha_null, _glog_z):
     """The null and normalizer outputs carry state for both adjoints."""
+    if galpha is None:
+        return None, None, None, None, None
     glogit, genv, gnull = _seg_softmax_bwd_op(galpha.contiguous(), *ctx.saved_tensors)
     return glogit, genv, gnull.sum(dim=0), None, None
 
@@ -642,6 +676,37 @@ _seg_softmax_bwd_op.register_autograd(
 )
 
 
+def _segment_softmax_for_target(
+    logits: Tensor,
+    edge_env: Tensor,
+    null_logit: Tensor,
+    order: Tensor,
+    row_ptr: Tensor,
+    dst: Tensor,
+    *,
+    target_device: torch.device | None = None,
+) -> Tensor:
+    """Dispatch segmented softmax against an explicit export target or tensor device."""
+    if not _use_triton(
+        logits,
+        edge_env,
+        null_logit,
+        order,
+        row_ptr,
+        target_device=target_device,
+    ):
+        return _segment_softmax_reference(
+            logits, edge_env, null_logit, dst, row_ptr.shape[0] - 1
+        )[0]
+    return _seg_softmax_op(
+        logits.contiguous(),
+        edge_env.contiguous(),
+        null_logit.contiguous(),
+        order.contiguous(),
+        row_ptr.contiguous(),
+    )[0]
+
+
 def segment_softmax(
     logits: Tensor,
     edge_env: Tensor,
@@ -673,14 +738,6 @@ def segment_softmax(
     Tensor
         Normalized weights with shape ``(E, C)``, float32.
     """
-    if not _use_triton(logits):
-        return _segment_softmax_reference(
-            logits, edge_env, null_logit, dst, row_ptr.shape[0] - 1
-        )[0]
-    return _seg_softmax_op(
-        logits.contiguous(),
-        edge_env.contiguous(),
-        null_logit.contiguous(),
-        order.contiguous(),
-        row_ptr.contiguous(),
-    )[0]
+    return _segment_softmax_for_target(
+        logits, edge_env, null_logit, order, row_ptr, dst
+    )

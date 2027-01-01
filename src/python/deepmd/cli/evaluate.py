@@ -84,7 +84,7 @@ def _configured_systems(
         resolve_task_options,
     )
     from deepmd.config.multi_task import (
-        cascade_top_level_defaults,
+        task_models,
     )
     from deepmd.data.sources import (
         DataSelection,
@@ -95,11 +95,11 @@ def _configured_systems(
     model_head: CheckpointHead = head
     selected = None
     if "data_dict" in training:
-        cascade_top_level_defaults(config["model"])
-        for branch in config["model"]["model_dict"].values():
+        branches = task_models(config["model"])
+        for branch in branches.values():
             resolve_task_options(branch)
         requested = data_task if data_task is not None else head
-        selected = resolve_task(config["model"]["model_dict"], requested)
+        selected = resolve_task(branches, requested)
         training = training["data_dict"].get(selected.name, {})
         if data_task is None:
             model_head = selected

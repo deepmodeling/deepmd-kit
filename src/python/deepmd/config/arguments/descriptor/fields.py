@@ -9,6 +9,12 @@ from dargs import (
     Argument,
 )
 
+from deepmd.dpmodel.charge_state import (
+    CHARGE_RANGE,
+    MULTIPLICITY_RANGE,
+    validate_charge_state,
+)
+
 from ..common import (
     PRECISION_CHOICES,
     valid_pairs,
@@ -50,15 +56,11 @@ USE_ECONF = "Use electronic configurations in the atom-type embedding."
 TEBD_BIAS = "Include a bias in the atom-type embedding layer."
 CONCAT_TEBD = "Append the central atom's type embedding to its descriptor."
 CHARGE_SPIN = (
-    "Each row of ``charge_spin`` contains the total charge in elementary charge "
-    "units and the spin multiplicity of one frame. The array has shape "
-    "``(nframes, 2)``. This condition is separate from per-atom magnetic moments."
-)
-DEFAULT_CHG_SPIN = (
-    "With ``add_chg_spin_ebd`` enabled, use this ``[charge, multiplicity]`` pair "
-    "for frames without ``charge_spin``. Fine-tuning inherits the pretrained "
-    "default unless you supply a pair here. If the resolved default is ``null``, "
-    "provide explicit frame conditions."
+    "Supply ``charge_spin`` with shape ``(nframes, 2)``. Each row contains an "
+    f"integer total charge from {CHARGE_RANGE[0]} to {CHARGE_RANGE[1] - 1} in "
+    "elementary charge units and an integer spin multiplicity index from "
+    f"{MULTIPLICITY_RANGE[0]} to {MULTIPLICITY_RANGE[1] - 1}. These embedding "
+    "indices are independent of per-atom magnetic moments."
 )
 PRECISION = (
     f"Descriptor parameter precision. Supported values are {PRECISION_CHOICES} "
@@ -73,24 +75,51 @@ def precision() -> Argument:
     return Argument("precision", str, optional=True, default="default", doc=PRECISION)
 
 
-def environment(field: Callable[..., Argument]) -> list[Argument]:
+def default_chg_spin(field: Callable[..., Argument], note: str = "") -> Argument:
+    def check(pair: list[float] | None) -> bool:
+        if pair is not None:
+            validate_charge_state(pair)
+        return True
+
+    return field(
+        "default_chg_spin",
+        list[float],
+        extra_check=check,
+        doc=(
+            "With ``add_chg_spin_ebd`` enabled, use this ``[charge, multiplicity]`` "
+            "pair for frames without ``charge_spin``. Fine-tuning inherits the "
+            "pretrained default unless you supply a pair here. If the resolved "
+            "default is ``null``, provide explicit frame conditions." + note
+        ),
+    )
+
+
+def environment(
+    field: Callable[..., Argument], *, exclusion_note: str = ""
+) -> list[Argument]:
     return [
         field(
-            "exclude_types", list[list[int]], extra_check=valid_pairs, doc=EXCLUDE_TYPES
+            "exclude_types",
+            list[list[int]],
+            extra_check=valid_pairs,
+            doc=EXCLUDE_TYPES + exclusion_note,
         ),
         field(
             "env_protection",
             float,
             doc=(
-                "Distance in Å added to the radial denominator to avoid division by "
-                "zero. DeepSpin uses 1e-6 Å when the field is omitted."
+                "Finite, nonnegative distance in Å added to the radial denominator. "
+                "Zero disables protection against division by zero. DeepSpin uses "
+                "1e-6 Å when the field is omitted."
             ),
         ),
     ]
 
 
-def initialization(field: Callable[..., Argument]) -> list[Argument]:
+def initialization(
+    field: Callable[..., Argument], *, trainable_doc: str = TRAINABLE
+) -> list[Argument]:
     return [
-        field("trainable", bool, doc=TRAINABLE),
+        field("trainable", bool, doc=trainable_doc),
         Argument("seed", [int, None], optional=True, doc=SEED),
     ]

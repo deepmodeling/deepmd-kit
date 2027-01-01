@@ -24,6 +24,9 @@ from deepmd.dpmodel.precision import (
 from deepmd.dpmodel.serialization import (
     network_record,
 )
+from deepmd.execution.contract import (
+    has_portable_components,
+)
 from deepmd.execution.layers.module import (
     cached_inference_weights,
 )
@@ -52,6 +55,7 @@ def can_fold_vacuum_in_fp64(atomic: Any) -> bool:
             _is_low_precision(module)
             for module in chain(fitting.modules(), atomic.descriptor.modules())
         )
+        and has_portable_components(atomic)
     )
 
 
@@ -96,8 +100,8 @@ def static_vacuum_bias(atomic: Any) -> torch.Tensor:
         recorded_vacuum_ref=atomic.fitting_net.vacuum_ref,
         atom_exclude_types=atomic.atom_exclude_types,
     )
-    if not atomic.uses_graph_lower() and reference.uses_graph_lower():
-        reference.descriptor.disable_graph_lower()
+    if not atomic.uses_full_neighbors() and reference.uses_full_neighbors():
+        reference.descriptor.select_ranked_neighbors()
     reference.fold_vacuum_reference()
     return atomic.fitting_net.bias_atom_e.new_tensor(reference.fitting_net.bias_atom_e)
 
@@ -109,7 +113,7 @@ def cached_vacuum_bias(atomic: Any) -> torch.Tensor:
         atomic,
         lambda: static_vacuum_bias(atomic),
         device=bias.device,
-        layout=(bias.dtype, atomic.uses_graph_lower()),
+        layout=(bias.dtype, atomic.uses_full_neighbors()),
     )
 
 

@@ -52,9 +52,32 @@ def to_numpy_array(x: Array | None) -> np.ndarray | None:
         return np.from_dlpack(x)
 
 
+STOP_GRADIENT_ANNOTATION = "deepmd_stop_gradient"
+
+
 def xp_contiguous(x: Array) -> Array:
     """Make PyTorch tensors contiguous and preserve other arrays as supplied."""
     return x.contiguous() if array_api_compat.is_torch_array(x) else x
+
+
+def xp_stop_gradient(x: Array) -> Array:
+    """Detach a PyTorch tensor and preserve the stop-gradient through FX tracing."""
+    if not array_api_compat.is_torch_array(x):
+        return x
+    import torch
+    from torch.fx.experimental.proxy_tensor import (
+        get_proxy_mode,
+    )
+
+    if get_proxy_mode() is None:
+        return x.detach()
+    # A traced backward contains both explicit stops and incidental detaches
+    # of saved activations. Tag the former at their point of definition.
+    with (
+        torch.fx.traceback.preserve_node_meta(),
+        torch.fx.traceback.annotate({STOP_GRADIENT_ANNOTATION: True}),
+    ):
+        return x.detach()
 
 
 def statically_compatible_shape(actual: tuple, expected: tuple) -> bool:
@@ -78,6 +101,16 @@ def xp_nonempty_count(size: int, count: int) -> int:
     ``size + 1`` gives one exactly when the extent is zero.
     """
     return count * (1 - 1 // (size + 1))
+
+
+def xp_type_indices(atype: Array) -> Array:
+    """Use signed indices for type tables, ordered pairs and virtual sites."""
+    xp = array_api_compat.array_namespace(atype)
+    if atype.dtype in (xp.int32, xp.int64):
+        return atype
+    if not xp.isdtype(atype.dtype, "integral"):
+        raise TypeError(f"Expected integer atom types, got {atype.dtype}.")
+    return xp.astype(atype, xp.int64)
 
 
 def xp_index_iota(value: Array) -> Array:

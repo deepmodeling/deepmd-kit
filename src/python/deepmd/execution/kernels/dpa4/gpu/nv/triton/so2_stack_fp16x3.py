@@ -38,12 +38,14 @@ from .gated_activation import (
     _launch_gate,
     _launch_stack_point_backward,
     _point_backward_schedule,
+    _sigmoid_workspace,
 )
 from .so2_stack import (
     _GemmConfig,
-    _launch_grad_alpha,
     _mixing_stack_backward_reference,
     _mixing_stack_reference,
+    _register_inference_stack,
+    _stack_backward_fake,
 )
 from .tile_configs import (
     GATE_BMM_MIN_FOCUS_DIM,
@@ -104,7 +106,7 @@ if TRITON_AVAILABLE:
         u_ptr,  # (F, E, ROW) layer input
         wh_ptr,  # (NL, F, M0, M0) fp16 weight head
         wl_ptr,  # (NL, F, M0, M0) fp16 weight tail (pre-scaled by 2^11)
-        alpha_ptr,  # (E, F) competition weight (identity epilogue only)
+        alpha_ptr,  # (E, F) competition weight (final epilogue only)
         v_ptr,  # saved pre-activations or edge-major output
         n_edge,
         layer,
@@ -269,13 +271,15 @@ if TRITON_AVAILABLE:
         wl_ptr,  # (NL, F, MB, MB) fp16 transposed weight tail (2^11-scaled)
         alpha_ptr,
         gu_ptr,  # (F, E, ROW) layer-input gradient
+        u_final_ptr,
+        partial_ptr,
         n_edge,
         layer,
         L: tl.constexpr,
         CF: tl.constexpr,
         IS_M1: tl.constexpr,  # 0: m = 0 block (offset 0), 1: |m| = 1 block
         FINAL: tl.constexpr,
-        FOLD_ALPHA: tl.constexpr,  # gz = g * alpha on the fly; residual == gz
+        FOLD_ALPHA: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -325,8 +329,6 @@ if TRITON_AVAILABLE:
         for k0 in range(0, MB, BLOCK_K):
             km = (k0 + offs_k) < MB
             a = tl.load(a_ptrs, mask=mm & km[None, :], other=0.0)
-            if FOLD_ALPHA:
-                a = a * alpha[:, None]
             bh = tl.load(wh_ptr + w_off, mask=km[:, None] & n_mask[None, :], other=0.0)
             bl = tl.load(wl_ptr + w_off, mask=km[:, None] & n_mask[None, :], other=0.0)
             acc, acc2 = _dot_fp16x3(a, bh, bl, acc, acc2)
@@ -339,9 +341,20 @@ if TRITON_AVAILABLE:
         res = tl.load(
             res_row[:, None] + col0[None, :], mask=mm & n_mask[None, :], other=0.0
         )
+        g = acc + res
         if FOLD_ALPHA:
-            res = res * alpha[:, None]
-        tl.store(gu_row[:, None] + col0[None, :], acc + res, mask=mm & n_mask[None, :])
+            # The two sign blocks contribute to the same competition gradient.
+            u_row = u_final_ptr + fid * n_edge * ROW + offs_m * ROW
+            u = tl.load(
+                u_row[:, None] + col0[None, :], mask=mm & n_mask[None, :], other=0.0
+            )
+            tl.store(
+                partial_ptr + (pid_n.to(tl.int64) * n_edge + offs_m) * n_focus + fid,
+                tl.sum(g * u, axis=1),
+                mask=m_mask,
+            )
+            g = g * alpha[:, None]
+        tl.store(gu_row[:, None] + col0[None, :], g, mask=mm & n_mask[None, :])
 
 
 def _split_fp16(w: Tensor) -> tuple[Tensor, Tensor]:
@@ -462,18 +475,26 @@ def _launch_bwd(
     final: bool,
     apply_alpha: bool,
     is_m1: bool,
-) -> None:
+    u_final: Tensor | None = None,
+) -> Tensor | None:
     bm, bn, bk, warps, stages = config
     n_focus, n_edge = gu.shape[:2]
     width = int(wt[0].shape[-1])
     parity = is_m1 and width != 2 * lmax * focus_dim
     tiles = (2 if parity else 1) * triton.cdiv(width, bn)
+    partial = (
+        gu.new_empty((tiles, n_edge, n_focus), dtype=torch.float32)
+        if apply_alpha
+        else None
+    )
     wrap_triton(_stack_fp16x3_bwd_kernel)[(triton.cdiv(n_edge, bm) * tiles, n_focus)](
         gz,
         res,
         *wt,
         alpha,
         gu,
+        u_final,
+        partial,
         n_edge,
         layer,
         L=lmax,
@@ -488,6 +509,7 @@ def _launch_bwd(
         num_warps=warps,
         num_stages=stages,
     )
+    return partial
 
 
 def _mixing_stack_fp16x3_impl(
@@ -499,11 +521,11 @@ def _mixing_stack_fp16x3_impl(
     lmax: int,
     focus_dim: int,
     apply_alpha: bool,
-) -> tuple[Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor]:
     if not supports_tensor(u0):
         return _mixing_stack_reference(
             u0, alpha, w0_all, w1_all, gw_all, lmax, focus_dim, apply_alpha
-        )[:2]
+        )
     n_focus, n_edge, row = u0.shape
     lmax = int(lmax)
     focus_dim = int(focus_dim)
@@ -514,7 +536,7 @@ def _mixing_stack_fp16x3_impl(
     )
     x_local = torch.empty((n_edge, n_focus, row), device=u0.device, dtype=u0.dtype)
     if has_no_edges(n_edge):
-        return x_local, z_all
+        return x_local, z_all, u0.clone()
 
     w0 = _split_fp16(w0_all)
     w1 = _split_fp16(w1_all)
@@ -581,13 +603,13 @@ def _mixing_stack_fp16x3_impl(
         final=True,
         apply_alpha=apply_alpha,
     )
-    return x_local, z_all
+    return x_local, z_all, u if n_gated else u.clone()
 
 
 def _mixing_stack_fp16x3_bwd_impl(
     grad_out: Tensor,
-    x_local: Tensor,
     z_all: Tensor,
+    u_final: Tensor | None,
     alpha: Tensor,
     w0t_all: Tensor,
     w1t_all: Tensor,
@@ -600,9 +622,8 @@ def _mixing_stack_fp16x3_bwd_impl(
     if not supports_tensor(grad_out):
         return _mixing_stack_backward_reference(
             grad_out,
-            x_local,
             z_all,
-            None,
+            u_final,
             alpha,
             w0t_all,
             w1t_all,
@@ -631,7 +652,7 @@ def _mixing_stack_fp16x3_bwd_impl(
         gz: Tensor, res: Tensor, gu: Tensor, layer: int, *, final: bool
     ) -> None:
         for is_m1, weight, config in ((False, w0t, bwd0), (True, w1t, bwd1)):
-            _launch_bwd(
+            partial = _launch_bwd(
                 gz,
                 res,
                 weight,
@@ -644,24 +665,28 @@ def _mixing_stack_fp16x3_bwd_impl(
                 final=final,
                 apply_alpha=final and apply_alpha,
                 is_m1=is_m1,
+                u_final=u_final if final else None,
             )
+            if partial is not None:
+                if is_m1:
+                    grad_alpha.add_(partial.sum(dim=0))
+                else:
+                    torch.sum(partial, dim=0, out=grad_alpha)
 
     launch_bwd_gemms(grad_out, grad_out, g_cur, n_gated, final=True)
-    if apply_alpha:
-        _launch_grad_alpha(grad_out, x_local, alpha, grad_alpha, lmax, focus_dim)
 
     # === Gated layers in reverse; scratch buffers are reused across layers ===
     # Parameter cotangents are outside the inference-only contract. Keeping the
     # scratch as base tensors also gives Inductor functionalization direct
     # mutation targets instead of view-valued output buffers.
     gate_width = lmax * focus_dim
-    sig = torch.empty((n_focus, n_edge, gate_width), device=device, dtype=torch.float32)
+    sig = _sigmoid_workspace(z_all, gate_width, point_schedule)
     gz = torch.empty((n_focus, n_edge, row), device=device, dtype=dtype)
     use_bmm = focus_dim >= GATE_BMM_MIN_FOCUS_DIM
     glogit = (
         torch.empty((n_focus, n_edge, gate_width), device=device, dtype=torch.float32)
         if use_bmm
-        else sig
+        else None
     )
     for layer in range(n_gated - 1, -1, -1):
         _launch_stack_point_backward(
@@ -701,75 +726,8 @@ _mixing_stack_fp16x3_bwd_op = torch.library.triton_op(
 )(_mixing_stack_fp16x3_bwd_impl)
 
 
-@_mixing_stack_fp16x3_op.register_fake
-def _(u0, alpha, w0_all, w1_all, gw_all, lmax, focus_dim, apply_alpha):
-    n_focus, n_edge, row = u0.shape
-    return (
-        u0.new_empty((n_edge, n_focus, row)),
-        u0.new_empty((gw_all.shape[0], n_focus, n_edge, row)),
-    )
-
-
-@_mixing_stack_fp16x3_bwd_op.register_fake
-def _(
-    grad_out,
-    x_local,
-    z_all,
-    alpha,
-    w0t_all,
-    w1t_all,
-    gw_all,
-    gwt_all,
-    lmax,
-    focus_dim,
-    apply_alpha,
-):
-    _, n_focus, n_edge, row = z_all.shape
-    return (
-        z_all.new_empty((n_focus, n_edge, row)),
-        z_all.new_empty((n_edge, n_focus)),
-    )
-
-
-def _setup_context(ctx, inputs, output):
-    u0, alpha, w0_all, w1_all, gw_all, lmax, focus_dim, apply_alpha = inputs
-    x_local, z_all = output
-    ctx.mark_non_differentiable(z_all)
-    ctx.set_materialize_grads(False)
-    ctx.save_for_backward(alpha, x_local, z_all, w0_all, w1_all, gw_all)
-    ctx.lmax = lmax
-    ctx.focus_dim = focus_dim
-    ctx.apply_alpha = apply_alpha
-
-
-def _backward(ctx, grad_out, grad_z_unused):
-    alpha, x_local, z_all, w0_all, w1_all, gw_all = ctx.saved_tensors
-    grad_u0, grad_alpha = _mixing_stack_fp16x3_bwd_op(
-        grad_out.contiguous(),
-        x_local,
-        z_all,
-        alpha,
-        w0_all.transpose(2, 3).contiguous(),
-        w1_all.transpose(2, 3).contiguous(),
-        gw_all,
-        gw_all.transpose(2, 3).contiguous(),
-        ctx.lmax,
-        ctx.focus_dim,
-        ctx.apply_alpha,
-    )
-    return (
-        grad_u0,
-        grad_alpha if ctx.apply_alpha else None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-
-
-_mixing_stack_fp16x3_op.register_autograd(_backward, setup_context=_setup_context)
+_mixing_stack_fp16x3_bwd_op.register_fake(_stack_backward_fake)
+_register_inference_stack(_mixing_stack_fp16x3_op, _mixing_stack_fp16x3_bwd_op)
 
 
 def mixing_stack_fp16x3(
@@ -818,4 +776,4 @@ def mixing_stack_fp16x3(
     """
     return _mixing_stack_fp16x3_op(
         u0, alpha, w0_all, w1_all, gw_all, lmax, focus_dim, apply_alpha
-    )
+    )[:2]

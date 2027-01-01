@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate CPU native-spin LAMMPS fixtures with and without frame/atom parameters."""
+"""Generate native-spin LAMMPS fixtures with and without frame/atom parameters."""
 
 from __future__ import (
     annotations,

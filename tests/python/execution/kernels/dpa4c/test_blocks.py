@@ -38,6 +38,7 @@ from .canonical import (
 )
 from .support import (
     _CLAMP,
+    _CPU,
     _GPU,
     _arguments,
     _assert_close_at_scale,
@@ -66,6 +67,36 @@ def test_empty_multiblock_reference_preserves_feature_width(node_count: int) -> 
     assert gradients[0].shape == (0, 3)
     for gradient in gradients:
         assert torch.isfinite(gradient).all()
+
+
+@_CPU
+def test_inference_mode_preserves_the_halo_pullback() -> None:
+    """The plan of each self swap may be built inside inference mode."""
+    from deepmd.execution.kernels.dpa4c.readout import (
+        dpa4c_canonical_compress_energy_force,
+    )
+
+    descriptor = _build_descriptor(8, n_blocks=2, device="cpu")
+    activate_blocks(descriptor, seed=97)
+    descriptor.enable_compression(0.5)
+    fitting = _energy_fitting(descriptor)
+
+    def evaluate() -> tuple[torch.Tensor, ...]:
+        points = torch.tensor([[0.0, 0.1, 0.1], [4.0, 0.2, 0.2]])
+        images, owner, plan = periodic_images(points, 5.0, 3.0)
+        assert plan.send_nodes.numel() == 2
+        return dpa4c_canonical_compress_energy_force(
+            descriptor,
+            fitting,
+            compact_graph(images, 2, 3.0),
+            owner,
+            fitting.bias_atom_e[:, 0],
+            border=plan,
+        )
+
+    expected = evaluate()
+    with torch.inference_mode():
+        torch.testing.assert_close(evaluate(), expected)
 
 
 def _build_block_descriptor(
@@ -255,6 +286,8 @@ def _fold_halo(
 ) -> tuple[torch.Tensor, ...]:
     """Fold the forces and per-atom virials of halo rows onto their owners."""
     energy, atom_energy, force, virial, atom_virial, force_mag, mask = outputs
+    assert not mask[owned:].any()
+    assert not atom_energy[owned:].any()
     index = owner.to(force.device)
     folded_force = force.new_zeros(owned, 3).index_add_(0, index, force)
     folded_virial = atom_virial.new_zeros(owned, 3, 3).index_add_(0, index, atom_virial)
@@ -288,8 +321,8 @@ def _assert_outputs_close(
         (32, 2, 0, (3.0, 3.0), None, False, "self"),
         (64, 3, 4, (3.0, 2.5), None, True, "lammps"),
         (32, 2, 0, (3.0, 2.6), "orbit", True, "lammps"),
-        (64, 3, 4, (3.0, 2.5), None, True, "lammps-crossing"),
-        (32, 2, 0, (3.0, 2.6), "orbit", True, "lammps-crossing"),
+        (64, 3, 4, (3.0, 2.5), None, True, "lammps-prepared"),
+        (32, 2, 0, (3.0, 2.6), "orbit", True, "lammps-prepared"),
     ],
 )
 def test_halo_rows_match_the_folded_frame(
@@ -302,14 +335,8 @@ def test_halo_rows_match_the_folded_frame(
     clamped: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Folding image forces and virials onto their owners recovers the periodic frame.
-
-    The crossing case uses a placeholder communicator to exercise overlapping
-    exchange and computation. Only a library without MPI can ignore its address.
-    """
-    crossing = swaps == "lammps-crossing"
-    if crossing and bool(torch.ops.deepmd.enable_mpi()):
-        pytest.skip("an operator library with MPI reads the communicator")
+    """Folding image forces and virials onto their owners recovers the periodic frame."""
+    prepared = swaps == "lammps-prepared"
     owned, side = 48, 7.0
     descriptor = _build_block_descriptor(
         channels, lmax, radial_modes, rcut, spin_mode, **(_CLAMP if clamped else {})
@@ -327,11 +354,24 @@ def test_halo_rows_match_the_folded_frame(
         local,
         side,
         cut if swaps == "self" else cut + 0.5,
-        swaps.removesuffix("-crossing"),
+        swaps.removesuffix("-prepared"),
     )
-    if crossing:
-        plan.communicator.fill_(1)
     assert points.shape[0] > owned
+    graph = compact_graph(points, owned, cut)
+    if prepared:
+        # Retain only the halo rows used as sources and their forwarding paths.
+        required = torch.zeros(points.shape[0], dtype=torch.int32, device="cuda")
+        required[graph.source.to(torch.long)] = 1
+        table, _ = torch.ops.deepmd.prepare_border_exchange(
+            plan.send_nodes,
+            plan.swaps,
+            plan.communicator,
+            points.shape[0],
+            required,
+            None,
+            False,
+        )
+        plan = dataclasses.replace(plan, swaps=table)
     moment = halo_moment = None
     if spin_mode is not None:
         moment = torch.randn(owned, 3, device="cuda", generator=generator)
@@ -352,14 +392,14 @@ def test_halo_rows_match_the_folded_frame(
         monkeypatch,
         descriptor,
         fitting,
-        compact_graph(points, owned, cut),
+        graph,
         local_type[owner],
         fitting.bias_atom_e[:, 0],
         halo_moment,
         border=plan,
     )
     _assert_outputs_close(_fold_halo(operator(*arguments), owner, owned), reference)
-    if not crossing:
+    if not prepared:
         _assert_outputs_close(
             _fold_halo(operator(*_to_cpu(arguments)), owner, owned),
             reference,

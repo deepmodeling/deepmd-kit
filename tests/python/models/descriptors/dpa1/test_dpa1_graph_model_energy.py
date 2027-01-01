@@ -26,6 +26,7 @@ from deepmd.dpmodel.neighbor.default import (
 )
 from deepmd.dpmodel.serialization import (
     save_dp_model,
+    serialize_model,
 )
 from deepmd.infer import (
     DeepPot,
@@ -124,19 +125,17 @@ def test_binding_sel_preserves_neighbor_selection(tmp_path: Path) -> None:
         supplied["energy"], bounded["energy"], rtol=1e-12, atol=1e-12
     )
 
-    for kind, selected, expected in (
-        (None, None, bounded),
-        ("nlist", None, bounded),
-        ("graph", None, full),
-        ("graph", True, bounded),
-        ("graph", False, full),
+    portable = serialize_model(model)
+    assert portable["bounded_neighbors"] is False
+    weights = {"model": portable["model"]}
+    for name, record, expected in (
+        ("unmarked", weights, bounded),
+        ("nlist", {**weights, "lower_input_kind": "nlist"}, bounded),
+        ("graph", {**weights, "lower_input_kind": "graph"}, full),
+        ("bounded", {**portable, "bounded_neighbors": True}, bounded),
+        ("full", portable, full),
     ):
-        path = str(tmp_path / f"{kind}-{selected}.dp")
-        record: dict = {"model": model.serialize()}
-        if kind is not None:
-            record["lower_input_kind"] = kind
-        if selected is not None:
-            record["bounded_neighbors"] = selected
+        path = str(tmp_path / f"{name}.dp")
         save_dp_model(path, record)
         energy, _, _, atomic_energy, _ = DeepPot(path).eval(
             coord, box, atype[0], atomic=True

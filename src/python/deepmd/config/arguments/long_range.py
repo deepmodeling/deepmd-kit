@@ -24,6 +24,9 @@ from .common import (
     PRECISION_CHOICES,
     component_field,
 )
+from .fitting import (
+    fitting_widths,
+)
 from .plugin import (
     ArgsPlugin,
     ComponentVariant,
@@ -106,7 +109,6 @@ def interaction_kernel_arg() -> Argument:
 
 
 def latent_charge_net_args() -> list[Argument]:
-    doc_neuron = "Number of neurons in each hidden layer."
     doc_activation_function = (
         f"Hidden activation. Supported values are {ACTIVATION_CHOICES}"
     )
@@ -121,12 +123,8 @@ def latent_charge_net_args() -> list[Argument]:
     )
     doc_seed = "Parameter initialization seed for the charge network."
     return [
-        Argument(
-            "neuron",
-            list[int],
-            optional=True,
-            default=CHARGE_NET_NEURON.copy(),
-            doc=doc_neuron,
+        fitting_widths(
+            "latent_charge", optional=True, default=CHARGE_NET_NEURON.copy()
         ),
         Argument(
             "activation_function", str, optional=True, doc=doc_activation_function

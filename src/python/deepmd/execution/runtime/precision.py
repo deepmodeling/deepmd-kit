@@ -111,16 +111,14 @@ def resolve_amp_mode(descriptor: Any) -> torch.dtype | None:
 
 def supports_block_kernels(training: bool) -> bool:
     """Check the derivative order and precision of one descriptor invocation."""
+    if (
+        torch.is_autocast_enabled("cuda")
+        and torch.get_autocast_dtype("cuda") is torch.float16
+    ):
+        return False
     if not training:
         return hvp_method() is None
-    return (
-        hvp_method() != "exact"
-        and training_dtype() is not torch.float16
-        and not (
-            torch.is_autocast_enabled("cuda")
-            and torch.get_autocast_dtype("cuda") is torch.float16
-        )
-    )
+    return hvp_method() != "exact" and training_dtype() is not torch.float16
 
 
 def active_triton_level(module: Any) -> int:

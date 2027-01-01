@@ -4,13 +4,11 @@
 import array_api_compat
 
 from deepmd.data.fields import (
+    DENSITY_LABEL,
     DataRequirementItem,
 )
 from deepmd.dpmodel.array_api import (
     Array,
-)
-from deepmd.evaluation.inputs import (
-    DENSITY_LABEL,
 )
 from deepmd.metrics.reduction import (
     Diagnostic,
@@ -37,6 +35,7 @@ class GridDensityLoss(ScheduledLoss):
     still gives a valid prediction and contributes to the frame mean.
     """
 
+    output_kind = "density"
     required_outputs = frozenset({"density"})
 
     def __init__(
@@ -87,8 +86,8 @@ class GridDensityLoss(ScheduledLoss):
         """Each frame contributes a mean over its own valid query points."""
         schedule = (self.starter_learning_rate, self.start_pref_d, self.limit_pref_d)
         return {
-            "rmse": Diagnostic("populated", convention=schedule),
-            "rmse_d": Diagnostic("populated"),
+            "rmse": Diagnostic("populated", convention=schedule, reduction="rms"),
+            "rmse_d": Diagnostic("populated", reduction="rms"),
             "mae_d": Diagnostic("populated"),
         }
 

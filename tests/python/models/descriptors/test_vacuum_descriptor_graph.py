@@ -143,7 +143,7 @@ def test_dense_forward_keeps_its_own_reference_semantics() -> None:
             descriptor.graph_type_embedding_table(),
         )
         evaluate.reset_mock()
-        descriptor.disable_graph_lower()
+        descriptor.select_ranked_neighbors()
         np.testing.assert_allclose(
             model.vacuum_descriptor(), expected, rtol=1e-12, atol=1e-12
         )
@@ -310,7 +310,7 @@ def test_full_graph_uses_ranked_vacuum_reference(
         kind, numb_fparam=numb_fparam, numb_aparam=numb_aparam
     )
     descriptor = model.descriptor
-    assert descriptor.uses_graph_lower()
+    assert descriptor.uses_full_neighbors()
     assert not descriptor.supports_graph_vacuum()
     iso_coord = np.zeros((2, 1, 3))
     iso_atype = np.arange(2, dtype=np.int64).reshape(2, 1)

@@ -200,6 +200,6 @@ def test_task_names_do_not_classify_weights() -> None:
             k for k in state if k.startswith(f"model.{name}.") and k.endswith(".w")
         )
         value = state.pop(key)
-        with pytest.raises(ValueError, match="missing required non-MoE"):
+        with pytest.raises(ValueError, match=key):
             source.restore_weights(models)
         state[key] = value

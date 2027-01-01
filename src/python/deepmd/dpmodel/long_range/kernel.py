@@ -230,6 +230,9 @@ class BaseInteractionKernel(NativeOP, PluginRegistry, registry="interaction kern
         obj = cls(**data, **cls._shape_kwargs(variables))
         for name in cls.PARAMETER_NAMES:
             value = np.array(variables[name], dtype=obj.prec, copy=True)
+            target = getattr(obj, name)
+            if value.ndim == 0 and getattr(target, "shape", ()) == (1,):
+                value = value.reshape(1)
             set_parameter(obj, name, value, trainable=obj.trainable)
         return obj
 
@@ -274,12 +277,14 @@ class LESKernel(BaseInteractionKernel):
         super().__init__(trainable, precision)
         if not np.isfinite(alpha) or alpha <= 0.0:
             raise ValueError(f"`alpha` must be finite and positive, got {alpha}")
-        log_alpha = np.array(np.log(alpha), dtype=self.prec)
+        # A one-dimensional parameter can be sharded by FSDP.
+        log_alpha = np.full((1,), np.log(alpha), dtype=self.prec)
         set_parameter(self, "log_alpha", log_alpha, trainable=self.trainable)
 
     def coefficients(self, like: Array) -> dict[str, Array]:
         xp = array_api_compat.array_namespace(like)
-        return {"alpha": xp.exp(self._parameter("log_alpha", like))}
+        value = xp.reshape(self._parameter("log_alpha", like), ())
+        return {"alpha": xp.exp(value)}
 
     def evaluate(self, r_sq: Array, coefficients: dict[str, Array]) -> Array:
         return self._radial(r_sq, coefficients["alpha"], derivatives=0)[0]
@@ -353,7 +358,9 @@ class LESKernel(BaseInteractionKernel):
 
     def kspace_cutoff(self, tolerance: float = 1e-8) -> float:
         # exp(-k^2 / 4 alpha^2) < tolerance
-        alpha = float(np.exp(to_numpy_array(self.log_alpha).astype(np.float64)))
+        alpha = float(
+            np.exp(to_numpy_array(self.log_alpha).astype(np.float64).reshape(()))
+        )
         return 2.0 * alpha * np.sqrt(np.log(1.0 / tolerance))
 
 
@@ -477,12 +484,13 @@ class SOGKernel(BaseInteractionKernel):
         # whose ln-sigma trapezoid sum approaches 4 pi / k^2. The mode loop is
         # unrolled: a (nk, M) intermediate breaks inductor's double backward of
         # the k-space virial (NaN), while per-mode (nk,) terms compile fine.
-        terms = []
+        total = None
         for m in range(width.shape[0]):
             weight = self._row_values(amplitude[m] * width[m] ** 3, k_sq)
             rate = self._row_values(0.5 * width[m] ** 2, k_sq)
-            terms.append((2.0 * np.pi) ** 1.5 * weight * xp.exp(-rate * k_sq))
-        return sum(terms[1:], terms[0])
+            term = (2.0 * np.pi) ** 1.5 * weight * xp.exp(-rate * k_sq)
+            total = term if total is None else total + term
+        return total
 
     def contact_value(self, like: Array) -> Array:
         xp = array_api_compat.array_namespace(like)

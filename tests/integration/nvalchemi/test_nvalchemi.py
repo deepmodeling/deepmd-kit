@@ -71,11 +71,11 @@ from deepmd.execution.programs.graph import (
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.execution.runtime.communication import (
+    Domain,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
-)
-from deepmd.execution.runtime.precision import (
-    MatmulPrecisionPolicy,
 )
 from deepmd.export.serialization import (
     export_model_record,
@@ -411,26 +411,27 @@ def test_matrix_replay() -> None:
             positions=x,
             types=nodes,
             batch_idx=nodes,
-            ptr=nodes.new_tensor([0, 2]),
+            ptr=nodes.new_tensor([0, 2, 2]),
             matrix=nodes.new_tensor([[1], [0]], dtype=torch.int32),
             counts=nodes + 1,
             shifts=shifts.expand(-1, 2, -1).contiguous()[:, :1],
-            cell=4 * torch.eye(3, device=device, dtype=x.dtype)[None],
+            cell=4 * torch.eye(3, device=device, dtype=x.dtype).repeat(2, 1, 1),
             pbc=None,
             charge_spin=None,
             fparam=None,
             aparam=None,
             active_outputs=outputs,
         )
-        offsets = [batch.ptr.int() for _ in range(8)]
+        offsets = [
+            nodes.new_tensor([0, 0, 2] if i % 2 else [0, 2, 2], dtype=torch.int32)
+            for i in range(8)
+        ]
     streams[1].wait_stream(streams[0])
     results = []
     request = GraphRequest.select(
         outputs,
-        get_model(copy.deepcopy(SMALL_DPA1_CONFIG))
-        .model_output_def()
-        .translated("ener"),
-        MatmulPrecisionPolicy(False, device=device),
+        get_model(copy.deepcopy(SMALL_DPA1_CONFIG)).model_output_def(),
+        "ener",
     )
     for i in range(8):
         with torch.cuda.stream(streams[i % 2]):
@@ -438,10 +439,16 @@ def test_matrix_replay() -> None:
                 # Change the borrowed address and contents at fixed extent.
                 assert loader.calls == 2
                 batch = replace(batch, matrix=torch.full_like(batch.matrix, -1))
-            pbc = nodes.new_full((1, 3), i % 2, dtype=torch.uint8)
+            pbc = nodes.new_full((2, 3), i % 2, dtype=torch.uint8)
             # The producer can release each frame map before the consumer
             # stream finishes reading it.
-            data = replace(batch, ptr=offsets.pop(), pbc=pbc, matrix=batch.matrix[:])
+            data = replace(
+                batch,
+                ptr=offsets.pop(0),
+                batch_idx=nodes + i % 2,
+                pbc=pbc,
+                matrix=batch.matrix[:],
+            )
             source = MatrixGraph(data, 5.0, None, session)
             del data
             result = session.run(
@@ -458,8 +465,10 @@ def test_matrix_replay() -> None:
     streams[1].synchronize()
     # The changed address runs directly until two consecutive layouts agree.
     assert loader.calls == 5
-    for result, delta in zip(results, (3, -1, 3, -1, 0, 0, 0, 0), strict=True):
-        assert result["energy"].tolist() == [2.0]
+    for i, (result, delta) in enumerate(
+        zip(results, (3, -1, 3, -1, 0, 0, 0, 0), strict=True)
+    ):
+        assert result["energy"].tolist() == ([0.0, 2.0] if i % 2 else [2.0, 0.0])
         assert result["force"][:, 0].tolist() == [delta, -delta]
 
 
@@ -512,14 +521,41 @@ def _check_isolated_atom(wrapper: DeePMDModelWrapper, reference: DeepPot) -> Non
         wrapper(single)
 
 
+def test_compressed_descriptor_precision() -> None:
+    """Packed and frame inputs preserve the compressed graph's edge precision."""
+    config = _compressed_config(32)
+    config["type_map"] = ["O", "H"]
+    model = get_model(config).eval()
+    model.enable_compression()
+    with (
+        DeepPot(model, device=_TEST_DEVICE) as reference,
+        DeePMDModelWrapper(reference) as wrapper,
+    ):
+        batch = _batch(wrapper, 3)
+        wrapper.compute_embeddings(batch)
+        expected = reference.eval_descriptor(
+            _COORD[:3], _CELL, np.array([0, 1, 0]), dtype="native"
+        )
+        actual = batch.node_embeddings.cpu().numpy()
+        assert actual.dtype == expected.dtype == np.float32
+        np.testing.assert_allclose(actual, expected[0], atol=3e-6)
+
+
 def test_shared_cpu_metadata() -> None:
     """A NumPy write changes the occupied values without advancing the tensor version."""
     config = _compressed_config(32)
     config["type_map"] = ["O", "H"]
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
-    with DeePMDModelWrapper(get_model(config), device="cpu") as model:
+    with (
+        DeepPot(get_model(config), device="cpu") as dp,
+        DeePMDModelWrapper(dp) as model,
+    ):
         batch = _batch(model, 3)
         batch.charge = torch.zeros((1, 1))
+        initial = model.adapt_input(batch)
+        dp.get_model().atomic_model.descriptor.default_chg_spin[:] = [[2, 3]]
+        np.testing.assert_array_equal(model.adapt_input(batch).charge_spin, [[0, 3]])
+        np.testing.assert_array_equal(initial.charge_spin, [[0, 1]])
         batch.spin = torch.ones_like(batch.charge)
         original = model.adapt_input(batch)
         batch.atomic_numbers.numpy().flat[0] = 1
@@ -529,6 +565,23 @@ def test_shared_cpu_metadata() -> None:
         assert original.types[0] == 0 and changed.types[0] == 1
         np.testing.assert_array_equal(original.charge_spin[0], [0.0, 1.0])
         np.testing.assert_array_equal(changed.charge_spin[0], [1.0, 2.0])
+
+        invalid = _batch(model, 3)
+        for dtype in (torch.bool, torch.complex64):
+            invalid.charge = torch.ones((1, 1), dtype=dtype)
+            with pytest.raises(ValueError, match="real integers"):
+                model.adapt_input(invalid)
+            assert model.adapt_input(batch).charge_spin is changed.charge_spin
+
+        dp.get_model().atomic_model.descriptor.default_chg_spin = None
+        with pytest.raises(ValueError, match="Both charge and spin"):
+            model.compute_embeddings(_batch(model, 3))
+        empty = Batch.empty_like(batch)
+        model.compute_embeddings(empty)
+        empty.put(batch, torch.tensor([True]))
+        model.compute_embeddings(empty)
+        model.compute_embeddings(batch)
+        torch.testing.assert_close(empty.node_embeddings, batch.node_embeddings)
 
 
 def _check_charge_changes(
@@ -686,9 +739,26 @@ def test_magnetic_batch() -> None:
             result = model(batch)
             assert result["magnetic_mask"].tolist() == [True, False, True]
             assert torch.isfinite(result["magnetic_forces"]).all()
-            empty = model(Batch.empty_like(batch, device=model.device))
+            vacant = Batch.empty_like(batch, device=model.device)
+            empty = model(vacant)
             assert empty["magnetic_mask"].shape == (0,)
             assert empty["magnetic_forces"].shape == (0, 3)
+
+        rows = model.adapt_input(vacant)
+        domain = replace(
+            rows,
+            ptr=rows.ptr.new_zeros(2),
+            domain=Domain(0, 3, lambda features: features),
+            cell=None,
+            pbc=None,
+            shifts=None,
+        )
+        for _ in range(2):
+            local = model.adapt_output(model.adapter.evaluate(domain), domain)
+            assert local["energy"].shape == (1, 1)
+            assert local["magnetic_mask"].shape == (0,)
+            assert local["forces"].shape == local["magnetic_forces"].shape == (0, 3)
+            torch.testing.assert_close(model(batch), result)
 
         atoms = Atoms(
             "OHO", positions=_COORD[:3], cell=_CELL, pbc=True, magmoms=np.eye(3)
@@ -795,6 +865,13 @@ def test_stress_and_periodic_cell() -> None:
         b.cell[1].zero_()
         s = model(b)["stress"]
         assert torch.isfinite(s[0]).all() and not s[1].any()
+        b.pbc[0, 2] = False
+        assert torch.isfinite(model(b)["stress"]).all()
+        b.cell[0, 2].zero_()
+        with pytest.raises(ValueError, match="finite, nonzero cell volume"):
+            model(b)
+        with model.narrowed_outputs({"energy", "forces"}):
+            assert all(torch.isfinite(value).all() for value in model(b).values())
         b = Batch.from_data_list(
             [
                 AtomicData.from_atoms(

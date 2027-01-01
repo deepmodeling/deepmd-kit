@@ -48,9 +48,12 @@ def _system_fields() -> list[Argument]:
         "To assign a weight to each range of system indices, use "
         "``prob_sys_size;start:end:weight;...``. The end index is exclusive. "
         "For NumPy or HDF5, number systems in expanded order after ``filter:N`` "
-        "and divide each range's weight in proportion to batch counts. For a "
-        "single LMDB dataset, use the original system indices. Empty ranges "
-        "are dropped and the remaining weights are normalized. "
+        "and divide each range's weight in proportion to batch counts. Systems "
+        "outside the ranges receive zero weight. For a single LMDB dataset, use "
+        "the original system indices. Each nonempty range needs positive weight. "
+        "Frames within the listed ranges repeat as needed to approximate their "
+        "relative weights. Each unlisted frame appears once per pass. "
+        "Empty ranges are dropped and the remaining weights are normalized. "
         "If the group expands to multiple sources including LMDB, use only "
         "``prob_sys_size`` or ``prob_uniform``."
     )
@@ -97,6 +100,22 @@ def _system_fields() -> list[Argument]:
     ]
 
 
+class _TrainingData(Argument):
+    """Traverse a single group or a list using the same fields and dargs path."""
+
+    def __init__(self, fields: list[Argument], doc: str) -> None:
+        super().__init__("training_data", [dict, list[dict]], fields, doc=doc)
+        # dargs repeat=True also iterates over dictionary values. Only the
+        # list form contains repeated groups.
+        self._groups = Argument(self.name, list, fields, repeat=True)
+
+    def traverse(self, argdict: dict, *args: Any, **kwargs: Any) -> None:
+        if isinstance(argdict.get(self.name), list):
+            self._groups.traverse(argdict, *args, **kwargs)
+        else:
+            super().traverse(argdict, *args, **kwargs)
+
+
 def training_data_args() -> Argument:
     doc_min_pair_dist = (
         "Exclude frames with atom pairs closer than this distance in Å from "
@@ -133,14 +152,7 @@ def training_data_args() -> Argument:
         "dictionaries. Each group has its own systems, batch_size and within-group "
         "sampling rules. Set ``prob`` to control the group's total probability."
     )
-    return Argument(
-        "training_data",
-        [dict, list[dict]],
-        optional=False,
-        sub_fields=args,
-        sub_variants=[],
-        doc=doc_training_data,
-    )
+    return _TrainingData(args, doc_training_data)
 
 
 def validation_data_args() -> Argument:
@@ -172,34 +184,21 @@ def validation_data_args() -> Argument:
     )
 
 
-def normalize_training_groups(
-    training: dict[str, Any], schema: Argument, *, multi_task: bool, check: bool
-) -> None:
-    """Apply the training-data schema to each element of a group list."""
+def validate_training_groups(training: dict[str, Any], *, multi_task: bool) -> None:
+    """Validate batch counts and sampling rules before opening any dataset."""
     if not isinstance(training, dict):
         return
-    if multi_task:
-        data_dict = training.get("data_dict")
-        if not isinstance(data_dict, dict):
-            return
-        tasks = data_dict.values()
-        schema = schema.sub_fields["data_dict"]
-    else:
-        tasks = (training,)
-    group_argument = schema.sub_fields["training_data"]
-    for task in tasks:
+    tasks = training.get("data_dict", {}) if multi_task else {"": training}
+    if not isinstance(tasks, dict):
+        return
+    for key, task in tasks.items():
         if not isinstance(task, dict):
             continue
-        groups = task.get("training_data")
-        if groups is None:
-            continue
-        data_group_configs(groups)
-        if isinstance(groups, list):
-            normalized = [
-                group_argument.normalize_value(group, trim_pattern="_*")
-                for group in groups
-            ]
-            if check:
-                for group in normalized:
-                    group_argument.check_value(group, strict=True)
-            task["training_data"] = normalized
+        for name in ("training_data", "validation_data"):
+            if task.get(name) is None:
+                continue
+            try:
+                data_group_configs(task[name])
+            except ValueError as err:
+                path = f"training/data_dict/{key}" if multi_task else "training"
+                raise ValueError(f"{path}/{name}: {err}") from err

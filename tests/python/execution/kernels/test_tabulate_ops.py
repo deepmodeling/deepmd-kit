@@ -61,5 +61,9 @@ def test_grid_updates_after_inference() -> None:
         grid[0][:3].sub_(1.0)
     check(2.25, -1.0)
     # Module transfers can replace storage without bumping the version.
-    grid[0].data = info
+    bounds = torch.stack((info, grid[0].detach()))
+    grid[0].data = bounds[0]
     check(2.5, 2.0)
+    # Two views can share a storage and version but have different bounds.
+    grid[0].data = bounds[1]
+    check(2.25, -1.0)

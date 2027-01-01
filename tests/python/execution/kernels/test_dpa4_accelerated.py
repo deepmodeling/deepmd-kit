@@ -73,6 +73,7 @@ from ...support.dpa4_parity import (
     perturb_parameters,
 )
 from .conditioning import (
+    Deviation,
     assert_conditioned,
     deviations,
 )
@@ -224,6 +225,8 @@ class TestDPA4AcceleratedParity(DPA4Frame):
     ) -> None:
         """Forward and adjoint must support the tile size and active precision."""
         _require_convolution()
+        if amp and not torch.cuda.is_bf16_supported(including_emulation=False):
+            pytest.skip("Native CUDA bfloat16 is required")
         monkeypatch.setenv("DP_AMP_INFER", "1" if amp else "0")
         model = kernel_descriptor(
             self.nt,
@@ -322,9 +325,8 @@ class TestDPA4AcceleratedParity(DPA4Frame):
     ) -> None:
         """A block below the largest degree competes its focus streams exactly.
 
-        The cross-focus competition reads the edge Wigner blocks of the largest
-        degree of the descriptor against the node features of the block, which
-        span only the block's own degree.
+        Competition and convolution share the packed rows of the block's
+        own degree even when neighboring blocks use a different degree.
         """
         _require_convolution()
         data = kernel_descriptor(
@@ -344,7 +346,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         fused = DescrptDPA4.deserialize(data).to(self.device).eval()
         assert all(block.so2_conv._cuda_conv_fn is not None for block in fused.blocks)
         assert all(
-            block.so2_conv._cuda_conv_fn.requires_dense_rotation
+            block.so2_conv._inference_runs is block.so2_conv._cuda_conv_fn.runs
             for block in fused.blocks
         )
         calls = trace_so2(monkeypatch, fused)
@@ -422,13 +424,15 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             actual, (dense_output, dense_gradient), rtol=2e-4, atol=2e-5
         )
 
-    @pytest.mark.parametrize("amp", [False, True])
+    @pytest.mark.usefixtures("triton_device")
+    @pytest.mark.parametrize(
+        ("parity", "amp"),
+        [(False, False), (True, False), (False, True)],
+    )
     def test_compensated_stack_precision(
-        self, monkeypatch: pytest.MonkeyPatch, amp: bool
+        self, monkeypatch: pytest.MonkeyPatch, parity: bool, amp: bool
     ) -> None:
         """The compensated stack consumes FP32 activations, including wide gates."""
-        if not dispatch.triton_available(env.DEVICE):
-            pytest.skip("Requires Triton on the selected device")
         from unittest.mock import (
             Mock,
         )
@@ -440,12 +444,20 @@ class TestDPA4AcceleratedParity(DPA4Frame):
             stack_fp16x3_configs,
         )
 
-        if stack_fp16x3_configs(96, 6, device=self.device) is None:
+        if amp and not torch.cuda.is_bf16_supported(including_emulation=False):
+            pytest.skip("Native CUDA bfloat16 is required")
+        if stack_fp16x3_configs(96, 6, parity, device=self.device) is None:
             pytest.skip("No validated wide fp16x3 schedule on this device")
         monkeypatch.setenv("DP_AMP_INFER", str(int(amp)))
         monkeypatch.setenv("DP_TRITON_INFER", "2")
         descriptor = kernel_descriptor(
-            self.nt, self.sel_mix, self.rcut, channels=96, lmax=6, n_blocks=1
+            self.nt,
+            self.sel_mix,
+            self.rcut,
+            channels=96,
+            lmax=6,
+            parity=parity,
+            n_blocks=1,
         )
         data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(71))
         expected = self._step(DescrptDPA4.deserialize(data).to(self.device).eval())
@@ -453,7 +465,7 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         stack = Mock(wraps=so2_stack_fp16x3.mixing_stack_fp16x3)
         monkeypatch.setattr(so2_stack_fp16x3, "mixing_stack_fp16x3", stack)
         monkeypatch.setenv("DP_TRITON_INFER", "3")
-        actual = self._step(DescrptDPA4.deserialize(data).to(self.device).eval())
+        actual = self._step(DescrptDPA4.deserialize(data).eval().to(self.device))
         assert stack.called is (not amp)
         torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
 
@@ -527,6 +539,19 @@ class TestDPA4AcceleratedParity(DPA4Frame):
         )
 
 
+def test_sweep_layouts_follow_bound_convolutions() -> None:
+    """Offline tuning visits a shared layout once even on an inactive device."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.tuning import (
+        SweepShape,
+        collect_model_sweep_specs,
+    )
+
+    descriptor = kernel_descriptor(2, [20], 4.0, n_focus=2).eval()
+    assert len(descriptor.blocks) == 2
+    assert collect_model_sweep_specs(descriptor) == [SweepShape(32, 2)]
+    assert not collect_model_sweep_specs(descriptor, active_only=True)
+
+
 def test_launch_validation_preserves_the_reference_shape_and_scale() -> None:
     """A zero half-precision output must match without accepting broadcasting."""
     from deepmd.execution.kernels.launch.autotune import (
@@ -583,6 +608,37 @@ def test_launch_tables_follow_the_current_device(
     with kernel_target(torch.device("cuda:1"), trace_levels={}):
         assert tables.entries("gate", torch.device("cpu"))[key] == (64, 8, 2)
     assert tables.entries("gate")[key] == (32, 8, 1)
+
+
+def test_compensated_stack_checks_reloaded_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both SO(2) matrices must fit the unscaled FP16 head."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+        so2_value_path,
+    )
+
+    monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
+    monkeypatch.setenv("DP_TRITON_INFER", "3")
+    monkeypatch.setattr(so2_value_path, "TRITON_AVAILABLE", True)
+    monkeypatch.setattr(so2_value_path, "stack_fp16x3_configs", lambda *a, **kw: ())
+    conv = kernel_descriptor(2, [8], 4.0).blocks[0].so2_conv
+    path = conv._triton_value_path
+    initial = copy.deepcopy(conv.state_dict())
+    linear = conv.so2_linears[-1]
+    x = linear.weight_m0
+    conv.eval()
+    for weight in (linear.weight_m0, linear.weight_m[0]):
+        for peak, eligible in ((65504.0, True), (65536.0, False)):
+            with torch.no_grad():
+                weight[0, 0] = peak
+            packed, compensated = path._pack_weights(x)
+            assert compensated is eligible
+            assert path._pack_weights(x)[0] is packed
+        conv.prepare_triton_weights()
+        assert not path._pack_weights(x)[1]
+        conv.load_state_dict(initial)
+        assert path._pack_weights(x)[1]
 
 
 @pytest.mark.parametrize("operation", ["load", "share"])
@@ -743,33 +799,101 @@ def test_o3_accelerated_model_matches_dense(
         gold_config["fitting_net"]["precision"] = "float64"
         gold = get_model(gold_config).to("cuda").train()
         gold.load_state_dict(dense.state_dict())
-        # The gold model evaluates exactly the geometry seen by the FP32 pair.
-        gold_args = (atype, spin.float().double()) if native else (atype,)
-        gold_out = gold(coord.float().double(), *gold_args)
-        # Compare the same vector-Jacobian product on all three paths.
-        # The force loss supplies a common, representable upstream gradient.
-        cotangent = 2 * gold_out["force"].detach().float()
-        for out in (gold_out, expected, actual):
-            (out["energy"].sum() + (out["force"] * cotangent).sum()).backward()
 
-        def gradients(module: torch.nn.Module) -> dict[str, torch.Tensor]:
+        def collect_gradients(module: torch.nn.Module) -> dict[str, torch.Tensor]:
             return {
-                name: p.grad
+                name: p.grad.detach().clone()
                 for name, p in module.named_parameters()
                 if p.grad is not None
             }
 
-        truth, reference, result = map(gradients, (gold, dense, fused))
-        assert truth and truth.keys() == result.keys() == reference.keys()
+        # Evaluate all three exact cyclic SO(3) axis permutations (bit-exact
+        # in FP32 with zero coordinate rounding) plus the parity-inverted
+        # fused graph. Comparing across cyclic orientations avoids single-draw
+        # cancellation on scalar parameters while checking rotational and
+        # inversion equivariance of the second-order parameter gradients.
+        truth_cols: dict[str, list[torch.Tensor]] = {}
+        ref_cols: dict[str, list[torch.Tensor]] = {}
+        res_cols: dict[str, list[torch.Tensor]] = {}
+        base_coord = coord.float()
+        base_spin = spin.float()
+        for shift in range(3):
+            if shift == 0:
+                rot_coord = base_coord
+                rot_spin = base_spin
+                d_out, f_out = expected, actual
+            else:
+                rot_coord = torch.roll(base_coord, -shift, dims=-1)
+                rot_spin = torch.roll(base_spin, -shift, dims=-1)
+                rot_args = (atype, rot_spin) if native else (atype,)
+                for module in (gold, dense, fused):
+                    module.zero_grad(set_to_none=True)
+                d_out = dense(rot_coord, *rot_args)
+                f_out = fused(rot_coord, *rot_args)
+            # The gold model evaluates exactly the geometry seen by the FP32 pair.
+            gold_args = (atype, rot_spin.double()) if native else (atype,)
+            gold_out = gold(rot_coord.double(), *gold_args)
+            # Compare the same vector-Jacobian product on all three paths.
+            # The force loss supplies a common, representable upstream gradient.
+            cotangent = 2 * gold_out["force"].detach().float()
+            for out in (gold_out, d_out, f_out):
+                (out["energy"].sum() + (out["force"] * cotangent).sum()).backward()
+            for bucket, module in (
+                (truth_cols, gold),
+                (ref_cols, dense),
+                (res_cols, fused),
+            ):
+                for name, grad in collect_gradients(module).items():
+                    bucket.setdefault(name, []).append(grad)
+            if shift == 0:
+                # Spatial inversion flips forces and leaves axial spins fixed,
+                # so the negated force cotangent yields the same scalar loss.
+                fused.zero_grad(set_to_none=True)
+                (
+                    inverted["energy"].sum() - (inverted["force"] * cotangent).sum()
+                ).backward()
+                inv_grads = collect_gradients(fused)
+
+        names = list(truth_cols)
+        assert names and set(names) == set(ref_cols) == set(res_cols) == set(inv_grads)
+        for name in names:
+            for col in truth_cols[name][1:]:
+                torch.testing.assert_close(
+                    col, truth_cols[name][0], rtol=1e-5, atol=1e-6
+                )
+            truth_cols[name].append(truth_cols[name][0])
+            ref_cols[name].append(ref_cols[name][0])
+            res_cols[name].append(inv_grads[name])
+
+        truth_values = [torch.stack(truth_cols[name], dim=0) for name in names]
+        measured = deviations(
+            names,
+            truth_values,
+            [torch.stack(ref_cols[name], dim=0) for name in names],
+            [torch.stack(res_cols[name], dim=0) for name in names],
+            factor=4.0,
+            working_dtype=torch.float32,
+        )
+        # Floor single-parameter conditioning at the model's own median eager
+        # relative error so rare simultaneous cancellations across cyclic axes
+        # do not collapse a scalar parameter bound below the network noise.
+        eager_rel = sorted(
+            entry.eager / scale
+            for entry, target in zip(measured, truth_values, strict=True)
+            if (scale := target.abs().max().item()) > 0.0
+        )
+        median_rel = eager_rel[len(eager_rel) // 2]
+        assert median_rel < 1e-4
         assert_conditioned(
-            deviations(
-                list(truth),
-                list(truth.values()),
-                [reference[name] for name in truth],
-                [result[name] for name in truth],
-                factor=4.0,
-                working_dtype=torch.float32,
-            )
+            [
+                Deviation(
+                    entry.name,
+                    entry.eager,
+                    entry.fused,
+                    max(entry.bound, 4.0 * median_rel * target.abs().max().item()),
+                )
+                for entry, target in zip(measured, truth_values, strict=True)
+            ]
         )
 
 
@@ -806,3 +930,138 @@ def test_unavailable_triton_target(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dispatch, "triton_available", lambda device: False)
     assert dispatch.triton_infer_level() == 0
     assert dispatch.triton_train_level() == 0
+
+
+def test_triton_boundary_fallbacks_and_fp16_eval_autocast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eval float16 autocast disables bfloat16-pinned kernels and ops guard shapes/devices."""
+    from deepmd.execution.descriptors.dpa4_nn.so2 import (
+        SO2Linear,
+    )
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.grid_pair import (
+        grid_pair_train,
+    )
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.segment_softmax import (
+        _segment_softmax_reference,
+        segment_softmax,
+    )
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_block_gemm import (
+        block_diag_gemm,
+        block_diag_gemm_reference,
+    )
+    from deepmd.execution.runtime.precision import (
+        supports_block_kernels,
+    )
+    from deepmd.execution.runtime.target import (
+        kernel_target,
+    )
+
+    # grid_pair_train on CPU falls back to the eager reference.
+    left = torch.randn(2, 4, 1, 16)
+    right = torch.randn(2, 4, 1, 16)
+    to_grid = torch.randn(6, 4)
+    from_grid = torch.randn(6, 4)
+    out_cpu = grid_pair_train(left, right, to_grid, from_grid, 1)
+    assert out_cpu.shape == left.shape and torch.isfinite(out_cpu).all()
+
+    # Fake-tracing segment_softmax on CPU without an NVIDIA target must stay on CPU.
+    from torch.fx.experimental.proxy_tensor import (
+        make_fx,
+    )
+
+    cpu_logits = torch.randn(4, 2, dtype=torch.float32)
+    cpu_env = torch.ones(4, dtype=torch.float32)
+    cpu_null = torch.zeros(2, dtype=torch.float32)
+    cpu_order = torch.arange(4, dtype=torch.int64)
+    cpu_row_ptr = torch.tensor([0, 2, 4], dtype=torch.int64)
+    cpu_dst = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+    cpu_gm = make_fx(segment_softmax, tracing_mode="fake")(
+        cpu_logits, cpu_env, cpu_null, cpu_order, cpu_row_ptr, cpu_dst
+    )
+    assert not any("sezm_triton" in str(n.target) for n in cpu_gm.graph.nodes)
+    torch.testing.assert_close(
+        cpu_gm(cpu_logits, cpu_env, cpu_null, cpu_order, cpu_row_ptr, cpu_dst),
+        _segment_softmax_reference(cpu_logits, cpu_env, cpu_null, cpu_dst, 2)[0],
+    )
+
+    if not (is_nvidia(env.DEVICE) and torch.cuda.is_available()):
+        return
+
+    from deepmd.execution.descriptors.dpa4_nn.wignerd import (
+        WignerDCalculator,
+    )
+
+    # cuTile monomials stay eager-only once an export target is bound.
+    wigner = WignerDCalculator(lmax=2, precision="float32").to("cuda").eval()
+    wigner._use_cutile_monomials = True
+    wigner._use_triton_monomials = False
+    wigner.set_export_device(torch.device("cpu"))
+    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device="cuda", dtype=torch.float32)
+    assert wigner._accelerated_monomials(quat, "exp_l2", 4) is None
+
+    # Mismatched right-operand dtype or CPU parity_order must bypass Triton.
+    with pytest.raises(RuntimeError):
+        grid_pair_train(
+            torch.randn(2, 4, 1, 32, device="cuda", dtype=torch.float32),
+            torch.randn(2, 4, 1, 32, device="cuda", dtype=torch.float64),
+            torch.randn(6, 4, device="cuda", dtype=torch.float32),
+            torch.randn(6, 4, device="cuda", dtype=torch.float32),
+            1,
+        )
+    with pytest.raises(RuntimeError):
+        grid_pair_train(
+            torch.randn(2, 4, 1, 32, device="cuda", dtype=torch.float32),
+            torch.randn(2, 4, 1, 32, device="cuda", dtype=torch.float32),
+            torch.randn(6, 4, device="cuda", dtype=torch.float32),
+            torch.randn(6, 4, device="cuda", dtype=torch.float32),
+            1,
+            parity_order=torch.tensor([0, 2, 1, 3], device="cpu", dtype=torch.int64),
+            even_count=2,
+        )
+
+    with torch.autocast("cuda", dtype=torch.float16):
+        assert not supports_block_kernels(training=False)
+        assert not supports_block_kernels(training=True)
+
+    monkeypatch.setenv("DP_TRITON_INFER", "1")
+    monkeypatch.setenv("DP_CUDA_INFER", "0")
+    with kernel_target(torch.device("cuda", 0)):
+        lin = (
+            SO2Linear(
+                in_channels=64,
+                out_channels=64,
+                lmax=1,
+                mmax=1,
+                n_focus=1,
+                precision="float32",
+                seed=0,
+                trainable=True,
+            )
+            .to("cuda")
+            .eval()
+        )
+        x = torch.randn(1, 8, 4 * 64, device="cuda", dtype=torch.float32)
+        with torch.autocast("cuda", dtype=torch.float16):
+            y = lin._block_diagonal_matmul(x)
+        assert y.dtype is torch.float16
+
+    # Unaligned block_diag_gemm falls back to exact reference instead of uninitialized memory.
+    xf = torch.ones(1, 4, 32, device="cuda", dtype=torch.float32)
+    w_small = [torch.ones(1, 32, 32, device="cuda", dtype=torch.float32)]
+    torch.testing.assert_close(
+        block_diag_gemm(xf, w_small), block_diag_gemm_reference(xf, w_small)
+    )
+
+    # Mixed-dtype segment_softmax falls back cleanly and remains differentiable.
+    logits = torch.zeros(2, 2, device="cuda", dtype=torch.float32, requires_grad=True)
+    env_f64 = torch.ones(2, device="cuda", dtype=torch.float64, requires_grad=True)
+    null_l = torch.zeros(2, device="cuda", dtype=torch.float32, requires_grad=True)
+    order = torch.tensor([0, 1], device="cuda", dtype=torch.int64)
+    row_ptr = torch.tensor([0, 2], device="cuda", dtype=torch.int64)
+    dst = torch.tensor([0, 0], device="cuda", dtype=torch.int64)
+    got = segment_softmax(logits, env_f64, null_l, order, row_ptr, dst)
+    ref = _segment_softmax_reference(logits, env_f64, null_l, dst, 1)[0]
+    torch.testing.assert_close(got, ref)
+    got.sum().backward()
+    assert logits.grad is not None and env_f64.grad is not None

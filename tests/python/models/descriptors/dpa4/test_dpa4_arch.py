@@ -5,6 +5,10 @@ from __future__ import (
     annotations,
 )
 
+from typing import (
+    TYPE_CHECKING,
+)
+
 import numpy as np
 import pytest
 import torch
@@ -29,6 +33,9 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
 )
+from deepmd.infer import (
+    DeepPot,
+)
 
 from .....cases.models.dpa4 import (
     jitter_zero_arrays,
@@ -37,7 +44,15 @@ from .....cases.models.dpa4_descriptor import (
     descriptor_cluster,
     preset_descriptor_options,
 )
+from .....cases.training.checkpoints import (
+    _save_pt_checkpoint,
+)
 from ....support.dpa4_kernels import portable_baseline  # noqa: F401
+
+if TYPE_CHECKING:
+    from pathlib import (
+        Path,
+    )
 
 pytestmark = pytest.mark.usefixtures("portable_baseline")
 _PERIODIC_TYPE_MAP = list(PERIODIC_TABLE)
@@ -163,7 +178,9 @@ def _output_and_gradient(
     ("preset", "pair_prior"),
     [("dpa4.5-nano", False), ("dpa4c-mini", False), ("dpa4c-mini", True)],
 )
-def test_pretrained_element_subset(preset: str, pair_prior: bool) -> None:
+def test_pretrained_element_subset(
+    preset: str, pair_prior: bool, tmp_path: Path
+) -> None:
     """Reordering a subset preserves learned priors, pair tables and derivatives."""
     options = {
         "precision": "float64",
@@ -182,22 +199,15 @@ def test_pretrained_element_subset(preset: str, pair_prior: bool) -> None:
         state["atomic_model.descriptor.pair_film.periodic_prior"] = torch.as_tensor(
             table
         )
-    model = (
-        get_model(
-            {
-                "preset": f"{preset}-v20261111",
-                "type_map": symbols,
-                "descriptor": options,
-                "fitting_net": {"precision": "float64", "seed": 17},
-                "preset_out_bias": {"energy": [-1.0, 2.0, 3.0, 0.0]},
-                "pair_exclude_types": [[0, 3], [1, 2]],
-            },
-            reference_state=state,
-            prefix="",
-        )
-        .cpu()
-        .eval()
-    )
+    params = {
+        "preset": f"{preset}-v20261111",
+        "type_map": symbols,
+        "descriptor": options,
+        "fitting_net": {"precision": "float64", "seed": 17},
+        "preset_out_bias": {"energy": [-1.0, 2.0, 3.0, 0.0]},
+        "pair_exclude_types": [[0, 3], [1, 2]],
+    }
+    model = get_model(params, reference_state=state, prefix="").cpu().eval()
     source = model.get_descriptor()
     source.reinit_exclude([(0, 3), (1, 2)])
     rows = [2, 3, 0]
@@ -211,7 +221,7 @@ def test_pretrained_element_subset(preset: str, pair_prior: bool) -> None:
         elif name.endswith(("prior_mean", "prior_scale")):
             value.add_(0.5)
             expected[name] = value.clone()
-        elif name.endswith("adamw_element_prior"):
+        elif name.endswith(("adamw_element_prior", "env_seed_embedding.output_proj.w")):
             value.fill_(0.01)
     if preset == "dpa4.5-nano":
         assert expected.keys() == {
@@ -219,6 +229,9 @@ def test_pretrained_element_subset(preset: str, pair_prior: bool) -> None:
             for stream in ("type_embedding", "env_seed_embedding.env_type_embed")
             for field in ("prior_features", "prior_mean", "prior_scale")
         }
+        expected["env_seed_embedding.env_type_embed.adam_type_embedding"] = (
+            source.env_seed_embedding.env_type_embed.adam_type_embedding[padded]
+        )
     elif pair_prior:
         torch.testing.assert_close(
             source.pair_film.periodic_prior, torch.as_tensor(table), rtol=0, atol=0
@@ -236,8 +249,14 @@ def test_pretrained_element_subset(preset: str, pair_prior: bool) -> None:
     expected["contact_clamp.contacts"] = clamp.contacts[padded][:, padded]
 
     restored = type(model).deserialize(model.serialize()).cpu().eval()
+    # The selected task must recover the recorded prior before binding its weights.
+    path = tmp_path / "elements.pt"
+    _save_pt_checkpoint(
+        {"elements": restored}, {"model_dict": {"elements": params}}, path
+    )
+    with DeepPot(path, head="elements", device="cpu") as selected:
+        saved = selected.get_model().state_dict()
     # A loaded mask determines both type selection and the next portable record.
-    saved = restored.state_dict()
     restored.atomic_model.reinit_pair_exclude([(1, 2)])
     restored.get_descriptor().reinit_exclude([])
     restored.load_state_dict(saved)
@@ -259,6 +278,9 @@ def test_pretrained_element_subset(preset: str, pair_prior: bool) -> None:
     restored.train()
     restored(coord, types)["force"].square().sum().backward()
     assert target.type_embedding.adam_type_embedding.grad.abs().max() > 0
+    if preset == "dpa4.5-nano":
+        env = target.env_seed_embedding.env_type_embed
+        assert env.adam_type_embedding.grad.abs().max() > 0
     with pytest.raises(ValueError, match="new elements"):
         target.change_type_map(["Ac", "H", "La", "Fe"])
 
@@ -276,7 +298,7 @@ def _embeddings(descriptor: DescrptDPA4) -> list[SeZMTypeEmbedding]:
 
 
 def _randomized_descriptor(options: dict, seed: int) -> dict:
-    """Serialize the descriptor and populate every zero-initialized table."""
+    """Serialize the descriptor and perturb its zero-initialized response parameters."""
     data = DescrptDPA4(**options).serialize()
     return jitter_zero_arrays(data, np.random.default_rng(seed))
 

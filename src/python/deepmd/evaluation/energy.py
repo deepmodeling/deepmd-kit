@@ -19,15 +19,13 @@ from typing import (
 import numpy as np
 
 from deepmd.data.fields import (
+    ENERGY_LABELS,
+    MAGNETIC_FORCE_LABEL,
     DataRequirementItem,
 )
 from deepmd.evaluation.dataset import (
     ChunkContext,
     ModelTester,
-)
-from deepmd.evaluation.inputs import (
-    ENERGY_LABELS,
-    MAGNETIC_FORCE_LABEL,
 )
 from deepmd.metrics.errors import (
     compute_energy_type_metrics,
@@ -41,6 +39,9 @@ from deepmd.metrics.reduction import (
 if TYPE_CHECKING:
     from deepmd.data.sources import (
         TestSystem,
+    )
+    from deepmd.metrics.reduction import (
+        MetricTotal,
     )
 
 
@@ -93,6 +94,7 @@ _HESSIAN = _Quantity("hessian", "h", "Hessian {}", "eV/Å²", ("h", "h", _SCALAR
 class EnergyTester(ModelTester):
     """Compare energy and its requested derivatives in the input atom order."""
 
+    atomic: bool = False
     has_spin: bool = False
     available_outputs: frozenset[str]
     symm_virial: bool = False
@@ -135,7 +137,7 @@ class EnergyTester(ModelTester):
         data: TestSystem,
         test_data: dict[str, Any],
         context: ChunkContext,
-    ) -> dict[str, tuple[float, float]]:
+    ) -> dict[str, MetricTotal]:
         """Request one named prediction for metrics and optional detail files."""
         details = context.detail_path is not None
         fields = energy_outputs(test_data, has_pbc=data.pbc, has_spin=self.has_spin)

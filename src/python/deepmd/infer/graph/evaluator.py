@@ -37,7 +37,6 @@ from deepmd.execution.runtime.tensor import (
     host_tensor,
 )
 from deepmd.infer.frames import (
-    InputVersions,
     frame_types,
 )
 from deepmd.infer.graph.inputs import (
@@ -47,9 +46,10 @@ from deepmd.infer.graph.neighbors import (
     NeighborSearch,
 )
 from deepmd.infer.graph.program import (
-    BoxedGraph,
+    GraphProgram,
     GraphRequest,
     LiveGraph,
+    submit_program,
 )
 from deepmd.infer.graph.replay import (
     GraphSession,
@@ -63,6 +63,7 @@ if TYPE_CHECKING:
         AutoBatchSize,
     )
     from deepmd.dpmodel.output_def import (
+        ModelOutputDef,
         OutputVariableDef,
     )
     from deepmd.execution.runtime.communication import (
@@ -75,10 +76,11 @@ class GraphEvaluator:
 
     def __init__(
         self,
-        runner: LiveGraph | BoxedGraph | torch.nn.Module,
+        runner: GraphProgram,
         metadata: dict[str, Any],
         device: torch.device,
         *,
+        output_def: ModelOutputDef,
         outputs: dict[str, OutputVariableDef],
         ntypes: int,
         neighbor_list: ase.neighborlist.NewPrimitiveNeighborList | None,
@@ -91,6 +93,8 @@ class GraphEvaluator:
         if isinstance(runner, LiveGraph) and runner.route is not None:
             runner.bind_weights(runner.route, self.precision)
         self.device = device
+        self.output_def = output_def
+        self._output_kind: str = metadata["output_kind"]
         self.outputs = outputs
         self._requests: dict[tuple[str, ...], GraphRequest] = {}
         self._session: GraphSession | None = None
@@ -113,6 +117,7 @@ class GraphEvaluator:
         self.inputs = InputBuilder(
             search, model=runner.model if isinstance(runner, LiveGraph) else None
         )
+        self.edge_dtype = search.edge_dtype
         # The submission operator and native session are registered together
         # by the NVIDIA implementation, independently of PyTorch's device key.
         self._native_session = is_nvidia(device) and hasattr(
@@ -144,6 +149,11 @@ class GraphEvaluator:
         if verlet is not None:
             verlet.release_pairs()
 
+    def _refresh_weights(self) -> None:
+        """Refresh live canonical weights when an exposed model mutates."""
+        if isinstance(self.runner, LiveGraph):
+            self.runner.refresh_weights(self.precision, self.invalidate)
+
     def acquire_replay_session(self, *, device_outputs: bool) -> GraphSession | None:
         """Bind a graph source to the evaluator's persistent CUDA storage."""
         if not self._native_session:
@@ -155,17 +165,17 @@ class GraphEvaluator:
                 self.runner,
                 self.inputs.metadata,
                 self.device,
+                precision=self.precision,
                 device_outputs=device_outputs,
+                bind_tally=self._bind_tally,
             )
         return self._session
 
     def request(self, keys: tuple[str, ...]) -> GraphRequest:
-        """Reuse the resolved tally and output axes while the request stays constant."""
-        if isinstance(self.runner, LiveGraph):
-            self.runner.refresh_weights(self.precision, self.invalidate)
+        """Reuse the resolved physical output request while keys stay constant."""
         if keys not in self._requests:
             self._requests[keys] = GraphRequest.select(
-                keys, self.outputs, self.precision
+                keys, self.output_def, self._output_kind
             )
         return self._requests[keys]
 
@@ -180,19 +190,16 @@ class GraphEvaluator:
         *,
         charge_spin: np.ndarray | None,
         spins: np.ndarray | None,
-        versions: InputVersions,
         grid: np.ndarray | None,
         batch_size: AutoBatchSize | None = None,
     ) -> dict[str, torch.Tensor] | dict[str, np.ndarray]:
         """Evaluate the requested frame, atom and query outputs."""
         nframes, natoms = coords.shape[0], atom_types.shape[-1]
         request = self.request(keys)
+        self._refresh_weights()
         if request.hessian and isinstance(self.runner, LiveGraph):
-            with (
-                torch.inference_mode(False),
-                torch.enable_grad(),
-                self.precision.projected("exact"),
-            ):
+            self._release_graph()
+            with torch.inference_mode(False), torch.no_grad():
                 return self._hessian(
                     coords,
                     cells,
@@ -216,7 +223,6 @@ class GraphEvaluator:
             pairs = verlet.update(
                 coords,
                 cells,
-                versions.cell_version,
                 self.inputs.wants_source_csr(atomic),
                 atom_types.reshape(-1),
                 reads_positions=self.inputs.reads_positions,
@@ -246,9 +252,11 @@ class GraphEvaluator:
                 nframes, natoms
             ):
                 batch_size = None
-            result = request.evaluate(
+            result = submit_program(
                 self.runner,
                 inputs,
+                request,
+                self.precision,
                 bind_tally=self._bind_tally and natoms > 0,
                 batch_size=batch_size,
             )
@@ -263,7 +271,7 @@ class GraphEvaluator:
             session = self.acquire_replay_session(device_outputs=False)
             types = atom_types.reshape(-1)
             atype = (
-                session.stage_types(types, versions.types_version)
+                session.stage_types(types)
                 if session is not None
                 else host_tensor(types, dtype=torch.int64, device=self.device)
             )
@@ -274,6 +282,7 @@ class GraphEvaluator:
                 *self.inputs.host_parameters(
                     nframes, fparam, aparam, spins, session=session
                 ),
+                session=session,
                 charge_spin=charge_spin,
                 positions=pairs.frame_positions,
                 cells=cells,
@@ -289,13 +298,20 @@ class GraphEvaluator:
         aparam: torch.Tensor | None = None,
         moments: torch.Tensor | None = None,
         *,
+        session: GraphSession | None = None,
         charge_spin: np.ndarray | None = None,
         positions: torch.Tensor | None = None,
         cells: np.ndarray | None = None,
         domain: Domain | None = None,
     ) -> dict[str, np.ndarray] | dict[str, torch.Tensor]:
         """Evaluate a device graph with the requested physical outputs."""
-        session = self._session
+        if session is not None and session is not self._session:
+            raise ValueError(
+                "The replay session does not belong to this active graph evaluator."
+            )
+        if session is None and self._session is not None:
+            self._release_graph()
+        self._refresh_weights()
         bind = self.inputs.graph_arguments(
             types,
             source.n_node,
@@ -310,18 +326,18 @@ class GraphEvaluator:
         )
         csr = self.inputs.wants_source_csr(request.atomic_virial)
         if session is not None:
-            return session.run(
-                source, bind, self.inputs.search.edge_dtype, csr, request
-            )
+            return session.run(source, bind, self.edge_dtype, csr, request)
         graph = source.compact(
             csr,
             canonical=self.inputs.canonical,
-            dtype=self.inputs.search.edge_dtype,
+            dtype=self.edge_dtype,
             capacity=source.capacity,
         )
-        return request.evaluate(
+        return submit_program(
             self.runner,
             bind(graph),
+            request,
+            self.precision,
             bind_tally=self._bind_tally and types.numel() > 0,
         )
 

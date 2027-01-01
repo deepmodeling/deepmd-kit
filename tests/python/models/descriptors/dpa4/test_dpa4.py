@@ -215,8 +215,22 @@ class TestDescrptDPA4(DPA4Frame):
         ).to(self.device)
         coord, *neighbors = self.inputs()
         output = descriptor(coord.requires_grad_(), *neighbors)[0]
-        (gradient,) = torch.autograd.grad(output.sum(), coord)
-        assert torch.isfinite(gradient).all()
+        # Lift the quantized weights to FP32 so both derivatives use the same model.
+        lifted = make_descriptor(
+            self.nt, self.sel_mix, self.rcut, precision="float32", **options
+        ).to(self.device)
+        lifted.load_state_dict(descriptor.state_dict())
+        probe = torch.linspace(
+            -1, 1, output.numel(), device=self.device, dtype=output.dtype
+        ).view_as(output)
+        (gradient,) = torch.autograd.grad(output, coord, probe)
+        (expected_gradient,) = torch.autograd.grad(
+            lifted(coord, *neighbors)[0], coord, probe
+        )
+        peak = expected_gradient.abs().max()
+        assert peak > 1e-3
+        epsilon = torch.finfo(getattr(torch, precision)).eps
+        assert (gradient - expected_gradient).abs().max() < 4 * epsilon * peak
         reference = DPDescrptDPA4.deserialize(descriptor.serialize())
         expected = reference(self.coord_ext, self.atype_ext, self.nlist, self.mapping)[
             0

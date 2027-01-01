@@ -276,3 +276,26 @@ class TestInterpolationBoundaries(unittest.TestCase):
                 rtol=0.0,
                 atol=atol,
             )
+
+    def test_radial_float32_fine_boundary_continuity(self) -> None:
+        """Float32 knots use quantized strides so the fine/coarse transition stays C0."""
+        descriptor = DescrptSeR(
+            4.0,
+            3.5,
+            [1],
+            neuron=[4, 8],
+            activation_function="silu",
+            precision="float32",
+            seed=11,
+        )
+        descriptor.dstd[...] = 0.1
+        tables, info = build_tables(descriptor, 0.05, 5.0, 0.001, 0.01, -1)
+        lo, hi = info[0][:2]
+        points = np.array(
+            [[np.nextafter(np.float64(hi), np.float64(lo))], [np.float64(hi)]]
+        )
+        actual = tabulate_points(tables, info, points)
+        expected = descriptor.embeddings[0](points)
+        jump = float(np.max(np.abs(actual[1] - actual[0])))
+        self.assertLess(jump, 1.5e-6)
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.5e-6)

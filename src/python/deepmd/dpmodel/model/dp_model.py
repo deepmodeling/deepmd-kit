@@ -15,6 +15,7 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
+    xp_type_indices,
 )
 from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     DPAtomicModel,
@@ -29,6 +30,11 @@ from deepmd.dpmodel.atomic_model.geometry import (
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     learned_atomic_models,
+)
+from deepmd.dpmodel.conditions import (
+    bind_frame_parameters,
+    bind_model_charge_spin,
+    bind_model_conditions,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
@@ -93,7 +99,7 @@ class DPModelBase:
                 self.full_graph_head = atomic.fitting_net.full_graph_head
         # A full neighbor search uses the shared cutoff. A molecular descriptor
         # reports a nominal radius for its complete frame of coordinates.
-        requires_full = atomic.requires_full_neighbor_list()
+        requires_full = atomic.requires_full_neighbors()
         if requires_full and atomic.requires_complete_frames():
             raise ValueError(
                 "A model cannot combine complete molecular frames with a full "
@@ -125,7 +131,7 @@ class DPModelBase:
 
     def can_use_full_neighbors(self) -> bool:
         """Check both the physical sites and the shared atomic neighborhood."""
-        return self.allows_full_neighbors and self.atomic_model.can_use_full_neighbors()
+        return self.allows_full_neighbors and self.atomic_model.uses_full_neighbors()
 
     def restore_neighborhood(self, bounded: bool | None) -> None:
         """Bind the neighborhood of a portable record before evaluating its weights.
@@ -134,7 +140,7 @@ class DPModelBase:
         requires the full cutoff. Construction defaults for live models do
         not determine the meaning of a saved record.
         """
-        if self.atomic_model.requires_full_neighbor_list():
+        if self.atomic_model.requires_full_neighbors():
             if bounded:
                 raise ValueError(
                     f"{type(self).__name__} requires all neighbors within the cutoff."
@@ -148,7 +154,7 @@ class DPModelBase:
             return
         if bounded:
             for term in learned_atomic_models(self.atomic_model):
-                term.descriptor.disable_graph_lower()
+                term.descriptor.select_ranked_neighbors()
         elif self.can_use_full_neighbors():
             self.full_graph_head = True
         if bounded != model_uses_bounded_neighbors(self):
@@ -335,6 +341,10 @@ class ArrayModel(AtomicModelBinding, NativeOP, BaseModel):
         embedding_output
             Select embeddings instead of predictions.
         """
+        atype = xp_type_indices(atype)
+        nframes = n_node.shape[0]
+        fparam = bind_frame_parameters(self.atomic_model, nframes, fparam)
+        charge_spin = bind_model_charge_spin(self.atomic_model, nframes, charge_spin)
         # Ranked edges may already be in the descriptor's working precision.
         # The center coordinates retain the physical input precision, which
         # also determines the precision of the conditions and atomic outputs.
@@ -429,16 +439,26 @@ class DPModel(DPModelBase, ArrayModel):
         neighbor_list
             An optional provider of bounded neighbor rows.
         neighbor_graph_method
-            "dense" and "ase" request all neighbors inside the cutoff.
-            When omitted, the model uses the supplied neighbor list, its
-            recorded neighborhood or the selection of the active head.
+            Candidate search algorithm. Full neighborhoods accept "dense"
+            (default) and "ase"; bounded neighborhoods accept "auto"
+            (default) and "dense". Cannot be combined with ``neighbor_list``.
         embedding_output
             Select "descriptor", "atomic_feature" or "all" to return
             embeddings at their native precision instead of predictions.
         grid
             Query positions with shape (nf, ngrid, 3) or (nf, 3 * ngrid).
         """
+        atype = xp_type_indices(atype)
         nf, nloc = atype.shape
+        fparam, charge_spin = bind_model_conditions(
+            self.atomic_model,
+            atype,
+            nf,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            spin=spin,
+        )
         if grid is not None:
             if not self.has_grid():
                 raise ValueError("The model does not accept grid queries.")
@@ -452,9 +472,7 @@ class DPModel(DPModelBase, ArrayModel):
         atomic = self.atomic_model
         if spin is not None and atomic.requires_complete_frames():
             raise ValueError("Molecular frames do not support spin.")
-        bounded = neighbor_graph_method is None and (
-            neighbor_list is not None or model_uses_bounded_neighbors(self)
-        )
+        bounded = neighbor_list is not None or model_uses_bounded_neighbors(self)
         graph, types, index = build_batch_graph(
             atomic,
             coord,

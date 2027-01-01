@@ -27,7 +27,6 @@ from ...data import (
 )
 from ...models.dpa4 import (
     dpa4_model_config,
-    jitter_zero_arrays,
 )
 from ...paths import (
     model_dir,
@@ -97,26 +96,13 @@ def _periodic(config: dict, *, bridged: bool = False) -> dict:
     return config
 
 
-def _model_dict(config: dict) -> dict:
-    """Activate the learned projections without changing the analytical interaction."""
-    if config.get("type") != "dpa4":
-        return model_record(config, jitter_seed=_JITTER_SEED)["model"]
-
-    from deepmd.execution.bindings.factory import (
-        get_model,
-    )
-
-    weights = get_model(copy.deepcopy(config)).serialize()
-    return jitter_zero_arrays(weights, np.random.default_rng(_JITTER_SEED))
-
-
 def _check_metadata(pt2_path: str, lower: str, config: dict) -> bool:
     """Verify the requested deployment and return its periodicity."""
     from deepmd.execution.programs.archive import (
         read_archive,
     )
 
-    archive = read_archive(pt2_path, for_inference=True)
+    archive = read_archive(pt2_path, mode="inference")
     md = archive.metadata
     assert md["lower_input_kind"] == lower, md["lower_input_kind"]
     periodic = config["long_range"].get("periodic", False)
@@ -184,7 +170,8 @@ def _write_mesh_ref(config: dict, ref_path: str) -> None:
         BaseModel,
     )
 
-    model = BaseModel.deserialize(_model_dict(config))
+    data = model_record(config, jitter_seed=_JITTER_SEED)
+    model = BaseModel.deserialize(data["model"])
     module = model.atomic_model.long_range
     module.use_mesh_evaluation()
     spacing = module.topology_params()["pme_mesh"]["spacing"]
@@ -218,7 +205,8 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
         export_model_record,
     )
 
-    model = BaseModel.deserialize(_model_dict(config))
+    data = model_record(config, jitter_seed=_JITTER_SEED)
+    model = BaseModel.deserialize(data["model"])
     model.atomic_model.enable_compression(0.5)
     # Isolate the constraint from the descriptor, which also responds to charge.
     learned, _ = model.atomic_model.fused_decomposition()
@@ -233,10 +221,7 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
     state = default.new_tensor(_OTHER_CHG_SPIN)
     (rebuilt,) = constraint.rebuild_charge_state(state)
     torch.testing.assert_close(rebuilt, state, rtol=0, atol=0)
-    data = {
-        "model": model.serialize(),
-        "model_def_script": config,
-    }
+    data["model"] = model.serialize()
     print(f"Exporting to {pt2_path} ...")  # noqa: T201
     export_model_record(pt2_path, data, do_atomic_virial=True, lower_kind="auto")
 
@@ -246,10 +231,7 @@ def _export_graph(stem: str, config: dict) -> None:
         export_model_record,
     )
 
-    data = {
-        "model": _model_dict(config),
-        "model_def_script": config,
-    }
+    data = model_record(config, jitter_seed=_JITTER_SEED)
     print(f"Exporting to {stem}.pt2 (lower_kind='graph') ...")  # noqa: T201
     export_model_record(f"{stem}.pt2", data, do_atomic_virial=True, lower_kind="graph")
     _write_ref(f"{stem}.pt2", "graph", config)

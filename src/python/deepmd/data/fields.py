@@ -122,6 +122,15 @@ class DataRequirementItem:
             GLOBAL_ENER_FLOAT_PRECISION if self.high_prec else GLOBAL_NP_FLOAT_PRECISION
         )
 
+    @property
+    def compact(self) -> bool:
+        """Whether the output axis contains only atoms of the selected types."""
+        return (
+            self.atomic
+            and self.type_sel is not None
+            and not self.output_natoms_for_type_sel
+        )
+
 
 ENERGY_LABEL = DataRequirementItem("energy", 1, high_prec=True)
 FORCE_LABEL = DataRequirementItem("force", 3, atomic=True)
@@ -283,6 +292,19 @@ def validate_atom_types(
         )
 
 
+def validate_stored_types(stored: list[str] | tuple[str, ...], source: str) -> None:
+    """Require a distinct nonempty name for each declared source type."""
+    if (
+        not isinstance(stored, (list, tuple))
+        or not stored
+        or any(not isinstance(name, str) or not name for name in stored)
+        or len(set(stored)) != len(stored)
+    ):
+        raise ValueError(
+            f"Invalid {source}: expected a nonempty list of unique, nonempty element names"
+        )
+
+
 def model_indices_for_source_types(
     source: list[str] | None, target: list[str] | None
 ) -> np.ndarray | None:
@@ -374,12 +396,10 @@ class DataBatch(dict[str, Any]):
         pair_filter_enabled: bool | None = None,
         *,
         per_atom_strides: Mapping[str, int] | None = None,
-        optional_labels: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__(values)
         self.pair_filter_enabled = pair_filter_enabled
         self.per_atom_strides = per_atom_strides
-        self.optional_labels = optional_labels
 
 
 def min_pair_dist_requirement(min_pair_dist: float) -> DataRequirementItem | None:

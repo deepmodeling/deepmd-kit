@@ -300,8 +300,12 @@ def test_graph_with_comm_n_local_is_separate_device_input() -> None:
         "owned-energy reduction must consume the dedicated n_local input"
     )
 
-    aparam.fill_(1.0)
+    aparam[nlocal - 1] = 1.0
     assert not torch.allclose(run(nlocal, 1), e_full)
+    torch.testing.assert_close(run(nlocal - 1, 2), e_fewer)
+    aparam[nlocal - 1] = 0.0
+    aparam[nlocal] = 1.0
+    torch.testing.assert_close(run(nlocal, 1), e_full)
 
 
 @pytest.mark.parametrize(

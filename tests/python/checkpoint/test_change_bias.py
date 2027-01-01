@@ -60,11 +60,13 @@ from deepmd.train.workflow import (
 from ...cases.data.columns import (
     write_system,
 )
+from ...cases.models.long_range import _config as long_range_model
 from ...cases.paths import (
     EXAMPLES,
 )
 from ...cases.training.config import (
     _make_config,
+    se_a_water_model,
 )
 from ...cases.training.multitask import (
     _descriptor_se_e2_a,
@@ -76,7 +78,7 @@ _WATER = EXAMPLES / "datasets" / "water" / "tiny"
 
 def _water_config() -> dict:
     """Fit a small SE-A model to two periodic frames of water."""
-    config = _make_config(str(_WATER), numb_steps=1)
+    config = _make_config(str(_WATER), numb_steps=1, model=se_a_water_model())
     config["training"].pop("validation_data")
     return config
 
@@ -314,6 +316,43 @@ def test_change_bias_rejects_frozen_input(
         assert output.read_bytes() == b"existing content"
     else:
         assert not output.exists()
+
+
+def test_set_bias_saves_calibrated_grid(tmp_path: Path) -> None:
+    """A newly sized reciprocal grid belongs to the selected task alone."""
+    params = long_range_model()
+    params["type_map"] = ["O", "H"]
+    params["long_range"].update(periodic=True, k_grid_mode="fixed")
+    models = {key: get_model(deepcopy(params)) for key in ("one", "two")}
+    state = ModelState(models, {"model_dict": dict.fromkeys(models, params)})
+    source = tmp_path / "unsized.pt"
+    output = tmp_path / "calibrated.pt"
+    torch.save({"model": state.state_dict()}, source)
+    main(
+        [
+            "change-bias",
+            str(source),
+            "-m",
+            "set",
+            "--task",
+            "one",
+            "-s",
+            str(_WATER),
+            "-o",
+            str(output),
+        ]
+    )
+    updated = load_model_state(str(output))
+    calibrated = restore_model_state(select_checkpoint_head(updated, "one").state)
+    assert torch.all(calibrated.atomic_model.long_range.k_grid_bounds > 0)
+    assert not updated["model.two.atomic_model.long_range.k_grid_bounds"].any()
+    with DeepPot(str(output), head="one") as model:
+        energy, force, virial = model.eval(
+            np.load(_WATER / "set.000" / "coord.npy")[:1],
+            np.load(_WATER / "set.000" / "box.npy")[:1],
+            np.loadtxt(_WATER / "type.raw", dtype=int),
+        )
+    assert all(np.isfinite(value).all() for value in (energy, force, virial))
 
 
 def test_physical_spin_bias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

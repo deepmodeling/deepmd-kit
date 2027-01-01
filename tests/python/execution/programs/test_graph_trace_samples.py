@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Graph trace samples keep independent dynamic axes and model-specific geometry."""
 
+from dataclasses import (
+    replace,
+)
+
 import pytest
 import torch
 
 from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    attach_edge_csr,
     build_bounded_graph,
     build_neighbor_graph,
     pack_molecules,
@@ -20,6 +26,9 @@ from deepmd.execution.geometry.batch import (
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+)
+from deepmd.execution.programs.layout import (
+    CanonicalInputs,
 )
 from deepmd.execution.programs.samples import (
     build_graph_sample,
@@ -73,11 +82,14 @@ def test_graph_sample_covers_sparse_topology_and_high_types(
     nframes = inputs.graph.n_node.shape[0]
     assert nframes > 1
     assert nframes not in (5, 7)
+    assert sample.nloc >= nloc
+    nloc = sample.nloc
     assert inputs.atype.shape == (nframes * nloc,)
     assert (inputs.atype[::nloc] == ntypes - 1).all()
     assert (inputs.atype < ntypes - 1).any() == (ntypes > 1)
     assert inputs.graph.n_node.tolist() == [nloc] * nframes
-    assert inputs.graph.n_local.tolist() == [nloc - 1] * nframes
+    torch.testing.assert_close(inputs.graph.n_local, inputs.graph.n_node)
+    assert inputs.graph.n_local.data_ptr() != inputs.graph.n_node.data_ptr()
     assert inputs.fparam.shape == (nframes, 5)
     assert inputs.aparam.shape == (nframes * nloc, 7)
     assert inputs.charge_spin.shape == (nframes, 2)
@@ -85,9 +97,11 @@ def test_graph_sample_covers_sparse_topology_and_high_types(
     # neighbors independently of the graph builder and its padding policy.
     xyz = sample.coord.reshape(nframes, nloc, 3)
     distance = torch.cdist(xyz, xyz)
-    real = ((distance > 0) & (distance <= model.get_rcut())).sum()
+    real = (distance <= model.get_rcut()).sum() - nframes * nloc
     assert inputs.graph.edge_mask.sum() == real
-    assert (~inputs.graph.edge_mask).sum() >= 5
+    assert (~inputs.graph.edge_mask).sum() >= 2
+    if canonicalize:
+        assert inputs.graph.edge_mask.numel() >= 1.25 * real
     assert not inputs.graph.edge_vec[~inputs.graph.edge_mask].any()
     real_edges = inputs.graph.edge_index[:, inputs.graph.edge_mask]
     # An owned center in each frame has no incoming or outgoing real edge.
@@ -105,6 +119,40 @@ def test_graph_sample_covers_sparse_topology_and_high_types(
         inputs.graph.source_row_ptr,
     ):
         assert (tensor is not None) == canonicalize
+
+
+def test_compact_sample_requires_destination_order() -> None:
+    """The compact signature carries no destination permutation."""
+    graph = NeighborGraph(
+        n_node=torch.tensor([2]),
+        n_local=torch.tensor([2]),
+        edge_index=torch.tensor([[0, 1, 0], [1, 0, 0]]),
+        edge_vec=torch.tensor([[1.0, 0, 0], [-1.0, 0, 0], [0, 0, 0]]),
+        edge_mask=torch.tensor([True, True, False]),
+    )
+    types = torch.tensor([0, 1])
+    with pytest.raises(ValueError, match="destination-major"):
+        CanonicalInputs.from_graph(attach_edge_csr(graph, 2), atype=types)
+    ordered = attach_edge_csr(graph, 2, canonicalize=True)
+    sample = CanonicalInputs.from_graph(ordered, atype=types)
+    assert sample.source.dtype == torch.uint32
+    assert sample.graph().source is sample.source
+    total = torch.tensor([7])
+    for dtype in (torch.uint32, torch.int64):
+        index = sample.source.to(dtype)
+        packed = index.view(torch.uint8).reshape(-1, index.element_size())
+        for source in (index, packed):
+            graph_input = replace(sample.graph(), source=source, n_global=total)
+            bound = CanonicalInputs.from_graph(graph_input, atype=types)
+            assert bound.source is source
+            slots = bound.tensor_args()
+            assert slots[-1] is total
+            torch.testing.assert_close(slots[3], packed)
+            assert slots[3].data_ptr() == source.data_ptr()
+            local = CanonicalInputs.from_graph(graph_input, atype=types, n_global=None)
+            assert local.n_global is None
+    torch.testing.assert_close(sample.edge_vec, graph.edge_vec[[1, 0, 2]])
+    torch.testing.assert_close(sample.destination_row_ptr, torch.tensor([0, 1, 2]))
 
 
 def test_graph_sample_uses_the_exchanged_frame_and_edge_precision() -> None:

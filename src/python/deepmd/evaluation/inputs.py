@@ -17,6 +17,7 @@ import numpy as np
 
 from deepmd.data.fields import (
     DataRequirementItem,
+    condition_fields,
 )
 from deepmd.data.sampling import (
     test_chunk_atoms,
@@ -38,41 +39,6 @@ if TYPE_CHECKING:
     from deepmd.infer import (
         DeepEval,
     )
-
-
-ENERGY_LABEL = DataRequirementItem("energy", 1, high_prec=True)
-FORCE_LABEL = DataRequirementItem("force", 3, atomic=True)
-VIRIAL_LABEL = DataRequirementItem("virial", 9)
-MAGNETIC_FORCE_LABEL = DataRequirementItem("force_mag", 3, atomic=True)
-ENERGY_LABELS = (ENERGY_LABEL, FORCE_LABEL, VIRIAL_LABEL)
-POPULATION_LABEL = DataRequirementItem(
-    "atom_population", 2, atomic=True, must=True, high_prec=True
-)
-QUERY_GRID = DataRequirementItem(
-    "grid", 3, must=True, high_prec=True, special_shape="frame_major"
-)
-DENSITY_LABEL = DataRequirementItem(
-    "density", 1, must=True, high_prec=True, special_shape="frame_major"
-)
-ATOM_ENER_COEFF = DataRequirementItem(
-    "atom_ener_coeff", 1, atomic=True, default=1.0, source_policy="default"
-)
-
-
-def condition_fields(
-    *, dim_fparam: int, dim_aparam: int, has_charge_spin: bool, has_spin: bool
-) -> tuple[DataRequirementItem, ...]:
-    """Describe the model inputs before a workflow applies its missing-data policy."""
-    fields = []
-    if dim_fparam > 0:
-        fields.append(DataRequirementItem("fparam", dim_fparam, must=True))
-    if dim_aparam > 0:
-        fields.append(DataRequirementItem("aparam", dim_aparam, atomic=True, must=True))
-    if has_charge_spin:
-        fields.append(DataRequirementItem("charge_spin", 2, must=True, high_prec=True))
-    if has_spin:
-        fields.append(DataRequirementItem("spin", 3, atomic=True, must=True))
-    return tuple(fields)
 
 
 def model_conditions(model: DeepEval) -> tuple[DataRequirementItem, ...]:

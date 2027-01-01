@@ -27,7 +27,7 @@ from .se import (
     se_graph_env,
 )
 from .se_angular import (
-    angular_dot,
+    angular_matrix,
     angular_pairs,
     angular_rows,
     has_angular_mean,
@@ -59,16 +59,16 @@ class DescrptSeT(SpeciesSE):
     Parameters
     ----------
     rcut : float
-            The cut-off radius
+            Cutoff radius in Å.
     rcut_smth : float
-            From where the environment matrix should be smoothed
+            Distance in Å at which the cutoff switch starts to decrease.
     sel : list[int]
             Neighbor capacity of each species, in type-map order.
     neuron : list[int]
             Widths of the embedding layers.
     resnet_dt : bool
-            Time-step `dt` in the resnet construction:
-            y = x + dt * \phi (Wx + b)
+            Include a per-channel residual scale when the layer width is
+            unchanged or doubled. The scale follows ``trainable``.
     set_davg_zero : bool
             Set the shift of embedding net input to zero.
     activation_function : str
@@ -88,6 +88,8 @@ class DescrptSeT(SpeciesSE):
     ntypes : int
             The number of species, if given, must equal ``len(sel)``.
     """
+
+    _angular_matrix = staticmethod(angular_matrix)
 
     def __init__(
         self,
@@ -162,19 +164,20 @@ class DescrptSeT(SpeciesSE):
         del mapping
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         # nf x nloc x nnei x 4
+        keep = self.emask(nlist, atype_ext)
         rr, _, ww = self.env_mat(
             coord_ext,
             atype_ext,
             nlist,
             self.davg[...],
             self.dstd[...],
+            keep=keep if self.emask.excluded_pair_count else None,
         )
         nf, nloc, nnei, _ = rr.shape
         sec = self.sel_cumsum
 
         ng = self.neuron[-1]
         result = 0
-        keep = self.emask(nlist, atype_ext)
         directions = rr[..., 1:] * xp.astype(keep[..., None], rr.dtype)
         directions = xp.reshape(directions, (nf * nloc, nnei, 3))
 
@@ -182,7 +185,7 @@ class DescrptSeT(SpeciesSE):
             left = directions[:, sec[ti] : sec[ti + 1], :]
             right = directions[:, sec[tj] : sec[tj + 1], :]
             # Same-species blocks retain both orientations and the diagonal.
-            dot = angular_dot(left[:, :, None, :], right[:, None, :, :])
+            dot = self._angular_matrix(left, right)
             values = se_embedding(
                 self, (ti, tj), xp.reshape(dot, (-1, 1)), angular=True
             )

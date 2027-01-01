@@ -6,6 +6,7 @@ from __future__ import (
 )
 
 import logging
+import os
 from collections.abc import (
     Mapping,
 )
@@ -35,14 +36,19 @@ from deepmd.config.branches import (
 from deepmd.config.factory import (
     expand_model_composition,
 )
+from deepmd.config.multi_task import (
+    SharedGroup,
+    validate_tasks,
+)
 from deepmd.data.progress import (
     DATA_PROGRESS_CHECKPOINT_KEY,
 )
 from deepmd.dpmodel.nn.expert_linear import (
-    is_expert_parameter,
+    expert_parameter_names,
 )
 from deepmd.dpmodel.nn.experts import (
     element_names,
+    normalize_moe,
 )
 from deepmd.dpmodel.spin import (
     spin_selection,
@@ -74,7 +80,6 @@ if TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Iterator,
-        Sequence,
     )
 
     import torch
@@ -111,31 +116,6 @@ def _component_path(name: str) -> str:
     if name.startswith("model."):
         return name.removeprefix("model.").partition(".")[2]
     return name
-
-
-def check_expert_state(missing: Sequence[str], unexpected: Sequence[str]) -> None:
-    """Allow weight transfer to add zero-initialized expert parameters.
-
-    Strict restart requires all entries. The model loader checks tensor shapes
-    for both restart and transfer.
-    """
-
-    def summarize(keys: Sequence[str]) -> str:
-        shown = ", ".join(sorted(keys)[:5])
-        return shown if len(keys) <= 5 else f"{shown} and {len(keys) - 5} more"
-
-    required = [
-        name for name in missing if not is_expert_parameter(_component_path(name))
-    ]
-    if required:
-        raise ValueError(
-            f"The checkpoint is missing required non-MoE entries: {summarize(required)}"
-        )
-    if unexpected:
-        raise ValueError(
-            "The checkpoint contains entries absent from the target model: "
-            f"{summarize(unexpected)}"
-        )
 
 
 def _task_type_table(name: str) -> bool:
@@ -177,13 +157,37 @@ def optimizer_parameters(wrapper: ModelState) -> list[tuple[list[str], bool]]:
     return [(names, parameter.requires_grad) for parameter, names in aliases.items()]
 
 
+def _model_nodes(
+    params: dict[str, Any],
+) -> Iterator[tuple[str, dict[str, Any], list[str] | None]]:
+    """Visit task definitions in state-dictionary order with inherited type maps."""
+    from deepmd.execution.heads import (
+        BaseFitting,
+    )
+
+    def visit(
+        node: dict[str, Any], path: str, types: list[str] | None
+    ) -> Iterator[tuple[str, dict[str, Any], list[str] | None]]:
+        types = node.get("type_map", types)
+        yield path, node, types
+        # A switching model registers the learned term before the pair table.
+        if "use_srtab" in node:
+            path += "models.0."
+        if "descriptor" in node:
+            yield from visit(node["descriptor"], f"{path}descriptor.", types)
+            yield from visit(node.get("fitting_net", {}), f"{path}fitting_net.", types)
+        for key, attr in (("models", "models"), ("list", "descrpt_list")):
+            for index, child in enumerate(node.get(key, ())):
+                yield from visit(child, f"{path}{attr}.{index}.", types)
+
+    definition = expand_model_composition(params, fitting_base=BaseFitting)
+    yield from visit(definition, "", None)
+
+
 def _element_rows(params: dict[str, Any]) -> dict[str, list[str]]:
     """Identify the ordered labels of type and expert weights in one task."""
     rows = {}
-
-    def visit(node: dict[str, Any], path: str, types: list[str] | None) -> None:
-        # A child inherits the parent order unless it declares its own.
-        types = node.get("type_map", types)
+    for path, node, types in _model_nodes(params):
         if types is not None:
             rows[f"{path}type_map"] = types
         moe = node.get("moe")
@@ -191,36 +195,43 @@ def _element_rows(params: dict[str, Any]) -> dict[str, list[str]]:
             elements = element_names(moe.get("element", True), types)
             if elements:
                 rows[f"{path}moe.element"] = elements
-        for key in ("descriptor", "fitting_net"):
-            if key in node:
-                visit(node[key], f"{path}{key}.", types)
-        for key in ("models", "list"):
-            for index, child in enumerate(node.get(key, ())):
-                visit(child, f"{path}{key}[{index}].", types)
-
-    from deepmd.execution.heads import (
-        BaseFitting,
-    )
-
-    # The concise and explicit forms of a bridge share the same weight paths.
-    visit(expand_model_composition(params, fitting_base=BaseFitting), "", None)
     return rows
 
 
-def _frozen_layers(config: dict | list) -> dict:
-    """Extract non-default freeze settings from an expanded training script."""
-    frozen = {}
-    items = config.items() if isinstance(config, dict) else enumerate(config)
-    for key, value in items:
-        if key in ("trainable", "trainable_ln") and isinstance(value, (bool, list)):
-            flags = value if isinstance(value, list) else [value]
-            if not all(flags):
-                frozen[key] = flags if any(flags) else False
-        elif key != "shared_dict" and isinstance(value, (dict, list)):
-            layers = _frozen_layers(value)
-            if layers:
-                frozen[key] = layers
-    return frozen
+def _added_expert_banks(
+    wrapper: ModelState, tasks: Mapping[str, dict[str, Any]]
+) -> Iterator[set[str]]:
+    """Collect each component's additions to its recorded expert layout."""
+    from deepmd.dpmodel.nn.expert_route import (
+        ExpertComponent,
+    )
+
+    for task, model in wrapper.model.items():
+        if task not in tasks:
+            continue
+        components = {path: node for path, node, _ in _model_nodes(tasks[task])}
+        for path, component in model.named_modules(remove_duplicate=False):
+            if (
+                not isinstance(component, ExpertComponent)
+                or not component.has_experts()
+            ):
+                continue
+            # Virtual-site spin wraps the backbone above the atomic model.
+            relative = path.partition("atomic_model.")[2]
+            node = components.get(f"{relative}.")
+            if node is None:
+                continue
+            source = normalize_moe(node.get("moe"))
+            added = expert_parameter_names(component.moe) - expert_parameter_names(
+                source
+            )
+            # Frozen expert layers persist the same weights as buffers.
+            if added:
+                yield {
+                    f"model.{task}.{path}.{name}"
+                    for name in component.state_dict()
+                    if not added.isdisjoint(name.split("."))
+                }
 
 
 @dataclass(frozen=True)
@@ -267,13 +278,14 @@ class TrainingProgress:
                 "0 <= scheduler_step <= step, got "
                 f"scheduler_step={scheduler_step!r}, step={step!r}."
             )
-        if "optimizer_parameters" in run and not isinstance(
-            run["optimizer_parameters"], list
-        ):
-            raise ValueError(f"Invalid optimizer parameter order in '{path}'.")
+        if not isinstance(run.get("optimizer_parameters"), list):
+            raise ValueError(
+                f"Cannot restart '{path}' without a valid optimizer parameter "
+                "table (optimizer_parameters). Use --init-model for weights alone."
+            )
         return cls(
             optimizer=run["optimizer"],
-            optimizer_parameters=run.get("optimizer_parameters"),
+            optimizer_parameters=run["optimizer_parameters"],
             scheduler_step=scheduler_step,
             grad_scaler=run.get("grad_scaler"),
             ema=run.get(EMA_CHECKPOINT_KEY),
@@ -370,13 +382,13 @@ class TrainingSource:
     def load(
         cls,
         *,
-        init_model: str | None = None,
-        restart_model: str | None = None,
-        finetune_model: str | None = None,
+        init_model: str | Path | None = None,
+        restart_model: str | Path | None = None,
+        finetune_model: str | Path | None = None,
     ) -> TrainingSource | None:
         """Open the requested source once, retaining optimizer state only for restart."""
-        requests: list[tuple[TrainingMode, str]] = [
-            (mode, str(path))
+        requests: list[tuple[TrainingMode, str | Path]] = [
+            (mode, path)
             for mode, path in (
                 ("init", init_model),
                 ("restart", restart_model),
@@ -390,10 +402,17 @@ class TrainingSource:
             raise ValueError(
                 "init_model, restart_model and finetune_model are mutually exclusive."
             )
+        import torch.distributed as dist
+
         mode, path = requests[0]
         suffixes = TORCH_MODEL_SUFFIXES if mode == "finetune" else (".pt",)
         source = resolve_model_path(path, suffixes=suffixes)
-        if logs := log_destinations():
+        # The chief checks pending rank logs together, including when the
+        # caller supplied the process group without using torchrun.
+        distributed = "LOCAL_RANK" in os.environ or (
+            dist.is_available() and dist.is_initialized()
+        )
+        if logs := log_destinations(pending=not distributed):
             check_output_paths(logs, [source])
         return cls.from_path(source, mode=mode)
 
@@ -481,25 +500,55 @@ class TrainingSource:
         )
         return restore_model_state(state), state["_extra_state"]["model_params"]
 
-    @property
-    def shared_links(self) -> dict[str, Any] | None:
+    @cached_property
+    def shared_links(self) -> dict[str, SharedGroup] | None:
         """Return the sharing topology of an expanded multi-task script."""
         if isinstance(self.model_state, _ArchiveModel):
             return None
-        return self.model_state.get("_extra_state", {}).get("shared_links")
+        records = self.model_state.get("_extra_state", {}).get("shared_links")
+        if records is None:
+            return None
+        if not isinstance(records, Mapping):
+            raise ValueError("Checkpoint shared_links must map names to groups.")
+        return {
+            name: SharedGroup.from_checkpoint(record)
+            for name, record in records.items()
+        }
+
+    def model_defaults(self, target: dict[str, Any]) -> dict[str, Any]:
+        """Match the input layout before using the checkpoint to expand presets.
+
+        A single task and a named task called Default use the same weight
+        paths but different EMA keys. Initialization can project one onto
+        the other. Restart must also preserve task indices and optimizer order.
+        """
+        if self.mode == "restart":
+            if not self.model_params:
+                raise ValueError(
+                    f"Cannot restart '{self.path}' without model_params to verify "
+                    "task and element order. Use --init-model for weights alone."
+                )
+            for definition in (self.model_params, target):
+                if "model_dict" in definition:
+                    validate_tasks(definition["model_dict"])
+            saved = list(self.model_params.get("model_dict", ()))
+            requested = list(target.get("model_dict", ()))
+            if saved != requested:
+                raise ValueError(
+                    f"Cannot restart '{self.path}' with a different model_dict layout. "
+                    f"Expected {saved or 'an unnamed model'}, got "
+                    f"{requested or 'an unnamed model'}. Use --init-model for weights alone."
+                )
+        if "model_dict" in target:
+            if "model_dict" not in self.model_params:
+                return {"model_dict": self.task_params}
+            return self.model_params
+        return self.task_params.get(DEFAULT_TASK_KEY, {})
 
     def validate_tasks(self, models: Mapping[str, dict[str, Any]]) -> None:
-        """Match weight rows and preserve task order and magnetic elements on restart."""
-        # Optimizers restore slots by parameter position and task sampling
-        # chooses an index. Initialization alone loads weights by task name.
+        """Match weight rows and preserve magnetic elements on restart."""
         branches = self.task_params
         named = "model_dict" in self.model_params
-        if self.mode == "restart" and named and list(branches) != list(models):
-            raise ValueError(
-                f"Cannot restart '{self.path}' with tasks {list(models)}. "
-                f"Use the checkpoint's model_dict order {list(branches)} "
-                "or --init-model to initialize weights without optimizer state."
-            )
         for key, model in models.items():
             branch = branches.get(key if named else DEFAULT_TASK_KEY, {})
             current = _element_rows(model)
@@ -563,8 +612,25 @@ class TrainingSource:
         # Initialization and fine-tuning use the target task's type tables.
         # An absent expert bank starts at zero only for weight transfer.
         state.update(tables)
-        incompatible = wrapper.load_state_dict(state, strict=False)
-        check_expert_state(incompatible.missing_keys, incompatible.unexpected_keys)
+        missing, unexpected = wrapper.load_state_dict(state, strict=False)
+        if unexpected:
+            raise ValueError(
+                "The checkpoint contains entries absent from the target model: "
+                f"{', '.join(unexpected[:5])}"
+            )
+        if not missing:
+            return
+        # An addition must be absent in its entirety. A partial bank cannot
+        # represent the source declared in the checkpoint.
+        required = set(missing)
+        for added in _added_expert_banks(wrapper, self.task_params):
+            if added <= required:
+                required -= added
+        if required:
+            raise ValueError(
+                "The checkpoint is missing required entries: "
+                f"{', '.join(sorted(required)[:5])}"
+            )
 
     def _matches_sharing(self, parameters: list[tuple[list[str], bool]]) -> bool:
         """Check that saved tensors identify the expected parameter owners."""
@@ -595,42 +661,11 @@ class TrainingSource:
                         return False
         return True
 
-    def _matches_optimizer_layout(
-        self, parameters: list[tuple[list[str], bool]]
-    ) -> bool:
-        if self.progress.optimizer_parameters is not None:
-            if self.progress.optimizer_parameters != parameters:
-                return False
-        else:
-            # Without an explicit name table the first occurrence of *any*
-            # alias in serialization order establishes each optimizer slot.
-            slots = {
-                path: index
-                for index, (paths, _) in enumerate(parameters)
-                for path in paths
-            }
-            recorded = dict.fromkeys(
-                slots[name] for name in self.model_state if name in slots
-            )
-            if list(recorded) != list(range(len(parameters))):
-                return False
-        return self._matches_sharing(parameters)
-
-    def _same_freeze_settings(self, wrapper: ModelState) -> bool:
-        return _frozen_layers(self.model_params) == _frozen_layers(wrapper.model_params)
-
     def keep_descriptor_trainability(self, wrapper: ModelState) -> bool:
-        """Preserve optimizer updates inside a nominally frozen descriptor.
-
-        Checkpoints without explicit parameter flags used the trainability
-        of the constructed modules. A missing Adam slot can mean that a
-        parameter received no gradient, so it cannot identify a frozen layer.
-        """
+        """Preserve residual updates only when explicitly recorded for these slots."""
         return (
             self.mode == "restart"
-            and self.progress.optimizer is not None
-            and self._same_freeze_settings(wrapper)
-            and self._matches_optimizer_layout(optimizer_parameters(wrapper))
+            and self.progress.optimizer_parameters == optimizer_parameters(wrapper)
         )
 
     def validate_parameters(
@@ -654,12 +689,10 @@ class TrainingSource:
                 )
             return
 
-        compatible = self._matches_optimizer_layout(parameters)
-        if self.progress.optimizer_parameters is None and self.model_params:
-            # A state_dict detaches parameters. Only the script records which
-            # layers were frozen when no explicit optimizer layout is present.
-            compatible = compatible and self._same_freeze_settings(wrapper)
-        if not compatible:
+        if (
+            self.progress.optimizer_parameters != parameters
+            or not self._matches_sharing(parameters)
+        ):
             raise ValueError(
                 f"Cannot restart '{self.path}' with a different optimizer parameter "
                 "order, trainability or sharing. Use the checkpoint's model settings "
@@ -775,13 +808,27 @@ class CheckpointWriter:
     ) -> None:
         import torch
 
+        from deepmd.train.update.ema import (
+            EMA_MODEL_STATE_KEY,
+        )
+        from deepmd.train.update.optimizer_state import (
+            check_finite_updates,
+        )
+
+        progress = progress or {}
+        shadows = (
+            progress[EMA_CHECKPOINT_KEY][EMA_MODEL_STATE_KEY]
+            if EMA_CHECKPOINT_KEY in progress
+            else {}
+        )
+        check_finite_updates(model, self.parameters, progress.get("optimizer"), shadows)
         model["_extra_state"]["train_infos"] = {
             **self.wrapper.train_infos,
             **(validation_state or {}),
             "step": step,
         }
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"model": model, **(progress or {})}, path)
+        torch.save({"model": model, **progress}, path)
 
     def write_restart_checkpoint(
         self,

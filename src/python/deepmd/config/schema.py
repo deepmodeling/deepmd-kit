@@ -17,10 +17,16 @@ from deepmd.config.model import (
     TASK_OPTIONS,
 )
 from deepmd.config.multi_task import (
+    SHARED_COMPONENTS,
     SHARED_ENTRIES,
 )
 from deepmd.config.preset_data import (
     MODEL_PRESETS,
+)
+from deepmd.config.training import (
+    EPOCH_ALIASES,
+    STEP_ALIASES,
+    ZERO_STAGES,
 )
 
 
@@ -53,11 +59,23 @@ def _normalize_default_variant_clauses(section: dict[str, Any]) -> None:
         clause["if"] = {"properties": {flag: {"enum": tags}}, "required": []}
 
 
-def with_data_groups(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]:
-    """Describe the same training-data fields for dictionaries and list items."""
+def with_training_schema(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]:
+    """Describe scalar budgets, per-task values and training data groups."""
     training = schema["properties"]["training"]
+    options = training["properties"]
+    options["zero_stage"].update(type="integer", enum=list(ZERO_STAGES))
+    for key in ("numb_steps", *STEP_ALIASES):
+        options[key].update(type="integer", minimum=0)
     if multi_task:
-        training = _repeat_dict_values(training["properties"]["data_dict"])
+        options["model_prob"]["additionalProperties"] = {"type": "number", "minimum": 0}
+        options["num_epoch_dict"]["additionalProperties"] = {
+            "type": "number",
+            "exclusiveMinimum": 0,
+        }
+        training = _repeat_dict_values(options["data_dict"])
+    else:
+        for key in ("numb_epoch", *EPOCH_ALIASES):
+            options[key]["exclusiveMinimum"] = 0
     data = training["properties"]["training_data"]
     data["items"] = {
         "type": "object",
@@ -68,6 +86,14 @@ def with_data_groups(schema: dict[str, Any], multi_task: bool) -> dict[str, Any]
         data["items"]["allOf"] = data["allOf"]
     data["minItems"] = 1
     data["properties"]["prob"].update(minimum=0, maximum=1)
+    for name in ("training_data", "validation_data"):
+        section = training["properties"][name]
+        section["properties"]["batch_size"].update(
+            type=["integer", "string", "array"],
+            minimum=1,
+            minItems=1,
+            items={"type": "integer", "minimum": 1},
+        )
     return schema
 
 
@@ -98,9 +124,15 @@ def _name_pattern(names: list[str]) -> str:
     return "^(?:" + "|".join(alternatives) + r")(?![\s\S])"
 
 
-def _allow_reference(field: dict[str, Any]) -> dict[str, Any]:
-    """A shared component may be supplied inline or by name."""
-    return {"anyOf": [field, {"type": "string"}]}
+def _reference_pattern(name: str) -> str:
+    """Only shared components can specify a parameter sharing level."""
+    level = r"(?::\d+)?" if name in SHARED_COMPONENTS else ""
+    return r"^[^:]+" + level + r"(?![\s\S])"
+
+
+def _allow_reference(field: dict[str, Any], name: str) -> dict[str, Any]:
+    reference = {"type": "string", "pattern": _reference_pattern(name)}
+    return {"anyOf": [field, reference]}
 
 
 def _shared_hybrid_schema(model: dict[str, Any]) -> None:
@@ -112,7 +144,7 @@ def _shared_hybrid_schema(model: dict[str, Any]) -> None:
             cases = clause.get("if", {}).get("oneOf", ())
             if any(case["properties"]["type"]["const"] == "hybrid" for case in cases):
                 children = clause["then"]["properties"]["list"]
-                children["items"] = _allow_reference(children["items"])
+                children["items"] = _allow_reference(children["items"], "descriptor")
 
 
 def _with_defaults(
@@ -147,7 +179,7 @@ def _with_defaults(
         else:
             properties[name] = {"$ref": pointer}
         if multi_task and merge_regions and name in SHARED_ENTRIES:
-            properties[name] = _allow_reference(properties[name])
+            properties[name] = _allow_reference(properties[name], name)
     result["properties"] = properties
     result["required"] = [
         name for name in schema.get("required", []) if name not in defaults
@@ -185,6 +217,7 @@ def _with_defaults(
             conditions.append({"$ref": pointer})
     if conditions:
         result["allOf"] = conditions
+        _normalize_default_variant_clauses(result)
     return result
 
 
@@ -241,6 +274,7 @@ def _linear_model_schema(model: dict[str, Any]) -> None:
     fields = linear["properties"]
     terms = fields["models"]
     terms["minItems"] = 1
+    terms["items"]["properties"]["type_map"] = model["properties"]["type_map"]
     # Task settings on a child apply only to the unique learned term.
     terms["items"].update(
         {
@@ -312,6 +346,9 @@ def with_model_presets(
         if key not in ("$schema", "$id", "title")
     }
     reserved = {"pattern": _name_pattern([RANDOM_HEAD])}
+    base["properties"]["type_map"].update(
+        items={"type": "string"}, minItems=1, uniqueItems=True
+    )
     base["properties"]["task"]["not"] = {"type": "string", **reserved}
     base["properties"]["model_branch_alias"]["not"] = {"contains": reserved}
     _linear_model_schema(base)
@@ -362,32 +399,39 @@ def with_model_presets(
         for clause in base["allOf"]
         for name in clause.get("then", {}).get("required", ())
     }
-    plain = _with_defaults(base, defaults, "#/$defs/model", multi_task=True)
+
+    def tasks(selected: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "properties": {
+                "model_dict": {
+                    "additionalProperties": _model_selector(choices, selected)
+                }
+            }
+        }
+
     model["properties"]["preset"] = {"$ref": "#/$defs/model_preset_name"}
     inherited = [
-        (
-            group,
-            {
-                "allOf": [
-                    selected,
-                    {
-                        "properties": {
-                            "model_dict": {
-                                "additionalProperties": _model_selector(
-                                    choices, selected
-                                )
-                            }
-                        }
-                    },
-                ]
-            },
-        )
-        for group, selected in choices
+        (group, {"allOf": [selected, tasks(selected)]}) for group, selected in choices
     ]
-    fallback = {
-        "properties": {
-            "model_dict": {"additionalProperties": _model_selector(choices, plain)}
+    # All tasks share the same schema for explicit types. When a task omits
+    # its type, the parent's condition selects the matching variant instead.
+    plain = _with_defaults(base, defaults, "#/$defs/model", multi_task=True)
+    definitions["model_task"] = plain
+    variants = []
+    for index, branch in enumerate(plain["allOf"]):
+        condition = branch["if"]
+        branch["if"] = {**condition, "required": ["type"]}
+        selected = {
+            "$ref": "#/$defs/model_task",
+            "if": {"not": {"required": ["type"]}},
+            "then": {"$ref": f"#/$defs/model_task/allOf/{index}/then"},
         }
+        variants.append({"if": condition, "then": tasks(selected)})
+    # A parent component can supply defaults to multiple task variants.
+    # Check references independently of the variant consuming the component.
+    shared = {
+        name: _allow_reference({"type": "object"}, name) for name in SHARED_COMPONENTS
     }
+    fallback = {"properties": {**plain["properties"], **shared}, "allOf": variants}
     model.update(_when_preset(inherited, fallback))
     return schema

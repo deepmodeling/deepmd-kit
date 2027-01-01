@@ -108,6 +108,17 @@ def migrate_training_warmup(
     return jdata
 
 
+def training_model(config: dict[str, Any]) -> dict[str, Any]:
+    """Require a model definition before resolving presets or checkpoint defaults."""
+    model = config.get("model")
+    if not isinstance(model, dict):
+        raise ValueError(
+            "Training requires a model section. Set model.type_map in dataset element order "
+            "or choose a model preset."
+        )
+    return model
+
+
 def migrate_training_input(
     jdata: dict[str, Any],
     warning: bool = True,
@@ -116,11 +127,7 @@ def migrate_training_input(
     bias_files: set[str] | None = None,
 ) -> dict[str, Any]:
     """Translate historical inputs after model sharing and inheritance are resolved."""
-    if "model" not in jdata:
-        raise ValueError(
-            "Training requires a model section. Set model.type_map in dataset element order "
-            "or choose a model preset."
-        )
+    model = training_model(jdata)
     training = jdata.get("training", {})
     if "systems" in training:
         if warning and "set_prefix" in training:
@@ -137,9 +144,7 @@ def migrate_training_input(
             )
     migrate_training_warmup(jdata, warning=warning)
     _migrate_optimizer(jdata, warning=warning)
-    model = resolve_preset_out_bias_tables(
-        jdata["model"], recorded=recorded, files=bias_files
-    )
+    model = resolve_preset_out_bias_tables(model, recorded=recorded, files=bias_files)
     jdata["model"] = drop_retired_window_options(model)
     return jdata
 
@@ -236,7 +241,6 @@ def _drop_model_options(
     *,
     checkpoint: bool,
     shared: dict[str, Any] | None = None,
-    recorded: dict[str, Any] | None = None,
 ) -> None:
     """Keep effective settings for each model and its shared components."""
     model.pop("data_bias_nsample", None)
@@ -248,11 +252,8 @@ def _drop_model_options(
             for entry in shared.values():
                 if isinstance(entry, dict):
                     _descriptor_settings(entry)
-        saved = recorded.get("model_dict", {}) if recorded else {}
-        for name, branch in model["model_dict"].items():
-            _drop_model_options(
-                branch, checkpoint=checkpoint, shared=shared, recorded=saved.get(name)
-            )
+        for branch in model["model_dict"].values():
+            _drop_model_options(branch, checkpoint=checkpoint, shared=shared)
         return
 
     if checkpoint:
@@ -273,12 +274,10 @@ def _drop_model_options(
         validate_linear_sharing(model)
         model.pop("shared_dict", None)
         for child in model.get("models", []):
-            if checkpoint or recorded is not None:
+            if checkpoint:
                 # The task record determines the sampling and head settings
                 # in a checkpoint, independently of any values on its terms.
                 for key in TASK_OPTIONS:
-                    if key in child and recorded is not None and key in recorded:
-                        model.setdefault(key, recorded[key])
                     child.pop(key, None)
             # Normalized standalone inputs can leave inactive bridge settings
             # on a saved child. Active bridges still require an explicit term.
@@ -294,11 +293,7 @@ def _drop_set_prefix(section: Any) -> None:
         warnings.warn(_SET_PREFIX_MESSAGE, FutureWarning, stacklevel=3)
 
 
-def drop_retired_defaults(
-    data: dict[str, Any],
-    *,
-    recorded: dict[str, Any] | None = None,
-) -> None:
+def drop_retired_defaults(data: dict[str, Any]) -> None:
     """Accept inert fields in stored inputs, keeping active overrides for validation."""
     training = data.get("training", {})
     if not isinstance(training, dict):
@@ -314,7 +309,7 @@ def drop_retired_defaults(
     if isinstance(rate, dict):
         rate.pop("scale_by_worker", None)
     if isinstance(data.get("model"), dict):
-        _drop_model_options(data["model"], checkpoint=False, recorded=recorded)
+        _drop_model_options(data["model"], checkpoint=False)
 
 
 def drop_inert_checkpoint_options(model: dict[str, Any]) -> None:

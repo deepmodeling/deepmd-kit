@@ -7,6 +7,8 @@ from deepmd.numeric import (
     is_finite_number,
 )
 
+DEFAULT_HUBER_DELTA = 0.01
+
 
 def check_loss_weight(value: float) -> bool:
     """Check a loss coefficient, including zero for an inactive term."""
@@ -22,8 +24,10 @@ def check_relative_f(value: float | None) -> bool:
     return True
 
 
-def check_huber_delta(value: float | list[float]) -> bool:
-    """Check the Huber thresholds for energy, force and virial residuals."""
+def check_huber(loss_func: str, value: float | list[float]) -> None:
+    """Validate the penalty and thresholds when Huber loss is enabled."""
+    if loss_func != "mse":
+        raise ValueError("Set loss_func to 'mse' when use_huber is true.")
     if isinstance(value, list) and len(value) != 3:
         raise ValueError(
             "huber_delta must be a scalar or three values for energy, force and virial."
@@ -31,7 +35,6 @@ def check_huber_delta(value: float | list[float]) -> bool:
     values = value if isinstance(value, list) else [value]
     if any(not is_finite_number(d) or d <= 0 for d in values):
         raise ValueError(f"huber_delta must be finite and positive, got {value}.")
-    return True
 
 
 def check_smooth_l1_beta(beta: float) -> bool:

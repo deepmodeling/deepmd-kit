@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Site-centered atomic virials for Cartesian and relative coordinates.
 
-The atomic decomposition treats the energy moments as constants during
-training. Its parameter gradients can depend on the coordinate origin.
-Train on the frame virial, where the redistribution cancels.
+Single-hop relative graphs already assign each edge virial to its source
+without redistribution, so their atomic virials and all geometric and
+parameter derivatives are exact and translation invariant. Cartesian and
+multihop decompositions hold the first energy moments constant during
+differentiation to avoid three extra second-order pullbacks; their
+atomic virial gradients can depend on the coordinate origin, so training
+should use the frame virial where the redistribution cancels.
 """
 
 from collections.abc import (
@@ -131,20 +135,24 @@ class CoordinateVirial:
     multihop: bool
     edge_centers: torch.Tensor | None = None
 
+    @property
+    def active(self) -> bool:
+        """Whether atomic virials require site-centered edge redistribution."""
+        return self.multihop or self.edge_centers is not None
+
     def component(
         self,
         graph: NeighborGraph,
         values: torch.Tensor,
         column: int,
-        *,
-        intensive: bool,
-        create_graph: bool,
     ) -> Callable[[torch.Tensor], torch.Tensor] | None:
         """Bind the energy component whose sites define the projection."""
-        weighted = self.multihop or intensive or self.edge_centers is not None
-        if not weighted and not create_graph and not self.centers.requires_grad:
+        # For single-hop relative graphs with target centers at dst, each edge
+        # gradient belongs solely to its destination energy, so
+        # H_e == outer(g_e, x_dst) identically and no redistribution is needed.
+        if not self.active:
             return None
-        atoms = values.flatten(start_dim=1)[:, column] if weighted else None
+        atoms = values.flatten(start_dim=1)[:, column]
 
         def project(gradient: torch.Tensor) -> torch.Tensor:
             return self._redistribute(graph, gradient, atoms)
@@ -155,7 +163,7 @@ class CoordinateVirial:
         self,
         graph: NeighborGraph,
         gradient: torch.Tensor,
-        atomic: torch.Tensor | None,
+        atomic: torch.Tensor,
     ) -> torch.Tensor:
         """Redistribute the edge virial with zero net change per frame.
 
@@ -165,11 +173,9 @@ class CoordinateVirial:
         """
         coord = self.centers
         n = coord.shape[0]
-        weighted = None
-        if atomic is not None:
-            weighted = center_gradient(atomic, graph.edge_vec, coord.detach()).to(
-                gradient.dtype
-            )
+        weighted = center_gradient(atomic, graph.edge_vec, coord.detach()).to(
+            gradient.dtype
+        )
 
         # Every rank participates in the moment pullbacks, including a rank
         # where all edges are guards and no center can be indexed.
@@ -182,10 +188,6 @@ class CoordinateVirial:
             else self.edge_centers
         )
         local = gradient[:, :, None] * target[:, None, :]
-        if weighted is None:
-            # For local energies H equals the center term in value. Only H
-            # is constant under differentiation with respect to parameters.
-            weighted = stop_gradient(local)
         # Transfers between images of one owner cancel before reduction.
         # Masked endpoints coincide, so guard rows also transfer nothing.
         delta = torch.where((src != dst)[:, None, None], weighted - local, 0.0)

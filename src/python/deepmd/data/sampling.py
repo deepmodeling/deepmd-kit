@@ -128,6 +128,37 @@ def _fill_probabilities(
     return result if abs(total - 1.0) <= precision else result / total
 
 
+def sampling_blocks(auto_prob: str) -> list[tuple[int, int, float]]:
+    """Parse disjoint weighted ranges before dataset discovery or filtering."""
+    style, *specs = auto_prob.split(";")
+    if style != "prob_sys_size":
+        raise ValueError(f"Unknown auto_prob setting {auto_prob!r}.")
+    blocks = []
+    for spec in specs:
+        try:
+            first, last, value = spec.split(":")
+            start, end, weight = int(first), int(last), float(value)
+        except ValueError as error:
+            raise ValueError(
+                f"Expected an auto_prob block start:end:weight, got {spec!r}."
+            ) from error
+        if not 0 <= start < end:
+            raise ValueError(f"Expected a nonempty system range, got {spec!r}.")
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError(
+                f"Expected a finite non-negative block weight, got {spec!r}."
+            )
+        blocks.append((start, end, weight))
+    previous = 0
+    for start, end, _ in sorted(blocks):
+        if start < previous:
+            raise ValueError(
+                f"Overlapping sampling block [{start}, {end}) in {auto_prob!r}."
+            )
+        previous = end
+    return blocks
+
+
 def block_probabilities(
     auto_prob: str,
     sizes: Sequence[int] | np.ndarray,
@@ -141,9 +172,7 @@ def block_probabilities(
     a compact table indexed by the sorted original system IDs. Empty blocks receive
     no weight. The remaining half-open ranges share unit probability.
     """
-    style, *specs = auto_prob.split(";")
-    if style != "prob_sys_size":
-        raise RuntimeError(f"Unknown auto prob style: {auto_prob}")
+    specs = sampling_blocks(auto_prob)
     counts = np.asarray(sizes, dtype=np.float64)
     if not specs:
         total = counts.sum()
@@ -155,34 +184,19 @@ def block_probabilities(
     weights = []
     empty = []
     extent = len(counts) if nsystems is None else nsystems
-    ranges = []
-    for spec in specs:
-        first, last, value = spec.split(":")
-        start, end, weight = int(first), int(last), float(value)
-        if not 0 <= start < end <= extent:
+    for start, end, weight in specs:
+        if end > extent:
             raise ValueError(
-                f"Expected a nonempty system range within [0, {extent}), got {spec!r}."
+                f"Expected a system range within [0, {extent}), got [{start}, {end})."
             )
-        if not np.isfinite(weight) or weight < 0:
-            raise ValueError(
-                f"Expected a finite non-negative block weight, got {spec!r}."
-            )
-        ranges.append((start, end))
+        original = (start, end)
         if system_ids is not None:
             start, end = np.searchsorted(system_ids, [start, end]).tolist()
         if not counts[start:end].any():
-            empty.append(spec)
+            empty.append(original)
             continue
         blocks.append((start, end))
         weights.append(weight)
-    # Empty and filtered ranges still participate in overlap checks.
-    previous = 0
-    for start, end in sorted(ranges):
-        if start < previous:
-            raise ValueError(
-                f"Overlapping sampling block [{start}, {end}) in {auto_prob!r}."
-            )
-        previous = end
     if empty:
         log.info("Ignoring empty blocks %s when normalizing sampling weights.", empty)
     probabilities = np.zeros(len(counts), dtype=np.float64)

@@ -400,3 +400,59 @@ def test_block_attention_deserialize_rejects_malformed_dimensions() -> None:
         for pattern, payload in cases:
             with pytest.raises(ValueError, match=pattern):
                 cls.deserialize(payload)
+
+
+def test_half_precision_transport_stays_finite_for_small_null_mass() -> None:
+    """Float16 transport promotes softmax weights and avoids 1/denom NaN gradients."""
+    import torch
+
+    from deepmd.execution.descriptors.dpa4c_nn import BlockAttention as PTBlockAttention
+
+    grads_by_precision = {}
+    for precision, dtype in (("float16", torch.float16), ("float32", torch.float32)):
+        block = PTBlockAttention([8, 4, 4], 16, precision=precision, seed=17).cpu()
+        gen = torch.Generator().manual_seed(99)
+        with torch.no_grad():
+            for param in block.parameters():
+                if param.abs().max() == 0:
+                    param.copy_(
+                        torch.randn(param.shape, generator=gen, dtype=torch.float32).to(
+                            dtype
+                        )
+                        * 0.2
+                    )
+            block.null_mass.b.fill_(-12.0)
+        torch.manual_seed(0)
+        moments = (
+            torch.randn((2, block.degree_offsets[-1]), dtype=torch.float32)
+            .to(dtype)
+            .requires_grad_(True)
+        )
+        invariants = (
+            torch.randn((2, 16), dtype=torch.float32).to(dtype).requires_grad_(True)
+        )
+        sources, centers = block.node_features(moments, invariants)
+        amplitude = (
+            torch.randn((1, 8), dtype=torch.float32).to(dtype).requires_grad_(True)
+        )
+        basis = torch.ones((1, 9), dtype=dtype)
+        env = torch.tensor([0.01], dtype=dtype, requires_grad=True)
+        block_env = torch.tensor([0.01], dtype=dtype, requires_grad=True)
+        src = torch.tensor([0], dtype=torch.int64)
+        dst = torch.tensor([0], dtype=torch.int64)
+        rescaled, transport = block(
+            sources, centers, amplitude, basis, env, block_env, src, dst
+        )
+        assert transport.dtype == dtype
+        grads = torch.autograd.grad(
+            transport.sum() + rescaled.sum(), (centers, env, moments)
+        )
+        assert all(torch.isfinite(g).all() for g in grads)
+        grads_by_precision[precision] = grads[1].float()
+
+    torch.testing.assert_close(
+        grads_by_precision["float16"],
+        grads_by_precision["float32"],
+        rtol=5e-2,
+        atol=0,
+    )

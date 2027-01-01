@@ -30,6 +30,9 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.nn import (
     layers,
 )
+from deepmd.dpmodel.nn.parameters import (
+    variables_with_prefix,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -56,7 +59,7 @@ from .indexing import (
     get_so3_dim_of_lmax,
 )
 from .variables import (
-    variables_with_prefix,
+    read_weight,
 )
 
 if TYPE_CHECKING:
@@ -381,7 +384,7 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
     embed_dim : int
         G network output dimension (filter width).
     axis_dim : int
-        D matrix axis dimension (must be < embed_dim).
+        Number of leading Gram columns retained, from 1 through ``embed_dim``.
     type_dim : int
         Dimension for independent type embeddings in env_seed.
     hidden_dim : int
@@ -698,12 +701,13 @@ class EnvironmentInitialEmbedding(_MagneticEmbedding):
         return variables
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        prec = PRECISION_DICT[self.precision.lower()]
         for key, layer, attr in self._parameter_slots():
             if attr is None:
                 layer._load_variables(variables_with_prefix(variables, key))
             else:
-                layer.set_weight(attr, np.asarray(variables[key], dtype=prec))
+                layer.set_weight(
+                    attr, read_weight(variables, key, getattr(layer, attr))
+                )
 
     def serialize(self) -> dict[str, Any]:
         return {
@@ -841,7 +845,6 @@ class ChargeSpinEmbedding(NativeOP):
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Restore the layer weights from the portable checkpoint."""
-        prec = PRECISION_DICT[self.precision.lower()]
         self.charge_embedding._load_variables(
             variables_with_prefix(variables, "charge_embedding.")
         )
@@ -850,8 +853,8 @@ class ChargeSpinEmbedding(NativeOP):
         )
         self.mix_layer._load_variables(
             {
-                "w": np.asarray(variables["mix_layer.matrix"], dtype=prec),
-                "b": np.asarray(variables["mix_layer.bias"], dtype=prec),
+                "w": read_weight(variables, "mix_layer.matrix", self.mix_layer.w),
+                "b": read_weight(variables, "mix_layer.bias", self.mix_layer.b),
             }
         )
 
@@ -1022,10 +1025,9 @@ class SpinEmbedding(_MagneticEmbedding):
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load the scalar and pair projections."""
-        prec = PRECISION_DICT[self.precision.lower()]
         for name in self.LEARNED_LAYERS:
             layer = getattr(self, name)
-            layer.set_weight("w", np.asarray(variables[f"{name}.matrix"], dtype=prec))
+            layer.set_weight("w", read_weight(variables, f"{name}.matrix", layer.w))
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the SpinEmbedding to a dict."""

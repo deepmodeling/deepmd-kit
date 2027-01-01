@@ -143,7 +143,6 @@ def _graph_from_extended_pairs(
     edge_vec: Array | None = None,
     edge_mask: Array | None = None,
     compact: bool = False,
-    selection: NeighborSelection | None = None,
 ) -> NeighborGraph:
     """Map flat centers and frame-local image indices to local nodes and geometry.
 
@@ -176,8 +175,6 @@ def _graph_from_extended_pairs(
         edge_index=edge_index,
         edge_vec=edge_vec,
         edge_mask=edge_mask,
-        selection=selection,
-        destination_sorted=selection is not None,
     )
 
 
@@ -541,51 +538,20 @@ def build_bounded_graph(
     )
     ids = nearest_neighbors(dst, distance, nf * nloc, limit)
     dst, source = xp_take_rows(dst, ids), xp_take_rows(source, ids)
-    vectors = physical = sources = None
-    if (
-        n_sources is not None
-        or edge_dtype is None
-        or edge_dtype != coord.dtype
-        or (coord_dtype is not None and coord.dtype != coord_dtype)
-    ):
-        nall = extended.shape[1]
-        src_coord = xp_take_rows(
-            xp.reshape(extended, (-1, 3)), (dst // nloc) * nall + source
-        )
-        dst_coord = xp_take_rows(xp.reshape(centers, (-1, 3)), dst)
-        if edge_dtype is None:
-            edge_dtype = coord.dtype if coord_dtype is None else coord_dtype
-            sources = xp.astype(src_coord, edge_dtype, copy=False)
-        vectors, physical = edge_displacements(
-            src_coord, dst_coord, edge_dtype, coord_dtype
-        )
-    if coord_dtype is not None:
-        centers = xp.astype(centers, coord_dtype, copy=False)
-    graph = _graph_from_extended_pairs(
-        extended,
-        mapping,
-        nloc,
-        dst,
-        source,
-        GraphLayout(min_edges=0),
-        edge_vec=vectors,
-        selection=NeighborSelection(
-            limit,
-            xp.reshape(centers, (nf * nloc, 3)),
-            physical,
-            preserve_holes,
-            sources,
-        ),
-    )
-    return finalize_neighbor_graph(
-        graph,
-        nf * nloc,
-        atype=atype,
+    g_nei, src, _ = _mapped_images(mapping, nloc, dst, source, None)
+    src_coord = xp_take_rows(xp.reshape(extended, (-1, 3)), g_nei)
+    edges = ImageEdges(xp.reshape(centers, (nf * nloc, 3)), dst, src, src_coord)
+    return ranked_image_graph(
+        edges,
+        atype,
+        rcut,
+        [limit],
         pair_excl=pair_excl,
-        compact=False,
+        edge_dtype=edge_dtype,
+        coord_dtype=coord.dtype if coord_dtype is None else coord_dtype,
+        sort_neighbors=not preserve_holes,
+        mixed_types=True,
         with_csr=with_csr,
-        destination_sorted=True,
-        presorted=True,
     )
 
 
@@ -612,24 +578,31 @@ def ranked_image_graph(
     *,
     pair_excl: PairExclusions | None,
     edge_dtype: Any,
-    coord_dtype: Any,
-    sort_neighbors: bool,
-    mixed_types: bool,
+    coord_dtype: Any | None = None,
+    sort_neighbors: bool = False,
+    mixed_types: bool = True,
     occupied: Array | None = None,
     distance: Array | None = None,
+    with_csr: bool = False,
 ) -> NeighborGraph:
     """Bind selected images at the precisions of the descriptor and its input.
 
     Providers with separate species budgets assign them before the final
     distance check. A hole has a safe lookup index but does not consume a
     species quota. Pair exclusions do not admit replacement neighbors.
+    CSR views are attached after exclusions and any distance reordering.
     """
     xp = array_api_compat.array_namespace(atype)
     nf, nloc = atype.shape
     centers, dst, src, source, _ = edges
+    if coord_dtype is None:
+        coord_dtype = centers.dtype
     sources = xp.astype(source, coord_dtype, copy=False) if edge_dtype is None else None
     vectors, physical = edge_displacements(
-        source, xp_take_rows(centers, dst), edge_dtype or coord_dtype, coord_dtype
+        source,
+        xp_take_rows(centers, dst),
+        coord_dtype if edge_dtype is None else edge_dtype,
+        coord_dtype,
     )
     if distance is not None and not mixed_types:
         occupied = xp.isfinite(distance)
@@ -654,7 +627,13 @@ def ranked_image_graph(
     if distance is not None:
         graph.edge_mask &= distance <= rcut
     return finalize_ranked_graph(
-        graph, atype, pair_excl, sort_neighbors=sort_neighbors, distance=distance
+        graph,
+        atype,
+        pair_excl,
+        sort_neighbors=sort_neighbors,
+        distance=distance,
+        has_holes=occupied is not None,
+        with_csr=with_csr,
     )
 
 
@@ -665,24 +644,42 @@ def finalize_ranked_graph(
     *,
     sort_neighbors: bool,
     distance: Array | None = None,
+    has_holes: bool = False,
+    with_csr: bool = False,
 ) -> NeighborGraph:
-    """Apply pair exclusions to selected slots before optional distance ordering."""
+    """Apply pair exclusions to selected slots before optional ordering and CSR."""
     xp = array_api_compat.array_namespace(atype)
+    nf, nloc = atype.shape
     filtered = apply_pair_exclusion(graph, xp.reshape(atype, (-1,)), pair_excl)
-    if not sort_neighbors or (distance is None and filtered is graph):
+    # Ranked search results already have their final physical order. A
+    # masked pair retains its image and displacement. Only external rows
+    # with vacant slots or a new distance check need reordering.
+    compact = sort_neighbors and (distance is not None or has_holes)
+    if compact:
+        keep = xp.nonzero(filtered.edge_mask)[0]
+        if distance is not None:
+            assert graph.selection is not None
+            order = nearest_neighbors(
+                xp_take_rows(graph.edge_index[1, :], keep),
+                xp_take_rows(distance, keep),
+                nf * nloc,
+                graph.selection.limit,
+            )
+            keep = xp_take_rows(keep, order)
+        filtered = ordered_edge_view(filtered, keep)
+    if not with_csr:
         return filtered
-    keep = xp.nonzero(filtered.edge_mask)[0]
-    if distance is not None:
-        assert graph.selection is not None
-        nf, nloc = atype.shape
-        order = nearest_neighbors(
-            xp_take_rows(graph.edge_index[1, :], keep),
-            xp_take_rows(distance, keep),
-            nf * nloc,
-            graph.selection.limit,
-        )
-        keep = xp_take_rows(keep, order)
-    return ordered_edge_view(filtered, keep)
+    # Center order preserves vacant ranks. An identity CSR permutation also
+    # requires every occupied edge to precede all masked slots.
+    active_prefix = compact or (
+        filtered is graph and distance is None and not has_holes
+    )
+    return attach_edge_csr(
+        filtered,
+        nf * nloc,
+        destination_sorted=filtered.destination_sorted,
+        presorted=filtered.destination_sorted and active_prefix,
+    )
 
 
 def build_external_graph(
@@ -698,15 +695,19 @@ def build_external_graph(
     coord_dtype: Any,
     sort_neighbors: bool,
     mixed_types: bool = True,
+    with_csr: bool = False,
 ) -> NeighborGraph:
     """Build a bounded graph from image pairs or an external candidate list.
 
-    ASE supplies selected image pairs. Extended-coordinate providers supply
-    candidate rows and apply model exclusions during their search.
+    ASE searches NumPy arrays on the host. Other backends supply its
+    preselected image pairs as ImageEdges. Extended-coordinate providers
+    supply candidate rows and apply model exclusions during their search.
     """
     xp = array_api_compat.array_namespace(coord, atype)
     distance = occupied = None
     if not isinstance(neighbor_list, (NeighborList, ImageEdges)):
+        if not array_api_compat.is_numpy_array(coord):
+            raise TypeError("ASE requires NumPy inputs or precomputed ImageEdges.")
         from .ase_builder import (
             ase_image_edges,
         )
@@ -743,6 +744,7 @@ def build_external_graph(
         occupied=occupied,
         distance=distance,
         mixed_types=mixed_types,
+        with_csr=with_csr,
     )
 
 
@@ -783,8 +785,11 @@ def _candidate_images(
         valid = columns < stop[:, None]
     dst, slot = xp.nonzero(valid)
     image = xp_take_rows(xp.reshape(rows, (-1,)), dst * width + slot)
+    # A hole carries its center's position at every precision. An unrelated
+    # atom can be a nonfinite placeholder even in a row with valid neighbors.
+    occupied = image >= 0
     lookup, src, occupied = _mapped_images(
-        owners, nloc, dst, xp.clip(image, min=0), image >= 0
+        owners, nloc, dst, xp.where(occupied, image, dst % nloc), occupied
     )
     source = xp_take_rows(xp.reshape(positions, (-1, 3)), lookup)
     return ImageEdges(centers, dst, src, source), occupied

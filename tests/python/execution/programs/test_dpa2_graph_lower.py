@@ -35,7 +35,11 @@ from deepmd.execution.programs.executor import (
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+    evaluate_graph,
     forward_graph,
+)
+from deepmd.execution.programs.training import (
+    bind_call,
 )
 from deepmd.execution.runtime import (
     env,
@@ -193,7 +197,7 @@ class TestDpa2GraphLower:
                 ]
             )
             torch.testing.assert_close(direct.reshape_as(matrix), matrix, **tol)
-            model.get_descriptor().disable_graph_lower()
+            model.get_descriptor().select_ranked_neighbors()
             assert model_uses_bounded_neighbors(model)
             ranked = model(self.coord, padded, box=self.cell, do_atomic_virial=True)
             torch.testing.assert_close(ranked["hessian"], matrix, **tol)
@@ -245,7 +249,7 @@ class TestDpa2GraphLower:
         graph = _assert_full_neighbors(model, coord, atype, box, full)
         inside = graph.edge_vec.norm(dim=-1) < 2.0
         assert torch.bincount(graph.edge_index[1, inside]).max() > 3
-        model.get_descriptor().disable_graph_lower()
+        model.get_descriptor().select_ranked_neighbors()
         bounded = model(coord, atype, box=box)
         for key in ("energy", "force"):
             assert (full[key] - bounded[key]).abs().max() > 1e-8
@@ -310,11 +314,12 @@ class TestDpa2GraphLower:
         )
         inputs = graph_from_sample(sample)
         executor = ModelExecutor(model, compile_eval=True)
-        out = inputs.evaluate(model, {}, executor=executor)
+        call = bind_call(model, inputs.atype.device)
+        out = evaluate_graph(call, inputs, {}, executor=executor)
         if numb_fparam:
             baseline = out["energy"]
             inputs.fparam[1, 0] = 0.5
-            out = inputs.evaluate(model, {}, executor=executor)
+            out = evaluate_graph(call, inputs, {}, executor=executor)
             torch.testing.assert_close(out["energy"][::2], baseline[::2])
             assert not torch.allclose(out["energy"][1], baseline[1])
         assert len(executor._graphs) == 1
@@ -343,7 +348,7 @@ class TestDpa2GraphLower:
         model = build()
         coord = self.coord * 0.15
         full = model(coord, self.atype)
-        model.atomic_model.descriptor.disable_graph_lower()
+        model.atomic_model.descriptor.select_ranked_neighbors()
         bounded = model(coord, self.atype)
         assert not torch.allclose(full["force"], bounded["force"], rtol=1e-7, atol=1e-9)
 

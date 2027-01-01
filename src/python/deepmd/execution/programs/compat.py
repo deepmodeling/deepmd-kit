@@ -193,6 +193,7 @@ def _install_codegen() -> None:
         _tile_scatter()
     if torch.cuda.is_available():
         _synchronize_reloads()
+        _save_compiled_cubins()
 
 
 def _tile_scatter() -> None:
@@ -249,6 +250,48 @@ def _synchronize_reloads() -> None:
         return load(self, name, index)
 
     TritonKernel.load = synchronized_load
+
+
+def _save_compiled_cubins() -> None:
+    """Keep AOTInductor Triton autotuners on the CUBIN-saving path.
+
+    CachingAutotuner caches ``_cached_launcher`` after its first launch and
+    returns through that fast path on later calls without calling
+    ``save_gpu_kernel()``. When compile-time autotuning runs in process,
+    ``PyCodeCache`` reuses the same autotuner across AOTInductor
+    compilations. If an intervening compilation reuses the per-graph kernel
+    name in ``CudaKernelParamCache``, a later compilation either fails the
+    wrapper signature check or packages the stale CUBIN. Disabling launcher
+    caching when ``store_cubin`` is enabled leaves normal JIT launches
+    untouched.
+    """
+    from torch._inductor.codecache import (
+        PyCodeCache,
+    )
+    from torch._inductor.runtime.triton_heuristics import (
+        CachingAutotuner,
+    )
+
+    init = CachingAutotuner.__init__
+
+    @wraps(init)
+    def init_autotuner(self: Any, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **kwargs)
+        if self.inductor_meta.get("store_cubin") and hasattr(self, "_cache_eligible"):
+            self._cache_eligible = False
+
+    CachingAutotuner.__init__ = init_autotuner
+    for module in list(PyCodeCache.modules):
+        for value in vars(module).values():
+            if not (
+                isinstance(value, CachingAutotuner)
+                and value.inductor_meta.get("store_cubin")
+            ):
+                continue
+            if hasattr(value, "_cache_eligible"):
+                value._cache_eligible = False
+            if hasattr(value, "_cached_launcher"):
+                value._cached_launcher = None
 
 
 def _force_int64_indexing() -> None:

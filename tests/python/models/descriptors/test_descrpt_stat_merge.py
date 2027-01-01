@@ -5,6 +5,10 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.config.multi_task import (
+    SharedGroup,
+    SharedReference,
+)
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -176,11 +180,9 @@ def _bind_descriptors(
             descriptor=descriptor, fitting=fitting, type_map=["O", "H"]
         )
         probabilities[task] = probability
-        links.append(
-            {"model_key": task, "shared_type": "descriptor", "shared_level": 0}
-        )
+        links.append(SharedReference(task, "descriptor"))
     ModelState(models).share_params(
-        {"body": {"links": links}}, probabilities, resume=resume
+        {"body": SharedGroup(tuple(links))}, probabilities, resume=resume
     )
 
 

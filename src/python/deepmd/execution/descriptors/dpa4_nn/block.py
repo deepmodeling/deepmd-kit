@@ -62,21 +62,6 @@ if TYPE_CHECKING:
     )
 
 
-def exchange_ghost_features(
-    x: torch.Tensor,
-    comm_dict: dict[str, torch.Tensor] | RowExchange,
-) -> torch.Tensor:
-    """Exchange the multipole coefficients of each node as a single row.
-
-    The input and result have shape (N, D, 1, C). A translation leaves the
-    coefficients unchanged because all ranks use the same Cartesian frame.
-    The communication plan selects owner rows for the forward exchange.
-    Its adjoint accumulates ghost gradients back on their owners.
-    """
-    rows = x.flatten(start_dim=1)
-    return exchange_graph_rows(rows, comm_dict).reshape(x.shape)
-
-
 class SeZMInteractionBlock(Module, SeZMInteractionBlockDP):
     """SeZM interaction block with eval-time activation checkpointing."""
 
@@ -109,7 +94,13 @@ class SeZMInteractionBlock(Module, SeZMInteractionBlockDP):
     def _exchange_features(
         self, x: torch.Tensor, comm_dict: dict[str, torch.Tensor] | RowExchange
     ) -> torch.Tensor:
-        return exchange_ghost_features(x, comm_dict)
+        """Exchange each node's multipole coefficients as a single row.
+
+        All ranks use the same Cartesian frame. The adjoint accumulates
+        the ghost coefficients' gradients on their owners.
+        """
+        rows = x.flatten(start_dim=1)
+        return exchange_graph_rows(rows, comm_dict).reshape(x.shape)
 
     def _run_projected_so2(
         self,

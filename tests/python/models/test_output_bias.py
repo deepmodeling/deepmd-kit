@@ -180,10 +180,10 @@ def test_residual_bias_fit_for_unequal_compositions(descriptor: str) -> None:
     )
 
     from ...cases.training.config import (
-        water_model,
+        se_a_water_model,
     )
 
-    params = water_model()
+    params = se_a_water_model()
     if descriptor == "dpa1":
         params["descriptor"] = {
             "type": "dpa1",

@@ -48,6 +48,9 @@ from deepmd.dpmodel.precision import (
 from .norm import (
     RMSNorm,
 )
+from .variables import (
+    read_weight,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -182,11 +185,12 @@ class RadialMLP(NativeOP):
         }
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        prec = PRECISION_DICT[self.precision.lower()]
         for key, layer, attr in self._parameter_slots():
             if variables.get(key) is None:
                 raise ValueError(f"Missing RadialMLP parameter `{key}`.")
-            layer._load_variables({attr: np.asarray(variables[key], dtype=prec)})
+            layer._load_variables(
+                {attr: read_weight(variables, key, getattr(layer, attr))}
+            )
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> RadialMLP:

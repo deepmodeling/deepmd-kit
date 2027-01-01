@@ -2,20 +2,20 @@
 """Symbolic traces of graph models with live parameter bindings."""
 
 import json
-from collections.abc import (
-    Iterator,
-)
-from contextlib import (
-    contextmanager,
-)
 from typing import (
     TYPE_CHECKING,
     Any,
-    NamedTuple,
 )
 
 import torch
 
+from deepmd.dpmodel.atomic_model import (
+    BaseAtomicModel,
+    DPAtomicModel,
+)
+from deepmd.dpmodel.descriptor.hybrid import (
+    DescrptHybrid,
+)
 from deepmd.dpmodel.model.base_model import (
     model_output_kind,
     model_uses_bounded_neighbors,
@@ -25,16 +25,23 @@ from deepmd.dpmodel.neighbor.graph import (
     unflatten_topologies,
 )
 from deepmd.dpmodel.output_def import (
-    get_hessian_name,
+    OutputRequest,
 )
 from deepmd.execution.contract import (
     ModelParts,
+    has_portable_components,
+    has_portable_long_range,
 )
 from deepmd.execution.layers.network import (
     layer_operations,
 )
 from deepmd.execution.programs.compiler import (
-    compile_lower,
+    StateSlot,
+    TensorProgram,
+    bind_state,
+    has_module_hooks,
+    module_slots,
+    slot_values,
     topology_inputs,
 )
 from deepmd.execution.programs.graph import (
@@ -64,8 +71,12 @@ class GraphArguments:
         *,
         n_global: torch.Tensor | None,
         directions: torch.Tensor | None,
+        detach_topology_leaves: bool = False,
     ) -> None:
-        data = [*graph, *topology_inputs(topologies)]
+        data = [
+            *graph,
+            *topology_inputs(topologies, detach_leaves=detach_topology_leaves),
+        ]
         self.graph = slice(0, len(graph))
         self.topologies = slice(len(graph), len(data))
         self.global_arg = None
@@ -76,38 +87,72 @@ class GraphArguments:
         if directions is not None:
             self.direction_arg = len(data)
             data.append(directions)
-        self.buffers = slice(len(data), None)
+        self.state = slice(len(data), None)
         self.data = tuple(data)
 
     def tensor_args(
-        self, buffers: tuple[torch.Tensor, ...]
+        self, state: tuple[torch.Tensor, ...]
     ) -> tuple[torch.Tensor | None, ...]:
-        """Bind the task's current buffers at the point of invocation."""
-        return self.data + buffers
+        """Bind the task's current state at the point of invocation."""
+        return self.data + state
 
 
-class TaskBuffer(NamedTuple):
-    """One compiled input identified by path, with its live module binding."""
+def needs_joint_trace(model: torch.nn.Module) -> bool:
+    """Identify equations without a matching portable implementation.
 
-    path: str
-    owner: torch.nn.Module
-    name: str
+    Inheriting a structure signature allows an extension to share weights.
+    It does not establish that two tasks use the same equation or that
+    parameter derivatives can be reconstructed from a forward trace.
+    """
+    if type(model) not in getattr(model, "_implementations", {}).values():
+        return True
+    for term in model.modules():
+        if has_module_hooks(term):
+            return True
+        if not isinstance(term, BaseAtomicModel):
+            continue
+        if type(term) not in term._implementations.values():
+            return True
+        if not isinstance(term, DPAtomicModel):
+            continue
+        if not has_portable_components(term):
+            return True
+        if term.long_range is not None and not has_portable_long_range(term.long_range):
+            return True
+    return False
 
 
 def _component_key(component: torch.nn.Module) -> tuple:
     """Compare declared static operations without serializing live weights."""
-    signature = getattr(component, "structure_signature", None)
+    signature = getattr(component, "equation_signature", None) or getattr(
+        component, "structure_signature", None
+    )
     if signature is None:
         return type(component), id(component)
     return type(component), json.dumps(signature(), sort_keys=True)
+
+
+def _descriptor_key(descriptor: torch.nn.Module) -> tuple:
+    """Compare each child's operations and the radii applied by its parent."""
+    if isinstance(descriptor, DescrptHybrid):
+        return (
+            type(descriptor),
+            descriptor.block_rcut,
+            tuple(_descriptor_key(child) for child in descriptor.descrpt_list),
+        )
+    return (
+        _component_key(descriptor),
+        layer_operations(descriptor),
+        getattr(descriptor, "use_amp_infer", False),
+    )
 
 
 def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
     """Identify energy branches that can share the same compiled lower.
 
     FX captures parameter objects, the spin masks and cutoff schedule,
-    the reference convention, and analytical terms. Contact edges and
-    fitting and atomic biases enter as live inputs. A composition that is
+    the reference convention, and analytical terms. Contact edges, vacuum
+    conditions and biases enter as live inputs. A composition that is
     not a plain sum of one learned model and an analytical potential keeps
     its own graph, since its weights and type mappings affect the trace.
     """
@@ -118,6 +163,8 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
     if parts is None:
         return (id(model),)
     learned, pair = parts
+    if needs_joint_trace(model):
+        return (id(model),)
     desc, fitting = learned.descriptor, learned.fitting_net
     leaves = tuple(desc.iter_leaf_descriptors())
 
@@ -145,31 +192,10 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
             pair.truncation,
             tuple(pair.type_map),
         )
-    block_cutoffs = tuple(
-        (name, tuple(module.block_rcut))
-        for name, module in desc.named_modules()
-        if hasattr(module, "block_rcut")
-    )
     contact_clamps = tuple(
         (name, module.inner, module.support, tuple(module.type_map))
         for name, module in desc.named_modules()
         if isinstance(module, ContactClampDP)
-    )
-    reference_conditions = tuple(
-        (name, tuple(condition.flatten().tolist()))
-        for name, condition in learned.vacuum_conditions().items()
-    )
-    # Each hybrid child owns its own switching function and activation.
-    # A shared parameter can enter different formulas in different tasks.
-    equations = tuple(
-        (
-            _component_key(leaf),
-            layer_operations(leaf),
-            getattr(leaf, "spin_mode", None),
-            tuple(getattr(leaf, "use_spin", None) or ()),
-            getattr(leaf, "use_amp_infer", False),
-        )
-        for leaf in leaves
     )
     # A hybrid can reuse a weight in several slots. The unique parameter
     # list alone cannot distinguish (A, A, B) from (A, B, A).
@@ -180,18 +206,15 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
     return (
         model.has_spin(),
         model_uses_bounded_neighbors(model),
-        type(desc),
-        equations,
+        _descriptor_key(desc),
         _component_key(fitting),
         parameters or (id(model),),
-        tuple(getattr(fitting, "remove_vaccum_contribution", None) or ()),
+        getattr(fitting, "zero_reference_mask", ()),
         fitting.vacuum_ref,
         fitting.needs_vacuum_descriptor(),
-        reference_conditions,
         id(learned.long_range),
         type(model),
         composition,
-        block_cutoffs,
         contact_clamps,
     )
 
@@ -223,11 +246,15 @@ def branch_buffer_paths(models: tuple[torch.nn.Module, ...]) -> frozenset[str]:
     )
 
 
-def task_buffers(
+def task_slots(
     model: torch.nn.Module,
+    *,
+    joint: bool,
     branch_paths: frozenset[str] = frozenset(),
-) -> tuple[TaskBuffer, ...]:
-    """Bind replaceable and branch-local tensors to their original module slots."""
+) -> tuple[StateSlot, ...]:
+    """Bind task-local buffers and all inputs of a joint derivative trace."""
+    if joint:
+        return module_slots(model)[0]
     result = []
     for path, module in model.named_modules():
         for name, _ in module.named_buffers(recurse=False, remove_duplicate=False):
@@ -237,36 +264,20 @@ def task_buffers(
                 or qualified in branch_paths
                 or (isinstance(module, ContactClampDP) and name in ("edges", "start"))
             ):
-                result.append(TaskBuffer(qualified, module, name))
+                result.append(StateSlot(qualified, module._buffers, name))
     return tuple(result)
 
 
-def task_buffer_values(buffers: tuple[TaskBuffer, ...]) -> tuple[torch.Tensor, ...]:
-    """Read the active branch after contact observation and bias updates."""
-    return tuple(buf.owner._buffers[buf.name] for buf in buffers)
-
-
-@contextmanager
-def _trace_task_buffers(
-    buffers: tuple[TaskBuffer, ...], values: tuple[torch.Tensor, ...]
-) -> Iterator[None]:
-    """Bind FX inputs to the same module slots that supply runtime values."""
-    originals = task_buffer_values(buffers)
-    try:
-        for buf, value in zip(buffers, values, strict=True):
-            buf.owner._buffers[buf.name] = value
-        yield
-    finally:
-        for buf, value in zip(buffers, originals, strict=True):
-            buf.owner._buffers[buf.name] = value
+task_values = slot_values
 
 
 @torch.inference_mode(False)
-def compile_graph(
+def model_program(
     model: torch.nn.Module,
     inputs: GraphInputs,
     *,
-    task_buffers: tuple[TaskBuffer, ...] = (),
+    slots: tuple[StateSlot, ...],
+    joint: bool,
     probes: torch.Tensor | None = None,
     n_global: torch.Tensor | None = None,
     compute_hessian: bool = False,
@@ -274,9 +285,10 @@ def compile_graph(
     topology_names: tuple[str, ...] | None = None,
     mesh_regime: str | None = None,
     request: frozenset[str] | None = None,
+    fields: OutputRequest | None = None,
     input_precision: torch.dtype | None = None,
-) -> torch.nn.Module:
-    """Trace a live model with independent frame, node and edge axes.
+) -> TensorProgram:
+    """Prepare a live model with independent frame, node and edge axes.
 
     The batch determines device, precision, optional fields and the derivative
     contract. A representative geometry keeps dynamic dimensions independent
@@ -288,8 +300,10 @@ def compile_graph(
         The task model in the mode to trace.
     inputs
         Graph fields bound to the current physical batch.
-    task_buffers
-        Per-task buffers promoted to FX placeholders.
+    slots
+        Task state promoted to FX placeholders.
+    joint
+        Whether to differentiate the original function before lowering.
     probes
         Coordinate directions with shape (N, 3, K) for projected derivatives.
     n_global
@@ -304,14 +318,22 @@ def compile_graph(
         PME regime determining the shape of the synthetic mesh.
     request
         Public fields selected before tracing the requested derivatives.
+    fields
+        Resolved physical derivative contract for this trace.
     input_precision
         Original coordinate precision for models that restore output dtypes.
     """
+    if fields is None:
+        fields = model.atomic_output_def().request(
+            request,
+            model_output_kind(model),
+            do_atomic_virial=do_atomic_virial,
+            magnetic=inputs.spin is not None,
+            second_derivatives=compute_hessian or probes is not None,
+        )
     geometry = inputs.graph
     trace_device = geometry.edge_vec.device
-    # Distinct task slots may alias in the first branch only. Independent
-    # views keep every FX placeholder live without copying tensor storage.
-    task_buf_vals_trace = tuple(t.detach() for t in task_buffer_values(task_buffers))
+    state = task_values(slots)
     if topology_names is None:
         topology_names = tuple(model.atomic_model.required_topologies())
     probe_count = 0 if probes is None else probes.shape[-1]
@@ -334,16 +356,9 @@ def compile_graph(
         want_charge_spin=inputs.charge_spin is not None,
         want_spin=inputs.spin is not None,
         topology_names=topology_names,
-        task_buffers=task_buf_vals_trace,
+        task_buffers=state,
         num_probes=probe_count,
         mesh_regime=mesh_regime,
-    )
-    # FX records casts, including those between position and edge precision.
-    graph_fields = tuple(
-        value.to(source.dtype) if value is not None and source is not None else None
-        for value, source in zip(
-            sample.inputs.tensor_args(), inputs.tensor_args(), strict=True
-        )
     )
     limit = selection.limit if selection is not None else None
     counts = None
@@ -355,11 +370,15 @@ def compile_graph(
         directions = geometry.edge_vec if probes is None else probes
         sample_directions = directions.new_ones((sample.coord.shape[0], 3, probe_count))
     arguments = GraphArguments(
-        graph_fields,
+        sample.inputs.tensor_args(),
         sample.topologies,
         n_global=counts,
         directions=sample_directions,
     )
+
+    preserve_holes = selection is not None and selection.preserve_holes
+    molecular = geometry.coord is not None
+    sorted_edges = geometry.destination_sorted
 
     def fn(
         *values: torch.Tensor | None,
@@ -367,9 +386,9 @@ def compile_graph(
         graph = GraphInputs.from_tensor_args(
             values[arguments.graph],
             limit=limit,
-            preserve_holes=selection is not None and selection.preserve_holes,
-            molecular=geometry.coord is not None,
-            destination_sorted=geometry.destination_sorted,
+            preserve_holes=preserve_holes,
+            molecular=molecular,
+            destination_sorted=sorted_edges,
         )
         topologies = unflatten_topologies(topology_names, values[arguments.topologies])
         probes = (
@@ -380,32 +399,25 @@ def compile_graph(
         n_global = (
             values[arguments.global_arg] if arguments.global_arg is not None else None
         )
-        with _trace_task_buffers(task_buffers, values[arguments.buffers]):
+        with bind_state(slots, values[arguments.state]):
             result = graph.evaluate(
                 model,
                 topologies,
                 probes,
                 request=request,
+                fields=fields,
                 do_atomic_virial=do_atomic_virial,
                 n_global=n_global,
                 input_precision=input_precision,
             )
             if compute_hessian:
-                product = result.pop("hvp").squeeze(-1)
-                if input_precision is not None:
-                    # A basis column has the precision of the Hessian it represents.
-                    name = get_hessian_name("energy")
-                    product = model._output_type_cast({name: product}, input_precision)[
-                        name
-                    ]
-                return result, product
+                return result, result.pop("hvp").squeeze(-1)
             return result
 
-    return compile_lower(
+    return TensorProgram(
         fn,
-        arguments.tensor_args(task_buf_vals_trace),
-        device=trace_device,
-        training=model.training,
+        arguments.tensor_args(state),
+        joint=joint,
         direction_arg=arguments.direction_arg if compute_hessian else None,
         bounded=selection is not None,
     )

@@ -9,6 +9,9 @@ from dataclasses import (
     dataclass,
     field,
 )
+from pathlib import (
+    Path,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -45,6 +48,9 @@ if TYPE_CHECKING:
     )
     from deepmd.data.sources import (
         TestSystem,
+    )
+    from deepmd.metrics.reduction import (
+        MetricTotal,
     )
 
 
@@ -126,7 +132,7 @@ class _ReadoutTester(ModelTester):
         data: TestSystem,
         test_data: dict[str, Any],
         context: ChunkContext,
-    ) -> dict[str, tuple[float, float]]:
+    ) -> dict[str, MetricTotal]:
         count = len(test_data["type"])
         mask = test_data.get("frame_mask")
         ref = test_data[self._target.key].reshape(count, self.width)
@@ -192,22 +198,28 @@ class NeuralTask:
 
         selection = data_selection(data, "test_data")
         systems = list(dict.fromkeys(selection.systems))
-        with DeepEval(self.checkpoint, head=self.head) as model:
-            if model.output_kind not in ("property", "ener"):
-                raise ValueError("Adaptation requires a property or energy model.")
+        with DeepEval(Path(self.checkpoint), head=self.head) as model:
+            if self.kind not in ("property", "ener") or model.output_kind != self.kind:
+                raise ValueError(
+                    f"Expected a {self.kind!r} task in {self.checkpoint!r}, "
+                    f"got {model.output_kind!r}."
+                )
             readout = model.output_def.readout(model.output_kind)
             if readout is None:
                 raise ValueError("Adaptation requires a frame-level prediction.")
             tester = _ReadoutTester(
                 predict=model.predict,
                 conditions=model_conditions(model),
-                uniform_charge_spin=model.requires_uniform_charge_spin,
                 label=readout.frame,
                 width=readout.field.size,
                 collect_arrays=include_arrays,
                 include_r2=include_r2,
             )
-            errors = tester.evaluate(systems, type_map=model.get_type_map()).metrics
+            errors = tester.evaluate(
+                systems,
+                type_map=model.get_type_map(),
+                uniform_charge_spin=model.requires_uniform_charge_spin,
+            ).metrics
 
         if not errors:
             raise ValueError(f"No unmasked frames to evaluate {tester.label!r}.")

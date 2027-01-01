@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Training options shared by input normalization and trainer construction."""
 
+import math
 from collections.abc import (
     Collection,
     Mapping,
@@ -8,14 +9,24 @@ from collections.abc import (
 from fractions import (
     Fraction,
 )
+from numbers import (
+    Integral,
+)
 from typing import (
     Any,
 )
 
+from deepmd.numeric import (
+    is_finite_number,
+)
+
+STEP_ALIASES = ("stop_batch", "num_step", "num_steps", "numb_step")
+EPOCH_ALIASES = ("num_epochs", "num_epoch", "numb_epochs")
 MODEL_PROB_POLICIES = ("native_size", "epoch_length")
 DEFAULT_MODEL_PROB_POLICY = MODEL_PROB_POLICIES[0]
 TASK_SAMPLING_MODES = ("synchronized", "independent")
 DEFAULT_FULL_VAL_START = 0.5
+ZERO_STAGES = (0, 1, 2, 3)
 
 
 def require_learning_rate(config: Mapping[str, Any]) -> None:
@@ -58,13 +69,25 @@ def task_sampling_mode(training: Mapping[str, Any], num_tasks: int) -> str:
     return mode
 
 
+def _task_budget(
+    training: Mapping[str, Any], key: str, tasks: Collection[str]
+) -> Mapping[str, Any] | None:
+    """An empty mapping requests the same defaults as an omitted option."""
+    values = training.get(key)
+    if values is None or (isinstance(values, Mapping) and not values):
+        return None
+    check_task_names(tasks, f"training.{key}", values)
+    return values
+
+
 def training_budget(
     training: Mapping[str, Any], *, multi_task: bool, tasks: Collection[str]
 ) -> str:
-    """Select the budget field without reading data or computing probabilities.
+    """Validate the budget before aligning task values with the sampling order.
 
     A named task uses per-task budgets even when it is the only task.
-    Empty per-task mappings represent omitted options.
+    Each budget must be a scalar. A length-one sequence would broadcast
+    against every task's epoch length when computing target steps.
     """
     validate_task_choices(training, len(tasks) if multi_task else 1)
     policy = training.get("model_prob_policy", DEFAULT_MODEL_PROB_POLICY)
@@ -76,27 +99,60 @@ def training_budget(
     field = "num_epoch_dict" if multi_task else "numb_epoch"
     if multi_task and training.get("numb_epoch") is not None:
         raise ValueError("Use training.num_epoch_dict for named tasks.")
-    epochs = training.get(field)
-    has_epochs = bool(epochs) if multi_task else epochs is not None
-    has_steps = training.get("numb_steps") is not None
-    if has_steps and has_epochs:
+    epochs = _task_budget(training, field, tasks) if multi_task else training.get(field)
+    steps = training.get("numb_steps")
+    if steps is not None and epochs is not None:
         raise ValueError(
             f"training.numb_steps and training.{field} are mutually exclusive."
         )
-    if not has_steps and not has_epochs:
+    if steps is None and epochs is None:
         raise ValueError(f"Either training.numb_steps or training.{field} must be set.")
+    if steps is not None and (
+        not isinstance(steps, Integral) or isinstance(steps, bool) or steps < 0
+    ):
+        raise ValueError("training.numb_steps must be a non-negative integer.")
 
-    if multi_task:
-        weights = training.get("model_prob")
-        if has_epochs and weights:
+    weights = _task_budget(training, "model_prob", tasks) if multi_task else None
+    if epochs is not None:
+        if weights is not None:
             raise ValueError(
                 "training.num_epoch_dict and training.model_prob are mutually exclusive."
             )
-        if has_epochs:
-            check_task_names(tasks, "training.num_epoch_dict", epochs)
-        if weights:
-            check_task_names(tasks, "training.model_prob", weights)
-    return field if has_epochs else "numb_steps"
+        for key, value in epochs.items() if multi_task else ((None, epochs),):
+            if not is_finite_number(value) or value <= 0:
+                name = f"{field}.{key}" if multi_task else field
+                raise ValueError(f"training.{name} must be finite and positive.")
+        return field
+    if weights is not None:
+        for key, value in weights.items():
+            if not is_finite_number(value) or value < 0:
+                raise ValueError(
+                    f"training.model_prob.{key} must be finite and non-negative."
+                )
+        total = sum(map(float, weights.values()))
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError("training.model_prob must have a finite, positive sum.")
+    return "numb_steps"
+
+
+def validate_zero_stage(stage: int) -> None:
+    """Validate the requested ZeRO stage before resolving the process count."""
+    if (
+        isinstance(stage, bool)
+        or not isinstance(stage, Integral)
+        or stage not in ZERO_STAGES
+    ):
+        raise ValueError(f"training.zero_stage must be 0, 1, 2, or 3, got {stage!r}")
+
+
+def tensorboard_frequency(training: Mapping[str, Any]) -> int:
+    """Resolve the write interval before opening a TensorBoard writer."""
+    interval = training.get("tensorboard_freq", 1)
+    if training.get("tensorboard") and (
+        isinstance(interval, bool) or not isinstance(interval, Integral) or interval < 1
+    ):
+        raise ValueError("training.tensorboard_freq must be a positive integer")
+    return interval
 
 
 def validate_ema_stage(zero_stage: int, *, enable_ema: bool) -> None:

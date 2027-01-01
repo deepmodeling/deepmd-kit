@@ -35,6 +35,16 @@ def test_nonzero_endpoint(tmp_path: Path) -> None:
     np.testing.assert_equal(PairTab.deserialize(record).serialize(), record)
 
 
+def test_flat_endpoint_reaches_zero_on_the_same_grid_step(tmp_path: Path) -> None:
+    """A two-step extension reaches zero at the first added knot in any units."""
+    for step in (1.0, 0.1, 0.03):
+        radii = np.arange(6) * step
+        path = tmp_path / f"pairs-{step}.txt"
+        np.savetxt(path, np.column_stack((radii, [3, 1, 1, 1, 1, 1])))
+        table = PairTab(str(path), 7 * step)
+        np.testing.assert_allclose(table.vdata[-1], [6 * step, 0.0], atol=1e-14)
+
+
 def test_decayed_and_mixed_endpoints(tmp_path: Path) -> None:
     """Fully decayed tables extend with zeros, while a live pair needs a spline."""
     decayed = np.vstack([TABLE[1:], [0.025, 0.0, 0.0, 0.0]])

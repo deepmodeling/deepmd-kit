@@ -10,6 +10,7 @@ from deepmd.components import (
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
+    xp_asarray_nodetach,
     xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
@@ -275,7 +276,8 @@ class TypeEmbedNet(NativeOP):
                 )
             )
         else:
-            backend_econf_tebd = xp.asarray(
+            backend_econf_tebd = xp_asarray_nodetach(
+                xp,
                 self.econf_tebd,
                 dtype=sample_array.dtype,
                 device=array_api_compat.device(sample_array),

@@ -40,6 +40,7 @@ from deepmd.execution.runtime.device import (
 )
 from deepmd.execution.runtime.policy import (
     BOOL_ENV_VALUES,
+    parse_boolean,
 )
 from deepmd.execution.runtime.precision import (
     hvp_method,
@@ -246,6 +247,13 @@ def _reference_library() -> torch.library.Library:
     return torch.library.Library("deepmd", "IMPL", "CPU")
 
 
+def native_atom_types(atype: torch.Tensor) -> torch.Tensor:
+    """Bind integer type indices for native graph and fitting operators."""
+    if atype.dtype not in (torch.int32, torch.int64):
+        raise TypeError(f"Expected int32 or int64 atom types, got {atype.dtype}")
+    return atype.long().contiguous()
+
+
 def bind_operator(
     name: str,
     fake: Callable[..., Any],
@@ -274,7 +282,7 @@ def bind_operator(
 
 def use_cute_infer() -> bool:
     """Select the optional CUTLASS CuTe-DSL value path for eager inference."""
-    if not BOOL_ENV_VALUES.get(kernel_setting("DP_CUTE_INFER").strip().lower()):
+    if not parse_boolean("DP_CUTE_INFER", kernel_setting("DP_CUTE_INFER")):
         return False
     if not is_nvidia(backend_device_type()):
         return False
@@ -289,7 +297,7 @@ def use_cute_infer() -> bool:
 
 def use_cutile_infer() -> bool:
     """Select the optional cuTile inference path for DPA4 and graph assembly."""
-    if not BOOL_ENV_VALUES.get(kernel_setting("DP_CUTILE_INFER").strip().lower()):
+    if not parse_boolean("DP_CUTILE_INFER", kernel_setting("DP_CUTILE_INFER")):
         return False
     if not is_nvidia(backend_device_type()):
         return False

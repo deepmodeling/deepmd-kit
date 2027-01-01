@@ -6,6 +6,8 @@ retains its weight in the softmax denominator. A compact full-neighborhood
 graph contains only the physical neighbors.
 """
 
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -16,9 +18,14 @@ from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    NeighborSelection,
     build_neighbor_graph,
     from_dense_quartet,
     graph_from_dense_quartet,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    mixed_slots,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
@@ -75,6 +82,23 @@ def _explicit_block(
     return values.reshape(atype.size, -1)
 
 
+def _ranked_from_quartet(
+    ext_coord: np.ndarray,
+    ext_atype: np.ndarray,
+    nlist: np.ndarray,
+    mapping: np.ndarray | None,
+) -> tuple[NeighborGraph, np.ndarray]:
+    graph, atype = graph_from_dense_quartet(ext_coord, ext_atype, nlist, mapping)
+    nf, nloc, nnei = nlist.shape
+    centers = ext_coord.reshape(nf, -1, 3)[:, :nloc, :].reshape(nf * nloc, 3)
+    ranked = dataclasses.replace(
+        graph,
+        selection=NeighborSelection(nnei, centers, None, preserve_holes=True),
+        destination_sorted=True,
+    )
+    return ranked, atype
+
+
 class TestGraphAttentionParity:
     def setup_method(self) -> None:
         rng = np.random.default_rng(GLOBAL_SEED)
@@ -94,12 +118,12 @@ class TestGraphAttentionParity:
             box=None,
         )
 
-    def _assert_static_features(self, dd: DescrptDPA1) -> None:
-        """The static graph and explicit list have identical padded pairs."""
+    def _assert_ranked_features(self, dd: DescrptDPA1) -> None:
+        """The ranked graph and explicit list have identical occupied and vacant slots."""
         ext_coord, ext_atype, mapping, nlist = self._quartet(dd)
         dense = dd.call(ext_coord, ext_atype, nlist, mapping)
-        graph, atype = graph_from_dense_quartet(ext_coord, ext_atype, nlist, mapping)
-        features = dd.call_graph(graph, atype, static_nnei=nlist.shape[2])
+        graph, atype = _ranked_from_quartet(ext_coord, ext_atype, nlist, mapping)
+        features = dd.call_graph(graph, atype)
         np.testing.assert_allclose(
             features.invariant,
             dense[0].reshape(atype.size, -1),
@@ -127,7 +151,7 @@ class TestGraphAttentionParity:
             (2, (20,), True, None, True, True),
         ],
     )
-    def test_static_graph(
+    def test_ranked_graph(
         self,
         attn_layer: int,
         sel: tuple[int],
@@ -137,8 +161,8 @@ class TestGraphAttentionParity:
         smooth: bool,
     ) -> None:
         dd = _make(attn_layer, dotr, smooth, normalize, temperature, sel)
-        assert dd.uses_graph_lower()
-        self._assert_static_features(dd)
+        assert dd.uses_full_neighbors()
+        self._assert_ranked_features(dd)
 
     def test_isolated_center_and_zero_projection(self) -> None:
         """A zero projection stays finite with one active key or no keys."""
@@ -162,10 +186,10 @@ class TestGraphAttentionParity:
         """The direction of a padding row remains zero in half precision."""
         dd = _make(2, dotr=True, normalize=True, precision="float16")
         coord, atype, mapping, nlist = self._quartet(dd)
-        graph, local = graph_from_dense_quartet(coord, atype, nlist, mapping)
+        graph, local = _ranked_from_quartet(coord, atype, nlist, mapping)
         with np.errstate(invalid="raise", divide="raise"):
             dense = dd.call(coord, atype, nlist, mapping)
-            features = dd.call_graph(graph, local, static_nnei=nlist.shape[2])
+            features = dd.call_graph(graph, local)
         assert np.isfinite(dense[0]).all()
         assert np.isfinite(features.invariant).all()
 
@@ -202,9 +226,12 @@ class TestGraphAttentionParity:
         np.testing.assert_allclose(actual * scale, expected, rtol=1e-12, atol=1e-12)
         slots = np.pad(neighbors, ((0, 0), (0, 0), (0, 19)), constant_values=-1)
         with_padding = _explicit_block(padded, coord, atype, slots)
-        static, types = graph_from_dense_quartet(coord, atype, slots, None)
+        ranked, types = _ranked_from_quartet(coord, atype, slots, None)
         fixed, _ = padded.se_atten.call_graph(
-            static, types, type_embedding=padded.type_embedding.call(), static_nnei=20
+            ranked,
+            types,
+            type_embedding=padded.type_embedding.call(),
+            slots=mixed_slots(ranked, types.size),
         )
         np.testing.assert_allclose(fixed, with_padding, rtol=1e-12, atol=1e-12)
         assert np.max(np.abs(actual - with_padding)) > 1e-9
@@ -218,12 +245,12 @@ class TestGraphAttentionParity:
         blk = dd.se_atten
         ext_coord, ext_atype, mapping, nlist = self._quartet(dd)
         tebd = dd.type_embedding.call()
-        ng = from_dense_quartet(ext_coord, nlist, mapping, compact=False)
+        ng, local_types = _ranked_from_quartet(ext_coord, ext_atype, nlist, mapping)
         ref = blk.call_graph(
             ng,
-            np.reshape(ext_atype, (-1,)),
+            local_types,
             type_embedding=tebd,
-            static_nnei=nlist.shape[2],
+            slots=mixed_slots(ng, local_types.size),
         )
         ng_t = from_dense_quartet(
             torch.from_numpy(ext_coord),
@@ -231,12 +258,22 @@ class TestGraphAttentionParity:
             torch.from_numpy(mapping),
             compact=False,
         )
+        nf, nloc, nnei = nlist.shape
+        centers_t = torch.from_numpy(
+            ext_coord.reshape(nf, -1, 3)[:, :nloc, :].reshape(nf * nloc, 3)
+        )
+        ng_t = dataclasses.replace(
+            ng_t,
+            selection=NeighborSelection(nnei, centers_t, None, preserve_holes=True),
+            destination_sorted=True,
+        )
         tensor_model = TorchDPA1.deserialize(dd.serialize()).cpu()
+        types_t = torch.from_numpy(local_types)
         out = tensor_model.se_atten.call_graph(
             ng_t,
-            torch.from_numpy(np.reshape(ext_atype, (-1,))),
+            types_t,
             type_embedding=tensor_model.type_embedding(),
-            static_nnei=nlist.shape[2],
+            slots=mixed_slots(ng_t, types_t.numel()),
         )
         for actual, expected in zip(out, ref, strict=True):
             torch.testing.assert_close(
@@ -244,7 +281,7 @@ class TestGraphAttentionParity:
             )
 
     def test_se_atten_v2_graph_equals_dense(self) -> None:
-        """The stripped descriptor preserves smooth attention on a padded graph."""
+        """The stripped descriptor preserves smooth attention on a ranked graph."""
         from deepmd.dpmodel.descriptor.se_atten_v2 import (
             DescrptSeAttenV2,
         )
@@ -252,8 +289,8 @@ class TestGraphAttentionParity:
         dd = DescrptSeAttenV2(
             rcut=4.0, rcut_smth=0.5, sel=[20], ntypes=2, attn_layer=2, seed=GLOBAL_SEED
         )
-        assert dd.uses_graph_lower()
-        self._assert_static_features(dd)
+        assert dd.uses_full_neighbors()
+        self._assert_ranked_features(dd)
 
     def test_full_attention_uses_neighbors_beyond_sel(self) -> None:
         """Every atom of this cluster has five neighbors, while sel retains two."""

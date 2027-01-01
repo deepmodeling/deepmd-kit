@@ -46,36 +46,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def can_auto_compress(model: BaseModel) -> bool:
-    """Select stat-free compression only when both snapshot and export are supported."""
-    from deepmd.execution.contract import (
-        ModelParts,
-    )
-
-    if model.compression_needs_min_nbor_dist():
-        return False
-    parts = ModelParts.resolve(model.atomic_model)
-    if parts is None:
-        return False
-    # A descriptor without a statistics pass need not implement compression.
-    descriptor = parts.learned.descriptor
-    check = getattr(descriptor, "auto_compression_ineligibility_reason", None)
-    if check is None or getattr(descriptor, "compress", False):
-        return False
-    from deepmd.export.snapshot import (
-        compressed_export_unsupported_reason,
-    )
-
-    reason = compressed_export_unsupported_reason(model) or check()
-    if reason is not None:
-        log.warning(
-            "Automatic compression is unavailable: %s Freezing without compression.",
-            reason,
-        )
-        return False
-    return True
-
-
 def _check_tabulation(output: str, training_script: str | None, stride: float) -> None:
     if not math.isfinite(stride) or stride <= 0:
         raise ValueError(f"Expected a finite positive table stride, got {stride!r}.")
@@ -151,7 +121,16 @@ def compress_file(
         read_archive,
     )
 
-    model_dict = read_archive(source).model_record()
+    archive = read_archive(source)
+    # A compiled program can exchange features itself. Its destination
+    # layout may need a companion program for the same operation.
+    single_domain = (
+        source.endswith(".pt2")
+        and archive.metadata.get("has_comm_artifact") is False
+        and archive.metadata.get("graph_main_halo") is False
+    )
+    model_dict = archive.model_record()
+    del archive
     model = deserialize_export_model(
         model_dict, restore_network=bool(model_dict.get("auxiliary_tables"))
     )
@@ -164,6 +143,7 @@ def compress_file(
         training_script=training_script,
         model_def_script=model_dict.get("model_def_script"),
         do_atomic_virial=model_dict["do_atomic_virial"],
+        with_comm=not single_domain,
         recompute_min_nbor_dist=recompute_min_nbor_dist,
     )
 
@@ -239,12 +219,16 @@ def compress_model(
     from deepmd.export.serialization import (
         export_model_record,
     )
+    from deepmd.export.snapshot import (
+        resolve_lower_request,
+    )
 
     # === Step 1. Resolve the domain required by the compression tables. ===
     output = resolve_export_path(output)
+    layout, force_bounded = resolve_lower_request(lower_kind)
     _check_tabulation(output, training_script, stride)
     source_features = model_supports_embedding(model)
-    if lower_kind == "nlist":
+    if force_bounded:
         model.restore_neighborhood(bounded=True)
     model.atomic_model.check_compression_features()
     model.min_nbor_dist = _resolve_min_nbor_dist(
@@ -287,7 +271,7 @@ def compress_model(
         output,
         compressed,
         do_atomic_virial=do_atomic_virial,
-        lower_kind=lower_kind,
+        lower_kind=layout,
         with_comm=with_comm,
     )
     log.info("Compressed model saved to %s", output)

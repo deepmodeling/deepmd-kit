@@ -318,11 +318,8 @@ def test_unregistered_force_keeps_mask_and_atom_axes(tmp_path: Path) -> None:
             txn.put(format(index, "012d").encode(), msgpack.packb(frame))
 
     with closing(LmdbDataReader(path, ["O", "H"], batch_size=3)) as reader:
-        reader.add_data_requirements(
-            [DataRequirementItem("energy", 1)], select_fields=True
-        )
         for order in ([0, 1, 2], [2, 1, 0]):
-            batch = reader.decode_batch(order, include_undeclared=True)
+            batch = reader.decode_batch(order)
             labeled = np.asarray(order) == 0
             np.testing.assert_array_equal(batch["find_force"], labeled)
             np.testing.assert_array_equal(

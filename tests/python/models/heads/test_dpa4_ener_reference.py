@@ -49,7 +49,7 @@ class TestGuards:
 
 
 def test_auto_neuron() -> None:
-    """Each zero width rounds the effective GLU input width up to a multiple of 32."""
+    """For effective input width d, a zero entry rounds 8d/3 up to a multiple of 32."""
     assert make_fitting(neuron=None).neuron == [32]
     assert make_fitting(neuron=[16, 0], numb_fparam=1).neuron == [16, 64]
 

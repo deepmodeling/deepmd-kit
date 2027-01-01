@@ -172,6 +172,50 @@ def test_so2_cross_grid_roundtrip_and_masked_inertness(overrides: dict) -> None:
     )
 
 
+EDGE_GRID = {
+    "lmax": 4,
+    "mmax": 4,
+    "channels": 1,
+    "coefficient_layout": "m_major",
+    "layout": "fndc",
+    "mode": "self",
+    "op_type": "glu",
+    "precision": "float64",
+    "trainable": False,
+    "seed": 33,
+}
+
+
+@pytest.mark.parametrize("size", [None, 12 * 14, 14 * 14])
+def test_flat_record_retains_the_edge_quadrature(size: int | None) -> None:
+    """An unlabelled order-four edge grid uses twelve azimuths."""
+    from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import (
+        S2GridNet,
+    )
+
+    conv, _ = _build_conv(
+        lmax=4, mmax=4, channels=1, s2_activation=True, lebedev_quadrature=False
+    )
+    record = conv.serialize()
+    key = "non_linearities.0.projector.grid_size"
+    if size is None:
+        record["@variables"].pop(key)
+    else:
+        record["@variables"][key] = np.asarray(size)
+    restored = DPSO2Conv.deserialize(record)
+    expected_size = size or 12 * 14
+    assert restored.serialize()["@variables"][key] == expected_size
+    expected = S2GridNet(
+        **EDGE_GRID,
+        grid_resolution_list=[expected_size // 14, 14],
+    )
+    x = np.zeros((1, 1, 25, 2))
+    x[0, 0, -1, :] = 1.0
+    np.testing.assert_allclose(
+        restored.non_linearities[0](x), expected(x), rtol=1e-12, atol=1e-14
+    )
+
+
 def test_state_dict_retains_the_edge_quadrature() -> None:
     """Loading a degree-four edge grid preserves its sampled product."""
     import torch
@@ -180,26 +224,22 @@ def test_state_dict_retains_the_edge_quadrature() -> None:
         S2GridNet,
     )
 
-    options = {
-        "lmax": 4,
-        "mmax": 4,
-        "channels": 1,
-        "coefficient_layout": "m_major",
-        "layout": "fndc",
-        "mode": "self",
-        "op_type": "glu",
-        "precision": "float64",
-        "trainable": False,
-        "seed": 33,
-    }
-    grid = S2GridNet(**options).cpu()
-    sampled = S2GridNet(**options, grid_resolution_list=[12, 14]).cpu()
+    grid = S2GridNet(**EDGE_GRID).cpu().eval()
+    sampled = S2GridNet(**EDGE_GRID, grid_resolution_list=[12, 14]).cpu().eval()
     x = torch.zeros(1, 1, 25, 2, dtype=torch.float64)
     x[0, 0, -1, :] = 1.0
+    x.requires_grad_()
     expected = sampled(x)
     assert (expected - grid(x)).abs().max() > 1e-3
+    with torch.inference_mode():
+        grid.load_state_dict(sampled.state_dict())
+    assert not grid.projector.training
+    actual = grid(x)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), x), torch.autograd.grad(expected.sum(), x)
+    )
     grid.load_state_dict(sampled.state_dict())
-    torch.testing.assert_close(grid(x), expected)
 
 
 def _torch_edge_cache(cache: EdgeCache, dtype: Any) -> EdgeCache:

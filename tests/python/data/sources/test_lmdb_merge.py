@@ -194,6 +194,8 @@ def test_merge_label_availability(
             "Expected integer entries in LMDB frame_system_ids",
         ),
         ({"type_map": ["O", ""]}, "Invalid LMDB type_map"),
+        ({"type_map": []}, "Invalid LMDB type_map"),
+        ({"type_map": ["O", "O"]}, "Invalid LMDB type_map"),
     ],
 )
 def test_invalid_source_metadata(tmp_path: Path, patch: dict, reason: str) -> None:
@@ -206,6 +208,18 @@ def test_invalid_source_metadata(tmp_path: Path, patch: dict, reason: str) -> No
     with pytest.raises(ValueError, match=reason):
         LmdbIndex.read(src)
     assert not storage._is_lmdb_open(src)
+
+
+def test_untyped_frames_require_a_model_map(tmp_path: Path) -> None:
+    meta = {"nframes": 1, "frame_idx_fmt": "012d"}
+    src = write_lmdb(tmp_path / "source", meta, [water_frame(2)])
+    with closing(LmdbDataReader(src, ["O", "H"])) as reader:
+        np.testing.assert_array_equal(reader[0]["natoms"], [2, 2, 1, 1])
+    for reader_type in (LmdbDataReader, LmdbTestData):
+        with pytest.raises(ValueError, match=r"system_info\.natoms"):
+            reader_type(src, None)
+    with pytest.raises(ValueError, match=r"system_info\.natoms"):
+        merge_lmdb([src], str(tmp_path / "merged"))
 
 
 def test_invalid_source_precedes_output_staging(

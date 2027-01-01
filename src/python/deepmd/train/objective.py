@@ -39,6 +39,9 @@ if TYPE_CHECKING:
     from deepmd.execution.programs.executor import (
         ModelExecutor,
     )
+    from deepmd.execution.programs.training import (
+        TrainingPlan,
+    )
     from deepmd.train.tasks import (
         TrainingTask,
     )
@@ -53,19 +56,27 @@ def forward_hessian_objective(
     *,
     executor: ModelExecutor | None = None,
     request: frozenset[str] | None = None,
+    training_plan: TrainingPlan | None = None,
 ) -> dict[str, torch.Tensor]:
     """Evaluate the center targets and either a full Hessian or its projections."""
+    if request is None and training_plan is not None:
+        request = training_plan.request
     if config is None:
         if "hessian" not in labels:
             raise ValueError("Full Hessian training requires a hessian label")
         return forward_graph(
-            model, executor=executor, request=request, compute_hessian=True, **inputs
+            model,
+            executor=executor,
+            request=request,
+            training_plan=training_plan,
+            compute_hessian=True,
+            **inputs,
         )
 
     probes = labels["hvp_probe"]
-    if inputs["do_atomic_virial"]:
+    if inputs.get("do_atomic_virial", False):
         raise ValueError("HVP training supports frame virials only")
-    tensors = {**inputs, "executor": executor}
+    tensors = {**inputs, "executor": executor, "training_plan": training_plan}
     coord = tensors.pop("coord").detach()
     if probes.shape != (*inputs["atype"].shape, 3, config.num_probes):
         raise ValueError("loss.hvp expects one (3, num_probes) tensor per atom")
@@ -84,7 +95,7 @@ def forward_hessian_objective(
 
 
 class TrainingObjective(ModelState):
-    """Evaluate a task and return its loss, detached metrics and validation masks."""
+    """Evaluate a task and return its loss, detached metrics and optional site masks."""
 
     def __init__(
         self,
@@ -121,23 +132,26 @@ class TrainingObjective(ModelState):
         grid: torch.Tensor | None = None,
         n_node: torch.Tensor | None = None,
         prepared_batch: BatchGraph | None = None,
+        return_masks: bool = False,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
         task = self.tasks[task_key]
         model, objective = task.model, task.loss
         executor, request = task.executor, objective.required_outputs
+        atomic_virial = do_atomic_virial or (
+            request is not None and "atom_virial" in request
+        )
         # Geometry leaves belong to the model evaluation. The batch remains
         # detached so that FSDP can reshard after the force-loss backward.
         input_dict = {
             "coord": coord,
             "atype": atype,
             "box": box,
-            "do_atomic_virial": do_atomic_virial,
+            "do_atomic_virial": atomic_virial,
             "fparam": fparam,
             "aparam": aparam,
             "charge_spin": charge_spin,
             "n_node": n_node,
             "prepared_batch": prepared_batch,
-            "training_plan": task.training_plan,
         }
         if model.has_spin():
             input_dict["spin"] = spin
@@ -158,10 +172,15 @@ class TrainingObjective(ModelState):
                     objective.hvp,
                     executor=executor,
                     request=request,
+                    training_plan=task.training_plan,
                 )
             else:
                 prediction = forward_graph(
-                    model, **input_dict, request=request, executor=executor
+                    model,
+                    **input_dict,
+                    request=request,
+                    executor=executor,
+                    training_plan=task.training_plan,
                 )
             if spin is not None:
                 # Custom objectives receive the input moments alongside the
@@ -174,9 +193,9 @@ class TrainingObjective(ModelState):
             for key, value in metrics.items()
         }
         masks = None
-        if not self.training:
+        if return_masks:
             masks = {
-                key: prediction[key]
+                key: prediction[key].detach()
                 for key in ("mask", "mask_mag")
                 if key in prediction
             }

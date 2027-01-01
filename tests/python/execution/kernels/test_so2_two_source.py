@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     compact_degree_kernel_size,
 )
 from deepmd.execution.descriptors.dpa4_nn.so2 import (
@@ -30,9 +30,6 @@ from deepmd.execution.descriptors.dpa4_nn.so2 import (
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
     op_available,
-)
-from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
-    TRITON_AVAILABLE,
 )
 from deepmd.execution.kernels.dpa4.topology import (
     edge_csr,
@@ -55,10 +52,7 @@ from .so2 import (
     _ValuePathCase,
 )
 
-requires_triton = pytest.mark.skipif(
-    not is_nvidia(backend_device_type()) or not TRITON_AVAILABLE,
-    reason="CUDA and Triton are required",
-)
+requires_triton = pytest.mark.usefixtures("triton_device")
 
 
 @pytest.mark.skipif(not is_nvidia(backend_device_type()), reason="Requires CUDA")
@@ -108,14 +102,13 @@ def test_endpoint_sum_matches_one_sided_operator(amp: bool) -> None:
 
 
 @pytest.mark.usefixtures("portable_baseline")
-@pytest.mark.parametrize(
-    "device",
-    ["cpu", pytest.param("cuda", marks=requires_triton)],
-)
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_two_source_projection_and_destination_operand(
-    monkeypatch: pytest.MonkeyPatch, device: str
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, device: str
 ) -> None:
     """Standalone and preprojected convolutions use the same endpoint maps."""
+    if device == "cuda":
+        request.getfixturevalue("triton_device")
     from dataclasses import (
         replace,
     )
@@ -367,6 +360,61 @@ def test_dual_rotate_mix_matches_the_definition_through_second_order(
     )
 
 
+@pytest.mark.parametrize(
+    ("device", "block"),
+    [
+        pytest.param("cpu", None, marks=pytest.mark.cpu_ci),
+        ("cuda", None),
+        ("cuda", (4, 2, 1)),
+    ],
+)
+def test_rotate_mix_basis_cancellation(
+    device: str, block: tuple[int, int, int] | None, request: pytest.FixtureRequest
+) -> None:
+    """A small representable residual survives endpoint and second-order sums."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_rotate_mix import (
+        _rotate_mix_op,
+    )
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_configs import (
+        _TABLES,
+    )
+
+    if device == "cuda":
+        request.getfixturevalue("triton_device")
+        request.getfixturevalue("native_bf16")
+
+    # Only the scalar degree contributes. A BF16 sum rounds 1 + 2**-9 to 1.
+    small = 2.0**-9
+    x = torch.zeros(2, 4, 128, device=device, dtype=torch.bfloat16)
+    x[0, 0], x[1, 0] = 1, -1
+    destination = torch.zeros_like(x)
+    destination[0, 0] = small
+    edge = torch.arange(2, device=device)
+    csr = edge_csr(edge, 2)
+    wigner = torch.eye(4, device=device, dtype=x.dtype).repeat(2, 1, 1)
+    kernel = x.new_zeros(2, 5)
+    kernel[:, 0] = 1
+    basis = x.new_ones(128, requires_grad=True)
+    leaves = (x.requires_grad_(), wigner.requires_grad_(), kernel.requires_grad_())
+
+    with (
+        _TABLES.trial("rotate_mix_bwd_block", (128, 1), x.device) as install,
+        torch.autocast("cpu", dtype=torch.bfloat16, enabled=device == "cpu"),
+    ):
+        install(block)
+        out = _rotate_mix_op(
+            x, edge, *csr, wigner, kernel, basis, 1, 1, 1, destination, edge, *csr
+        )
+        first = torch.autograd.grad(out.sum(), (*leaves, basis), create_graph=True)
+        # The three substitutions contribute 1, 2**-9 and -1, respectively.
+        hx, hw, hk = (torch.zeros_like(v) for v in leaves)
+        hx[0, 0], hw[1, 0, 0], hk[1, 0] = 1, -small, 1
+        (second,) = torch.autograd.grad(first[:3], basis, (hx, hw, hk))
+    expected = torch.full_like(basis, small)
+    torch.testing.assert_close(first[3], expected, atol=0, rtol=0)
+    torch.testing.assert_close(second, expected, atol=0, rtol=0)
+
+
 @requires_triton
 def test_dual_rotate_mix_is_one_launch_per_direction(
     monkeypatch: pytest.MonkeyPatch,
@@ -434,6 +482,7 @@ def test_dual_rotate_mix_is_one_launch_per_direction(
 
 
 @requires_triton
+@pytest.mark.usefixtures("native_bf16")
 @pytest.mark.parametrize("block", [False, True])
 def test_repeated_source_rotation_gradient(block: bool) -> None:
     """Identity rotations preserve the edge count in both derivative orders."""
@@ -481,6 +530,45 @@ def test_one_sided_rotate_mix_repeated_sources() -> None:
         second = torch.autograd.grad(first[1].sum(), x)
         results.append((value, *first, *second))
     torch.testing.assert_close(*results, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("cpu", marks=pytest.mark.cpu_ci), "cuda"]
+)
+def test_radial_mix_basis_cancellation(
+    device: str, request: pytest.FixtureRequest
+) -> None:
+    """Channel gradients retain residuals of both the degree sum and the product."""
+    if device == "cuda":
+        request.getfixturevalue("triton_device")
+        request.getfixturevalue("native_bf16")
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.radial_mix import (
+        radial_mix_block,
+    )
+
+    # The two edges contribute (1 + 2**-9) - 1 in one channel and
+    # (1 + 2**-7)**2 - (1 + 2**-6) in the other. Both residuals are exact.
+    kernel = torch.zeros((2, 5, 1), device=device, dtype=torch.bfloat16)
+    kernel[:, 0] = 1
+    kernel[0, 1] = 2.0**-9
+    x = kernel.new_zeros((2, 4, 2))
+    x[:, 0] = 1
+    x[0, 0, 1] += 2.0**-7
+    g = torch.zeros_like(x)
+    g[0, 0, 0], g[0, 1, 0], g[1, 0, 0] = 1, 1, -1
+    g[0, 0, 1], g[1, 0, 1] = 1 + 2.0**-7, -1 - 2.0**-6
+    basis = kernel.new_ones((1, 2), requires_grad=True)
+    with torch.autocast(device, dtype=torch.bfloat16):
+        out = radial_mix_block(kernel.requires_grad_(), x.requires_grad_(), basis, 1)
+        dk, dx, first = torch.autograd.grad(
+            out, (kernel, x, basis), g, create_graph=True
+        )
+        # Differentiating in either input's own direction reproduces the
+        # basis gradient by trilinearity.
+        (second,) = torch.autograd.grad((dk, dx), basis, (kernel.detach(), x.detach()))
+    expected = basis.new_tensor([[2.0**-9, 2.0**-14]])
+    torch.testing.assert_close(first, expected, atol=0, rtol=0)
+    torch.testing.assert_close(second, 2 * expected, atol=0, rtol=0)
 
 
 @requires_triton
@@ -537,9 +625,9 @@ def test_single_source_fake_omits_optional_destination() -> None:
             runs,
             radial,
             basis,
-            None,
-            None,
-            None,
+            x.new_zeros(32, 1),
+            x.new_zeros(1),
+            x.new_ones(1, 32),
             weight,
             weight,
             gate,
@@ -558,11 +646,28 @@ def test_single_source_fake_omits_optional_destination() -> None:
             None,
             *config,
             keep_state,
-            False,
+            keep_state,
         )
         assert grad[0].shape == x.shape
         assert grad[-1].numel() == 0
         adjoint = torch.autograd.grad(grad[0].sum(), upstream) if keep_state else ()
+        # An inactive competition head has no parameter derivatives even
+        # when its tensors accompany the ordinary mixing weights.
+        assert all(grad[i].numel() == 0 for i in (4, 5, 14))
+        if keep_state:
+            second = torch.ops.deepmd.sezm_so2_value_bwd2(
+                x,
+                None,
+                None,
+                upstream,
+                *inputs,
+                output[4],
+                output[1],
+                output[3],
+                *grad[9:14],
+                *config,
+            )
+            assert all(second[i].numel() == 0 for i in (5, 6, 7))
         return (*output, *grad, *adjoint)
 
     for keep in (False, True):

@@ -133,15 +133,17 @@ def test_mixed_elements_and_labels(tmp_path: Path) -> None:
     for invalid in (["C N", "H", "O"], ["O", "H", "H"]):
         with pytest.raises(DPADataError, match="distinct element names"):
             smiles_to_npy(data, output_dir=output, type_map=invalid, overwrite=True)
-    systems = load_data(result.train_systems + result.valid_systems)
-    ids = load_labels(systems, "stru_id")
+    paths = result.train_systems + result.valid_systems
+    systems = load_data(paths)
+    row_ids = [np.load(Path(path) / "set.000/stru_id.npy").ravel() for path in paths]
+    ids = np.concatenate(row_ids)
     np.testing.assert_array_equal(np.sort(ids), rows)
     np.testing.assert_array_equal(load_labels(systems, "Property"), ids + 0.5)
-    for system in systems:
+    for system, frame_ids in zip(systems, row_ids, strict=True):
         assert system.data["atom_names"] == names
         xyz, boxes, types = system_inputs(system)
         assert boxes is None
-        for frame, row in enumerate(load_labels([system], "stru_id")):
+        for frame, row in enumerate(frame_ids):
             order = np.argsort(
                 [names.index(symbol) for symbol in symbols[row]], kind="stable"
             )

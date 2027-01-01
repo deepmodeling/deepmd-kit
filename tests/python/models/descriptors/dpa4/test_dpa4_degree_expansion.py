@@ -12,6 +12,9 @@ from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     expand_degree_axis,
     map_degree_idx,
 )
+from deepmd.dpmodel.descriptor.dpa4_nn.norm import (
+    ReducedEquivariantRMSNorm,
+)
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     DynamicRadialDegreeMixer,
 )
@@ -58,6 +61,12 @@ def test_degree_expansion_matches_index_map(
     [
         (GatedActivation(lmax=2, mmax=1, channels=2), "expand_index"),
         (
+            ReducedEquivariantRMSNorm(
+                lmax=2, mmax=1, channels=2, degree_index_m=build_m_major_l_index(2, 1)
+            ),
+            "degree_index_m",
+        ),
+        (
             SO3Linear(lmax=2, in_channels=2, out_channels=2, seed=3, trainable=True),
             "expand_index",
         ),
@@ -70,7 +79,11 @@ def test_degree_expansion_matches_index_map(
     ],
 )
 def test_rejects_inconsistent_serialized_layout(
-    layer: GatedActivation | SO3Linear | DynamicRadialDegreeMixer, key: str
+    layer: GatedActivation
+    | SO3Linear
+    | DynamicRadialDegreeMixer
+    | ReducedEquivariantRMSNorm,
+    key: str,
 ) -> None:
     """Stored structural indices must describe the configured coefficient order."""
     data = layer.serialize()

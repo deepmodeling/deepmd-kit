@@ -9,6 +9,9 @@ from __future__ import (
     annotations,
 )
 
+from typing import (
+    TYPE_CHECKING,
+)
 from unittest.mock import (
     Mock,
     patch,
@@ -17,6 +20,14 @@ from unittest.mock import (
 import numpy as np
 import pytest
 import torch
+from torch.fx.experimental.proxy_tensor import (
+    make_fx,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
 
 from deepmd.execution.descriptors.dpa4 import (
     DescrptDPA4,
@@ -27,6 +38,9 @@ from deepmd.execution.descriptors.dpa4_nn.activation import (
 from deepmd.execution.descriptors.dpa4_nn.grid_net import (
     SO3GridNet,
 )
+from deepmd.execution.descriptors.dpa4_nn.norm import (
+    EquivariantRMSNorm,
+)
 from deepmd.execution.descriptors.dpa4_nn.so2 import (
     DynamicRadialDegreeMixer,
     SO2Convolution,
@@ -35,6 +49,7 @@ from deepmd.execution.descriptors.dpa4_nn.so2 import (
 from deepmd.execution.kernels.dispatch import (
     cuda_train_enabled,
     cuda_train_level,
+    set_dpa4_export_device,
     triton_available,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
@@ -54,6 +69,7 @@ from deepmd.execution.runtime.device import (
 )
 from deepmd.execution.runtime.precision import (
     active_triton_level,
+    hvp_scope,
     precision_scope,
 )
 from deepmd.execution.runtime.target import (
@@ -109,7 +125,38 @@ def test_training_levels(monkeypatch: pytest.MonkeyPatch) -> None:
         cuda_train_level()
 
 
-@pytest.mark.usefixtures("cpu_policy")
+def _four_atom_inputs(
+    precision: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dtype = torch.float64 if precision == "float64" else torch.float32
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.2, 0.3, -0.4], [-0.8, 1.1, 0.5], [0.5, -1.0, 1.2]]],
+        dtype=dtype,
+    )
+    atype = torch.tensor([[0, 1, 0, 1]], dtype=torch.int64)
+    nlist = torch.tensor(
+        [[[1, 2, 3, -1], [0, 2, 3, -1], [0, 1, 3, -1], [0, 1, 2, -1]]],
+        dtype=torch.int64,
+    )
+    return coord, atype, nlist
+
+
+def _traced_triton_ops(
+    fn: Callable[..., torch.Tensor], *inputs: torch.Tensor
+) -> set[str]:
+    """Return Triton operator targets emitted when fake-tracing a CPU callable."""
+    graph = make_fx(
+        fn,
+        tracing_mode="fake",
+        _allow_non_fake_inputs=True,
+    )(*inputs)
+    return {
+        str(node.target)
+        for node in graph.graph.nodes
+        if str(node.target).startswith("sezm_triton.")
+    }
+
+
 @pytest.mark.parametrize(
     ("train_level", "infer_level"),
     [(0, 0), (1, 0), (0, 1)],
@@ -117,60 +164,145 @@ def test_training_levels(monkeypatch: pytest.MonkeyPatch) -> None:
 )
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_triton_mode_gate_binds_each_stage(
-    monkeypatch: pytest.MonkeyPatch, train_level: int, infer_level: int, precision: str
+    monkeypatch: pytest.MonkeyPatch,
+    nvidia_target: torch.device,
+    train_level: int,
+    infer_level: int,
+    precision: str,
 ) -> None:
-    """Each Triton gate binds every supported stage for only its own mode."""
+    """Each Triton gate dispatches supported stages only in its own mode."""
     monkeypatch.setenv("DP_TRITON_TRAIN", str(train_level))
     monkeypatch.setenv("DP_TRITON_INFER", str(infer_level))
     requested = bool(train_level or infer_level)
     descriptor = kernel_descriptor(2, [20], 4.0, precision=precision)
-    convolutions = [
-        module for module in descriptor.modules() if isinstance(module, SO2Convolution)
-    ]
-    assert convolutions
+    assert any(isinstance(m, SO2Convolution) for m in descriptor.modules())
 
-    for conv in convolutions:
-        assert conv.triton_train_level == train_level
-        assert conv.triton_infer_level == infer_level
-        # Rotation and flash wrappers retain their eager implementations when
-        # Triton is unavailable, so their binding follows the mode gates alone.
-        assert (conv._rotate_to_local_fn is not None) is requested
-        assert (conv._rotate_back_fn is not None) is requested
-        assert (conv._flash_atten_fn is not None) is bool(infer_level)
-        assert (conv._flash_atten_train_fn is not None) is bool(train_level)
-        # Segment softmax uses fp32 accumulation and preserves fp64 compute
-        # through the descriptor's reference path.
-        assert (conv._segment_softmax_fn is not None) is (
-            requested and TRITON_AVAILABLE and precision == "float32"
-        )
-        # The rotate-mix front end is bound by a profitability bound on the
-        # hidden width, which this narrow block sits below.
-        assert conv._triton_rotate_mix is None
-        # The CUDA gate is off, so the value stream stays on the stages.
-        assert conv._cuda_value_train is None
-
-    for module in descriptor.modules():
-        if isinstance(module, SO2Linear):
-            assert module._block_diag_gemm is None
-        if isinstance(module, DynamicRadialDegreeMixer):
-            # The callable contains its eager fallback, so construction binds it
-            # whenever either mode requests the stage.
-            assert (module._radial_mix_block is not None) is requested
-        if isinstance(module, GatedActivation):
-            assert module.triton_train_level == train_level
-            assert module.triton_infer_level == infer_level
-
-    # A shared binding is only a construction-time capability. Runtime dispatch
-    # follows the active module mode, so the opposite gate remains disabled.
     for mode, active_level in ((True, train_level), (False, infer_level)):
         descriptor.train(mode)
         for module in descriptor.modules():
             if isinstance(
-                module, (SO2Convolution, SO2Linear, DynamicRadialDegreeMixer)
+                module,
+                (SO2Convolution, SO2Linear, DynamicRadialDegreeMixer, GatedActivation),
             ):
                 assert active_triton_level(module) == active_level
-            if isinstance(module, SO2Convolution):
-                assert module._rotation_active() is bool(active_level)
+
+    inputs = _four_atom_inputs(precision)
+    set_dpa4_export_device(descriptor, nvidia_target)
+    if not requested:
+        descriptor.eval()
+        assert (
+            _traced_triton_ops(lambda c, a, n: descriptor(c, a, n)[0], *inputs) == set()
+        )
+        return
+
+    active_mode = bool(train_level)
+    descriptor.train(active_mode)
+    expected = {
+        "sezm_triton.rotate_to_local_block.default",
+        "sezm_triton.radial_mix_block.default",
+        "sezm_triton.gated_act.default",
+        "sezm_triton.flash_atten_aggregate.default",
+    }
+    if TRITON_AVAILABLE and precision == "float32":
+        expected.add("sezm_triton.segment_softmax.default")
+    if not active_mode:
+        expected.add("sezm_triton.wigner_monomials.default")
+    assert (
+        _traced_triton_ops(lambda c, a, n: descriptor(c, a, n)[0], *inputs) == expected
+    )
+
+    descriptor.train(not active_mode)
+    assert _traced_triton_ops(lambda c, a, n: descriptor(c, a, n)[0], *inputs) == set()
+
+
+@pytest.mark.parametrize(
+    ("channels", "mmax", "stage_ops"),
+    [
+        (
+            64,
+            1,
+            {
+                "sezm_triton.rotate_to_local_block.default",
+                "sezm_triton.rotate_back_block_so2.default",
+                *(
+                    ("sezm_triton.so2_block_diag_gemm.default",)
+                    if TRITON_AVAILABLE
+                    else ()
+                ),
+            },
+        ),
+        (
+            32,
+            2,
+            {"sezm_triton.rotate_to_local.default", "sezm_triton.rotate_back.default"},
+        ),
+    ],
+    ids=("block-gemm-and-rotate-back", "dense-rotations"),
+)
+def test_so2_export_device_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    nvidia_target: torch.device,
+    channels: int,
+    mmax: int,
+    stage_ops: set[str],
+) -> None:
+    """SO(2) inverse rotations and block GEMM restrict Triton to NVIDIA targets."""
+    monkeypatch.setenv("DP_TRITON_INFER", "1")
+    descriptor = kernel_descriptor(
+        2,
+        [4],
+        4.0,
+        n_blocks=1,
+        channels=channels,
+        mmax=mmax,
+        n_atten_head=0,
+        grid_branch=[0, 0, 0],
+        s2_activation=[False, False],
+        ffn_so3_grid=False,
+    ).eval()
+    inputs = _four_atom_inputs("float32")
+
+    def run_desc(c: torch.Tensor, a: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+        return descriptor(c, a, n)[0]
+
+    # Directly verify SO2Linear CPU dense einsum vs non-NVIDIA portable block
+    # matmul on non-zero activations (the full descriptor initializes residual
+    # output projections to zero).
+    linear = next(m for m in descriptor.modules() if isinstance(m, SO2Linear))
+    gen = torch.Generator().manual_seed(2026)
+    x_flat = torch.randn(
+        linear.n_focus,
+        8,
+        linear.reduced_dim * linear.in_channels,
+        dtype=torch.float32,
+        generator=gen,
+    )
+    with torch.no_grad():
+        y_cpu = linear._block_diagonal_matmul(x_flat)
+    assert y_cpu.abs().max().item() > 1e-2
+
+    # CPU (no export target) and non-NVIDIA targets never emit Triton ops.
+    assert _traced_triton_ops(run_desc, *inputs) == set()
+    set_dpa4_export_device(descriptor, torch.device("xpu"))
+    assert _traced_triton_ops(run_desc, *inputs) == set()
+    with torch.no_grad():
+        y_xpu = linear._block_diagonal_matmul(x_flat)
+    torch.testing.assert_close(y_xpu, y_cpu)
+
+    set_dpa4_export_device(descriptor, nvidia_target)
+    assert stage_ops <= _traced_triton_ops(run_desc, *inputs)
+    with hvp_scope("exact"):
+        assert _traced_triton_ops(run_desc, *inputs) == set()
+    descriptor.train(True)
+    assert _traced_triton_ops(run_desc, *inputs) == set()
+    descriptor.eval()
+
+    set_dpa4_export_device(descriptor, torch.device("cpu"))
+    assert _traced_triton_ops(run_desc, *inputs) == set()
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.version, "hip", "6.0")
+    set_dpa4_export_device(descriptor, torch.device("cuda"))
+    assert _traced_triton_ops(run_desc, *inputs) == set()
 
 
 @pytest.mark.usefixtures("cpu_policy")
@@ -184,12 +316,43 @@ def test_aligned_block_gemm(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @requires_cuda
+@pytest.mark.usefixtures("triton_device")
+@pytest.mark.parametrize("edges", [0, 7])
+def test_block_gemm_derivatives(edges: int) -> None:
+    """Strided rectangular blocks retain their order and independent trainability."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_block_gemm import (
+        block_diag_gemm,
+    )
+
+    rng = torch.Generator(device="cuda").manual_seed(27)
+
+    def sample(*shape: int) -> torch.Tensor:
+        # Small integer products and reductions are exact in FP32.
+        return torch.randint(-2, 3, shape, device="cuda", generator=rng).float()
+
+    x = sample(edges, 2, 160).transpose(0, 1).requires_grad_()
+    fixed = sample(96, 2, 64).transpose(0, 1)
+    weight = sample(64, 2, 128).transpose(0, 1).requires_grad_()
+    grad = sample(2, edges, 192).requires_grad_()
+    dense = torch.stack(
+        [torch.block_diag(a, b) for a, b in zip(fixed, weight, strict=True)]
+    )
+    results = []
+    for out in (torch.bmm(x, dense), block_diag_gemm(x, [fixed, weight])):
+        first = torch.autograd.grad(out, (x, weight), grad, create_graph=True)
+        second = torch.autograd.grad(
+            sum(v.square().sum() for v in first), (x, weight, grad)
+        )
+        results.append((out, *first, *second))
+    torch.testing.assert_close(*results, atol=0, rtol=0)
+
+
+@requires_cuda
+@pytest.mark.usefixtures("triton_device")
 @pytest.mark.parametrize(("training", "channels"), [(False, 32), (True, 8)])
 def test_gated_activation_selects_the_active_mode(
     monkeypatch: pytest.MonkeyPatch, training: bool, channels: int
 ) -> None:
-    if not triton_available(backend_device()):
-        pytest.skip("Requires Triton on the selected device")
     monkeypatch.setenv("DP_TRITON_TRAIN" if training else "DP_TRITON_INFER", "1")
     descriptor = kernel_descriptor(2, [20], 4.0, channels=channels).cuda()
     layer = next(
@@ -225,12 +388,56 @@ def test_gated_activation_selects_the_active_mode(
 
 
 @requires_cuda
+@pytest.mark.usefixtures("triton_device")
+@pytest.mark.parametrize("channels", [32, 96])
+def test_equivariant_rms_projection(
+    monkeypatch: pytest.MonkeyPatch, channels: int
+) -> None:
+    """Both adjoints project the scalar row, including for non-scalar probes."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+        equivariant_rms,
+    )
+
+    monkeypatch.setenv("DP_TRITON_TRAIN", "1")
+    layer = EquivariantRMSNorm(1, channels, precision="float32").cuda()
+    gen = torch.Generator(device="cuda").manual_seed(37)
+    x, g, h = torch.randn(3, 4, 6, 1, channels, device="cuda", generator=gen)[:, :, :4]
+    # Raising 16 channels by one FP32 spacing leaves the rounded mean at
+    # 16 for both widths. The centered row has a nonzero residual mean.
+    x[:3] = 0.001
+    x[:3, 0] = 16.0
+    x[:3, 0, 0, 1:32:2] = 16.0 + 2**-19
+    # Pure translations vanish. A non-scalar direction also exercises
+    # the final projection of the state cotangent. The last node is random.
+    h[:2] = 0.0
+    h[:2, 0] = 1.0
+    g[0] = h[0]
+    g[1] = 1.0 - h[1]
+    g[2] = h[2] = g[1]
+    x.requires_grad_()
+    g.requires_grad_()
+
+    def evaluate(training: bool) -> tuple[torch.Tensor, ...]:
+        y = layer.train(training)(x)
+        (grad,) = torch.autograd.grad(y, x, g, create_graph=True)
+        dx, dg = torch.autograd.grad(grad, (x, g), h)
+        return y, grad, dx, dg
+
+    reference = evaluate(False)
+    with patch.object(
+        equivariant_rms, "equivariant_rms", wraps=equivariant_rms.equivariant_rms
+    ) as kernel:
+        actual = evaluate(True)
+        kernel.assert_called_once()
+    for response in actual[2:]:
+        assert torch.count_nonzero(response[:2]) == 0
+    torch.testing.assert_close(actual, reference, atol=5e-5, rtol=2e-5)
+
+
+@requires_cuda
+@pytest.mark.usefixtures("triton_device", "native_bf16")
 def test_bfloat16_gate_mixed_derivative() -> None:
     """The scalar gradient of sigmoid(x * w) depends on w through both factors."""
-    if not triton_available(backend_device()) or not torch.cuda.is_bf16_supported(
-        including_emulation=False
-    ):
-        pytest.skip("Requires Triton and native CUDA bfloat16")
     from deepmd.execution.kernels.dpa4.gpu.nv.triton.gated_activation import (
         fused_gated_activation,
     )

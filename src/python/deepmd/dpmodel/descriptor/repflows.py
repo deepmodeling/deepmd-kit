@@ -31,6 +31,7 @@ from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
     compute_exp_sw,
     compute_smooth_weight,
+    validate_switch,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExclusions,
@@ -84,7 +85,7 @@ from .message_passing import (
     combine_updates,
     get_residual,
     local_feature_mapping,
-    restore_layers,
+    restore_block,
     symmetrization_op,
     validate_update,
 )
@@ -1055,6 +1056,17 @@ class DescrptBlockRepflows(DescriptorBlock):
         self.precision = precision
 
         self.n_a_compress_dim, self.e_a_compress_dim = validate_repflow(self)
+        validate_switch(e_rcut_smth, e_rcut, exponential=use_exp_switch)
+        if self.uses_angles:
+            validate_switch(a_rcut_smth, a_rcut, exponential=use_exp_switch)
+        dtype = PRECISION_DICT[self.precision]
+        with np.errstate(over="ignore", under="ignore"):
+            scale = np.asarray(self.initial_stddev, dtype=dtype)
+        if not np.isfinite(scale) or scale <= 0:
+            raise ValueError(
+                f"fix_stat_std={fix_stat_std} must remain finite and positive "
+                f"in {self.precision}, or be zero to estimate the scale."
+            )
         validate_axis_neuron(axis_neuron, n_dim, "n_dim")
         validate_axis_neuron(axis_neuron, e_dim, "e_dim")
         # An empty angular prefix contributes a biased projection of a zero sum.
@@ -1107,10 +1119,9 @@ class DescrptBlockRepflows(DescriptorBlock):
             protection=self.env_protection,
             use_exp_switch=self.use_exp_switch,
         )
-        dtype = PRECISION_DICT[self.precision]
         self.set_stat_mean_and_stddev(
             np.zeros(wanted_shape, dtype=dtype),
-            np.full(wanted_shape, self.initial_stddev, dtype=dtype),
+            np.full(wanted_shape, scale, dtype=dtype),
         )
 
     def get_rcut(self) -> float:
@@ -1225,7 +1236,7 @@ class DescrptBlockRepflows(DescriptorBlock):
         # Descriptor exclusions leave holes in the angular prefix and in
         # slot-dependent statistics. Their switch vanishes in every reduction.
         keep = None
-        if self.emask.get_exclude_types():
+        if self.emask.excluded_pair_count:
             keep = self.emask.edge_keep_mask(graph.edge_index, atype) != 0
         group = mixed_slots(graph, n_nodes, keep=keep)
         rows = slot_env_mat(
@@ -1282,6 +1293,9 @@ class DescrptBlockRepflows(DescriptorBlock):
             )
             node_ebd = updated[0, ...]
 
+        if not self.layers:
+            # Only the rotation basis depends on geometry without node updates.
+            node_ebd = node_ebd + xp.astype(graph.zero_edge_response(), node_ebd.dtype)
         hg = _cal_hg_dynamic(
             edge_ebd,
             h2,
@@ -1477,9 +1491,4 @@ class DescrptBlockRepflows(DescriptorBlock):
 
     def _restore_variables(self, data: dict) -> None:
         """Restore the descriptor weights and normalization arrays."""
-        linear = layers(self).NativeLayer
-        self.edge_embd = linear.deserialize(data["edge_embd"])
-        self.angle_embd = linear.deserialize(data["angle_embd"])
-        restore_layers(self, data["repflow_layers"])
-        variables = data["@variables"]
-        self.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
+        restore_block(self, data, "repflow_layers", ("edge_embd", "angle_embd"))

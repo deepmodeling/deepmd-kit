@@ -23,6 +23,9 @@ from deepmd.config.branches import (
     CheckpointHead,
     resolve_checkpoint_head,
 )
+from deepmd.dpmodel.charge_state import (
+    validate_charge_states,
+)
 from deepmd.dpmodel.output_def import (
     check_deriv,
 )
@@ -37,9 +40,6 @@ from deepmd.infer.frames import (
 from deepmd.infer.session.base import (
     ModelEvaluator,
 )
-from deepmd.infer.session.charge_state import (
-    charge_states,
-)
 from deepmd.inspection import (
     observed_types,
 )
@@ -52,9 +52,6 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
-    )
-    from deepmd.infer.frames import (
-        InputVersions,
     )
 
 
@@ -139,7 +136,7 @@ class ReferenceSession(ModelEvaluator):
         width = self.get_dim_chg_spin()
         if not width:
             raise ValueError("This model does not accept a charge_spin input.")
-        states = charge_states(charge_spin, width)
+        states = validate_charge_states(charge_spin, width=width)
         if len(states) not in (1, nframes):
             raise ValueError(
                 f"Expected one shared charge_spin pair or {nframes} pairs, "
@@ -158,7 +155,6 @@ class ReferenceSession(ModelEvaluator):
         *,
         charge_spin: np.ndarray | None,
         spin: np.ndarray | None,
-        versions: InputVersions,
         grid: np.ndarray | None,
     ) -> dict[str, np.ndarray]:
         """Pass only the optional inputs accepted by the selected reference model."""
@@ -172,7 +168,7 @@ class ReferenceSession(ModelEvaluator):
             conditions["grid"] = grid
         if self.neighbor_list is not None:
             conditions["neighbor_list"] = self.neighbor_list
-        batch_output = self.get_model()(
+        batch_output = self._weights()(
             coords,
             frame_types(atom_types, nframes),
             box=cells,
@@ -195,19 +191,23 @@ class ReferenceSession(ModelEvaluator):
 
     def get_model_def_script(self) -> dict:
         """Return the recorded definition, or an empty mapping for a live model."""
-        script = self.get_model().get_model_def_script()
+        script = self._weights().get_model_def_script()
         return json.loads(script) if script else {}
 
     def serialize(self) -> dict[str, Any]:
         """Return the NumPy model tree and its trained weights."""
-        return self.get_model().serialize()
+        return self._weights().serialize()
 
     def get_observed_types(self) -> dict:
         """Read recorded element coverage or the portable model's bias mask."""
-        return observed_types(self.get_model_def_script(), self.get_model)
+        return observed_types(self.get_model_def_script(), self._weights)
 
     def get_model(self) -> BaseModel:
         """Return the live NumPy model."""
+        self._model_exposed = True
+        return self._weights()
+
+    def _weights(self) -> BaseModel:
         if self._model is None:
             raise RuntimeError("The inference session is closed.")
         return self._model

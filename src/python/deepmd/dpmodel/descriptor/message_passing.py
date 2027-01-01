@@ -33,6 +33,9 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.binding import (
     parameter_list,
 )
+from deepmd.dpmodel.nn.network import (
+    WeightedLayer,
+)
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
 )
@@ -64,6 +67,29 @@ class BlockArgs:
         )
 
 
+def _check_projection(expected: Any, actual: Any, path: str) -> None:
+    """Check each restored affine map against the layer built from the model."""
+    if not isinstance(expected, WeightedLayer):
+        for name in expected._projections:
+            _check_projection(
+                getattr(expected, name), getattr(actual, name), f"{path}.{name}"
+            )
+        return
+    for name in ("w", "b", "idt"):
+        target, value = getattr(expected, name, None), getattr(actual, name, None)
+        shape = None if target is None else tuple(target.shape)
+        restored = None if value is None else tuple(value.shape)
+        if restored != shape:
+            raise ValueError(f"{path}.{name} requires shape {shape}, got {restored}.")
+
+
+def restore_projection[T](layer: T, record: dict, path: str) -> T:
+    """Restore a projection only when it matches the configured layer."""
+    restored = type(layer).deserialize(record)
+    _check_projection(layer, restored, path)
+    return restored
+
+
 class MessagePassingLayer(NativeOP):
     """Store projections and residual weights in their declared order.
 
@@ -88,13 +114,14 @@ class MessagePassingLayer(NativeOP):
             }
         return data
 
-    def _restore_variables(self, data: dict) -> None:
+    def _restore_variables(self, data: dict, index: int) -> None:
         """Load parameters in the order established by the block configuration."""
         check_version_compatibility(data["@version"], 2, 1)
         for name in self._projections:
             layer = getattr(self, name)
             if layer is not None:
-                setattr(self, name, type(layer).deserialize(data[name]))
+                path = f"{type(self).__name__}[{index}].{name}"
+                setattr(self, name, restore_projection(layer, data[name], path))
         if self.update_style != "res_residual":
             return
         for name in self._residuals:
@@ -108,14 +135,28 @@ class MessagePassingLayer(NativeOP):
             setattr(self, name, parameter_list(self, values))
 
 
-def restore_layers(block: Any, records: list[dict]) -> None:
-    """Restore each message layer in the order declared by the block."""
+def restore_block(
+    block: Any, data: dict, layer_key: str, embeddings: tuple[str, ...]
+) -> None:
+    """Bind embeddings, layers and slot statistics to the configured block."""
+    records = data[layer_key]
+    variables = data["@variables"]
+    for key, table in (("davg", block.mean), ("dstd", block.stddev)):
+        shape = np.shape(variables[key])
+        if shape != table.shape:
+            raise ValueError(
+                f"{type(block).__name__}.{key} requires shape {tuple(table.shape)}, got {shape}."
+            )
     if len(records) != len(block.layers):
         raise ValueError(
             f"{type(block).__name__} requires {len(block.layers)} layers, got {len(records)}."
         )
-    for layer, data in zip(block.layers, records, strict=True):
-        layer._restore_variables(data)
+    for name in embeddings:
+        layer = getattr(block, name)
+        setattr(block, name, restore_projection(layer, data[name], name))
+    for index, (layer, record) in enumerate(zip(block.layers, records, strict=True)):
+        layer._restore_variables(record, index)
+    block.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
 
 
 def validate_update(style: str, initialization: str) -> None:

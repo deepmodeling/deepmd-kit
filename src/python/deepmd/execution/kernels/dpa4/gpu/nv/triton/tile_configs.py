@@ -22,6 +22,9 @@ Keys and launches
   Both stacks list forward m0 and m1 first. FP32 uses a combined backward,
   fp16x3 separate m0 and m1 backwards. The fused FP32 m0 gate omits ``BLOCK_N``.
   With no fusion decision the gate runs separately.
+* A third key field of 1 separates packed flash edge launches from dense
+  schedules, and parity m0 fusion choices from the ordinary GEMM baseline.
+  A missing layout-specific entry uses the shared launch until tuning.
 
 Only validated fp16x3 launches may replace FP32. A different parity layout
 changes the kernel binary. Regenerate each table with the fp64 sweep after
@@ -49,6 +52,7 @@ __all__ = [
     "TILE_CONFIG_FAMILIES",
     "flash_bwd_block_config",
     "flash_bwd_edge_config",
+    "flash_bwd_edge_key",
     "gate_config",
     "gated_second_order_config",
     "has_tile_config",
@@ -63,6 +67,7 @@ __all__ = [
     "stack_fp16x3_configs",
     "stack_fp32_configs",
     "stack_m0_gate_config",
+    "stack_m0_gate_key",
 ]
 
 # Per-focus channel width at or above which the gate sigmoid projection and
@@ -149,6 +154,10 @@ def gated_second_order_config(focus_dim: int, lmax: int) -> tuple[int, int, int]
 
 def point_recompute_config(focus_dim: int, lmax: int) -> tuple[int, int, int] | None:
     """Return the fused backward launch or keep separate projection and point work."""
+    # The wide gate rounds both the batched projection and sigmoid to the
+    # operand precision. A register dot cannot reproduce that computation.
+    if focus_dim >= GATE_BMM_MIN_FOCUS_DIM:
+        return None
     return _lookup("point_recompute", (focus_dim, lmax))
 
 
@@ -162,9 +171,19 @@ def flash_bwd_block_config(c_wide: int, lmax: int) -> tuple[int, int, int] | Non
     return _lookup("flash_bwd_block", (c_wide, lmax))
 
 
-def flash_bwd_edge_config(c_wide: int, lmax: int) -> tuple[int, int] | None:
+def flash_bwd_edge_key(c_wide: int, lmax: int, packed: bool) -> tuple[int, ...]:
+    """Separate packed launches from the dense block-versus-edge comparison."""
+    return (c_wide, lmax, 1) if packed else (c_wide, lmax)
+
+
+def flash_bwd_edge_config(
+    c_wide: int, lmax: int, packed: bool
+) -> tuple[int, int] | None:
     """Return the per-edge launch or use Triton's first-call autotuner."""
-    return _lookup("flash_bwd_edge", (c_wide, lmax))
+    key = flash_bwd_edge_key(c_wide, lmax, packed)
+    if packed and not has_tile_config("flash_bwd_edge", key):
+        key = (c_wide, lmax)
+    return _lookup("flash_bwd_edge", key)
 
 
 def rotate_mix_bwd_block_key(
@@ -217,6 +236,18 @@ def stack_fp16x3_configs(
     return _lookup(family, (focus_dim, lmax), device)
 
 
-def stack_m0_gate_config(focus_dim: int, lmax: int) -> tuple[int, int, int, int] | None:
+def stack_m0_gate_key(focus_dim: int, lmax: int, parity: bool) -> tuple[int, ...]:
+    """Compare fusion against the matching parity-specific m0 GEMM."""
+    return (focus_dim, lmax, 1) if parity else (focus_dim, lmax)
+
+
+def stack_m0_gate_config(
+    focus_dim: int, lmax: int, parity: bool
+) -> tuple[int, int, int, int] | None:
     """Return the fused m0 gate launch or keep separate GEMM and gate kernels."""
-    return _lookup("stack_m0_gate", (focus_dim, lmax))
+    if focus_dim >= GATE_BMM_MIN_FOCUS_DIM:
+        return None
+    key = stack_m0_gate_key(focus_dim, lmax, parity)
+    if parity and not has_tile_config("stack_m0_gate", key):
+        key = (focus_dim, lmax)
+    return _lookup("stack_m0_gate", key)

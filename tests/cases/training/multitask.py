@@ -16,10 +16,10 @@ from ..paths import (
 )
 from .config import (
     _make_config,
-    water_model,
+    se_a_water_model,
 )
 
-_descriptor_se_e2_a = water_model()["descriptor"]
+_descriptor_se_e2_a = se_a_water_model()["descriptor"]
 
 
 def _make_multitask_config(
@@ -29,7 +29,9 @@ def _make_multitask_config(
     share_fitting: bool = False,
 ) -> dict:
     """Build a multi-task config with the given descriptor."""
-    config = _make_config(data_dir, data_dir, numb_steps=numb_steps)
+    config = _make_config(
+        data_dir, data_dir, numb_steps=numb_steps, model=se_a_water_model()
+    )
     training = config["training"]
     model = config.pop("model")
     shared = {

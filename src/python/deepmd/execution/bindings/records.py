@@ -16,6 +16,7 @@ from deepmd.dpmodel.serialization import (
     network_record,
     read_saved_min_nbor_dist,
 )
+from deepmd.dpmodel.serialization import serialize_model as serialize_portable_model
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -69,25 +70,14 @@ def serialize_model(
     unfolded_bias: dict[str, np.ndarray] | None = None,
 ) -> dict:
     """Snapshot the selected model, its construction parameters and neighbor statistic."""
-    from deepmd.dpmodel.model.base_model import (
-        model_uses_bounded_neighbors,
-    )
     from deepmd.execution.contract import (
         model_supports_embedding,
     )
 
-    record = {
-        "model": model.serialize(),
-        "model_def_script": model_def_script,
-        "lower_input_kind": "graph",
-        "bounded_neighbors": model_uses_bounded_neighbors(model),
-        "supports_embedding": model_supports_embedding(model),
-    }
+    record = serialize_portable_model(model, model_def_script)
+    record["supports_embedding"] = model_supports_embedding(model)
     if unfolded_bias:
         record["@variables"] = {"unfolded_bias": unfolded_bias}
-    minimum = model.get_min_nbor_dist()
-    if minimum is not None:
-        record["min_nbor_dist"] = float(minimum)
     return record
 
 
@@ -147,15 +137,20 @@ def _bind_eager_state(
     model: torch.nn.Module,
     record: dict,
     *,
-    deployment_evaluation: bool = True,
+    restore_network: bool = False,
 ) -> None:
-    """Restore the selected neighborhood, evaluation policy and distance statistic."""
-    model.restore_neighborhood(bounded_neighbors(record))
-    if deployment_evaluation:
-        restore_deployment_evaluation(model, record)
-    minimum = read_saved_min_nbor_dist(model, record)
-    if minimum is not None:
-        model.min_nbor_dist = minimum
+    """Bind mutable model state after loading the network weights."""
+    import torch
+
+    with torch.inference_mode(False):
+        model.restore_neighborhood(bounded_neighbors(record))
+        minimum = read_saved_min_nbor_dist(model, record)
+        if minimum is not None:
+            model.min_nbor_dist = minimum
+        if restore_network:
+            _restore_training_bias(model, record)
+        else:
+            restore_deployment_evaluation(model, record)
 
 
 def _deserialize_weights(
@@ -212,9 +207,7 @@ def deserialize_export_model(
     instead.
     """
     model = _deserialize_weights(record, restore_network=restore_network)
-    _bind_eager_state(model, record, deployment_evaluation=not restore_network)
-    if restore_network:
-        _restore_training_bias(model, record)
+    _bind_eager_state(model, record, restore_network=restore_network)
     return model
 
 
@@ -227,9 +220,6 @@ def _restore_training_bias(model: torch.nn.Module, record: dict) -> None:
     )
     from deepmd.dpmodel.elements.output_bias import (
         preset_assigns,
-    )
-    from deepmd.execution.vacuum import (
-        static_vacuum_bias,
     )
 
     biases = (record.get("@variables") or {}).get("unfolded_bias", {})
@@ -259,4 +249,6 @@ def _restore_training_bias(model: torch.nn.Module, record: dict) -> None:
             # For a record carrying only B - R, folding zero under the
             # original reference conditions yields -R, including site terms.
             fitting.bias_atom_e = torch.zeros_like(folded)
-            fitting.bias_atom_e = folded - static_vacuum_bias(atomic)
+            atomic.fold_vacuum_reference()
+            fitting.bias_atom_e = folded - fitting.bias_atom_e
+            fitting.vacuum_ref = True

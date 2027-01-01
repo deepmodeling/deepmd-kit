@@ -64,3 +64,52 @@ def test_prediction_conditions(systems_npy: list[str], tmp_path: Path) -> None:
     np.save(folder / "fparam.npy", [[1.0], [np.nan]])
     with pytest.raises(DPAConditionError, match=r"finite.*fparam\.npy"):
         predictor.predict(system)
+
+
+@pytest.mark.usefixtures("descriptor_session")
+def test_condition_column_cannot_be_supervised_target(
+    systems_npy: list[str],
+) -> None:
+    """Reject fitting or configuring a property target that overlaps a condition."""
+    from dpa_adapt import (
+        DPATrainer,
+        MFTFineTuner,
+        cross_validate,
+    )
+    from dpa_adapt.data.loader import (
+        load_data,
+    )
+
+    for system in systems_npy:
+        folder = Path(system) / "set.000"
+        count = len(np.load(folder / "coord.npy"))
+        np.save(folder / "fparam.npy", np.arange(count, dtype=float)[:, None])
+
+    tuner = DPAFineTuner("fake.pt", predictor="linear", fparam_dim=1)
+    for target in ("fparam", ["energy", "fparam"]):
+        with pytest.raises(ValueError, match="selected model condition"):
+            tuner.fit(systems_npy, target_key=target)
+    with pytest.raises(ValueError, match="selected model condition"):
+        cross_validate(
+            tuner, load_data(systems_npy), label_key="fparam", group_by=None, cv=2
+        )
+
+    for reserved in ("fparam", "aparam", "charge_spin", "spin", "coord"):
+        with pytest.raises(ValueError, match="reserved"):
+            DPATrainer(
+                train_systems=systems_npy,
+                valid_systems=systems_npy,
+                type_map=["O", "H"],
+                property_name=reserved,
+            )
+        with pytest.raises(ValueError, match="reserved"):
+            MFTFineTuner("model.pt", property_name=reserved)
+
+    # Literal "type" remains an accepted neural property target.
+    trainer = DPATrainer(
+        train_systems=systems_npy,
+        valid_systems=systems_npy,
+        type_map=["O", "H"],
+        property_name="type",
+    )
+    assert trainer.property_name == "type"

@@ -9,6 +9,12 @@ from deepmd.dpmodel.array_api import (
 )
 
 
+def validate_type_map(type_map: list[str]) -> None:
+    """Require an unambiguous correspondence between names and row indices."""
+    if not type_map or len(set(type_map)) != len(type_map):
+        raise ValueError(f"type_map must be nonempty and unique, got {type_map!r}.")
+
+
 def source_rows_for_target_types(source: list[str], target: list[str]) -> list[int]:
     """Index source rows in target order, with negative indices for unseen types.
 
@@ -20,8 +26,7 @@ def source_rows_for_target_types(source: list[str], target: list[str]) -> list[i
     indices = {name: i for i, name in enumerate(source)}
     if not source or len(indices) != len(source):
         raise ValueError("A unique source type map is required for fine-tuning.")
-    if not target or len(set(target)) != len(target):
-        raise ValueError("The target type map must be nonempty and unique.")
+    validate_type_map(target)
     return [indices.get(name, i - len(target)) for i, name in enumerate(target)]
 
 

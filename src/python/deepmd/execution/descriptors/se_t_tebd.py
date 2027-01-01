@@ -1,14 +1,25 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from collections.abc import (
+    Callable,
+)
+
 import torch
 
 from deepmd.dpmodel.descriptor import (
     se_t_tebd,
+)
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    CompressionSettings,
+)
+from deepmd.dpmodel.descriptor.se import (
+    prepare_embedding_tables,
 )
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
 )
 from deepmd.execution.descriptors.se import (
     TabulatedSE,
+    angular_matrix,
 )
 from deepmd.execution.layers.network import (
     TypeEmbedNet,
@@ -23,6 +34,7 @@ class DescrptBlockSeTTebd(DescriptorModule, se_t_tebd.DescrptBlockSeTTebd):
 
     _pair_exclusions_cls = PairExclusions
     _table_context = staticmethod(torch.no_grad)
+    _angular_matrix = staticmethod(angular_matrix)
 
 
 class DescrptSeTTebd(TabulatedSE, se_t_tebd.DescrptSeTTebd):
@@ -39,30 +51,7 @@ class DescrptSeTTebd(TabulatedSE, se_t_tebd.DescrptSeTTebd):
                 "SE-T-TEBD compression requires tebd_input_mode='strip'."
             )
 
-    def enable_compression(
-        self,
-        min_nbor_dist: float,
-        table_extrapolate: float = 5,
-        table_stride_1: float = 0.01,
-        table_stride_2: float = 0.1,
-        check_frequency: int = -1,
-    ) -> None:
-        """Tabulate the angular embedding against the angular dot product.
-
-        Strip mode separates the angular network from the type-pair network
-        so each ordered type pair can be embedded once.
-        """
-        self.validate_compression()
-
-        self._tabulate(
-            self.se_ttebd,
-            min_nbor_dist,
-            table_extrapolate,
-            table_stride_1,
-            table_stride_2,
-            check_frequency,
-            angular=True,
-        )
-        with torch.no_grad():
-            self.type_embd_data = self.se_ttebd.strip_type_table(self.type_embedding())
-        self.compress = True
+    @torch.no_grad()
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
+        """Tabulate angular features and the ordered type-pair gates."""
+        return prepare_embedding_tables(self, self.se_ttebd, settings, angular=True)

@@ -88,7 +88,7 @@ class TestNonEnergyModel:
         expected = reference.call_common(
             coord.cpu().numpy(),
             atype.cpu().numpy(),
-            neighbor_graph_method="dense" if frame == "property" else None,
+            neighbor_graph_method="dense",
         )
         tol = 1e-11 if DEVICE.type == "cpu" else 1e-9
         # The property descriptor evaluates its embedding in single precision.

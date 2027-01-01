@@ -49,6 +49,12 @@ class TestDPAtomicModel(unittest.TestCase, TestCaseSingleFrameWithNlist):
         self.assertFalse(self.model.supports_native_spin())
         self.assertFalse(self.model.supports_charge_spin)
 
+    def test_unnamed_descriptor_type_count(self) -> None:
+        for sel in ([4], [4, 4, 4]):
+            descriptor = DescrptSeA(self.rcut, self.rcut_smth, sel, seed=1)
+            with self.assertRaisesRegex(ValueError, "descriptor types"):
+                DPAtomicModel(descriptor, self.model.fitting_net, ["foo", "bar"])
+
     def test_exclusions_and_serialization(self) -> None:
         # Model-level pair exclusions apply when building the neighbor list.
         # A descriptor with the same exclusions consumes the original list.

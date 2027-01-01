@@ -211,6 +211,8 @@ def test_grid_pair_eval_checks_actual_operand_dtype(
     monkeypatch: pytest.MonkeyPatch, autocast: bool
 ) -> None:
     """AMP grid products use the composition when operands exceed CUDA capability."""
+    if autocast and not torch.cuda.is_bf16_supported(including_emulation=False):
+        pytest.skip("Native CUDA bfloat16 is required")
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     model = (
         SO3GridNet(

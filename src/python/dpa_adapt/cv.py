@@ -140,9 +140,28 @@ def _fold_reader(
     model: DPAFineTuner,
 ) -> Callable[[set[str]], tuple[np.ndarray, np.ndarray]]:
     """Pool compositions once or read frame descriptors on demand."""
+    from contextlib import (
+        closing,
+    )
+
+    from dpa_adapt._validation import (
+        _CONDITION_FIELDS,
+        check_target_conditions,
+    )
     from dpa_adapt.descriptors import (
+        DescriptorExtractor,
         cache_descriptors,
     )
+
+    if model.fparam_dim:
+        check_target_conditions(label_key, {"fparam"})
+    if label_key.casefold() in _CONDITION_FIELDS:
+        with closing(
+            DescriptorExtractor(
+                model.pretrained, model.model_branch, model.pooling, model.type_map
+            )
+        ) as extractor:
+            check_target_conditions(label_key, extractor.condition_keys())
 
     targets = []
     for index, system in enumerate(systems):

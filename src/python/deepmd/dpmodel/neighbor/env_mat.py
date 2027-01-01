@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
+import math
+
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
@@ -11,6 +13,23 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
+
+
+def validate_switch(rmin: float, rmax: float, *, exponential: bool) -> None:
+    """Validate the finite smoothing interval for the selected cutoff envelope."""
+    if not math.isfinite(rmin) or not math.isfinite(rmax):
+        raise ValueError(
+            f"Switch radii must be finite, got rmin={rmin} and rmax={rmax}."
+        )
+    if exponential and not 0 < rmin < rmax:
+        raise ValueError(
+            f"The exponential switch requires 0 < rmin < rmax, "
+            f"got rmin={rmin} and rmax={rmax}."
+        )
+    if rmin >= rmax:
+        raise ValueError(
+            f"The smooth switch requires rmin < rmax, got rmin={rmin} and rmax={rmax}."
+        )
 
 
 def compute_smooth_weight(
@@ -30,10 +49,7 @@ def compute_smooth_weight(
     :math:`r\ge r_c`, and the value and first two derivatives are continuous
     at both boundaries.
     """
-    if rmin >= rmax:
-        raise ValueError(
-            f"The smooth switch requires rmin < rmax, got rmin={rmin} and rmax={rmax}."
-        )
+    validate_switch(rmin, rmax, exponential=False)
     xp = array_api_compat.array_namespace(distance)
     # Evaluate the smaller tail directly. Subtracting a near-unit
     # polynomial from one can produce a negative weight at the cutoff.
@@ -58,11 +74,7 @@ def compute_exp_sw(
        w(r)=\exp\!\left[-\exp\!\left(\frac{20}{r_s}
        (\bar r-r_s)\right)\right].
     """
-    if not 0 < rmin < rmax:
-        raise ValueError(
-            f"The exponential switch requires 0 < rmin < rmax, "
-            f"got rmin={rmin} and rmax={rmax}."
-        )
+    validate_switch(rmin, rmax, exponential=True)
     xp = array_api_compat.array_namespace(distance)
     slope = 20.0 / rmin
     # exp(-exp(7)) and its derivatives underflow even in float64. Bounding
@@ -71,6 +83,30 @@ def compute_exp_sw(
     distance = xp.where(distance < 0.0, xp.zeros_like(distance), distance)
     distance = xp.where(distance > upper, xp.full_like(distance, upper), distance)
     return xp.exp(-xp.exp(slope * (distance - rmin)))
+
+
+def slot_displacements(coord_ext: Array, nlist: Array) -> tuple[Array, Array]:
+    """Gather center-relative displacements and the occupancy mask on the slot axis."""
+    xp = array_api_compat.array_namespace(coord_ext, nlist)
+    nf, nloc, nnei = nlist.shape
+    if coord_ext.ndim == 2:
+        coord_ext = xp.reshape(coord_ext, (nf, coord_ext.shape[1] // 3, 3))
+    occupied = nlist >= 0
+    lookup = xp.where(occupied, nlist, xp.zeros_like(nlist))
+    index = xp.broadcast_to(
+        xp.reshape(lookup, (nf, nloc * nnei, 1)), (nf, nloc * nnei, 3)
+    )
+    images = xp_take_along_axis(coord_ext, index, 1)
+    centers = xp_take_first_n(coord_ext, 1, nloc)
+    # Vacant slots may refer to a distant image or a nonfinite
+    # placeholder. Mask both endpoints before subtracting them.
+    mask = occupied[..., None]
+    images = xp.reshape(images, (nf, nloc, nnei, 3))
+    centers = centers[:, :, None, :]
+    diff = xp.where(mask, images, xp.zeros_like(images)) - xp.where(
+        mask, centers, xp.zeros_like(centers)
+    )
+    return diff, mask
 
 
 def edge_geometry(diff: Array) -> tuple[Array, Array]:
@@ -93,6 +129,7 @@ def raw_edge_env_mat(
     protection: float,
     *,
     radial_only: bool = False,
+    keep: Array | None = None,
     use_exp_switch: bool = False,
 ) -> tuple[Array, Array]:
     """Return unnormalized environment rows and the smooth switch.
@@ -108,6 +145,11 @@ def raw_edge_env_mat(
         # cancels one power of the distance.
         length = xp.astype(length, xp.float32)
     denom = length + protection
+    if keep is not None:
+        # Exclusions erase normalized rows after the geometry calculation.
+        # Preserve the switch and regular directional rows exposed by callers.
+        singular = ~xp.astype(keep[..., None], xp.bool, copy=False) & (denom == 0)
+        denom = xp.where(singular, xp.ones_like(denom), denom)
     rows = 1.0 / denom
     if not radial_only:
         rows = xp.concat([rows, edge_vec / (denom**2)], axis=-1)
@@ -169,6 +211,8 @@ class EnvMat(NativeOP):
         davg: Array | None = None,
         dstd: Array | None = None,
         radial_only: bool = False,
+        *,
+        keep: Array | None = None,
     ) -> tuple[Array, Array, Array]:
         """Mask padded geometry before normalizing each slot.
 
@@ -189,6 +233,9 @@ class EnvMat(NativeOP):
             Optional standard deviations with shape (ntypes, nnei, D).
         radial_only
             Whether to return only the radial component.
+        keep
+            Optional pair eligibility with the shape of the neighbor list.
+            Coincident excluded neighbors have no inverse-distance singularity.
 
         Returns
         -------
@@ -201,23 +248,7 @@ class EnvMat(NativeOP):
         """
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         nf, nloc, nnei = nlist.shape
-        if coord_ext.ndim == 2:
-            coord_ext = xp.reshape(coord_ext, (nf, coord_ext.shape[1] // 3, 3))
-        occupied = nlist >= 0
-        lookup = xp.where(occupied, nlist, xp.zeros_like(nlist))
-        index = xp.broadcast_to(
-            xp.reshape(lookup, (nf, nloc * nnei, 1)), (nf, nloc * nnei, 3)
-        )
-        images = xp_take_along_axis(coord_ext, index, 1)
-        centers = xp_take_first_n(coord_ext, 1, nloc)
-        # Vacant slots may refer to a distant image or a nonfinite
-        # placeholder. Mask both endpoints before subtracting them.
-        mask = occupied[..., None]
-        images = xp.reshape(images, (nf, nloc, nnei, 3))
-        centers = centers[:, :, None, :]
-        diff = xp.where(mask, images, xp.zeros_like(images)) - xp.where(
-            mask, centers, xp.zeros_like(centers)
-        )
+        diff, mask = slot_displacements(coord_ext, nlist)
         vec, length = edge_geometry(diff)
         length = length + xp.astype(~mask, length.dtype)
         em, sw = raw_edge_env_mat(
@@ -227,6 +258,7 @@ class EnvMat(NativeOP):
             self.rcut_smth,
             self.protection,
             radial_only=radial_only,
+            keep=keep,
             use_exp_switch=self.use_exp_switch,
         )
         em = xp.astype(em, diff.dtype, copy=False)

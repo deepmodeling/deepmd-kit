@@ -27,6 +27,9 @@ from deepmd.execution.programs.layout import (
 from deepmd.execution.runtime import (
     torch,
 )
+from deepmd.execution.runtime.precision import (
+    amp_device_error,
+)
 from deepmd.export.graph import (
     trace_graph,
 )
@@ -164,6 +167,46 @@ def _trace_model(prepared: PreparedModel, inputs: TraceInputs) -> torch.nn.Modul
     return _MeshLower(traced, contact, inputs)
 
 
+def _amp_trace_device(
+    model: torch.nn.Module, target: torch.device
+) -> torch.device | None:
+    """Select live CUDA tracing when descriptor BF16 autocast must be baked in."""
+    if target.type != "cuda":
+        return None
+    active = any(
+        getattr(module, "use_amp_infer", False)
+        and getattr(module, "compute_precision", getattr(module, "precision", None))
+        != "float64"
+        and not getattr(module, "compress", False)
+        and not (
+            hasattr(module, "build_edge_features")
+            and getattr(module, "spin", None) is not None
+        )
+        for module in model.modules()
+    )
+    if not active:
+        return None
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "Exporting a CUDA program with DP_AMP_INFER=1 requires an "
+            "available CUDA device."
+        )
+    if (error := amp_device_error(torch.bfloat16, target)) is not None:
+        raise RuntimeError(error)
+    return target
+
+
+def _move_trace_inputs(inputs: TraceInputs, device: torch.device) -> TraceInputs:
+    """Move non-host trace sample tensors to ``device`` while keeping host controls on CPU."""
+    fields = {
+        name: field
+        if (name in HOST_INPUTS or field.value is None)
+        else dataclasses.replace(field, value=field.value.to(device))
+        for name, field in inputs.fields.items()
+    }
+    return dataclasses.replace(inputs, fields=fields)
+
+
 def trace_lower(
     prepared: PreparedModel, *, with_comm: bool = False, checkpointed: bool = False
 ) -> TracedLower:
@@ -179,10 +222,19 @@ def trace_lower(
         unit.set_activation_checkpointing(checkpointed)
 
     inputs = trace_inputs(prepared, with_comm=with_comm)
+    trace_target = _amp_trace_device(snapshot.model, snapshot.target_device)
     label = "multi-rank inference graph" if with_comm else "inference graph"
+    if trace_target is not None:
+        # ExportedProgram references live parameter and buffer tensors of the
+        # private snapshot model, so keep them on the target device after export.
+        snapshot.model.to(trace_target)
+        inputs = _move_trace_inputs(inputs, trace_target)
     with symbolic_shapes():
         log.info("Tracing the %s...", label)
-        log.debug("Tracing the lower graph on CPU (make_fx).")
+        log.debug(
+            "Tracing the lower graph on %s (make_fx).",
+            trace_target if trace_target is not None else "CPU",
+        )
         traced = _trace_model(prepared, inputs)
         log.info("Exporting the %s...", label)
         log.debug("Exporting the traced graph (torch.export).")
@@ -221,7 +273,7 @@ def trace_lower(
         metadata["charge_state_constants"] = prepared.charge_state.constants(program)
     if host and not snapshot.package:
         metadata["host_inputs"] = sorted(host)
-    if snapshot.target_device.type != "cpu":
+    if snapshot.target_device.type != "cpu" and trace_target is None:
         program = place_program(program, snapshot.target_device, host)
     metadata["program_layout"] = program_layout(program, tuple(signature))
     check_layout(metadata, "program_layout", label, exchange=with_comm)

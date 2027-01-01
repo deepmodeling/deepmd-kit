@@ -13,6 +13,7 @@ from contextvars import (
     ContextVar,
 )
 from copy import (
+    copy,
     deepcopy,
 )
 from typing import (
@@ -53,6 +54,35 @@ def argument_scope() -> Iterator[None]:
         _arguments.reset(token)
 
 
+def _copy_argument(template: Argument) -> Argument:
+    """Copy schema containers and defaults, retaining immutable type information.
+
+    Parent factories repeatedly embed full descriptor and fitting schemas.
+    Copy only the mutable parts of dargs nodes and respect custom copy
+    behavior for extensions with additional state.
+    """
+    if type(template) is not Argument:
+        return deepcopy(template)
+    result = copy(template)
+    result.default = deepcopy(template.default)
+    result.alias = copy(template.alias)
+    result.sub_fields = {
+        key: _copy_argument(value) for key, value in template.sub_fields.items()
+    }
+    result.sub_variants = {}
+    for key, variant in template.sub_variants.items():
+        if type(variant) not in (Variant, ComponentVariant):
+            result.sub_variants[key] = deepcopy(variant)
+            continue
+        cloned = copy(variant)
+        cloned.choice_alias = variant.choice_alias.copy()
+        cloned.choice_dict = {
+            tag: _copy_argument(choice) for tag, choice in variant.choice_dict.items()
+        }
+        result.sub_variants[key] = cloned
+    return result
+
+
 class ArgsPlugin:
     """Register factories returning a whole argument or its dictionary fields."""
 
@@ -67,7 +97,11 @@ class ArgsPlugin:
     def register(
         self, name: str, alias: Sequence[str] | None = None, doc: str = ""
     ) -> Callable[[_Factory], _Factory]:
-        """Register a factory with a canonical tag and optional aliases."""
+        """Register a factory with a canonical tag and optional aliases.
+
+        Declare aliases here to reserve them at registration. A factory
+        returning an Argument can add aliases when it is first evaluated.
+        """
 
         def register_arguments(factory: _Factory) -> _Factory:
             aliases = tuple(alias or ())
@@ -87,10 +121,13 @@ class ArgsPlugin:
         """Get one registered argument by its canonical tag."""
         arguments = _arguments.get()
         assert arguments is not None
-        if (self, name) in arguments:
-            # dargs inserts mutable defaults by reference. A nested model
-            # must own its defaults and any changes to its documentation.
-            return deepcopy(arguments[self, name])
+        if (self, name) not in arguments:
+            arguments[self, name] = self._build_argument(name)
+        # A nested factory may customize documentation or mutable defaults
+        # before its sibling is built. Only the cache owns the template.
+        return _copy_argument(arguments[self, name])
+
+    def _build_argument(self, name: str) -> Argument:
         if name not in self._entries:
             raise KeyError(f"Unknown argument plugin: {name}")
         factory, alias, doc = self._entries[name]
@@ -112,8 +149,11 @@ class ArgsPlugin:
             raise ValueError(f"Factory {name!r} returned argument {result.name!r}.")
         else:
             result.alias = tuple(dict.fromkeys((*alias, *result.alias)))
+            for tag in result.alias:
+                if tag == name or self._names.get(tag, name) != name:
+                    raise ValueError(f"Duplicate argument name or alias {tag!r}.")
+            self._names.update(dict.fromkeys(result.alias, name))
             result.doc = doc or result.doc
-        arguments[self, name] = result
         return result
 
     @argument_scope()
@@ -168,11 +208,18 @@ class ComponentVariant(Variant):
         ):
             if not any(tag in registry._names for registry in self._registries):
                 load_component(tag)
+            # A newly registered factory can supply aliases on the Argument
+            # itself. Visit only choices added since this variant was built.
             for registry in self._registries:
-                name = registry._names.get(tag)
-                if name is not None and (self._allowed is None or self._allowed(name)):
-                    self.add_choice(registry.get_argument(name))
-                    # dargs converts known aliases before requesting the choice.
-                    argdict[self.flag_name] = name
-                    break
+                self.extend_choices(
+                    registry.get_all_argument(
+                        lambda name: (
+                            name not in self.choice_dict
+                            and (self._allowed is None or self._allowed(name))
+                        )
+                    )
+                )
+            # dargs converts known aliases before requesting the choice.
+            if tag in self.choice_alias:
+                argdict[self.flag_name] = self.choice_alias[tag]
         return super().get_choice(argdict, path)

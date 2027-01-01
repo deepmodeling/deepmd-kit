@@ -21,6 +21,13 @@ from typing import (
 
 import numpy as np
 
+from deepmd.dpmodel.charge_state import (
+    charge_state_values,
+    validate_charge_states,
+)
+from deepmd.dpmodel.conditions import (
+    frame_default_values,
+)
 from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
 )
@@ -31,7 +38,6 @@ from deepmd.files import (
     InputFile,
 )
 from deepmd.infer.frames import (
-    InputVersions,
     standard_grid,
     standardize_fparam_aparam,
     standardize_geometry,
@@ -61,52 +67,58 @@ class ModelInfo:
     output_def: ModelOutputDef
 
     @property
+    def _metadata(self) -> dict[str, Any]:
+        """Internal read-only view of the session's active metadata record."""
+        return self.metadata
+
+    @property
     def output_kind(self) -> str:
         """Physical quantity of the selected head, independent of field names."""
-        return self.metadata["output_kind"]
+        return self._metadata["output_kind"]
 
     def get_rcut(self) -> float:
         """Get the cutoff radius of this model."""
-        return float(self.metadata["rcut"])
+        return float(self._metadata["rcut"])
 
     def get_ntypes(self) -> int:
         """Get the number of atom types of this model."""
-        if self.metadata["type_map"]:
-            return len(self.metadata["type_map"])
-        return int(self.metadata.get("ntypes", 0))
+        metadata = self._metadata
+        if metadata["type_map"]:
+            return len(metadata["type_map"])
+        return int(metadata.get("ntypes", 0))
 
     def get_type_map(self) -> list[str]:
         """Get the type map (element name of the atom types) of this model."""
-        return list(self.metadata["type_map"])
+        return list(self._metadata["type_map"])
 
     def get_dim_fparam(self) -> int:
         """Return the width of frame parameters."""
-        return int(self.metadata["dim_fparam"])
+        return int(self._metadata["dim_fparam"])
 
     def has_default_fparam(self) -> bool:
         """Whether the model supplies defaults for frame parameters."""
-        return bool(self.metadata["has_default_fparam"])
+        return bool(self._metadata["has_default_fparam"])
 
     def get_dim_aparam(self) -> int:
         """Return the width of atomic parameters."""
-        return int(self.metadata["dim_aparam"])
+        return int(self._metadata["dim_aparam"])
 
     def has_chg_spin_ebd(self) -> bool:
         """Whether the model uses charge and spin conditioning."""
-        return bool(self.metadata["has_chg_spin_ebd"])
+        return bool(self._metadata["has_chg_spin_ebd"])
 
     def has_default_chg_spin(self) -> bool:
         """Whether the model supplies a default charge state."""
-        return self.metadata["default_chg_spin"] is not None
+        return self._metadata["default_chg_spin"] is not None
 
     @property
     def requires_uniform_charge_spin(self) -> bool:
         """Whether the evaluation program uses one electronic state per call."""
-        return "charge_state_constants" in self.metadata
+        return "charge_state_constants" in self._metadata
 
     def get_dim_chg_spin(self) -> int:
         """Return the condition width, zero for absent or pre-folded states."""
-        return int(self.metadata["dim_chg_spin"])
+        return int(self._metadata["dim_chg_spin"])
 
     def get_sel_type(self) -> list[int]:
         """Get the selected atom types of this model.
@@ -115,7 +127,7 @@ class ModelInfo:
         to the result of the model.
         If returning an empty list, all atom types are selected.
         """
-        return list(self.metadata["sel_type"])
+        return list(self._metadata["sel_type"])
 
     def get_numb_dos(self) -> int:
         """Return the number of DOS bins."""
@@ -125,7 +137,7 @@ class ModelInfo:
 
     def get_var_name(self) -> str:
         """Return the name of the fitted property."""
-        name = self.metadata["var_name"]
+        name = self._metadata["var_name"]
         if name is None:
             raise NotImplementedError(
                 "get_var_name is only available for property models."
@@ -134,29 +146,31 @@ class ModelInfo:
 
     def get_task_dim(self) -> int:
         """Return the dimension of the fitted property."""
-        if self.metadata["task_dim"] is None:
+        task_dim = self._metadata["task_dim"]
+        if task_dim is None:
             raise NotImplementedError(
                 "get_task_dim is only available for property models."
             )
-        return int(self.metadata["task_dim"])
+        return int(task_dim)
 
     def get_intensive(self) -> bool:
         """Return whether the fitted property is intensive."""
-        if self.metadata["var_name"] is None:
+        metadata = self._metadata
+        if metadata["var_name"] is None:
             raise NotImplementedError(
                 "get_intensive is only available for property models."
             )
-        return bool(self.metadata["intensive"])
+        return bool(metadata["intensive"])
 
     @property
     def has_spin(self) -> bool:
         """Whether the model requires a spin vector for each atom."""
-        return bool(self.metadata["is_spin"])
+        return bool(self._metadata["is_spin"])
 
     @property
     def use_spin(self) -> list[bool]:
         """Return per-type spin flags, or an empty list for a nonmagnetic model."""
-        return list(self.metadata.get("use_spin", ()))
+        return list(self._metadata.get("use_spin", ()))
 
     def get_ntypes_spin(self) -> int:
         """Spin vectors belong to atoms and require no separate input types."""
@@ -168,6 +182,7 @@ class ModelEvaluator(ModelInfo, ABC):
 
     eager: bool = True
     _model: Any | None
+    _model_exposed: bool = False
     model_path: str | None
     source_file: InputFile | None
     auto_batch_size: AutoBatchSize | None
@@ -198,6 +213,9 @@ class ModelEvaluator(ModelInfo, ABC):
                     "This model uses complete molecules without local neighbors. "
                     "Omit neighbor_list."
                 )
+        self._default_charge_spin: np.ndarray | None = None
+        if self.get_dim_chg_spin():
+            self._bind_charge_default(self.metadata["default_chg_spin"])
         task = params.get("task")
         self.head = task if isinstance(task, str) and task else None
         self.graph_outputs = self.output_def.translated(
@@ -409,16 +427,52 @@ class ModelEvaluator(ModelInfo, ABC):
             outputs[key] = array
         return outputs
 
+    def _bind_charge_default(self, state: list[float] | None) -> None:
+        """Snapshot the explicit input independently of mutable descriptor defaults."""
+        self._default_charge_spin = (
+            validate_charge_states(state, nframes=1, width=self.get_dim_chg_spin())
+            if state is not None
+            else None
+        )
+        self.metadata["default_chg_spin"] = (
+            self._default_charge_spin[0].tolist()
+            if self._default_charge_spin is not None
+            else None
+        )
+        self.metadata["has_default_chg_spin"] = state is not None
+
     def current_metadata(self) -> dict[str, Any]:
         """Read the current physical defaults under the session's fixed layout."""
         model = self._model
         metadata = self.metadata
-        if model is None:
+        if not self._model_exposed or model is None:
             return metadata
         if model.get_type_map() != metadata["type_map"]:
             raise ValueError("The type map changed. Open a new inference session.")
-        if self.eager and metadata["dim_fparam"]:
-            default = model.get_default_fparam()
+        if "pair_exclude_types" in metadata:
+            pairs = model.atomic_model.get_pair_exclude_types()
+            if [list(pair) for pair in pairs] != metadata["pair_exclude_types"]:
+                raise ValueError(
+                    "The pair exclusions changed. Open a new inference session."
+                )
+        if not self.eager:
+            return metadata
+        if metadata["has_chg_spin_ebd"]:
+            state = frame_default_values(model.get_default_chg_spin())
+            if state is not None:
+                state = charge_state_values(state).reshape(-1).tolist()
+            if state != metadata["default_chg_spin"]:
+                if metadata["dim_chg_spin"]:
+                    self._bind_charge_default(state)
+                else:
+                    metadata["default_chg_spin"] = (
+                        validate_charge_states(state, nframes=1)[0].tolist()
+                        if state is not None
+                        else None
+                    )
+                    metadata["has_default_chg_spin"] = state is not None
+        if metadata["dim_fparam"]:
+            default = frame_default_values(model.get_default_fparam())
             if default != metadata["default_fparam"]:
                 metadata["default_fparam"] = default
                 metadata["has_default_fparam"] = default is not None
@@ -499,7 +553,6 @@ class ModelEvaluator(ModelInfo, ABC):
         grid: np.ndarray | None = None,
         spin: np.ndarray | None = None,
         grid_batch_size: int | None = None,
-        _input_versions: InputVersions = InputVersions(),
     ) -> dict[str, np.ndarray]:
         """Bind frame axes and conditions once before splitting points and frames."""
         if grid is not None:
@@ -527,7 +580,6 @@ class ModelEvaluator(ModelInfo, ABC):
                 keys,
                 charge_spin=charge_spin,
                 spin=spin,
-                versions=_input_versions,
                 grid=points,
             )
 
@@ -569,7 +621,6 @@ class ModelEvaluator(ModelInfo, ABC):
         *,
         charge_spin: np.ndarray | None,
         spin: np.ndarray | None,
-        versions: InputVersions,
         grid: np.ndarray | None,
     ) -> dict[str, np.ndarray]:
         """Evaluate one batch and restore the public output axes."""

@@ -46,15 +46,11 @@ def restore_export_head(
 ) -> tuple[BaseModel, dict[str, Any]]:
     """Restore a single task and its configuration from a resolved checkpoint path."""
     from deepmd.execution.bindings.factory import (
-        restore_model_state,
-    )
-    from deepmd.execution.checkpoint import (
-        load_model_state,
-        select_checkpoint_head,
+        restore_checkpoint_head,
     )
 
-    selected = select_checkpoint_head(load_model_state(path), head, require_head=True)
-    return restore_model_state(selected.state).eval(), selected.params
+    model, _, params = restore_checkpoint_head(path, head, require_head=True)
+    return model, params
 
 
 def serialize_from_file(model_file: str) -> dict:

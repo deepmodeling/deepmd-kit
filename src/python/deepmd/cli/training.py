@@ -2,6 +2,9 @@
 """Commands for training and editing checkpoints."""
 
 import argparse
+from contextlib import (
+    ExitStack,
+)
 
 from deepmd.config.branches import (
     RANDOM_HEAD_DOC,
@@ -9,6 +12,7 @@ from deepmd.config.branches import (
 
 from .arguments import (
     command,
+    configure_logging,
     data_options,
     deferred_logging,
     task_option,
@@ -20,7 +24,10 @@ def _train(args: argparse.Namespace) -> None:
         train,
     )
 
-    with deferred_logging(args, [args.INPUT, args.output]):
+    # The training chief checks all ranks' logs against the complete output
+    # and data layout before any process activates its file.
+    with ExitStack() as startup:
+        configure_logging(args, startup=startup)
         train(
             args.INPUT,
             init_model=args.init_model,
@@ -129,7 +136,9 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "-m",
         "--mpi-log",
         choices=("master", "collect", "workers"),
-        help="Write MPI logs on the main rank, collectively, or per worker.",
+        help="Route MPI logs to the main rank, a shared file or one file per worker. "
+        "Requires mpi4py and matching MPI and training ranks. Under torchrun, "
+        "omit this option to log each rank separately.",
     )
     task_option(
         train,

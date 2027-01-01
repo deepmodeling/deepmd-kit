@@ -29,6 +29,9 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.graph.builder import (
     finalize_neighbor_graph,
 )
+from deepmd.execution.neighbor.edge_list import (
+    order_full_neighbors,
+)
 from deepmd.execution.neighbor.nvalchemi.search import (
     neighbor_matrix_edges,
     nv_search_matrix,
@@ -172,7 +175,7 @@ def build_neighbor_graph_nv(
     # Matrix rows and the real-atom indices used to lift their endpoints
     # both ascend in frame-major order.
     return finalize_neighbor_graph(
-        graph,
+        order_full_neighbors(graph, nf * nloc),
         nf * nloc,
         atype=atype_flat,
         pair_excl=pair_excl,

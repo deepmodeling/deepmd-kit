@@ -99,7 +99,7 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
         },
     )
     if bounded:
-        model.atomic_model.descriptor.disable_graph_lower()
+        model.atomic_model.descriptor.select_ranked_neighbors()
     checkpoint = tmp_path / "model.pt"
     torch.save(ModelState(model, config).state_dict(), checkpoint)
 
@@ -117,7 +117,8 @@ def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
         input_kind = reference.metadata["lower_input_kind"]
         outputs = reference.eval(coords, None, types, atomic=True)
     for path in (portable, checkpoint):
-        frozen = get_model({"type": "frozen", "model_file": str(path)}).eval()
+        with torch.inference_mode():
+            frozen = get_model({"type": "frozen", "model_file": str(path)}).eval()
         assert not any(parameter.requires_grad for parameter in frozen.parameters())
         assert frozen.get_min_nbor_dist() == model.get_min_nbor_dist()
         script = json.loads(frozen.get_model_def_script())

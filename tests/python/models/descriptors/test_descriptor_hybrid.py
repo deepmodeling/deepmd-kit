@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import copy
 import unittest
 
 import numpy as np
@@ -9,6 +10,9 @@ from deepmd.dpmodel.descriptor.dpa1 import (
 )
 from deepmd.dpmodel.descriptor.dpa3 import (
     DescrptDPA3,
+)
+from deepmd.dpmodel.descriptor.dpa4c import (
+    DescrptDPA4C,
 )
 from deepmd.dpmodel.descriptor.hybrid import (
     DescrptHybrid,
@@ -21,6 +25,12 @@ from deepmd.dpmodel.descriptor.se_r import (
 )
 from deepmd.dpmodel.descriptor.se_t import (
     DescrptSeT,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    build_bounded_graph,
+)
+from deepmd.dpmodel.neighbor.nlist import (
+    build_neighbor_list,
 )
 
 from ....cases.data.neighbor_lists import (
@@ -90,13 +100,21 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 DescrptSeT(*args, exclude_types=[(0, 1)], seed=GLOBAL_SEED),
             ]
         )
+        inputs = (self.coord_ext, self.atype_ext, self.nlist)
+        baseline = hybrid.call(*inputs)[0]
         mean, std = hybrid.get_stat_mean_and_stddev()
         hybrid.set_stat_mean_and_stddev([np.full_like(m, 0.3) for m in mean], std)
-        inputs = (self.coord_ext, self.atype_ext, self.nlist)
         expected = hybrid.call(*inputs)[0]
-        restored = DescrptHybrid.deserialize(hybrid.serialize())
-        for descriptor in (hybrid, restored):
-            np.testing.assert_allclose(descriptor.call(*inputs)[0], expected)
+        # All real neighbors of center 2 in frame 0 are excluded.
+        offset = 0
+        for child in hybrid.descrpt_list:
+            stop = offset + child.get_dim_out()
+            assert not np.allclose(
+                baseline[0, 2, offset:stop], expected[0, 2, offset:stop]
+            )
+            offset = stop
+        restored = DescrptHybrid.deserialize(copy.deepcopy(hybrid.serialize()))
+        np.testing.assert_allclose(restored.call(*inputs)[0], expected)
 
     def test_zero_neighbor_capacity(self) -> None:
         """A zero-width species contributes no rows to either type of sum."""
@@ -143,6 +161,32 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
         assert hybrid.get_type_map() == order
         np.testing.assert_array_equal(hybrid.call(*inputs)[0], expected)
 
+    def test_compression_prepares_each_leaf_before_binding(self) -> None:
+        """An invalid grid leaves all shared and type-only tables unbound."""
+        args = (self.rcut, self.rcut_smth, self.sel)
+        attention = DescrptDPA1(
+            *args,
+            ntypes=self.nt,
+            tebd_input_mode="strip",
+            attn_layer=1,
+            seed=GLOBAL_SEED,
+        )
+        radial = DescrptSeR(*args, seed=GLOBAL_SEED)
+        hybrid = DescrptHybrid(list=[attention, radial, radial])
+        inputs = (self.coord_ext, self.atype_ext, self.nlist)
+        expected = hybrid.call(*inputs)[0]
+        with (
+            pytest.warns(UserWarning, match="type embedding"),
+            pytest.raises(ValueError, match="strides"),
+        ):
+            hybrid.enable_compression(0.5, table_stride_1=0)
+        assert not attention.compress and not radial.compress
+        assert attention.type_embd_data is None
+        with pytest.warns(UserWarning, match="type embedding"):
+            hybrid.enable_compression(0.5)
+        assert attention.compress and radial.compress
+        np.testing.assert_allclose(hybrid.call(*inputs)[0], expected)
+
     def test_inconsistent_protection(self) -> None:
         sea = DescrptSeA(self.rcut, self.rcut_smth, self.sel)
         radial = DescrptSeR(
@@ -173,6 +217,139 @@ def test_shared_default_charge_spin(
 
     hybrid = DescrptHybrid(list=[_make_dpa3([5.0, 1.0]), _make_dpa3(second)])
     assert hybrid.get_default_chg_spin() == expected
+
+
+def test_hybrid_conflicting_default_charge_spin_requires_explicit_state() -> None:
+    """Children with differing default charge states never silently diverge."""
+
+    def _make_dpa3(default_chg_spin: list[float] | None, seed: int) -> DescrptDPA3:
+        return DescrptDPA3(
+            **dpa3(
+                4.0,
+                0.5,
+                [4, 4],
+                ["O", "H"],
+                add_chg_spin_ebd=True,
+                default_chg_spin=default_chg_spin,
+                seed=seed,
+            )
+        )
+
+    coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+    atype = np.array([[0, 1]], dtype=np.int64)
+
+    divergent = DescrptHybrid(
+        list=[_make_dpa3([0.0, 1.0], 1), _make_dpa3([1.0, 2.0], 2)]
+    )
+    graph = build_bounded_graph(
+        coord,
+        atype,
+        None,
+        divergent.get_rcut(),
+        divergent.get_nsel(),
+        edge_dtype=coord.dtype,
+    )
+    nlist = build_neighbor_list(
+        coord, atype, 2, divergent.get_rcut(), divergent.get_sel(), False
+    )
+    mapping = np.array([[0, 1]], dtype=np.int64)
+    with pytest.raises(ValueError, match="charge_spin"):
+        divergent.call_graph(graph, atype.ravel())
+    with pytest.raises(ValueError, match="charge_spin"):
+        divergent.call(coord, atype, nlist, mapping)
+
+    explicit = np.array([[2.0, 3.0]])
+    actual = divergent.call_graph(graph, atype.ravel(), charge_spin=explicit).invariant
+    expected = np.concatenate(
+        [
+            child.call_graph(graph, atype.ravel(), charge_spin=explicit).invariant
+            for child in divergent.descrpt_list
+        ],
+        axis=-1,
+    )
+    np.testing.assert_allclose(actual, expected)
+
+    # Agreeing defaults apply consistently to both graph and slot evaluation.
+    agreed = DescrptHybrid(list=[_make_dpa3([1.0, 2.0], 1), _make_dpa3([1.0, 2.0], 2)])
+    np.testing.assert_allclose(
+        agreed.call_graph(graph, atype.ravel()).invariant,
+        agreed.call_graph(
+            graph, atype.ravel(), charge_spin=np.array([[1.0, 2.0]])
+        ).invariant,
+    )
+    np.testing.assert_allclose(
+        agreed.call(coord, atype, nlist, mapping)[0],
+        agreed.call(coord, atype, nlist, mapping, charge_spin=np.array([[1.0, 2.0]]))[
+            0
+        ],
+    )
+
+
+def test_hybrid_dpa4c_calibration_rejects_missing_state_on_divergent_defaults() -> None:
+    """Calibration refuses omitted or placeholder charge_spin when defaults disagree."""
+
+    def _make_dpa4c(default_chg_spin: list[float] | None, seed: int) -> DescrptDPA4C:
+        return DescrptDPA4C(
+            rcut=3.0,
+            ntypes=2,
+            channels=8,
+            n_radial=4,
+            lmax=2,
+            n_blocks=1,
+            precision="float64",
+            type_map=["O", "H"],
+            add_chg_spin_ebd=True,
+            default_chg_spin=default_chg_spin,
+            seed=seed,
+        )
+
+    coord = np.array(
+        [
+            [
+                [0.0, 0.0, 0.0],
+                [1.1, 0.2, -0.1],
+                [-0.4, 0.9, 0.3],
+                [0.2, -0.5, 1.2],
+                [-0.7, -0.3, -0.8],
+            ]
+        ],
+        dtype=np.float64,
+    )
+    atype = np.array([[0, 1, 0, 1, 0]], dtype=np.int64)
+    sample = {"coord": coord, "atype": atype}
+
+    first = _make_dpa4c([0.0, 1.0], 1)
+    second = _make_dpa4c([1.0, 2.0], 2)
+    initial_std = first.stddev.copy()
+    hybrid = DescrptHybrid(list=[first, second])
+
+    for bad in (
+        sample,
+        {**sample, "charge_spin": np.zeros((1, 2)), "find_charge_spin": False},
+    ):
+        with pytest.raises(ValueError, match="default_chg_spin"):
+            hybrid.compute_input_stats([bad])
+        np.testing.assert_array_equal(first.stddev, initial_std)
+
+    hybrid.compute_input_stats([{**sample, "charge_spin": np.array([[0.0, 1.0]])}])
+    assert not np.array_equal(first.stddev, initial_std)
+
+    # Folded/compressed charge state participates in the common default check.
+    first.compress = True
+    assert hybrid.get_default_chg_spin() is None
+    plain = DescrptDPA4C(
+        rcut=3.0,
+        ntypes=2,
+        channels=8,
+        n_radial=4,
+        lmax=2,
+        n_blocks=1,
+        precision="float64",
+        type_map=["O", "H"],
+    )
+    assert DescrptHybrid(list=[first, plain]).get_default_chg_spin() == [0.0, 1.0]
+    matching = _make_dpa4c([0.0, 1.0], 3)
+    assert DescrptHybrid(list=[first, matching]).get_default_chg_spin() == [0.0, 1.0]
 
 
 @pytest.mark.parametrize(

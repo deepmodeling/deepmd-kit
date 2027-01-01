@@ -125,6 +125,7 @@ class TestModelCompression:
             atol=1e-10,
         )
 
+    @pytest.mark.usefixtures("isolated_logging")
     @pytest.mark.parametrize("suffix", [".pte", ".pt2"])
     def test_compressed_archive(
         self, frozen_se_a: str, tmp_path: Path, suffix: str
@@ -189,7 +190,7 @@ def test_unsorted_skin_neighbors(kind: str, options: dict) -> None:
     )
     model.to(env.DEVICE).eval()
     if kind == "dpa1":
-        model.get_descriptor().disable_graph_lower()
+        model.get_descriptor().select_ranked_neighbors()
 
     # Atoms 0 and 2 are outside the cutoff and inside the simulator's skin.
     coord = torch.tensor(
@@ -238,7 +239,7 @@ def test_compressed_dpa1_excluded_slots(descriptor_exclusion: bool) -> None:
         exclude_types=[(1, 1)] if descriptor_exclusion else [],
         seed=GLOBAL_SEED,
     )
-    descriptor.disable_graph_lower()
+    descriptor.select_ranked_neighbors()
     fitting = EnergyFittingNet(
         2, descriptor.get_dim_out(), mixed_types=True, seed=GLOBAL_SEED
     )
@@ -298,7 +299,7 @@ def test_compressed_dpa1_features_match_atomic_energy(
     )
     model = EnergyModel(descriptor, fitting, type_map=["foo", "bar"]).to(env.DEVICE)
     if bounded:
-        descriptor.disable_graph_lower()
+        descriptor.select_ranked_neighbors()
     model.eval()
     coords = np.array(
         [[0, 0, 0], [0.9, 0, 0], [0, 0.8, 0.1], [1, 0.9, 0], [1.8, 1.1, 0.2]]
@@ -375,7 +376,7 @@ def test_compressed_dpa2_full_neighborhood() -> None:
 
 
 def test_compressed_spin_snapshot(tmp_path: Path) -> None:
-    """A virtual-spin snapshot preserves compression on the graph export path."""
+    """Check the stored spin tables and the network used by the bounded program."""
     from deepmd.config.factory import get_model as get_model_dp
     from deepmd.execution.bindings.models import (
         SpinModel,
@@ -402,7 +403,11 @@ def test_compressed_spin_snapshot(tmp_path: Path) -> None:
     archive = serialize_from_file(path)
     assert archive["lower_input_kind"] == "graph"
     assert archive["bounded_neighbors"] is True
-    assert archive["model"]["backbone_model"]["descriptor"]["compress"]
+    assert archive["auxiliary_tables"]
+    restored = SpinModel.deserialize(archive["model"]).to(env.DEVICE).eval()
+    assert restored.backbone_model.get_descriptor().compress
+    tables = restored(coord, atype, spin, do_atomic_virial=True)
+    torch.testing.assert_close(tables, reference, rtol=1e-8, atol=1e-8)
     with DeepPot(path) as frozen:
         outputs = frozen.eval(
             coord.cpu().numpy(),

@@ -13,6 +13,9 @@ from collections.abc import (
     Iterator,
     Mapping,
 )
+from functools import (
+    partial,
+)
 from types import (
     ModuleType,
 )
@@ -30,9 +33,18 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.charge_state import (
     validate_charge_state,
 )
+from deepmd.dpmodel.conditions import (
+    bind_model_charge_spin,
+)
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    CompressionSettings,
+)
 from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DescrptDPA4CDP
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
+)
+from deepmd.dpmodel.fitting.base_fitting import (
+    BaseFitting,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -45,6 +57,7 @@ from deepmd.execution.kernels.dispatch import (
 )
 from deepmd.execution.layers.module import (
     share_parameters,
+    unshare_parameters,
 )
 from deepmd.execution.neighbor.contact_clamp import (
     ContactClamp,
@@ -87,6 +100,12 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         """Mark the first radial projection as a sparse-input layer."""
         for parameter in self.radial_embedding.layers[0].parameters():
             yield parameter, "sparse"
+
+    def may_have_unused_parameters(self, fitting: BaseFitting) -> bool:
+        """Report unused pair-encoder projections retained in legacy records."""
+        del fitting
+        soc = getattr(self.pair_film, "adamw_soc_pair_film", None)
+        return soc is not None and soc.requires_grad
 
     #: Artifacts whose element type is not the ``float32`` the kernel consumes.
     _COMPRESSION_BUFFER_DTYPES: ClassVar[dict[str, torch.dtype]] = {
@@ -139,10 +158,10 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
     ) -> None:
         if self.compress:
             from deepmd.execution.kernels.dpa4c.tables import (
-                validate_coupling_layout,
+                validate_compression_layout,
             )
 
-            validate_coupling_layout(self, state_dict, prefix + "compress_")
+            validate_compression_layout(self, state_dict, prefix + "compress_")
             # Without snapshot metadata the configured condition must match
             # the tables. It cannot be inferred from a learned projection.
             if "default_chg_spin" in local_metadata:
@@ -218,6 +237,10 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         return_l1: bool = False,
     ) -> GraphFeatures:
         """Dispatch scalar compression when it supplies all requested features."""
+        if self.compress and charge_spin is not None:
+            charge_spin = bind_model_charge_spin(
+                self, graph.n_node.shape[0], charge_spin
+            )
         if not return_l1 and type_embedding is None:
             compressed = self._try_call_compressed_graph(graph, atype, spin)
             if compressed is not None:
@@ -373,11 +396,11 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
     def _load_compression(self, compression: dict) -> None:
         """Restore the compressed payload on the descriptor's device."""
         from deepmd.execution.kernels.dpa4c.tables import (
-            validate_coupling_layout,
+            validate_compression_layout,
         )
 
         artifacts = self._compression_variables(compression)
-        validate_coupling_layout(self, artifacts)
+        validate_compression_layout(self, artifacts)
         self._set_compression(artifacts)
 
     def _set_compression(
@@ -521,15 +544,15 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
             graph_operator_eligible,
             op_available,
         )
-        from deepmd.execution.kernels.dpa4c.tables import (
-            compression_ineligibility_reason,
-        )
 
-        reason = compression_ineligibility_reason(self)
+        try:
+            self.validate_compression()
+        except (ValueError, NotImplementedError) as error:
+            return str(error)
         # The canonical route checks its operators and shapes on the complete
         # model, after folding case embeddings. It needs no generic graph kernel.
-        if reason or requires_canonical_compression(self):
-            return reason
+        if requires_canonical_compression(self):
+            return None
         if not graph_operator_eligible(self) or not op_available(self.spin is not None):
             return "the target lacks a compressed operator for this descriptor"
         return None
@@ -544,8 +567,6 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         if reason is not None:
             raise ValueError(reason)
 
-    @torch.inference_mode(False)
-    @torch.no_grad()
     def enable_compression(
         self,
         min_nbor_dist: float,
@@ -561,59 +582,61 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
         snapshot folds this state into its type and pair tables. Use
         :meth:`apply_charge_state` to select a different condition.
         """
-        del min_nbor_dist, table_extrapolate, table_stride_2, check_frequency
+        super().enable_compression(
+            min_nbor_dist,
+            table_extrapolate,
+            table_stride_1,
+            table_stride_2,
+            check_frequency,
+        )
+
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
         from deepmd.execution.kernels.dpa4c.tables import (
             build_compression_artifacts,
         )
 
-        artifacts = build_compression_artifacts(self, table_stride_1)
-        # A training task or optimizer can still own the original weights.
-        # Untabulated features and charge updates must read the same frozen
-        # parameters as the tables, without freezing another task's weights.
-        for module in self.modules():
-            for name, parameter in module.named_parameters(recurse=False):
-                if parameter.requires_grad:
-                    frozen = torch.nn.Parameter(
-                        parameter.detach().clone(), requires_grad=False
-                    )
-                    module.register_parameter(name, frozen)
+        return partial(
+            self._freeze_compression,
+            build_compression_artifacts(self, settings.stride_1),
+        )
+
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def _freeze_compression(self, artifacts: dict[str, torch.Tensor]) -> None:
+        # Untabulated features and charge updates must read the same weights
+        # and pooled calibration as the tables, even if a sibling task reloads.
+        unshare_parameters(self)
+        if self.spin is not None:
+            self.spin.spin_reference = self.spin.spin_reference.clone()
+        if self.density_floor > 0.0:
+            self.envelope_mass = self.envelope_mass.clone()
         self._set_compression(artifacts)
 
-    def fused_energy_force_graph(
+    def resolve_fused_energy_force(
         self,
         fitting: Any,
         graph: NeighborGraph,
-        atype: torch.Tensor,
-        ownership: torch.Tensor,
-        get_atom_bias: Callable[[], torch.Tensor],
-        do_atomic_virial: bool,
-        spin: torch.Tensor | None = None,
-        pair_table: torch.Tensor | None = None,
-    ) -> (
-        tuple[
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-        ]
-        | None
-    ):
-        """Evaluate the inference-only compressed energy-force composition.
+        pair_potential: Any | None = None,
+    ) -> Callable[..., tuple[torch.Tensor, ...]] | None:
+        """Bind the compressed operator before preparing atomic masks and biases.
 
-        Return ``None`` if the model, target or graph cannot use the fused
-        operator so the caller can use autograd. The trailing output is the
-        magnetic force, empty for a spin-free model.
-        Only a selected kernel evaluates the isolated-site bias.
-        ``pair_table`` carries the truncated analytical pair potential of a
-        bridged model, which the backward edge scan evaluates alongside the
-        descriptor.
+        The operator needs both CSR views, a supported fitting layout and,
+        when bridged, a float32 pair table. Returning ``None`` leaves the
+        entire graph to autograd.
         """
         if (
             self.training
             or not self.compress
             or bool(self.exclude_types)
+            or (
+                pair_potential is not None
+                and (
+                    pair_potential.precision != "float32"
+                    or pair_potential.pair_table.dtype != torch.float32
+                )
+            )
             or graph.destination_order is None
             or graph.destination_row_ptr is None
             or graph.source_order is None
@@ -638,15 +661,4 @@ class DescrptDPA4C(DescriptorModule, DescrptDPA4CDP):
             )
         ):
             return None
-        return dpa4c_graph_compress_energy_force(
-            self,
-            layout.pack(),
-            graph,
-            atype,
-            ownership,
-            get_atom_bias(),
-            atype.shape[0],
-            do_atomic_virial,
-            None if self.spin is None else self.require_spin(spin),
-            pair_table,
-        )
+        return partial(dpa4c_graph_compress_energy_force, self, layout.pack())

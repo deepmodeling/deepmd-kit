@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Graph builders agree on energy and forces and reject unsupported methods."""
+"""Graph builders agree on energy, forces and virials and reject unsupported methods."""
 
 from types import (
     SimpleNamespace,
@@ -12,6 +12,12 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.neighbor.default import (
+    DefaultNeighborList,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
@@ -81,7 +87,7 @@ def _energy_model(ds: DescrptDPA1 | DescrptSeA) -> EnergyModel:
 
 def _eval(
     model: EnergyModel, method: str, nf: int = 1
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rng = np.random.default_rng(0)
     coord = torch.tensor(
         rng.random((nf, 6, 3)) * 4.0, dtype=torch.float64, device=env.DEVICE
@@ -96,7 +102,7 @@ def _eval(
         .clone()
     )
     ret = model.call_common(coord, atype, box, neighbor_graph_method=method)
-    return ret["energy_redu"], ret["energy_derv_r"]
+    return ret["energy_redu"], ret["energy_derv_r"], ret["energy_derv_c_redu"]
 
 
 def test_runtime_graph_method() -> None:
@@ -144,7 +150,7 @@ def test_rocm_search_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     assert resolve_neighbor_graph_method("auto", device) == "dense"
     assert resolve_graph_builder("auto", device, nf=1) == "dense"
     assert resolve_graph_builder("auto", device, nf=2) == "dense"
-    assert make_neighbor_list("auto", device) is None
+    assert isinstance(make_neighbor_list("auto", device), DefaultNeighborList)
     for method in ("vesin", "nv"):
         with pytest.raises(ValueError, match="NVIDIA CUDA"):
             resolve_graph_builder(method, device)
@@ -277,11 +283,12 @@ _NV_REQUIRED = pytest.mark.skipif(
         ),
     ],
 )
-def test_search_matches_dense_energy_and_force(method: str) -> None:
+def test_search_matches_dense_energy_force_and_virial(method: str) -> None:
     model = _make_model()
     tol = 1e-12 if env.DEVICE.type == "cpu" else 1e-10
     # The seeded single-frame input is the first frame of the larger batch.
     expected = _eval(model, "dense", nf=4)
+    assert expected[2].abs().max() > 0
     torch.testing.assert_close(_eval(model, method, nf=4), expected, rtol=tol, atol=tol)
     first = tuple(value[:1] for value in expected)
     torch.testing.assert_close(_eval(model, method, nf=1), first, rtol=tol, atol=tol)
@@ -376,7 +383,6 @@ def test_neighbor_strategy_uses_frame_count(monkeypatch: pytest.MonkeyPatch) -> 
         (True, True, (vesin, nv, vesin)),
         (False, True, (vesin,) * 3),
         (True, False, (nv,) * 3),
-        (False, False, None),
     ):
         monkeypatch.setattr(ranked, "is_nv_available", lambda _, v=nv_available: v)
         monkeypatch.setattr(
@@ -385,12 +391,50 @@ def test_neighbor_strategy_uses_frame_count(monkeypatch: pytest.MonkeyPatch) -> 
         for device in ("cpu", "cuda"):
             coord = SimpleNamespace(device=torch.device(device))
             builder = make_neighbor_list("auto", coord.device, skin=1.0)
-            if expected is None:
-                assert builder is None
-                continue
             for nf, provider in zip((1, 4, 1), expected, strict=True):
                 types = np.zeros((nf, 2), dtype=np.int64)
                 assert isinstance(builder.resolve(coord, types), provider)
+
+
+def test_bounded_auto_without_optional_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The built-in fallback can bin periodic cells while native stays dense."""
+    from deepmd.dpmodel.neighbor.graph import (
+        search,
+    )
+    from deepmd.execution.neighbor import (
+        ranked,
+    )
+
+    monkeypatch.setattr(ranked, "is_nv_available", lambda _: False)
+    monkeypatch.setattr(ranked, "is_vesin_torch_available", lambda _: False)
+    axis = torch.arange(4, dtype=torch.float64)
+    coord = torch.cartesian_prod(axis, axis, axis)[None]
+    types = torch.zeros(coord.shape[:2], dtype=torch.int64)
+    types[0, 1] = -1
+    cell = torch.eye(3, dtype=coord.dtype)[None] * 4
+
+    def build(method: str) -> NeighborGraph:
+        return ranked.build_ranked_graph(
+            coord,
+            types,
+            cell,
+            1.05,
+            [6],
+            pair_excl=None,
+            edge_dtype=coord.dtype,
+            coord_dtype=coord.dtype,
+            sort_neighbors=False,
+            neighbor_list=make_neighbor_list(method, coord.device),
+        )
+
+    with patch.object(search, "cell_candidates", wraps=search.cell_candidates) as bins:
+        expected = build("native")
+        bins.assert_not_called()
+        actual = build("auto")
+        bins.assert_called_once()
+    torch.testing.assert_close(actual.edge_index, expected.edge_index)
+    torch.testing.assert_close(actual.edge_vec, expected.edge_vec)
+    torch.testing.assert_close(actual.edge_mask, expected.edge_mask)
 
 
 def test_explicit_resolution() -> None:

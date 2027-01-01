@@ -60,6 +60,7 @@ from .features import (
 )
 from .message_passing import (
     BlockArgs,
+    restore_projection,
 )
 from .repflows import (
     DescrptBlockRepflows,
@@ -134,7 +135,9 @@ class RepFlowArgs(BlockArgs):
         Project individual features before gathering them into messages.
     smooth_edge_update : bool, optional
         Feed a zero angular sum to the edge projection outside the angular
-        neighborhood. Otherwise feed the current edge feature.
+        neighborhood. This keeps polynomial angular updates continuous at
+        the cutoff. With the default false setting, switching to the current
+        edge feature there can introduce a jump.
     edge_init_use_dist : bool, optional
         Project distances directly without activation instead of using the
         radial environment feature and activation.
@@ -216,7 +219,9 @@ class DescrptDPA3(BaseDescriptor):
     env_protection : float, optional
         Offset added to distance denominators in the environment matrix.
     trainable : bool, optional
-        Train the projection weights.
+        Train the type and electronic embeddings and the RepFlow projections.
+        Residual scales in ``res_residual`` mode remain trainable and start at
+        zero when these weights are frozen.
     seed : int or list[int], optional
         Random seed for parameter initialization.
     use_econf_tebd : bool, optional
@@ -246,7 +251,9 @@ class DescrptDPA3(BaseDescriptor):
     shared_levels = (0, 1)
     _type_embedding_cls = TypeEmbedNet
 
-    uses_neighbor_slots = True
+    def supports_ranked_neighbors(self) -> bool:
+        """Evaluate a distance-ranked mixed neighborhood."""
+        return True
 
     def __init__(
         self,
@@ -268,10 +275,10 @@ class DescrptDPA3(BaseDescriptor):
     ) -> None:
         super().__init__()
 
-        self.repflow_args = RepFlowArgs.deserialize(repflow, name="repflow")
+        options = RepFlowArgs.deserialize(repflow, name="repflow")
         self.activation_function = activation_function
         self.repflows = self._repflows_cls(
-            **self.repflow_args.serialize(),
+            **options.serialize(),
             ntypes=ntypes,
             activation_function=activation_function,
             use_loc_mapping=use_loc_mapping,
@@ -292,7 +299,7 @@ class DescrptDPA3(BaseDescriptor):
         self.use_tebd_bias = use_tebd_bias
         self.use_loc_mapping = use_loc_mapping
         self.type_map = type_map
-        self.tebd_dim = self.repflow_args.n_dim
+        self.tebd_dim = self.repflows.n_dim
         self.type_embedding = self._type_embedding_cls(
             ntypes=ntypes,
             neuron=[self.tebd_dim],
@@ -317,6 +324,7 @@ class DescrptDPA3(BaseDescriptor):
                 activation_function="Linear",
                 precision=precision,
                 seed=child_seed(seed, 3),
+                trainable=trainable,
             )
             self.spin_embedding = self._type_embedding_cls(
                 ntypes=MULTIPLICITY_TABLE_ROWS,
@@ -325,12 +333,14 @@ class DescrptDPA3(BaseDescriptor):
                 activation_function="Linear",
                 precision=precision,
                 seed=child_seed(seed, 4),
+                trainable=trainable,
             )
             self.mix_cs_mlp = layers(self).NativeLayer(
                 2 * self.tebd_dim,
                 self.tebd_dim,
                 precision=precision,
                 seed=child_seed(seed, 5),
+                trainable=trainable,
             )
         else:
             self.chg_embedding = None
@@ -352,10 +362,6 @@ class DescrptDPA3(BaseDescriptor):
 
     def has_chg_spin_ebd(self) -> bool:
         """Return whether a frame charge/spin condition is configured."""
-        return self.add_chg_spin_ebd
-
-    def supports_charge_spin(self) -> bool:
-        """Return whether graph nodes receive a frame charge and spin embedding."""
         return self.add_chg_spin_ebd
 
     def get_default_chg_spin(self) -> list[float] | None:
@@ -521,27 +527,25 @@ class DescrptDPA3(BaseDescriptor):
         del fparam
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         nloc = nlist.shape[1]
-        types = (
-            xp_take_first_n(atype_ext, 1, nloc) if self.use_loc_mapping else atype_ext
-        )
-        node_ebd_ext = take_type_embedding(self.type_embedding(), types)
+        types = xp_take_first_n(atype_ext, 1, nloc)
+        node_input = take_type_embedding(self.type_embedding(), types)
 
         if self.add_chg_spin_ebd:
-            assert charge_spin is not None
+            if charge_spin is None:
+                raise ValueError("Explicit DPA3 neighbor slots require `charge_spin`.")
             sys_cs_embd = self._charge_spin_embedding(charge_spin)
-            node_ebd_ext = node_ebd_ext + xp.expand_dims(sys_cs_embd, axis=1)
+            node_input = node_input + xp.expand_dims(sys_cs_embd, axis=1)
 
-        node_ebd_inp = xp_take_first_n(node_ebd_ext, 1, nloc)
         node_ebd, edge_ebd, h2, rot_mat, sw = self.repflows(
             nlist,
             coord_ext,
             atype_ext,
-            node_ebd_ext,
+            node_input,
             mapping,
             comm_dict=comm_dict,
         )
         if self.concat_output_tebd:
-            node_ebd = xp.concat([node_ebd, node_ebd_inp], axis=-1)
+            node_ebd = xp.concat([node_ebd, node_input], axis=-1)
         return node_ebd, rot_mat, edge_ebd, h2, sw
 
     def call_graph(
@@ -612,6 +616,16 @@ class DescrptDPA3(BaseDescriptor):
         cs_cat = xp.concat([chg_ebd, spin_ebd], axis=-1)
         return self.cs_activation_fn(self.mix_cs_mlp(cs_cat))
 
+    @property
+    def repflow_args(self) -> RepFlowArgs:
+        """Snapshot the settings bound to the active message-passing block."""
+        return RepFlowArgs(
+            **{
+                field.name: getattr(self.repflows, field.name)
+                for field in dataclasses.fields(RepFlowArgs)
+            }
+        )
+
     def structure_signature(self) -> dict:
         """Return the DPA3 configuration independently of learned tensors."""
         return {
@@ -678,8 +692,8 @@ class DescrptDPA3(BaseDescriptor):
             obj.spin_embedding = cls._type_embedding_cls.deserialize(
                 condition["spin_embedding"]
             )
-            obj.mix_cs_mlp = layers(cls).NativeLayer.deserialize(
-                condition["mix_cs_mlp"]
+            obj.mix_cs_mlp = restore_projection(
+                obj.mix_cs_mlp, condition["mix_cs_mlp"], "mix_cs_mlp"
             )
 
         obj.repflows._restore_variables(repflow_variable)

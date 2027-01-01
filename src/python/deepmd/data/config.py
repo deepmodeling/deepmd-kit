@@ -23,6 +23,8 @@ from deepmd.data.paths import (
 )
 from deepmd.data.sampling import (
     group_probabilities,
+    process_sys_probs,
+    sampling_blocks,
 )
 from deepmd.files.paths import (
     DPPath,
@@ -125,6 +127,14 @@ def data_group_configs(config: DataConfig) -> list[Mapping[str, Any]]:
             raise ValueError(
                 f"Data group {index} min_pair_dist must be finite, got {threshold!r}."
             )
+        weights = group.get("sys_probs")
+        style = group.get("auto_prob")
+        if weights is not None:
+            # Actual batch counts only determine how unassigned systems
+            # share the remainder after discovery.
+            process_sys_probs(weights, [1] * len(weights))
+        elif style not in (None, "prob_uniform", "prob_sys_size"):
+            sampling_blocks(style)
     group_probabilities([1] * len(groups), [group.get("prob") for group in groups])
     return groups
 

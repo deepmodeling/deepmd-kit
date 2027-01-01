@@ -30,6 +30,9 @@ from deepmd.evaluation.dataset import (
 from deepmd.metrics.errors import (
     observed_frames,
 )
+from deepmd.metrics.reduction import (
+    MetricTotal,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -55,6 +58,7 @@ class TensorTester(ModelTester):
     output: str
     ndof: int
     available_outputs: frozenset[str]
+    atomic: bool = False
     components: ClassVar[tuple[str, ...]]
     report_footer = REFERENCE_UNITS
     per_system_only = ("rmse_sqrtn", "rmse_n")
@@ -77,7 +81,7 @@ class TensorTester(ModelTester):
         data: TestSystem,
         test_data: dict[str, Any],
         context: ChunkContext,
-    ) -> dict[str, tuple[float, float]]:
+    ) -> dict[str, MetricTotal]:
         """Evaluate one chunk of a tensor test."""
         types = test_data["type"]
         selected = observed_frames(test_data)
@@ -113,12 +117,16 @@ class TensorTester(ModelTester):
 
         diff = np.subtract(prediction, reference, dtype=np.float64)
         squared = diff * diff
-        errors = {"rmse": (float(squared.sum()), diff.size)}
+        errors = {"rmse": MetricTotal(float(squared.sum()), diff.size, "rms")}
         if not self.atomic and populated.any():
             frame_error = squared[populated]
             n = counts[populated, None]
-            errors["rmse_sqrtn"] = (float((frame_error / n).sum()), frame_error.size)
-            errors["rmse_n"] = (float((frame_error / (n * n)).sum()), frame_error.size)
+            errors["rmse_sqrtn"] = MetricTotal(
+                float((frame_error / n).sum()), frame_error.size, "rms"
+            )
+            errors["rmse_n"] = MetricTotal(
+                float((frame_error / (n * n)).sum()), frame_error.size, "rms"
+            )
 
         if context.detail_path is not None:
             if self.atomic:

@@ -127,9 +127,24 @@ class TraceOutput:
                 with trace.open("rb") as src, gzip.open(compressed, "wb") as dest:
                     shutil.copyfileobj(src, dest)
                 trace = compressed
-            if event is not None and path is not None:
-                with tempfile.TemporaryDirectory(dir=event.parent) as event_dir:
-                    staged_event = Path(event_dir) / trace.name
-                    shutil.copyfile(trace, staged_event)
-                    staged_event.replace(event)
-            trace.replace(target)
+            if event is None:
+                trace.replace(target)
+                return
+            if path is None:
+                event.hardlink_to(trace)
+                return
+            # Stage on each destination filesystem. A hard link publishes
+            # the complete event exclusively, even if timestamps collide.
+            with tempfile.TemporaryDirectory(dir=event.parent) as event_dir:
+                staged_event = Path(event_dir) / trace.name
+                shutil.copyfile(trace, staged_event)
+                event.hardlink_to(staged_event)
+                try:
+                    trace.replace(path)
+                except OSError as failure:
+                    try:
+                        if event.samefile(staged_event):
+                            event.unlink()
+                    except OSError as cleanup:
+                        failure.add_note(f"Could not roll back {event}: {cleanup}")
+                    raise

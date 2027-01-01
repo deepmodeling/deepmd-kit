@@ -11,6 +11,9 @@ from typing import (
     Any,
 )
 
+from deepmd.dpmodel.neighbor.graph import (
+    PME_MESH,
+)
 from deepmd.execution.contract import (
     CUDAFreezeProfile,
 )
@@ -108,11 +111,6 @@ def compiler_options(model: PreparedModel) -> dict[str, Any]:
     options = configure_inductor(aoti=True)
     profile = model.cuda_profile
     if profile is not None:
-        # Slot indices depend on the number of centers in each frame. Tune
-        # ranked programs with their actual example inputs in the first pass.
-        # Independent synthetic kernel inputs cannot preserve that relation.
-        if "graph_selection_limit" in model.metadata:
-            options["triton.autotune_at_compile_time"] = False
         options["realize_opcount_threshold"] = profile.realize_opcount_threshold
         if profile.autotune_gemm:
             options.update(
@@ -134,6 +132,15 @@ def lower_options(prepared: PreparedModel, options: dict[str, Any]) -> dict[str,
         lower["assert_indirect_indexing"] = False
     if snapshot.route is not None and snapshot.route.runtime_constant_folding:
         lower["aot_inductor.use_runtime_constant_folding"] = True
+    # The Python tuning wrapper needs a complete, executable sample. It
+    # cannot bind the half-mesh symbols of a PME grid or cache initialization
+    # kernels generated separately by runtime constant folding.
+    if (
+        prepared.cuda_profile is not None
+        and PME_MESH not in prepared.metadata.get("topologies", ())
+        and not lower.get("aot_inductor.use_runtime_constant_folding")
+    ):
+        lower["triton.autotune_at_compile_time"] = False
     if (
         len(prepared.checkpoint_units) > 1
         and prepared.cuda_profile == CUDAFreezeProfile()

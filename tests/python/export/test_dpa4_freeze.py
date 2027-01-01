@@ -60,8 +60,6 @@ def test_sphere_product(degree: int, points: int) -> None:
     before = product()
     orders = np.arange(degree + 1)
     parity = np.repeat(orders % 2, 2 * orders + 1)
-    np.testing.assert_array_equal(grid._grid_odd.cpu(), np.flatnonzero(parity))
-    np.testing.assert_array_equal(grid._grid_even.cpu(), np.flatnonzero(parity == 0))
     # Even output rows read equal-parity operand products and odd rows read
     # opposite-parity ones, so the integral stays even under inversion.
     retained = (
@@ -70,6 +68,13 @@ def test_sphere_product(degree: int, points: int) -> None:
     prepare_sphere_grid(grid)
     assert grid._grid_size == points
     assert grid._project_inversion
+    split = grid._grid_even_count
+    np.testing.assert_array_equal(
+        grid._grid_order[:split].cpu(), np.flatnonzero(parity == 0)
+    )
+    np.testing.assert_array_equal(
+        grid._grid_order[split:].cpu(), np.flatnonzero(parity)
+    )
     # The omitted triples integrate to zero over an inversion-closed rule.
     assert before[~retained].abs().max().item() <= 1e-12
     torch.testing.assert_close(

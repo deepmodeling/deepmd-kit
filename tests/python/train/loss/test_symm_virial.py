@@ -45,6 +45,23 @@ def test_antisymmetric_virial_is_optional(spin: bool, loss_func: str) -> None:
     np.testing.assert_array_equal(prediction, original)
 
 
+def test_symmetric_virial_at_exact_fit() -> None:
+    """The shear mean is halfway between two adjacent FP32 values."""
+    label = torch.zeros((1, 9), dtype=torch.float32, device="cpu")
+    label[0, 1] = 1
+    label[0, 3] = 1 + 2**-23
+    prediction = label.double().requires_grad_()
+    value, metrics = _loss(False, True, "mae")(
+        1.0,
+        2,
+        {"virial": prediction},
+        {"virial": label, "find_virial": 1.0},
+    )
+    assert value == metrics["mae_v"] == 0
+    (gradient,) = torch.autograd.grad(value, prediction)
+    assert gradient.count_nonzero() == 0
+
+
 @pytest.mark.parametrize(
     "spin, mode",
     [(False, "mse"), (False, "huber"), (True, "mae")],

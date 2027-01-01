@@ -72,6 +72,7 @@ def _network_routes(regime: str) -> dict:
         fused_atom_bias,
     )
 
+    os.environ["DP_NODE_TILE"] = "0"
     model = _perturbed_model(_compressible_config("les", width=96, charge=(64, 64)))
     model.atomic_model.enable_compression(0.5)
     route = resolve_canonical_lower(model, device=env.DEVICE)
@@ -191,7 +192,6 @@ def _network_routes(regime: str) -> dict:
                     "kernels": kernels(names),
                     "layers": layer_launches(names),
                 }
-        del os.environ["DP_NODE_TILE"]
     return {
         "rules": rules_kernels,
         "routes": results,
@@ -200,68 +200,71 @@ def _network_routes(regime: str) -> dict:
     }
 
 
-@REQUIRES_CANONICAL
-@pytest.mark.parametrize("regime", ["latency", "throughput"])  # run size regime
-def test_every_network_route_returns_the_bits_of_the_rules(
-    regime: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Each route preserves the bits of the rule selected for the same tile size.
+@pytest.fixture(scope="module", params=["latency", "throughput"])
+def route_report(request: pytest.FixtureRequest) -> dict:
+    """Collect CUPTI events in a fresh process for each run size."""
+    return run_in_process(_network_routes, request.param)
 
-    Run CUPTI in a fresh process to avoid losing events late in a suite.
-    The two regimes use fewer and more 32-node panels than multiprocessors.
-    """
+
+def _shapes(kernels: list[str], width: int) -> list[str]:
+    return [k for k in kernels if f"FusedShape<{width}," in k]
+
+
+@REQUIRES_CANONICAL
+def test_every_network_route_returns_the_bits_of_the_rules(route_report: dict) -> None:
+    """Each route preserves the rule result without affecting the other network."""
     from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
         PER_LAYER,
     )
 
-    monkeypatch.setenv("DP_NODE_TILE", "0")
-    report = run_in_process(_network_routes, regime)
-    rules, results = report["rules"], report["routes"]
-
-    def shapes(kernels: list[str], width: int) -> list[str]:
-        return [k for k in kernels if f"FusedShape<{width}," in k]
-
+    rules, results = route_report["rules"], route_report["routes"]
     for label, result in results.items():
         network, choice = label.split()[0], int(label.split()[1])
         assert result["equal"], label
         width, other = (96, 64) if network == "energy" else (64, 96)
-        own = shapes(result["kernels"], width)
+        own = _shapes(result["kernels"], width)
         if choice == PER_LAYER:
             assert not own and "per-layer" in result["kernels"], (label, result)
         else:
             shape = _fused_shape_name(choice)
             assert own and all(shape in k for k in own), (label, result)
-        assert shapes(result["kernels"], other) == shapes(rules, other), (
+        assert _shapes(result["kernels"], other) == _shapes(rules, other), (
             label,
             result,
             rules,
         )
-    if not report["mixed"]:
+
+
+@REQUIRES_CANONICAL
+def test_charge_routes_can_differ_between_tiles_and_tail(route_report: dict) -> None:
+    """The two full tiles and the short tail can take different routes."""
+    from deepmd.execution.kernels.fitting.gpu.nv.fitting_routes import (
+        PER_LAYER,
+    )
+
+    if not route_report["mixed"]:
         pytest.skip("The device has no fused charge route for both full and tail runs")
-    for label, result in report["mixed"].items():
+    for label, result in route_report["mixed"].items():
         assert result["equal"], label
-        assert shapes(result["kernels"], 64), (label, result)
+        assert _shapes(result["kernels"], 64), (label, result)
         # The charge network has two layers. A per-layer override on the
         # full tiles adds four projections, and one on the tail adds two.
         tail_route, _ = map(int, label.split())
         extra = 2 if tail_route == PER_LAYER else 4
-        assert result["layers"] == report["fused_layers"] + extra, (label, report)
+        assert result["layers"] == route_report["fused_layers"] + extra, (
+            label,
+            route_report,
+        )
 
 
 @REQUIRES_CANONICAL
-@pytest.mark.parametrize("charge_width", [64, 96])  # charge network width
+@pytest.mark.parametrize(
+    ("charge_width", "charge_supported"), [(64, True), (96, True), (64, False)]
+)
 def test_the_route_tuner_measures_the_charge_network(
-    monkeypatch: pytest.MonkeyPatch, charge_width: int
+    monkeypatch: pytest.MonkeyPatch, charge_width: int, charge_supported: bool
 ) -> None:
-    """The route tuner measures the charge network of a fused module apart.
-
-    The tuner records a table for the energy fitting and one for the charge
-    network, each under its own network key, which the energy model passes to
-    the fused long-range operator; a charge network of the shape of the
-    energy fitting shares its key and its table, measured once. The
-    measurement itself is replaced by a stand-in that records which network
-    it times.
-    """
+    """Tune each supported network key once and leave unsupported heads on rules."""
     from deepmd.execution.kernels.fitting.gpu.nv import (
         fitting_routes,
     )
@@ -283,6 +286,13 @@ def test_the_route_tuner_measures_the_charge_network(
 
     measured = []
 
+    def choices(
+        device: int, weights: list[torch.Tensor], nodes: int, activation: int
+    ) -> list[int]:
+        # The full tile may be the only supported run size.
+        supported = weights[0].shape[1] == 96 or charge_supported
+        return [1] if supported and nodes == 512 else []
+
     def measure(
         bench: object, network: FittingArguments, largest: int
     ) -> tuple[list[int], list[int]]:
@@ -292,13 +302,18 @@ def test_the_route_tuner_measures_the_charge_network(
     tables: dict = {}
     monkeypatch.setattr(fitting_routes, "_ROUTE_TABLES", tables)
     monkeypatch.setattr(fitting_routes, "_measure", measure)
+    monkeypatch.setattr(torch.ops.deepmd, "graph_fitting_route_choices", choices)
     monkeypatch.setenv("DP_NODE_TILE", "512")
     route = resolve_canonical_lower(model, device=env.DEVICE)
     fitting_routes.tune_fitting_routes(model, route)
     workload = fitting_routes._workload(route)
     assert workload.largest == 512
-    assert set(tables) == {(workload, energy_key), (workload, charge_key)}
-    assert sorted(measured) == sorted({96, charge_width})
-    assert all(fitting_routes.fitting_routes(route))
+    expected = {energy_key: 96}
+    if charge_supported:
+        expected[charge_key] = charge_width
+    assert set(tables) == {(workload, key) for key in expected}
+    assert sorted(measured) == sorted(expected.values())
+    energy, charge = fitting_routes.fitting_routes(route)
+    assert energy and bool(charge) == charge_supported
     monkeypatch.setenv("DP_NODE_TILE", "1024")
     assert fitting_routes.fitting_routes(route) == [[], []]

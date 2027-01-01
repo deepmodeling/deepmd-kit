@@ -18,6 +18,8 @@ from dargs.dargs import (
 
 from deepmd.config.arguments.plugin import (
     ArgsPlugin,
+    ComponentVariant,
+    argument_scope,
 )
 from deepmd.config.arguments.training import (
     training_args,
@@ -30,6 +32,8 @@ from deepmd.config.input import (
     normalize,
 )
 from deepmd.config.multi_task import (
+    SharedGroup,
+    SharedReference,
     preprocess_shared_params,
 )
 from deepmd.config.precision import (
@@ -179,7 +183,7 @@ def test_multitask_descriptor_defaults() -> None:
         },
     }
     config["model"], links = preprocess_shared_params(config["model"])
-    assert [link["model_key"] for link in links["radial"]["links"]] == list(tasks)
+    assert [ref.task for ref in links["radial"].links] == list(tasks)
     models = normalize(config, multi_task=True)["model"]["model_dict"]
     models["first"]["descriptor"]["exclude_types"].append([0, 0])
     second = models["second"]["descriptor"]
@@ -294,6 +298,74 @@ def test_training_coefficients() -> None:
         with pytest.raises((ValueError, ArgumentError)):
             normalize({**source, **changes})
 
+    for field, value in (
+        ("zero_stage", True),
+        ("zero_stage", 4),
+        ("ema_decay", False),
+        ("ema_ckpt_keep", True),
+        ("tensorboard_freq", 0),
+        ("tensorboard_freq", True),
+    ):
+        training = {**source["training"], "tensorboard": True, field: value}
+        with pytest.raises((ValueError, ArgumentError), match=field):
+            normalize({**source, "training": training})
+
+
+def test_fitting_widths_and_frame_defaults() -> None:
+    source = _training_input({"systems": "dataset"})
+    model = source["model"]
+    model["descriptor"] = {"type": "dpa4c"}
+    for kind, widths in (("ener", []), ("ener", [4]), ("dpa4_ener", [4, 0])):
+        model["fitting_net"] = {"type": kind, "neuron": widths}
+        assert normalize(source)["model"]["fitting_net"]["neuron"] == widths
+    for widths in ([0], [4, 0, 4], [True]):
+        model["fitting_net"] = {"neuron": widths}
+        with pytest.raises(ArgumentError, match="neuron"):
+            normalize(source)
+
+    model["fitting_net"] = {"default_fparam": [1.0]}
+    with pytest.raises(ValueError, match="default_fparam"):
+        normalize(source)
+    model["fitting_net"].update(numb_fparam=1, default_fparam=[1e7], precision="double")
+    model["long_range"] = {"type": "latent_charge", "charge_net": {"neuron": [0]}}
+    with pytest.raises(ArgumentError, match="neuron"):
+        normalize(source)
+    model["long_range"]["charge_net"] = {"neuron": [], "precision": "half"}
+    with pytest.raises(ValueError, match="default_fparam"):
+        normalize(source)
+    model["fitting_net"]["default_fparam"] = [True]
+    with pytest.raises(ValueError, match="default_fparam"):
+        normalize(source)
+    model["fitting_net"]["default_fparam"] = [0.5]
+    normalize(source)
+
+
+def test_tensor_and_population_fitting_options() -> None:
+    source = _training_input({"systems": "dataset"})
+    for options in (
+        {"type": "polar", "trainable": False},
+        {"type": "dipole", "trainable": [False, True], "neuron": [8]},
+        {"type": "population", "numb_fparam": 1, "default_fparam": [0.75]},
+    ):
+        source["model"]["fitting_net"] = options
+        normalized = normalize(source)
+        fitting = normalized["model"]["fitting_net"]
+        assert all(fitting[key] == value for key, value in options.items())
+        assert normalize(normalized) == normalized
+
+
+def test_charge_embedding_defaults() -> None:
+    source = _training_input({"systems": "dataset"})
+    descriptor = {"type": "dpa4c", "add_chg_spin_ebd": True}
+    source["model"]["descriptor"] = descriptor
+    for pair in (None, [-100.0, 0], [99, 99.0]):
+        descriptor["default_chg_spin"] = pair
+        assert normalize(source)["model"]["descriptor"]["default_chg_spin"] == pair
+    for pair in ([0], [0.5, 1], [100, 1], [0, 100]):
+        descriptor["default_chg_spin"] = pair
+        with pytest.raises(ValueError, match=r"charge|multiplicity"):
+            normalize(source)
+
 
 def test_shared_reference_constraints() -> None:
     config = {
@@ -301,6 +373,9 @@ def test_shared_reference_constraints() -> None:
         "type_map": "types",
         "descriptor": "backbone",
     }
+    expanded, groups = preprocess_shared_params({**config, "model_dict": {"task": {}}})
+    assert not groups
+    assert expanded["model_dict"]["task"]["descriptor"] == {"type": "dpa4c"}
     for branch in (
         {"type_map": "types:0"},
         {"descriptor": "backbone:-1"},
@@ -309,6 +384,28 @@ def test_shared_reference_constraints() -> None:
     ):
         with pytest.raises(ValueError, match="task"):
             preprocess_shared_params({**config, "model_dict": {"task": branch}})
+
+
+def test_shared_reference_checkpoint_roundtrip() -> None:
+    """Hybrid positions and partial sharing survive the serialized field name."""
+    link = {
+        "model_key": "task",
+        "shared_type": "descriptor_hybrid_1",
+        "shared_level": "1",
+    }
+    owner = {"model_key": "owner", "shared_type": "descriptor", "shared_level": 0}
+    group = SharedGroup.from_checkpoint({"links": [link, owner]})
+    assert group.links == (
+        SharedReference("task", "descriptor", 1, 1),
+        SharedReference("owner", "descriptor"),
+    )
+    assert group.to_checkpoint("DescrptDPA1") == {
+        "type": "DescrptDPA1",
+        "links": [{**link, "shared_level": 1}, owner],
+    }
+    for invalid in (True, -1):
+        with pytest.raises(ValueError, match="sharing level"):
+            SharedGroup.from_checkpoint({"links": [{**link, "shared_level": invalid}]})
 
 
 def test_data_layout_preserves_decay_schedule() -> None:
@@ -343,7 +440,12 @@ def test_training_groups_normalize_aliases_without_mutating_input() -> None:
                 "prob": 0.6,
                 "auto_prob_style": "prob_sys_size;0:1:1",
             },
-            {"systems": ["second.lmdb", "third.lmdb"], "prob": 0.4},
+            {
+                "systems": ["second.lmdb", "third.lmdb"],
+                "prob": 0.4,
+                "sys_weights": [0.25, 0.75],
+                "_comment": "within-group weights",
+            },
         ]
     )
     original = copy.deepcopy(source)
@@ -354,6 +456,8 @@ def test_training_groups_normalize_aliases_without_mutating_input() -> None:
     assert groups[0]["auto_prob"] == "prob_sys_size;0:1:1"
     assert "auto_prob_style" not in groups[0]
     assert groups[1]["auto_prob"] == "prob_sys_size"
+    assert groups[1]["sys_probs"] == [0.25, 0.75]
+    assert "_comment" not in groups[1]
     assert groups[0]["batch_size"] == groups[1]["batch_size"] == "auto"
     assert [group["prob"] for group in groups] == [0.6, 0.4]
 
@@ -384,6 +488,23 @@ def test_legacy_training_data_preserves_sampling_weights() -> None:
         ([{"systems": "dataset", "prob": -0.1}], ValueError, "non-negative"),
         ([{"systems": "dataset", "prob": 0.6}], ValueError, "remaining probability"),
         ([{"systems": "dataset", "prob": float("nan")}], ValueError, "finite"),
+        ([{"systems": "dataset", "auto_prob": "unknown"}], ValueError, "auto_prob"),
+        (
+            [{"systems": "dataset", "auto_prob": "prob_sys_size;12"}],
+            ValueError,
+            "start:end:weight",
+        ),
+        (
+            [{"systems": "dataset", "auto_prob": "prob_sys_size;0:1:nan"}],
+            ValueError,
+            "finite",
+        ),
+        ([{"systems": "dataset", "sys_probs": [True]}], ValueError, "real numbers"),
+        (
+            [{"systems": "dataset", "sys_probs": [0.4, 0.2]}],
+            ValueError,
+            "remaining probability",
+        ),
     ],
 )
 def test_invalid_training_groups_are_rejected(
@@ -391,6 +512,24 @@ def test_invalid_training_groups_are_rejected(
 ) -> None:
     with pytest.raises(error, match=reason):
         normalize(_training_input(groups))
+
+
+def test_named_data_group_error_path() -> None:
+    tasks = ("first", "second")
+    source = _training_input({"systems": "a"})
+    source["model"] = {"model_dict": dict.fromkeys(tasks, source["model"])}
+    data = {"systems": "a"}
+    source["training"] = {
+        "numb_steps": 1,
+        "data_dict": {name: {"training_data": [data, data]} for name in tasks},
+    }
+    groups = source["training"]["data_dict"]["second"]["training_data"]
+    for field in ("systems", "prob", "min_pair_dist"):
+        groups[1] = {} if field == "systems" else {**data, field: "bad"}
+        with pytest.raises(
+            ArgumentError, match=f"training/data_dict/second/training_data/1.*{field}"
+        ):
+            normalize(source, multi_task=True)
 
 
 def test_nested_plugin_defaults() -> None:
@@ -406,7 +545,9 @@ def test_nested_plugin_defaults() -> None:
 
     @plugins.register("parent", alias=["root"], doc="Nested field")
     def parent() -> Argument:
-        return Argument("parent", dict, [plugins.get_argument("leaf")])
+        leaf = plugins.get_argument("leaf")
+        leaf.doc = "Nested items"
+        return Argument("parent", dict, [leaf])
 
     leaf, nested = plugins.get_all_argument()
     assert leaf.alias == ("legacy",)
@@ -419,6 +560,39 @@ def test_nested_plugin_defaults() -> None:
     direct["items"].append(0)
     assert child["items"] == [1]
     assert plugins.get_argument("leaf").normalize_value({}) == {"items": [2]}
+    with argument_scope():
+        nested = plugins.get_argument("parent")
+        nested.sub_fields["leaf"].sub_fields["items"].default.append(4)
+        direct_leaf = plugins.get_argument("leaf")
+        assert not direct_leaf.doc
+        assert direct_leaf.normalize_value({}) == {"items": [3]}
+
+
+def test_discovered_argument_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugins = ArgsPlugin()
+    field = Argument("model", dict, sub_variants=[ComponentVariant(plugins)])
+    restricted = Argument(
+        "model",
+        dict,
+        sub_variants=[ComponentVariant(plugins, allowed=lambda tag: tag != "energy")],
+    )
+
+    def load(tag: str) -> bool:
+        assert tag == "e"
+
+        @plugins.register("energy")
+        def energy() -> Argument:
+            return Argument("energy", dict, alias=["e"])
+
+        return True
+
+    monkeypatch.setattr("deepmd.config.arguments.plugin.load_component", load)
+    assert field.normalize_value({"type": "e"}) == {"type": "energy"}
+    assert field.normalize_value({"type": "e"}) == {"type": "energy"}
+    with pytest.raises(ArgumentError, match="invalid choice"):
+        restricted.normalize_value({"type": "e"})
+    with pytest.raises(ValueError, match="Duplicate"):
+        plugins.register("e")(list)
 
 
 @pytest.mark.parametrize(

@@ -407,7 +407,6 @@ class SO2ConvCuda:
         mixer = conv.radial_degree_mixer
         self._rank = 0 if mixer is None else int(mixer.rank)
         self._compete = bool(conv.focus_compete and conv.n_focus > 1)
-        self.requires_dense_rotation = self._compete and self._rank > 0
         self.runs = wigner_runs.WignerRuns(conv.lmax)
 
     def prepare_inference_weights(self) -> None:
@@ -434,6 +433,7 @@ class SO2ConvCuda:
         x: torch.Tensor,
         x_dst: torch.Tensor | None,
         edge_cache: Any,
+        runs: torch.Tensor,
         rad_l0: torch.Tensor,
         kc: torch.Tensor,
         cb: torch.Tensor,
@@ -452,17 +452,20 @@ class SO2ConvCuda:
             scalar = scalar * rad_l0
         else:
             n_deg = lmax + 1
-            rows = [l * l + l for l in range(n_deg)]
-            # The cache holds blocks up to the largest degree of the descriptor.
-            d_m0 = edge_cache.D_full[:, rows, : n_deg * n_deg]
+            # The first D packed entries contain the zonal row of each degree.
+            # Each coefficient belongs to exactly one row of this projection.
+            dim = n_deg * n_deg
+            zonal = runs[:, None, :dim]
+            degree = conv.degree_index_full.expand_as(zonal)
+            d_m0 = runs.new_zeros(runs.shape[0], n_deg, dim)
+            d_m0.scatter_(1, degree, zonal)
             x_edge = x.index_select(0, edge_cache.src)
             if x_dst is not None:
                 x_edge = x_edge + x_dst.index_select(0, edge_cache.dst)
             x_local = torch.bmm(d_m0, x_edge)
-            slots = [i * n_deg for i in range(n_deg)]
-            kernel_slots = n_deg * n_deg + lmax * lmax
+            kernel_slots = dim + lmax * lmax
             sel = kc.reshape(kc.shape[0], kernel_slots, self._rank)[
-                :, slots, :
+                :, :dim:n_deg, :
             ]  # (E, L+1, rank)
             keff = torch.einsum("eir,rc->eic", sel, cb)  # (E, L+1, C_wide)
             scalar = (keff * x_local).sum(1)  # (E, C_wide)
@@ -510,8 +513,9 @@ class SO2ConvCuda:
         rad_feat, kc, cb, _ = degree_kernel(conv, rad_feat)
         kc = kc.flatten(1)
         rad_l0 = rad_feat[:, 0, :]
+        runs = self.runs.edge_runs(edge_cache)
         if self._compete:
-            fscale = self._focus_scale(x, x_dst, edge_cache, rad_l0, kc, cb)
+            fscale = self._focus_scale(x, x_dst, edge_cache, runs, rad_l0, kc, cb)
         else:
             fscale = x.new_empty(0)
         w0, w1, gw = self._pack_weights()
@@ -520,7 +524,6 @@ class SO2ConvCuda:
         csr = cached_edge_csr(edge_cache, "dst", n_node) + cached_edge_csr(
             edge_cache, "src", n_node
         )
-        runs = self.runs.edge_runs(edge_cache)
         # The null mass enters the kernel in log space, matching the reference
         # softmax that seeds every segment maximum with it.
         null_logit = torch.log(

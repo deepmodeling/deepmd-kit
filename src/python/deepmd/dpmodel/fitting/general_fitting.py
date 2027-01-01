@@ -5,6 +5,10 @@ from abc import (
 )
 from collections.abc import (
     Callable,
+    Sequence,
+)
+from numbers import (
+    Integral,
 )
 from typing import (
     Any,
@@ -17,6 +21,7 @@ from deepmd.dpmodel.array_api import (
     Array,
     to_numpy_array,
     xp_asarray_nodetach,
+    xp_take_rows,
 )
 from deepmd.dpmodel.binding import (
     set_buffer,
@@ -31,12 +36,15 @@ from deepmd.dpmodel.neighbor.exclusions import (
     AtomExclusions,
 )
 from deepmd.dpmodel.nn.expert_route import (
+    SLOT_ROW_CHUNK,
     ExpertComponent,
     ExpertCondition,
+    RowLayout,
     UnitRoute,
 )
 from deepmd.dpmodel.nn.network import (
     ExpertFittingNet,
+    NativeLayer,
     NetworkCollection,
     layer_trainability,
 )
@@ -48,6 +56,7 @@ from deepmd.dpmodel.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
     PRECISION_DICT,
     get_xp_precision,
+    numpy_dtype,
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
@@ -58,10 +67,58 @@ from deepmd.dpmodel.stats.parameters import (
 from deepmd.files.paths import (
     DPPath,
 )
+from deepmd.numeric import (
+    is_real_scalar,
+)
 
 from .base_fitting import (
     BaseFitting,
 )
+
+
+def valid_hidden_widths(neuron: list[int], *, allow_auto: bool = False) -> bool:
+    """Hidden layers need positive widths after resolving automatic sizes."""
+    return all(
+        isinstance(width, Integral)
+        and not isinstance(width, bool)
+        and width >= (0 if allow_auto else 1)
+        for width in neuron
+    )
+
+
+def default_fparam_array(
+    default_fparam: list[float] | None, numb_fparam: int, precision: str
+) -> np.ndarray | None:
+    """Check the frame width and representability in fitting precision."""
+    if default_fparam is None:
+        return None
+    if not all(map(is_real_scalar, default_fparam)):
+        raise ValueError(
+            f"default_fparam must contain real numbers, got {default_fparam}."
+        )
+    with np.errstate(over="ignore"):
+        values = np.array(default_fparam, dtype=get_xp_precision(np, precision.lower()))
+    if values.shape != (numb_fparam,):
+        raise ValueError(
+            f"Expected default_fparam with shape ({numb_fparam},), got {values.shape}."
+        )
+    if not np.isfinite(values).all():
+        raise ValueError(
+            f"default_fparam must be finite in {precision}, got {default_fparam}."
+        )
+    return values
+
+
+def fold_case_columns(layer: NativeLayer, case: np.ndarray) -> int:
+    """Absorb constant trailing input columns into a projection's bias."""
+    weight = to_numpy_array(layer.w)
+    kept = weight.shape[0] - case.size
+    offset = case.astype(np.float64) @ weight[kept:].astype(np.float64)
+    if layer.b is not None:
+        offset += to_numpy_array(layer.b).astype(np.float64)
+    layer.set_weight("b", offset.astype(weight.dtype))
+    layer.set_weight("w", weight[:kept].copy())
+    return kept
 
 
 def resolve_default_fparam(
@@ -107,6 +164,75 @@ def require_rotation_matrix(gr: Array | None, descriptor: Array, width: int) -> 
     return xp.astype(gr, descriptor.dtype, copy=False)
 
 
+class ElementRows:
+    """Align atomic rows, references and affine maps by chemical element."""
+
+    def __init__(self, atype: Array, ntypes: int, *, expand: bool = False) -> None:
+        xp = array_api_compat.array_namespace(atype)
+        self.shape = atype.shape
+        types = xp.reshape(atype, (-1,))
+        self.layout: RowLayout | None = None
+        if expand:
+            self.group = types
+            self.chunk = 1
+            elements = xp.arange(
+                ntypes, dtype=types.dtype, device=array_api_compat.device(atype)
+            )
+            self.mask = (types[:, None] == elements)[:, None, :, None]
+        else:
+            self.layout = RowLayout.build(
+                types, ntypes, chunk=SLOT_ROW_CHUNK, static=True
+            )
+            self.group = self.layout.chunk_group
+            self.chunk = self.layout.chunk
+
+    def gather(self, x: Array) -> Array:
+        """Gather one row per atom or one shared reference per element."""
+        if x.ndim == 2:
+            return xp_take_rows(x, self.group)[:, None, :]
+        xp = array_api_compat.array_namespace(x)
+        if self.layout is None:
+            return xp.reshape(x, (self.group.shape[0], 1, x.shape[-1]))
+        rows = self.layout.to_chunks(xp.reshape(x, (-1, x.shape[-1])))
+        return xp.reshape(rows, (self.group.shape[0], self.chunk, x.shape[-1]))
+
+    def restore(self, x: Array) -> Array:
+        """Discard padding and restore frame and atom axes."""
+        xp = array_api_compat.array_namespace(x)
+        if self.layout is not None:
+            x = self.layout.from_chunks(xp.reshape(x, (-1, x.shape[-1])))
+        return xp.reshape(x, (*self.shape, x.shape[-1]))
+
+    def select(self, values: Sequence[Array]) -> Array:
+        """Select the weights of each chunk without detaching trainable arrays."""
+        xp = array_api_compat.array_namespace(self.group)
+        table = array_api_compat.array_namespace(values[0]).stack(values)
+        table = xp_asarray_nodetach(
+            xp, table, device=array_api_compat.device(self.group)
+        )
+        return xp_take_rows(table, self.group)
+
+    def project(self, x: Array, layers: list[NativeLayer]) -> Array:
+        """Apply each element's weights before the common layer operation."""
+        xp = array_api_compat.array_namespace(x)
+        first = layers[0]
+        weights = [layer.w for layer in layers]
+        if self.layout is None:
+            # Each row fills only its element's columns. Masking before the
+            # product avoids overflow in unrelated low-precision networks.
+            columns = xp.where(self.mask, x[:, :, None, :], 0.0)
+            inputs = xp.reshape(columns, (*x.shape[:2], len(layers) * x.shape[2]))
+            y = xp.matmul(inputs, xp.concat(weights, axis=0))
+        else:
+            y = xp.matmul(x, self.select(weights))
+        if first.b is not None:
+            y = y + self.select([layer.b for layer in layers])[:, None, :]
+        timestep = None
+        if first.idt is not None:
+            timestep = self.select([layer.idt for layer in layers])[:, None, :]
+        return first._activate(x, y, timestep)
+
+
 class GeneralFitting(ExpertComponent, BaseFitting):
     r"""Map local descriptors to atomic readouts.
 
@@ -145,7 +271,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         Share a network across types or use one network per type.
     exclude_types
         Atom types whose network output is zero.
-    remove_vaccum_contribution: list[bool], optional
+    zero_reference_mask: list[bool], optional
         Subtract the output at the zero descriptor before adding the bias.
         Each entry applies to one network, so a mixed-type fitting uses
         ``[True]`` and a per-type fitting uses one flag per type.
@@ -223,7 +349,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         spin: Any = None,
         mixed_types: bool = True,
         exclude_types: list[int] = [],
-        remove_vaccum_contribution: list[bool] | None = None,
+        zero_reference_mask: list[bool] | None = None,
         vacuum_ref: bool = False,
         type_map: list[str] | None = None,
         seed: int | list[int] | None = None,
@@ -244,6 +370,10 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         self.ntypes = ntypes
         self.dim_descrpt = dim_descrpt
         self.neuron = list(neuron)
+        if network_records is None and not valid_hidden_widths(self.neuron):
+            raise ValueError(
+                f"fitting_net.neuron must contain positive integers, got {self.neuron}."
+            )
         self.resnet_dt = resnet_dt
         self.numb_fparam = numb_fparam
         self.numb_aparam = numb_aparam
@@ -270,7 +400,9 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         self.use_aparam_as_mask = use_aparam_as_mask
         self.mixed_types = mixed_types
         self.emask = self._atom_exclusions_cls(self.ntypes, exclude_types)
-        self.remove_vaccum_contribution = remove_vaccum_contribution
+        # An empty mask denotes a direct readout for every network.
+        mask = tuple(zero_reference_mask or ())
+        self.zero_reference_mask = mask if any(mask) else ()
         self.vacuum_ref = vacuum_ref
         self._init_moe(moe, charge_spin=False)
         if self.moe is not None and not self.mixed_types:
@@ -290,7 +422,11 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                 (self.ntypes, net_dim_out), dtype=GLOBAL_NP_FLOAT_PRECISION
             )
         else:
-            assert bias_atom_e.shape == (self.ntypes, net_dim_out)
+            if bias_atom_e.shape != (self.ntypes, net_dim_out):
+                raise ValueError(
+                    f"Expected bias_atom_e with shape {(self.ntypes, net_dim_out)}, "
+                    f"got {bias_atom_e.shape}."
+                )
             bias_atom_e = bias_atom_e.astype(GLOBAL_NP_FLOAT_PRECISION)
         set_buffer(self, "bias_atom_e", bias_atom_e)
         for name, size in (("fparam", self.numb_fparam), ("aparam", self.numb_aparam)):
@@ -310,16 +446,10 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             else None,
         )
         set_buffer(self, "vacuum_table", None, persistent=False)
-        if self.default_fparam is not None and self.numb_fparam > 0:
-            assert len(self.default_fparam) == self.numb_fparam, (
-                "default_fparam length mismatch!"
-            )
         set_buffer(
             self,
             "default_fparam_tensor",
-            None
-            if self.default_fparam is None
-            else np.array(self.default_fparam, dtype=self.prec),
+            default_fparam_array(self.default_fparam, self.numb_fparam, self.precision),
         )
 
         in_dim = fitting_input_width(
@@ -519,11 +649,24 @@ class GeneralFitting(ExpertComponent, BaseFitting):
 
     def _set_input_stats(self, name: str, moments: np.ndarray) -> None:
         """Store normalization constants in the input buffers' precision."""
-        self._param_stats[name] = moments
         count, avg, squared = moments.T
         std = np.sqrt(squared / np.where(count > 0, count, 1))
         std = np.where(count > 0, np.maximum(std, self._stat_protection), 0.1)
-        for key, value in ((f"{name}_avg", avg), (f"{name}_inv_std", 1.0 / std)):
+        # Check both constants on the host before writing either buffer.
+        # A positive floor can still overflow or round the reciprocal to zero.
+        dtype = numpy_dtype(self[f"{name}_inv_std"])
+        with np.errstate(over="ignore", divide="ignore", under="ignore"):
+            inverse = 1.0 / std
+            scale = inverse.astype(dtype)
+            valid = np.isfinite(avg.astype(dtype)) & np.isfinite(scale) & (scale > 0)
+        if not valid.all():
+            raise ValueError(
+                f"Invalid {name} statistics in columns {np.flatnonzero(~valid).tolist()}. "
+                f"Expected a finite mean and a finite positive inverse standard "
+                f"deviation in {dtype}. Check the input and data_stat_protect."
+            )
+        self._param_stats[name] = moments
+        for key, value in ((f"{name}_avg", avg), (f"{name}_inv_std", inverse)):
             current = self[key]
             xp = array_api_compat.array_namespace(current)
             current[...] = xp.asarray(
@@ -767,8 +910,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                 raise ValueError(
                     f"Expected input {name} compatible with {shape}, got {values.shape}."
                 )
-            mean = xp.asarray(avg, dtype=dtype, device=device)
-            scale = xp.asarray(inv_std, dtype=dtype, device=device)
+            mean = xp_asarray_nodetach(xp, avg, dtype=dtype, device=device)
+            scale = xp_asarray_nodetach(xp, inv_std, dtype=dtype, device=device)
             return (xp.reshape(values, shape) - mean) * scale
 
         columns = []
@@ -803,8 +946,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             )
         if include_case_embedding and self.dim_case_embd > 0:
             assert self.case_embd is not None
-            case_embd = xp.asarray(
-                self.case_embd, dtype=descriptor.dtype, device=device
+            case_embd = xp_asarray_nodetach(
+                xp, self.case_embd, dtype=descriptor.dtype, device=device
             )
             columns.append(
                 xp.broadcast_to(
@@ -864,7 +1007,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                 raise ValueError(
                     "vacuum_ref requires the vacuum descriptor of every atom type"
                 )
-            vacuum_descriptor = xp.asarray(
+            vacuum_descriptor = xp_asarray_nodetach(
+                xp,
                 self.vacuum_table,
                 dtype=get_xp_precision(xp, self.precision),
                 device=array_api_compat.device(atype),
@@ -896,7 +1040,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         if not include_case_embedding or self.dim_case_embd == 0:
             return vacuum_descriptor
         assert self.case_embd is not None
-        case_embd = xp.asarray(
+        case_embd = xp_asarray_nodetach(
+            xp,
             self.case_embd,
             dtype=vacuum_descriptor.dtype,
             device=array_api_compat.device(vacuum_descriptor),
@@ -1050,18 +1195,11 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             width_in, width_out = net[0].w.shape
             if net[0].resnet and width_out in (width_in, 2 * width_in):
                 return
-        case_embd = to_numpy_array(self.case_embd).astype(np.float64)
+        case_embd = to_numpy_array(self.case_embd)
         for net in networks:
-            layer = net[0]
-            weight = to_numpy_array(layer.w)
-            kept = weight.shape[0] - self.dim_case_embd
-            offset = case_embd @ weight[kept:].astype(np.float64)
-            bias = to_numpy_array(layer.b).astype(np.float64) + offset
-            layer.set_weight("b", bias.astype(weight.dtype))
-            layer.set_weight("w", weight[:kept].copy())
+            net.in_dim = fold_case_columns(net[0], case_embd)
             # The narrower input may activate an originally inactive residual.
-            layer.resnet = False
-            net.in_dim = kept
+            net[0].resnet = False
         self.dim_case_embd = 0
         set_buffer(self, "case_embd", None)
 
@@ -1093,6 +1231,57 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             return None, net(xx, *case_args)
         hidden = net.call_until_last(xx, *case_args)
         return hidden, net.call_last(hidden)
+
+    def _element_rows(self, atype: Array, width: int) -> ElementRows:
+        """Choose a projection layout for the atom types and input width."""
+        return ElementRows(atype, self.ntypes)
+
+    def _element_readout(self, rows: ElementRows, x: Array) -> tuple[Array, Array]:
+        """Apply the hidden and output projections of the per-element networks."""
+        nets = [self.nets[i] for i in range(self.ntypes)]
+        for index in range(len(self.neuron)):
+            x = rows.project(x, [net[index] for net in nets])
+        return x, rows.project(x, [net[-1] for net in nets])
+
+    def _call_by_type(
+        self,
+        xx: Array,
+        xx_zeros: Array | None,
+        xx_vac: Array | None,
+        atype: Array,
+        return_middle_output: bool,
+    ) -> tuple[Array | None, Array]:
+        """Read atoms and references with the weights of their element alone."""
+        xp = array_api_compat.array_namespace(xx)
+        rows = self._element_rows(atype, xx.shape[-1])
+        inputs = rows.gather(xx)
+        reference = None
+        subtract = None
+        if xx_vac is not None:
+            reference = rows.gather(xx_vac)
+        elif xx_zeros is not None:
+            reference = rows.gather(xx_zeros)
+            if not all(self.zero_reference_mask):
+                # A network without a prescribed reference must never read
+                # the synthetic zero descriptor. Repeat its own input instead.
+                subtract = xp.zeros_like(rows.group, dtype=xp.bool)
+                for index, enabled in enumerate(self.zero_reference_mask):
+                    if enabled:
+                        subtract = subtract | (rows.group == index)
+                subtract = subtract[:, None, None]
+                reference = xp.where(subtract, reference, inputs)
+        if reference is not None:
+            inputs = xp.concat([inputs, reference], axis=1)
+        hidden, out = self._element_readout(rows, inputs)
+        size = rows.chunk
+        result = out[:, :size, :]
+        if reference is not None:
+            offset = out[:, size:, :]
+            if subtract is not None:
+                offset = xp.where(subtract, offset, xp.zeros_like(offset))
+            result = result - offset
+        middle = rows.restore(hidden[:, :size, :]) if return_middle_output else None
+        return middle, rows.restore(result)
 
     def _call_common(
         self,
@@ -1148,11 +1337,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         cond = self.conditioning_columns(
             descriptor, fparam, aparam, include_case_embedding=not case_args
         )
-        # ``remove_vaccum_contribution`` subtracts the network output for a zero
-        # descriptor under the same conditioning columns.
-        xx_zeros = (
-            None if self.remove_vaccum_contribution is None else xp.zeros_like(xx)
-        )
+        xx_zeros = xp.zeros_like(xx) if self.zero_reference_mask else None
         if cond is not None:
             xx = xp.concat([xx, cond], axis=-1)
             if xx_zeros is not None:
@@ -1165,54 +1350,16 @@ class GeneralFitting(ExpertComponent, BaseFitting):
         # Each network evaluates its hidden layers once, and the output layer
         # reads their activation, which is the middle output.
         results: dict[str, Array] = {}
-        if not self.mixed_types:
-            outs = xp.zeros(
-                [nf, nloc, net_dim_out],
-                dtype=get_xp_precision(xp, self.precision),
-                device=array_api_compat.device(descriptor),
+        if not self.mixed_types and self.ntypes > 1:
+            middle_outs, outs = self._call_by_type(
+                xx, xx_zeros, xx_vac, atype, return_middle_output
             )
-            if return_middle_output:
-                middle_dim = self.neuron[-1] if len(self.neuron) > 0 else xx.shape[-1]
-                middle_outs = xp.zeros(
-                    [nf, nloc, middle_dim],
-                    dtype=get_xp_precision(xp, self.precision),
-                    device=array_api_compat.device(descriptor),
-                )
-            for type_i in range(self.ntypes):
-                mask = (atype == type_i)[..., None]
-                net = self.nets[(type_i,)]
-                hidden, atom_property = self._evaluate_net(
-                    net, xx, case_args, return_middle_output
-                )
-                if (
-                    self.remove_vaccum_contribution is not None
-                    and self.remove_vaccum_contribution[type_i]
-                ):
-                    assert xx_zeros is not None
-                    atom_property -= net(xx_zeros, *case_args)
-                if xx_vac is not None:
-                    # The mask below keeps the atoms of type ``type_i`` alone, so
-                    # the network of the type runs on its own reference row when
-                    # the references are per type, and on the per-atom rows
-                    # otherwise.
-                    reference = (
-                        xx_vac if xx_vac.ndim == 3 else xx_vac[type_i : type_i + 1]
-                    )
-                    atom_property = atom_property - net(reference, *case_args)
-                atom_property = xp.where(
-                    mask, atom_property, xp.zeros_like(atom_property)
-                )
-                outs = outs + atom_property
-                if return_middle_output:
-                    middle_outs = middle_outs + xp.where(
-                        mask, hidden, xp.zeros_like(hidden)
-                    )
         elif self.moe is not None:
             middle_outs, outs = self._call_experts(
                 xx, xx_zeros, xx_vac, atype, condition, return_middle_output
             )
         else:
-            net = self.nets[()]
+            net = self.nets[0]
             middle_outs, outs = self._evaluate_net(
                 net, xx, case_args, return_middle_output
             )
@@ -1220,7 +1367,8 @@ class GeneralFitting(ExpertComponent, BaseFitting):
                 outs -= net(xx_zeros, *case_args)
             if xx_vac is not None:
                 outs = outs - self.vacuum_output(net(xx_vac, *case_args), atype)
-        bias_atom_e = xp.asarray(
+        bias_atom_e = xp_asarray_nodetach(
+            xp,
             self.bias_atom_e,
             dtype=outs.dtype,
             device=array_api_compat.device(outs),
@@ -1306,7 +1454,7 @@ class GeneralFitting(ExpertComponent, BaseFitting):
             # Mask before normalization. A zero placeholder can overflow
             # in FP16 and contaminate weight gradients even at zero loss.
             device = array_api_compat.device(descriptor)
-            mean = xp.asarray(self.aparam_avg, dtype=dtype, device=device)
+            mean = xp_asarray_nodetach(xp, self.aparam_avg, dtype=dtype, device=device)
             aparam = xp.where(
                 node_mask[:, None],
                 xp_asarray_nodetach(xp, aparam, dtype=dtype, device=device),

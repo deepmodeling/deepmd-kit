@@ -100,40 +100,49 @@ def test_checkpoint_layout_rejects_pointer_as_directory(
     assert not Path("checkpoint").exists()
 
 
-def test_repeated_checkpoint_publication_rolls_back_both_families(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("step", [1, 2], ids=["overwrite", "prune"])
+def test_checkpoint_publication_rolls_back_both_families(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: int
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    stores = build_checkpoint_stores({"enable_ema": True}, num_steps=1)
+    stores = build_checkpoint_stores(
+        {"enable_ema": True, "max_ckpt_keep": 1}, num_steps=2
+    )
     if os.name != "nt":
         stores[0].alias.symlink_to("missing")
 
-    def save(value: str) -> None:
-        with checkpoint_files(stores, 1) as paths:
-            for path in paths:
-                path.write_text(value)
+    def save(number: int, value: str) -> None:
+        with checkpoint_files(stores, number) as paths:
+            for store, path in zip(stores, paths, strict=True):
+                path.write_text(f"{store.prefix} {value}")
 
-    save("first")
+    def check(number: int, value: str) -> None:
+        for store in stores:
+            target = store.path_for(number)
+            assert store.latest() == (target, number)
+            assert target.read_text() == f"{store.prefix} {value}"
+            _assert_prefix_alias(store.alias, target.resolve(), target.name)
+            assert not store.path_for(3 - number).exists()
+        assert Path("checkpoint").read_text() == str(stores[0].path_for(number))
+
+    save(1, "first")
     replace = Path.replace
 
-    def fail_pointer(path: Path, target: Path) -> Path:
-        if target == Path("checkpoint"):
-            raise OSError("pointer unavailable")
+    def interrupt(path: Path, target: Path) -> Path:
+        if step == 1 and target == Path("checkpoint"):
+            raise OSError("publication interrupted")
+        if step == 2 and path == stores[1].path_for(1):
+            assert not stores[0].path_for(1).exists()
+            raise OSError("publication interrupted")
         return replace(path, target)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "replace", fail_pointer)
-        with pytest.raises(OSError, match="pointer unavailable"):
-            save("second")
-    for store in stores:
-        assert store.alias.read_text() == "first"
-        assert store.path_for(1).read_text() == "first"
-    assert Path("checkpoint").read_text() == str(stores[0].path_for(1))
-
-    save("third")
-    for store in stores:
-        assert store.alias.read_text() == "third"
-        assert store.path_for(1).read_text() == "third"
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(OSError, match="publication interrupted"):
+            save(step, "second")
+    check(1, "first")
+    save(step, "third")
+    check(step, "third")
 
 
 def test_prune_keeps_the_newest_checkpoints(tmp_path: Path) -> None:
@@ -283,7 +292,10 @@ def test_ema_retention(
 
 @pytest.mark.parametrize("metric", ["e", "v"])
 def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
-    from deepmd.metrics.errors import (
+    from deepmd.metrics.reduction import (
+        MetricTotal,
+    )
+    from deepmd.metrics.validation import (
         ENERGY_FULL_VALIDATION_PROFILE,
     )
     from deepmd.train.reporting.selection import (
@@ -300,17 +312,14 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
     def resume(
         source: str = "water", *, save_best: bool = True, criterion: str = metric
     ) -> FullValidator:
+        report = ENERGY_FULL_VALIDATION_PROFILE.report(f"{criterion}:mae")
         validator = FullValidator(
-            validation_sources=(source,),
+            report=report,
+            ranking_id=report.ranking_id((source,)),
             batches=(scores,),
             start_step=0,
-            validating_params={
-                "validation_metric": f"{criterion}:mae",
-                "full_validation": True,
-                "validation_freq": 1,
-                "full_val_start": 0.0,
-                "save_best": save_best,
-            },
+            validation_freq=1,
+            save_best=save_best,
             full_val_file=tmp_path / "val.log",
             state_store=state,
             num_steps=10,
@@ -353,16 +362,16 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
     published = resume("nio").topk_records
     assert published[0].step == 3
     # A better score with saving disabled cannot replace a published candidate.
-    scores = {result.selected_metric_key: (0.0, 1.0)}
+    scores = {result.selected_metric_key: MetricTotal(0.0, 1.0, "mean")}
     paused = resume("nio", save_best=False).run(display_step=4)
     assert paused.selected_metric_value == 0.0
-    scores = {result.selected_metric_key: (expected * 2, 1.0)}
+    scores = {result.selected_metric_key: MetricTotal(expected * 2, 1.0, "mean")}
     resumed = resume("nio")
     assert resumed.topk_records == published
     assert resumed.run(display_step=5).saved_best_path is None
     # Switching back to a metric cannot confer ownership of a preceding run.
     alternate = "v" if metric == "e" else "e"
-    scores[f"mae_{alternate}_per_atom"] = (0.1, 1.0)
+    scores[f"mae_{alternate}_per_atom"] = MetricTotal(0.1, 1.0, "mean")
     for step, criterion in enumerate((alternate, metric), 6):
         saved = resume("nio", criterion=criterion).run(
             display_step=step,

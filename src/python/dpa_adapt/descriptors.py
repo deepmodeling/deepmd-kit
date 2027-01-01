@@ -23,6 +23,8 @@ from deepmd.pretrained import (
     resolve_model_path,
 )
 from dpa_adapt._validation import (
+    _CONDITION_FIELDS,
+    check_target_conditions,
     validate_pooling,
 )
 from dpa_adapt.data.desc_cache import (
@@ -63,13 +65,13 @@ class DescriptorExtractor:
 
     def __init__(
         self,
-        pretrained: str,
+        pretrained: str | Path,
         model_branch: str | None,
         pooling: str,
         type_map: list[str] | None = None,
     ) -> None:
         validate_pooling(pooling)
-        self.pretrained = resolve_model_path(str(pretrained))
+        self.pretrained = resolve_model_path(pretrained)
         self.model_branch = model_branch
         self.pooling = pooling
         self.type_map = list(type_map) if type_map is not None else None
@@ -101,13 +103,50 @@ class DescriptorExtractor:
             self._model.close()
             self._model = None
 
+    def condition_keys(self) -> frozenset[str]:
+        """Return condition columns consumed by descriptor extraction."""
+        from deepmd.infer import (
+            DeepEval,
+        )
+
+        if self._model is None:
+            self._model = DeepEval(Path(self.pretrained), head=self.model_branch)
+        keys = set()
+        if self._model.get_dim_fparam() > 0:
+            keys.add("fparam")
+        if self._model.get_dim_aparam() > 0:
+            keys.add("aparam")
+        if self._model.has_chg_spin_ebd():
+            keys.add("charge_spin")
+        return frozenset(keys)
+
+    def check_target_keys(
+        self,
+        target_key: str | list[str] | None,
+        *,
+        fparam_dim: int = 0,
+        has_condition_manager: bool = False,
+    ) -> None:
+        """Reject any supervised target that overlaps an active input condition."""
+        if target_key is None:
+            return
+        keys = [target_key] if isinstance(target_key, str) else target_key
+        selected: set[str] = set()
+        if fparam_dim > 0 or has_condition_manager:
+            selected.add("fparam")
+        check_target_conditions(target_key, selected)
+        if any(
+            isinstance(key, str) and key.casefold() in _CONDITION_FIELDS for key in keys
+        ):
+            check_target_conditions(target_key, self.condition_keys())
+
     def _compute(self, system: dpdata.System) -> np.ndarray:
         from deepmd.infer import (
             DeepEval,
         )
 
         if self._model is None:
-            self._model = DeepEval(self.pretrained, head=self.model_branch)
+            self._model = DeepEval(Path(self.pretrained), head=self.model_branch)
         model = self._model
         coords, boxes, local = system_inputs(system)
         types = remap_atom_types(

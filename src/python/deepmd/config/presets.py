@@ -24,6 +24,7 @@ from deepmd.config.model import (
 )
 from deepmd.config.multi_task import (
     SHARED_ENTRIES,
+    SharedGroup,
     preprocess_shared_params,
     shared_references,
 )
@@ -206,7 +207,7 @@ def _expand_shared_dict(
 
 def resolve_model_input(
     model: dict[str, Any], *, recorded: dict[str, Any] | None = None
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
+) -> tuple[dict[str, Any], dict[str, SharedGroup] | None]:
     """Resolve architecture defaults and parameter ownership before inheritance."""
     model = expand_model_preset(model, recorded=recorded)
     if "model_dict" in model:

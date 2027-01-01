@@ -50,10 +50,11 @@ def test_observed_types(
 
     from ....cases.training.config import (
         _make_config,
+        se_a_water_model,
     )
 
     monkeypatch.chdir(tmp_path)
-    config = _make_config(numb_steps=1)
+    config = _make_config(numb_steps=1, model=se_a_water_model())
     config["training"]["stat_file"] = "stats"
     config["model"]["type_map"] = ["O", "H", "Au"]
     config["model"]["descriptor"]["sel"] = [6, 12, 2]

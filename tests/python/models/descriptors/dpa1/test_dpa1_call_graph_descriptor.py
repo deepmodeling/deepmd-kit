@@ -99,7 +99,7 @@ class TestDpa1DescriptorCallGraph:
     ) -> None:
         """Check truncated, padded and pair-excluded rows."""
         dd = self._make(sel, exclude_types)
-        assert dd.uses_graph_lower()
+        assert dd.uses_full_neighbors()
         ranked = _assert_ranked_features(dd, self.coord, self.atype)
         if sel == [30] and not exclude_types:
             graph = build_neighbor_graph(self.coord, self.atype, None, dd.get_rcut())
@@ -168,14 +168,14 @@ class TestDpa1StripRouting:
         dd = self._make(
             type_one_side=False, smooth=True, attn_layer=2, excluded=excluded
         )
-        assert dd.uses_graph_lower()
+        assert dd.uses_full_neighbors()
         graph = build_neighbor_graph(self.coord, self.atype, None, dd.get_rcut())
         types = self.atype.reshape(-1)
         full = dd.call_graph(graph, types)
         ranked = _assert_ranked_features(dd, self.coord, self.atype)
         with pytest.warns(UserWarning, match="only type embedding is compressed"):
             dd.enable_compression(0.5)
-        assert dd.uses_graph_lower()
+        assert dd.uses_full_neighbors()
         compressed_full = dd.call_graph(graph, types)
         compressed_ranked = _assert_ranked_features(dd, self.coord, self.atype)
         for actual, expected in zip(
@@ -186,6 +186,13 @@ class TestDpa1StripRouting:
             np.testing.assert_allclose(
                 actual, expected, rtol=1e-12, atol=1e-12, equal_nan=False
             )
+
+        if not excluded:
+            dd.type_embd_data.fill(0.0)
+            altered, _ = _assert_ranked_features(dd, self.coord, self.atype)
+            width = dd.se_atten.get_dim_out()
+            assert not np.allclose(altered[:, :width], ranked[0][:, :width])
+            np.testing.assert_array_equal(altered[:, width:], ranked[0][:, width:])
 
     @pytest.mark.parametrize(
         "type_one_side,smooth,attn_layer",
@@ -202,5 +209,5 @@ class TestDpa1StripRouting:
     ) -> None:
         """Ranked strip attention includes vacant keys in smooth normalization."""
         dd = self._make(type_one_side, smooth, attn_layer)
-        assert dd.uses_graph_lower()
+        assert dd.uses_full_neighbors()
         _assert_ranked_features(dd, self.coord, self.atype)

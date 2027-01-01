@@ -98,6 +98,15 @@ def test_model_precision_and_roundtrip(external: bool, precision: str) -> None:
         np.testing.assert_allclose(restored[key], value)
 
     if not external:
+        # Gathering frame zero alone would silently drop the second row.
+        with pytest.raises(ValueError, match="fparam"):
+            model(
+                case.coord,
+                case.atype,
+                case.cell,
+                fparam=np.vstack((fparam, -fparam)),
+                aparam=aparam,
+            )
         # Geometry and output precision follow the positions even when the
         # descriptor computes each displacement in lower precision.
         graph, types, _ = build_batch_graph(

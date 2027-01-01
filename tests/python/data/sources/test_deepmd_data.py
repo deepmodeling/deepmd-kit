@@ -214,6 +214,20 @@ def test_labels_follow_source_frames(
                 assert "hessian" not in chunk
 
 
+@pytest.mark.parametrize("name", ["system", "system.h5"])
+def test_duplicate_source_elements_cannot_collapse_type_indices(
+    tmp_path: Path, name: str
+) -> None:
+    path = write_system(
+        tmp_path / name,
+        np.array([0, 1]),
+        [{"coord": np.zeros((1, 6)), "box": np.eye(3).reshape(1, 9)}],
+        type_map=["O", "O"],
+    )
+    with pytest.raises(ValueError, match=r"type_map\.raw.*unique"):
+        DeepmdData(path, type_map=["O", "H"])
+
+
 def test_hessian_frame_count_before_slicing(tmp_path: Path) -> None:
     """A selected prefix still belongs to a complete set of paired labels."""
     (tmp_path / "type.raw").write_text("0\n1\n")

@@ -111,6 +111,23 @@ def test_common_input_sample(cls: type, tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [np.array([[0.0, 4.0, 1.0]]), np.ones((1, 3), dtype=bool)],
+)
+def test_unusable_parameter_statistics(tmp_path: Path, invalid: np.ndarray) -> None:
+    """An invalid cache is rejected in read mode and recomputed in update mode."""
+    fitting = ArrayFitting(1, 4, neuron=[4], numb_fparam=1, seed=1)
+    path = DPPath(str(tmp_path), "a")
+    moments = path / "fparam_centered_moments"
+    moments.save_numpy(invalid)
+    sample = [{"fparam": np.array([[2.0], [6.0]]), "find_fparam": True}]
+    with pytest.raises(ValueError, match="Invalid fparam statistics"):
+        fitting.compute_input_stats(sample, stat_file_path=DPPath(str(tmp_path), "r"))
+    fitting.compute_input_stats(sample, stat_file_path=path)
+    np.testing.assert_array_equal(moments.load_numpy(), [[2.0, 4.0, 8.0]])
+
+
 def test_padding_does_not_overflow_half_precision_gradients() -> None:
     """A padded zero would normalize to -100000 outside the FP16 range."""
     descriptor = DescrptSeA(2.2, 0.4, [3, 3], neuron=[4], axis_neuron=2, seed=2)

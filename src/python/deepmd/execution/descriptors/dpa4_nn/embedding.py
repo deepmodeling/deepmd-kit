@@ -128,8 +128,8 @@ class GeometricInitialEmbedding(Module, embedding.GeometricInitialEmbedding):
         # differentiated: the smooth degree is a sum over the cutoff envelope
         # and carries a gradient back to the geometry.
         return zonal_scatter(
-            zonal_coupling.contiguous(),
-            radial_feat.contiguous(),
+            zonal_coupling,
+            radial_feat,
             edge_cache.dst,
             order,
             row_ptr,

@@ -5,9 +5,13 @@ from __future__ import (
     annotations,
 )
 
+from copy import (
+    deepcopy,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
 )
 
 import numpy as np
@@ -20,6 +24,9 @@ from deepmd.dpmodel.atomic_model.geometry import (
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
+)
+from deepmd.dpmodel.charge_state import (
+    validate_charge_states,
 )
 from deepmd.dpmodel.nn.type_embed import (
     TypeEmbedNet,
@@ -61,11 +68,8 @@ from deepmd.infer.graph.program import (
 from deepmd.infer.session.base import (
     ModelEvaluator,
 )
-from deepmd.infer.session.charge_state import (
-    charge_states_per_frame,
-    single_charge_state,
-)
 from deepmd.infer.session.loader import (
+    ModelBinding,
     load_model,
 )
 from deepmd.inspection import (
@@ -88,9 +92,6 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
-    )
-    from deepmd.infer.frames import (
-        InputVersions,
     )
 
 
@@ -117,7 +118,7 @@ class InferenceSession(ModelEvaluator):
         The name of a .pt, .pte or .pt2 model file, a live module or its
         serialized model record.
     head : str or 0, optional
-        Select a checkpoint task by name or alias. Use 0 to inspect the first branch.
+        Select a task as described in :class:`deepmd.infer.DeepEval`.
     device : str or torch.device, optional
         Execution device. A compiled package fixes its device type.
     auto_batch_size : bool or int or AutoBatchSize, default: True
@@ -142,14 +143,41 @@ class InferenceSession(ModelEvaluator):
         neighbor_graph_method: str = "auto",
         neighbor_skin: float = 0.0,
     ) -> None:
-        binding = load_model(model_file, head, device)
-        self.model_path = model_file if isinstance(model_file, str) else None
+        self._bind_model(
+            load_model(model_file, head, device),
+            model_file if isinstance(model_file, str) else None,
+            auto_batch_size,
+            neighbor_list,
+            nlist_backend,
+            neighbor_graph_method,
+            neighbor_skin,
+        )
+
+    @classmethod
+    @torch.inference_mode(False)
+    def _from_binding(
+        cls, binding: ModelBinding, model_path: str | None = None, **kwargs: Any
+    ) -> Self:
+        session = cls.__new__(cls)
+        session._bind_model(binding, model_path, **kwargs)
+        return session
+
+    def _bind_model(
+        self,
+        binding: ModelBinding,
+        model_path: str | None,
+        auto_batch_size: bool | int | AutoBatchSize = True,
+        neighbor_list: ase.neighborlist.NewPrimitiveNeighborList | None = None,
+        nlist_backend: str = "auto",
+        neighbor_graph_method: str = "auto",
+        neighbor_skin: float = 0.0,
+    ) -> None:
+        self.model_path = model_path
         self.device = binding.device
         # AOTInductor fixes operator choices at compile time. Neighbor
         # searches use the input device and still require its CUDA guard.
-        self._execution_scope = (
-            cuda_device if isinstance(binding.runner, BoxedGraph) else kernel_target
-        )
+        self.fixed_device_type = isinstance(binding.runner, BoxedGraph)
+        self._execution_scope = cuda_device if self.fixed_device_type else kernel_target
         self.metadata = binding.metadata
         self.output_def = binding.output_def
         self._model_def_script = binding.script
@@ -169,11 +197,6 @@ class InferenceSession(ModelEvaluator):
 
         self.charge_state_fold = binding.charge_state_fold
         self._feature_charge_state: tuple[float, ...] | None = None
-        self._default_charge_spin: np.ndarray | None = None
-        width = self.get_dim_chg_spin()
-        if width and self.has_default_chg_spin():
-            default = single_charge_state(self.metadata["default_chg_spin"], width)
-            self._default_charge_spin = np.array([default], dtype=np.float64)
 
         self.auto_batch_size = AutoBatchSize.from_option(
             auto_batch_size, device=self.device
@@ -183,6 +206,7 @@ class InferenceSession(ModelEvaluator):
                 binding.runner,
                 self.metadata,
                 self.device,
+                output_def=self.output_def,
                 outputs=self.graph_outputs,
                 ntypes=self.get_ntypes(),
                 neighbor_list=neighbor_list,
@@ -219,7 +243,9 @@ class InferenceSession(ModelEvaluator):
         if not self.eager:
             raise ValueError("A live model or training checkpoint is required.")
         with kernel_target(self.device):
-            record = serialize_model(self._weights("export"), self._selected_params)
+            record = serialize_model(
+                self._weights("export"), deepcopy(self._selected_params)
+            )
         # A deployment limit can change a descriptor's neighborhood without
         # changing the source network's feature interface.
         record["supports_embedding"] = self._supports_embedding
@@ -227,7 +253,11 @@ class InferenceSession(ModelEvaluator):
 
     def feature_model(self, feature: str) -> torch.nn.Module:
         """Expose the live or reconstructed network to a feature consumer."""
-        return self.get_model() if self.eager else self._weights(feature)
+        if self.eager:
+            return self.get_model()
+        model = self._weights(feature)
+        self._model_exposed = True
+        return model
 
     def _weights(self, feature: str) -> torch.nn.Module:
         """Read session-owned weights, restoring an archive only on first use."""
@@ -296,7 +326,7 @@ class InferenceSession(ModelEvaluator):
         width = self.get_dim_chg_spin()
         if charge_spin is not None:
             if width:
-                return charge_states_per_frame(charge_spin, nframes, width)
+                return validate_charge_states(charge_spin, nframes=nframes, width=width)
             if not self.has_chg_spin_ebd():
                 raise ValueError("This model carries no charge/spin conditioning.")
             raise ValueError(
@@ -304,6 +334,10 @@ class InferenceSession(ModelEvaluator):
                 "Freeze a .pt2 archive with a table rebuild to change the state."
             )
         if not width:
+            if self.has_chg_spin_ebd() and not self.has_default_chg_spin():
+                raise ValueError(
+                    "Compressed components do not share a common `default_chg_spin`."
+                )
             return None
         if self._default_charge_spin is None:
             raise ValueError(
@@ -325,7 +359,6 @@ class InferenceSession(ModelEvaluator):
         *,
         charge_spin: np.ndarray | None,
         spin: np.ndarray | None,
-        versions: InputVersions,
         grid: np.ndarray | None,
     ) -> dict[str, np.ndarray]:
         """Restore the output axes of one batch before frame concatenation."""
@@ -342,7 +375,6 @@ class InferenceSession(ModelEvaluator):
                 keys,
                 charge_spin=charge_spin,
                 spins=spin,
-                versions=versions,
                 grid=grid,
                 batch_size=self.auto_batch_size,
             )
@@ -360,8 +392,8 @@ class InferenceSession(ModelEvaluator):
         return value
 
     def get_model_def_script(self) -> dict:
-        """Get model definition script (training config)."""
-        return self._model_def_script
+        """Return an independent copy of the saved model definition."""
+        return deepcopy(self._model_def_script)
 
     def get_model_size(self) -> dict[str, int]:
         """Count unique parameters in the selected branch, excluding buffers."""
@@ -369,9 +401,13 @@ class InferenceSession(ModelEvaluator):
 
     def get_observed_types(self) -> dict:
         """Read selected-branch metadata, consulting the bias mask if absent."""
-        return observed_types(
+        result = observed_types(
             self._selected_params, lambda: self._weights("get_observed_types")
         )
+        return {
+            "type_num": result["type_num"],
+            "observed_type": list(result["observed_type"]),
+        }
 
     def serialize(self) -> dict[str, Any]:
         """Return the checkpoint or archived weights independently of the active state."""
@@ -382,7 +418,10 @@ class InferenceSession(ModelEvaluator):
     def get_model(self) -> Any:
         """Return the live model or the loaded deployment program."""
         runner = self.graph.runner
-        return runner.share_model() if isinstance(runner, LiveGraph) else runner
+        if isinstance(runner, LiveGraph):
+            self._model_exposed = True
+            return runner.share_model()
+        return runner
 
     @torch.no_grad()
     def eval_typeebd(self) -> np.ndarray:
@@ -442,6 +481,11 @@ class InferenceSession(ModelEvaluator):
             coords, cells, atom_types, fparam, aparam, charge_spin, dtype, output=output
         )
 
+    def embedding_spec(self) -> tuple[int, torch.dtype]:
+        """Return the node descriptor width and native dtype on this graph."""
+        model = self._weights("compute_embeddings")
+        return model.atomic_model.get_embedding_spec(torch, self.graph.edge_dtype)
+
     def prepare_embedding(
         self, nframes: int, charge_spin: np.ndarray | None, *, output: str = "all"
     ) -> np.ndarray | None:
@@ -456,6 +500,8 @@ class InferenceSession(ModelEvaluator):
                 "eval_embedding requires neighbor-graph access to both a learned "
                 "descriptor and the input of a shared fitting output layer."
             )
+        if not nframes:
+            return None
         return self.prepare_charge_spin(nframes, charge_spin, feature_model=model)
 
     def embedding_graph(

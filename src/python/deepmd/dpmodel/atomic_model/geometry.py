@@ -5,6 +5,9 @@ from collections.abc import (
     Callable,
     Mapping,
 )
+from dataclasses import (
+    dataclass,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -14,7 +17,11 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    statically_compatible_shape,
     xp_check_all,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
@@ -29,6 +36,7 @@ from deepmd.dpmodel.neighbor.graph import (
     expand_node_values,
     frame_id_from_n_node,
     pack_molecules,
+    prepare_grid,
 )
 from deepmd.dpmodel.neighbor.graph.frames import (
     bind_molecular_edges,
@@ -86,6 +94,23 @@ def check_single_domain_ownership(
             "A complete frame must own every node (n_local == n_node). "
             f"Got n_local={n_local} and n_node={n_node}."
         )
+
+
+def mask_graph_spin(spin: Array, real: Array) -> Array:
+    """Clear padded moments before contractions while preserving halo spins.
+
+    Masking only the resulting energy would let nonfinite padding enter the
+    magnetic derivatives and the gradients of shared parameters.
+    """
+    xp = array_api_compat.array_namespace(real)
+    # Bind the atom axis before masking so a single moment cannot broadcast
+    # over the graph and a flat vector cannot expand into an outer product.
+    if spin.ndim == 1:
+        spin = xp.reshape(spin, (-1, 3))
+    shape = (real.shape[0], 3)
+    if not statically_compatible_shape(spin.shape, shape):
+        raise ValueError(f"Expected spin with shape {shape}, got {spin.shape}.")
+    return xp.where(real[:, None], spin, 0.0)
 
 
 def extend_graph_aparam(
@@ -170,6 +195,112 @@ def check_external_neighbors(atomic: "BaseAtomicModel") -> None:
         )
 
 
+@dataclass(frozen=True)
+class BoundedGeometry:
+    """Model or archive geometry facts driving bounded neighborhood assembly."""
+
+    rcut: float
+    sel: tuple[int, ...]
+    mixed_types: bool
+    pair_excl: PairExclusions | None = None
+    sort_neighbors: bool = False
+    edge_precision: str | None = None
+    complete_frames: bool = False
+    has_local_edges: bool = True
+    min_frame_size: int = 0
+    max_frame_size: int | None = None
+    query_type: int | None = None
+
+    @property
+    def limit(self) -> int:
+        return sum(self.sel)
+
+    @classmethod
+    def from_atomic(
+        cls,
+        atomic: "BaseAtomicModel",
+        *,
+        has_grid: bool = False,
+        preserve_holes: bool | None = None,
+    ) -> "BoundedGeometry":
+        """Read bounded neighborhood facts from a live atomic model."""
+        sort_neighbors = (
+            atomic.need_sorted_nlist_for_lower()
+            if preserve_holes is None
+            else not preserve_holes
+        )
+        return cls(
+            rcut=atomic.get_rcut(),
+            sel=tuple(atomic.get_sel()),
+            mixed_types=atomic.mixed_types(),
+            pair_excl=atomic.pair_excl,
+            sort_neighbors=sort_neighbors,
+            edge_precision=atomic.ranked_edge_precision(),
+            complete_frames=atomic.requires_complete_frames(),
+            has_local_edges=needs_ranked_view(atomic),
+            min_frame_size=atomic.min_frame_size(),
+            max_frame_size=atomic.max_frame_size(),
+            query_type=atomic.get_ntypes() - 1 if has_grid else None,
+        )
+
+
+def assemble_bounded_graph(
+    spec: BoundedGeometry,
+    coord: Array,
+    atype: Array,
+    box: Array | None,
+    build_local: Callable[[Array, Array, Array | None, int | None], NeighborGraph],
+    *,
+    n_node: Array | None = None,
+    grid: Array | None = None,
+    n_sources: int | None = None,
+    molecule_coord: Array | None = None,
+    pad_ragged: Callable[[Array, Array, Array], tuple[Array, Array]] | None = None,
+    compact_ragged: Callable[[NeighborGraph, Array], tuple[NeighborGraph, Array]]
+    | None = None,
+    identity_index: bool = True,
+) -> tuple[NeighborGraph, Array, Array | None]:
+    """Assemble molecules, query points and ranked local edges in one order."""
+    molecule = types = index = None
+    if spec.complete_frames:
+        molecule, types, index = pack_molecules(
+            coord if molecule_coord is None else molecule_coord,
+            atype,
+            box,
+            n_node,
+            min_frame_size=spec.min_frame_size,
+            max_frame_size=spec.max_frame_size,
+        )
+        if not spec.has_local_edges:
+            return molecule, types, index
+        box = None
+
+    if n_node is not None:
+        assert pad_ragged is not None
+        coord, atype = pad_ragged(coord, atype, n_node)
+    elif grid is not None:
+        if spec.query_type is None:
+            raise ValueError("The model does not accept grid queries.")
+        n_sources = atype.shape[1]
+        coord, atype = prepare_grid(coord, atype, grid, spec.query_type)
+
+    graph = build_local(coord, atype, box, n_sources)
+    if molecule is not None:
+        return bind_molecular_edges(molecule, graph, atype), types, index
+    if n_node is not None:
+        assert compact_ragged is not None
+        graph, flat_types = compact_ragged(graph, atype)
+        return graph, flat_types, None
+    xp = array_api_compat.array_namespace(atype)
+    flat_types = xp.reshape(atype, (-1,))
+    if not identity_index and grid is None:
+        return graph, flat_types, None
+    node_index = xp.arange(
+        flat_types.shape[0], dtype=xp.int64, device=array_api_compat.device(flat_types)
+    )
+    return graph, flat_types, node_index
+
+
 def build_ranked_graph(
     atomic: "BaseAtomicModel",
     coord: Array,
@@ -208,6 +339,7 @@ def build_ranked_graph(
             coord_dtype=coord.dtype,
             sort_neighbors=sort_neighbors,
             mixed_types=atomic.mixed_types(),
+            with_csr=with_csr,
         )
     return build_bounded_graph(
         coord,
@@ -269,13 +401,17 @@ def build_batch_graph(
     xp = array_api_compat.array_namespace(atype)
     flat = xp.reshape(atype, (-1,))
     if neighbor_list is not None:
+        if method is not None:
+            raise ValueError(
+                "neighbor_list cannot be combined with neighbor_graph_method."
+            )
         check_external_neighbors(atomic)
-    if not bounded_neighbors or atomic.requires_full_neighbor_list():
+    if not bounded_neighbors or atomic.requires_full_neighbors():
         if neighbor_list is not None:
             raise ValueError(
                 "neighbor_list cannot be combined with a full neighbor graph."
             )
-        if not atomic.can_use_full_neighbors():
+        if not atomic.uses_full_neighbors():
             raise NotImplementedError(
                 "A full neighbor graph requires every component to support "
                 "a mixed-type neighborhood without selection limits."
@@ -302,35 +438,27 @@ def build_batch_graph(
         graph, index = compact_nodes(graph, flat >= 0)
         return graph, xp.take(flat, index, axis=0), index
 
-    molecule = None
-    if atomic.requires_complete_frames():
-        molecule, types, index = pack_molecules(
-            coord,
-            atype,
-            box,
-            min_frame_size=atomic.min_frame_size(),
-            max_frame_size=atomic.max_frame_size(),
-        )
-        assert index is not None
-        if not atomic.uses_neighbor_slots:
-            return molecule, types, index
-        box = None
-    graph = build_ranked_graph(
-        atomic,
+    spec = BoundedGeometry.from_atomic(atomic, preserve_holes=preserve_holes)
+    search_method = "auto" if method is None else method
+    graph, types, index = assemble_bounded_graph(
+        spec,
         coord,
         atype,
         box,
-        neighbor_list=neighbor_list,
-        preserve_holes=preserve_holes,
+        lambda c, a, b, ns: build_ranked_graph(
+            atomic,
+            c,
+            a,
+            b,
+            neighbor_list=neighbor_list,
+            preserve_holes=preserve_holes,
+            n_sources=ns,
+            method=search_method,
+        ),
         n_sources=n_sources,
-        method="auto" if method is None else method,
     )
-    if molecule is not None:
-        return bind_molecular_edges(molecule, graph, atype), types, index
-    index = xp.arange(
-        flat.shape[0], dtype=xp.int64, device=array_api_compat.device(flat)
-    )
-    return graph, flat, index
+    assert index is not None
+    return graph, types, index
 
 
 def prepare_graph_fields(

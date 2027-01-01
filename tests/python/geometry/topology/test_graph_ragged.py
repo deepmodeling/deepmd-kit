@@ -106,6 +106,67 @@ class TestGraphRagged:
             expected = torch.cat([frame[key] for frame in frames])
             torch.testing.assert_close(ret[key], expected, rtol=1e-12, atol=1e-12)
 
+    def test_narrow_types_and_packed_frame_counts(self) -> None:
+        """Padding a shorter frame needs a signed sentinel even for unsigned types."""
+        expected = self.model.forward_ragged(self.coord, self.atype, self.graph.n_node)
+        packed = self.model.forward_ragged(
+            self.coord, self.atype.byte(), self.graph.n_node.to(torch.int8)
+        )
+        explicit = GraphInputs(self.graph, self.atype.short()).evaluate(
+            self.model, {}, input_precision=self.coord.dtype
+        )
+        for key in ("energy", "force", "virial"):
+            torch.testing.assert_close(
+                packed[key], expected[key], rtol=1e-12, atol=1e-12
+            )
+            torch.testing.assert_close(
+                explicit[key], expected[key], rtol=1e-12, atol=1e-12
+            )
+
+    def test_ragged_input_rejects_placeholders_and_invalid_counts(self) -> None:
+        """Ragged entries require real atoms and nonnegative counts summing to N."""
+        from deepmd.execution.neighbor.graph_builder import (
+            build_ragged_neighbor_graph,
+        )
+
+        coord = self.coord[:3]
+        placeholder = torch.tensor([0, -1, 1], dtype=torch.int64, device=self.device)
+        counts = torch.tensor([2, 1], dtype=torch.int64, device=self.device)
+        with pytest.raises(ValueError, match="real atoms only"):
+            self.model.forward_ragged(coord, placeholder, counts)
+        with pytest.raises(ValueError, match="real atoms only"):
+            build_ragged_neighbor_graph(
+                "dense", coord, placeholder, counts, None, _RCUT, None
+            )
+
+        real = torch.tensor([0, 1, 0], dtype=torch.int64, device=self.device)
+        for bad_counts, message in (
+            ([3, -1], "nonnegative frame counts"),
+            ([2, 2], "do not sum to 3"),
+        ):
+            n_node = torch.tensor(bad_counts, dtype=torch.int64, device=self.device)
+            with pytest.raises(ValueError, match=message):
+                self.model.forward_ragged(coord, real, n_node)
+            with pytest.raises(ValueError, match=message):
+                build_ragged_neighbor_graph(
+                    "dense", coord, real, n_node, None, _RCUT, None
+                )
+
+    def test_ragged_input_allows_empty_frames(self) -> None:
+        """An empty frame contributes zero energy and virial without shifting later rows."""
+        coord = self.coord[:3]
+        atype = self.atype[:3]
+        counts = torch.tensor([2, 0, 1], dtype=torch.int64, device=self.device)
+        actual = self.model.forward_ragged(coord, atype, counts, do_atomic_virial=True)
+        first = self.model(coord[None, :2], atype[None, :2], do_atomic_virial=True)
+        last = self.model(coord[None, 2:3], atype[None, 2:3], do_atomic_virial=True)
+        for key in ("energy", "virial"):
+            expected = torch.cat((first[key], torch.zeros_like(first[key]), last[key]))
+            torch.testing.assert_close(actual[key], expected, rtol=1e-12, atol=1e-12)
+        for key in ("atom_energy", "force", "atom_virial"):
+            expected = torch.cat((first[key][0], last[key][0]))
+            torch.testing.assert_close(actual[key], expected, rtol=1e-12, atol=1e-12)
+
     def test_halo_nodes_do_not_contribute_atomic_energy(self) -> None:
         n_local = torch.tensor([2, 1], dtype=torch.int64, device=self.device)
         ret = self.model.forward_common_lower_graph(

@@ -81,6 +81,7 @@ from deepmd.dpmodel.stats.env_mat import (
 
 from .base_descriptor import (
     BaseDescriptor,
+    CompressionSettings,
 )
 from .descriptor import (
     DescriptorBlock,
@@ -344,7 +345,6 @@ class SpeciesSE(BaseDescriptor):
 
     _pair_exclusions_cls = PairExclusions
     _tabulate_points = staticmethod(tabulate_points)
-    uses_neighbor_slots = True
 
     def __init__(
         self,
@@ -414,6 +414,10 @@ class SpeciesSE(BaseDescriptor):
             np.zeros(shape, dtype=dtype), np.ones(shape, dtype=dtype)
         )
         self.sel_cumsum = [0, *np.cumsum(sel).tolist()]
+
+    def supports_ranked_neighbors(self) -> bool:
+        """Evaluate distance-ranked species slots within the cutoff."""
+        return True
 
     @property
     def exclude_types(self) -> list[tuple[int, int]]:
@@ -568,6 +572,33 @@ class SpeciesSE(BaseDescriptor):
         return {**config, "sel": sel}
 
 
+def prepare_embedding_tables(
+    descriptor: BaseDescriptor,
+    block: SpeciesSE | TypeEmbeddingBlock,
+    settings: CompressionSettings,
+    *,
+    angular: bool = False,
+    tabulate: bool = True,
+) -> Callable[[], None]:
+    """Prepare splines and optional stripped type gates on the weight device."""
+    tables = build_tables(block, *settings, angular=angular) if tabulate else None
+    gates = None
+    if isinstance(block, TypeEmbeddingBlock):
+        gates = block.strip_type_table(descriptor.type_embedding())
+
+    def bind() -> None:
+        if tables is not None:
+            data, info = tables
+            load_splines(descriptor, {"compress_data": data, "compress_info": info})
+        if gates is not None:
+            set_buffer(descriptor, "type_embd_data", gates)
+            if not angular:
+                descriptor.geo_compress = tabulate
+        descriptor.compress = True
+
+    return bind
+
+
 class RadialEmbeddingSE(SpeciesSE):
     """SE-A and SE-R embed radial inputs indexed by neighbor or center-neighbor type."""
 
@@ -586,25 +617,9 @@ class RadialEmbeddingSE(SpeciesSE):
         if self.compress:
             raise ValueError("Compression is already enabled.")
 
-    def enable_compression(
-        self,
-        min_nbor_dist: float,
-        table_extrapolate: float = 5,
-        table_stride_1: float = 0.01,
-        table_stride_2: float = 0.1,
-        check_frequency: int = -1,
-    ) -> None:
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
         """Tabulate the scalar network for each species or ordered species pair."""
-        self.validate_compression()
-        self.compress_data, self.compress_info = build_tables(
-            self,
-            min_nbor_dist,
-            table_extrapolate,
-            table_stride_1,
-            table_stride_2,
-            check_frequency,
-        )
-        self.compress = True
+        return prepare_embedding_tables(self, self, settings)
 
 
 class SeGraphEnv(NamedTuple):
@@ -648,6 +663,10 @@ def se_graph_env(
         [group.slot + descriptor.sel_cumsum[tt] for tt, group in enumerate(groups)],
         axis=0,
     )
+    keep = None
+    if descriptor.emask.excluded_pair_count:
+        edge_keep = descriptor.emask.edge_keep_mask(graph.edge_index, atype)
+        keep = xp.astype(xp_take_rows(edge_keep, edges), xp.bool)
     rows = slot_env_mat(
         graph,
         atype,
@@ -660,13 +679,11 @@ def se_graph_env(
         descriptor.env_protection,
         precision=descriptor.precision,
         radial_only=radial_only,
+        keep=keep,
     )
     env = rows.env
     vacant = rows.vacant()
-    keep = None
-    if descriptor.emask.get_exclude_types():
-        edge_keep = descriptor.emask.edge_keep_mask(graph.edge_index, atype)
-        keep = xp.astype(xp_take_rows(edge_keep, edges), xp.bool)
+    if keep is not None:
         env = env * xp.astype(keep[:, None], env.dtype)
 
     start = 0
@@ -737,8 +754,6 @@ def _embed(
         real = values[size : values.shape[0], :]
         return xp.reshape(values[:size, :], (ntypes, width, ng)), real
 
-    # A fixed edge axis keeps center selection independent of device-side
-    # counts. Each vacant block needs only its own center network.
     centers = xp_take_rows(atype, group.dst)
     real = xp.zeros(
         (centers.shape[0], ng),
@@ -746,12 +761,21 @@ def _embed(
         device=array_api_compat.device(radial),
     )
     vacant = []
+    # NumPy can select the matching rows before each projection. Device
+    # execution retains a fixed axis to avoid synchronizing on type counts.
+    host = array_api_compat.is_numpy_array(radial)
     for ti in range(ntypes):
-        inputs = xp.concat((slots[ti, :, :], radial), axis=0)
+        selected = centers == ti
+        inputs = xp.concat(
+            (slots[ti, :, :], radial[selected] if host else radial), axis=0
+        )
         values = se_embedding(descriptor, (ti, species), inputs)
         vacant.append(values[:width, :])
         occupied = values[width : values.shape[0], :]
-        real = xp.where((centers == ti)[:, None], occupied, real)
+        if host:
+            real[selected] = occupied
+        else:
+            real = xp.where(selected[:, None], occupied, real)
     return xp.stack(vacant, axis=0), real
 
 

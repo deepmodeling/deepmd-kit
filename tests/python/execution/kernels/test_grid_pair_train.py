@@ -31,8 +31,8 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
-from deepmd.execution.kernels.dispatch import (
-    triton_available,
+from deepmd.dpmodel.nn.network import (
+    split_pair,
 )
 from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
     TRITON_AVAILABLE,
@@ -41,9 +41,6 @@ from deepmd.execution.kernels.dpa4.gpu.nv.triton import grid_pair as grid_pair_m
 from deepmd.execution.kernels.dpa4.gpu.nv.triton.grid_pair import (
     _built_in_launch_config,
     grid_pair_train,
-)
-from deepmd.execution.runtime.target import (
-    backend_device,
 )
 
 from .conditioning import (
@@ -67,12 +64,6 @@ pytestmark = [
     pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton is unavailable"),
 ]
 requires_cuda = pytest.mark.usefixtures("triton_device")
-
-
-@pytest.fixture
-def triton_device() -> None:
-    if not triton_available(backend_device()):
-        pytest.skip("Triton must support the target GPU")
 
 
 @pytest.fixture
@@ -312,7 +303,14 @@ class _GridPairCase:
     @staticmethod
     def quantity_names() -> list[str]:
         """Labels of every quantity the evaluation reports."""
-        return ["fwd", "d/d left", "d/d right", "d2/d left", "d2/d right"]
+        return [
+            "fwd",
+            "d/d left",
+            "d/d right",
+            "d2/d left",
+            "d2/d right",
+            "d2/d cotangent",
+        ]
 
     def evaluate(
         self,
@@ -431,23 +429,33 @@ def _compare_grid_pair(
     if amp and not torch.cuda.is_bf16_supported(including_emulation=False):
         pytest.skip("Native CUDA bfloat16 is required")
     working = torch.bfloat16 if amp else torch.float32
-    tuned = grid_pair_module.device_table(
-        torch.cuda.get_device_name(), grid_pair_module.GRID_PAIR_CONFIGS
-    )
+    select = grid_pair_module._select_launch_config
+    kernels = [
+        grid_pair_module._grid_pair_fwd_kernel,
+        grid_pair_module._grid_pair_bwd_kernel,
+        grid_pair_module._grid_pair_bwd2_kernel,
+    ]
     for seed in DRAW_SEEDS:
         case = _GridPairCase(*shape, seed=seed, n_node=n_node, parity=parity)
-        with patch.object(
-            grid_pair_module, "wrap_triton", wraps=grid_pair_module.wrap_triton
-        ) as launches:
+        with (
+            patch.object(
+                grid_pair_module, "_select_launch_config", wraps=select
+            ) as probes,
+            patch.object(
+                grid_pair_module, "wrap_triton", wraps=grid_pair_module.wrap_triton
+            ) as launches,
+        ):
             actual = case.evaluate(
                 fused=True, dtype=torch.float32, amp=amp, strided=fused_strided
             )
-        if parity or tuned:
-            assert {call.args[0] for call in launches.call_args_list} == {
-                grid_pair_module._grid_pair_fwd_kernel,
-                grid_pair_module._grid_pair_bwd_kernel,
-                grid_pair_module._grid_pair_bwd2_kernel,
-            }
+        # Each derivative order has its own signature and resource limits.
+        assert [call.args[0] for call in probes.call_args_list] == kernels
+        admitted = [
+            call.args[0]
+            for call in probes.call_args_list
+            if select(*call.args) is not None
+        ]
+        assert [call.args[0] for call in launches.call_args_list] == admitted
         assert_conditioned(
             deviations(
                 case.quantity_names(),
@@ -472,12 +480,12 @@ def _compare_grid_pair(
 
 
 @pytest.mark.parametrize(
-    ("n_focus", "degree_major"),
-    [(1, False), (2, True)],
+    ("n_focus", "layout"),
+    [(1, "packed"), (1, "split"), (2, "degree")],
 )
 @requires_cuda
 def test_symbolic_graph_reuses_layout_across_batch_shapes(
-    n_focus: int, degree_major: bool
+    n_focus: int, layout: str
 ) -> None:
     """Keep batch-dependent sizes and strides symbolic through every order."""
     n_frames, coeff_dim, channels, n_grid = 3, 4, 16, 32
@@ -490,7 +498,7 @@ def test_symbolic_graph_reuses_layout_across_batch_shapes(
     def make_inputs(n_node: int) -> tuple[torch.Tensor, ...]:
         shape = (
             (coeff_dim, n_node, n_focus, n_frames * channels)
-            if degree_major
+            if layout == "degree"
             else (n_node, coeff_dim, n_focus, n_frames * channels)
         )
 
@@ -499,10 +507,14 @@ def test_symbolic_graph_reuses_layout_across_batch_shapes(
                 shape, device=device, generator=generator, requires_grad=True
             )
 
+        if layout == "split":
+            left, right = split_pair(torch.cat((leaf(), leaf()), dim=-1))
+            cotangent = leaf()[:1].expand_as(left)
+            return left, right, to_grid, from_grid, cotangent, leaf(), leaf()
         return leaf(), leaf(), to_grid, from_grid, leaf(), leaf(), leaf()
 
     def logical_layout(value: torch.Tensor) -> torch.Tensor:
-        if degree_major:
+        if layout == "degree":
             return value.permute(1, 0, 2, 3)
         return value
 
@@ -543,9 +555,9 @@ def test_symbolic_graph_reuses_layout_across_batch_shapes(
     compiled = torch.compile(
         graph, backend=compile_counter, dynamic=True, fullgraph=True
     )
+    runtime_inputs = make_inputs(11)
     with torch.no_grad():
         compiled(*traced_inputs)
-        runtime_inputs = make_inputs(11)
         actual = compiled(*runtime_inputs)
     expected = evaluate(*runtime_inputs)
     # The cotangent derivative is the directional derivative of the product.
@@ -560,6 +572,45 @@ def test_symbolic_graph_reuses_layout_across_batch_shapes(
     assert compile_counter.frame_count == 1
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want)
+
+
+if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _coefficient_offsets(
+        out: tl.tensor,
+        order: tl.tensor,
+        stride_d: tl.tensor,
+        stride_c: tl.tensor,
+        parity: tl.constexpr,
+    ) -> None:
+        pair = tl.program_id(0).to(tl.int64)
+        slot, valid = grid_pair_module._slots(order, 0, 75, 128, parity)
+        channel = tl.arange(0, 64)
+        offsets = grid_pair_module._coeff_offsets(
+            pair, slot, channel, 384, stride_d, 192, stride_c, False, 2, 3, 64
+        )
+        tl.store(out + slot[:, None] * 64 + channel[None, :], offsets, valid[:, None])
+
+
+@requires_cuda
+def test_transposed_coefficient_offsets() -> None:
+    """Check 64-bit offsets without allocating the 240000-node feature array."""
+    order = torch.arange(74, -1, -1, device="cuda", dtype=torch.int32)
+    slot = torch.arange(75, device="cuda")[:, None]
+    channel = (slot % 3) * 64 + torch.arange(64, device="cuda")
+    # Either degrees or channels can be the outer axis of the producer.
+    rows = 240000 * 2
+    for degree_stride, channel_stride in ((rows * 192, 1), (rows, rows * 25)):
+        expected = (slot // 3) * degree_stride + channel * channel_stride
+        for parity in (0, 42):
+            offsets = torch.full_like(expected, -1)
+            _coefficient_offsets[(1,)](
+                offsets, order, degree_stride, channel_stride, parity
+            )
+            torch.testing.assert_close(offsets, expected)
 
 
 @requires_cuda

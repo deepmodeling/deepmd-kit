@@ -31,6 +31,10 @@ class TestNormalizePresetOutBias(unittest.TestCase):
     def test_none(self) -> None:
         self.assertIsNone(normalize_preset_out_bias(None, self.type_map))
 
+    def test_complex_array(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Complex preset"):
+            normalize_preset_out_bias({"energy": np.array([1.0 + 3.0j])}, ["H"])
+
     def test_list_form(self) -> None:
         preset = {"energy": [None, "1.", 3], "dipole": [None, [0, 1, 2], None]}
         out = normalize_preset_out_bias(preset, self.type_map)

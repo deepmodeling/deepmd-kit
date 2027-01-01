@@ -62,8 +62,12 @@ def test_training_source_options_precede_file_access() -> None:
         train("missing.json", init_model="init", restart="restart")
     with pytest.raises(ValueError, match="--task requires"):
         train("missing.json", model_branch="water")
+    with pytest.raises(ValueError, match="--task requires"):
+        resolve_training({}, model_branch="water")
     with pytest.raises(ValueError, match="--use-pretrain-script requires"):
         train("missing.json", use_pretrain_script=True)
+    with pytest.raises(ValueError, match="--use-pretrain-script requires"):
+        resolve_training({}, use_pretrain_script=True)
 
 
 def test_train_and_resume_from_prefix(
@@ -107,6 +111,26 @@ def test_train_and_resume_from_prefix(
     )
     minimum = restore_model_state(first.state).get_min_nbor_dist()
     assert minimum is not None and minimum > 0
+
+    # An unnamed model and a named task called Default use different EMA keys.
+    named = {
+        "model": {"model_dict": {"Default": config["model"]}},
+        "loss_dict": {"Default": config["loss"]},
+        "learning_rate": config["learning_rate"],
+        "training": {
+            "numb_steps": 2,
+            "data_dict": {
+                "Default": {"training_data": config["training"]["training_data"]}
+            },
+        },
+    }
+    Path("named.json").write_text(json.dumps(named))
+    with pytest.raises(ValueError, match="model_dict layout"):
+        train("named.json", restart="model.ckpt-1")
+    for invalid in ({}, {"model": None}, {"model": "water"}):
+        Path("missing-model.json").write_text(json.dumps(invalid))
+        with pytest.raises(ValueError, match="requires a model section"):
+            train("missing-model.json", restart="model.ckpt-1")
 
     # A restart reads the saved definition even if the named preset is absent.
     resolved["model"] = {"preset": "archived-model", "descriptor": {"sel": "auto"}}

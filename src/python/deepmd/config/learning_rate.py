@@ -78,8 +78,12 @@ def validate_lr_options(
 
 def validate_exp_decay(decay_steps: int, decay_rate: float | None) -> None:
     """Check the decay interval and multiplier before adapting them to the budget."""
-    if not is_finite_number(decay_steps) or decay_steps <= 0:
-        raise ValueError(f"decay_steps ({decay_steps}) must be positive.")
+    if (
+        isinstance(decay_steps, bool)
+        or not isinstance(decay_steps, Integral)
+        or decay_steps <= 0
+    ):
+        raise ValueError(f"decay_steps ({decay_steps}) must be a positive integer.")
     if decay_rate is not None and (
         not is_finite_number(decay_rate) or not 0 < decay_rate <= 1
     ):

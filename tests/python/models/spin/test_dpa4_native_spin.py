@@ -319,22 +319,29 @@ def test_charge_and_moments() -> None:
         spin=0.1 + torch.rand(14, 3, dtype=torch.float64, generator=generator),
     )
     charge_spin = sample.named()["charge_spin"]
-    assert sample.args[13] is charge_spin
-    charge_spin.copy_(charge_spin.new_tensor([1.0, 2.0]))
+    charge_spin.copy_(states[:2])
     traced = trace_graph(model, sample)
-    result = traced(*sample.args)
-    ref = graph_from_sample(sample).evaluate(model, {}, internal=True)
-    torch.testing.assert_close(
-        result["energy"], ref["energy_redu"], rtol=1e-12, atol=1e-12
-    )
-    torch.testing.assert_close(
-        result["force_mag"],
-        ref["energy_derv_r_mag"].squeeze(-2),
-        rtol=1e-12,
-        atol=1e-12,
-    )
-    other = traced(*sample.args[:-1], torch.zeros_like(charge_spin))
-    assert (result["energy"] - other["energy"]).abs().max() > 1e-10
+
+    def replay() -> dict[str, torch.Tensor]:
+        result = traced(*sample.args)
+        ref = graph_from_sample(sample).evaluate(model, {}, internal=True)
+        torch.testing.assert_close(
+            result["energy"], ref["energy_redu"], rtol=1e-12, atol=1e-12
+        )
+        torch.testing.assert_close(
+            result["force_mag"],
+            ref["energy_derv_r_mag"].squeeze(-2),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        return result
+
+    result = replay()
+    charge_spin[1].copy_(states[0])
+    other = replay()
+    torch.testing.assert_close(result["energy"][0], other["energy"][0])
+    torch.testing.assert_close(result["force_mag"][:7], other["force_mag"][:7])
+    assert (result["energy"][1] - other["energy"][1]).abs() > 1e-10
 
 
 def test_spin_pair_exclusions() -> None:

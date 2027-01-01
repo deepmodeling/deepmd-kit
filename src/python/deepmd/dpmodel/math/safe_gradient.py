@@ -31,15 +31,8 @@ def safe_for_vector_norm(
     if promote:
         x = xp.astype(x, xp.float32)
     mask = xp.any(x != 0, axis=axis, keepdims=True)
-    if keepdims:
-        mask_squeezed = mask
-    else:
-        mask_squeezed = xp.squeeze(mask, axis=axis)
-    norm = xp.where(
-        mask_squeezed,
-        xp.linalg.vector_norm(
-            xp.where(mask, x, xp.ones_like(x)), axis=axis, keepdims=keepdims, ord=ord
-        ),
-        xp.zeros_like(mask_squeezed, dtype=x.dtype),
+    norm = xp.linalg.vector_norm(
+        xp.where(mask, x, xp.ones_like(x)), axis=axis, keepdims=keepdims, ord=ord
     )
+    norm = xp.where(xp.reshape(mask, norm.shape), norm, xp.zeros_like(norm))
     return xp.astype(norm, dtype) if promote else norm

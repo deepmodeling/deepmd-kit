@@ -362,3 +362,17 @@ def test_dpa4_and_dpa4c_never_trigger_neighbor_stat_scan(
         assert resolved["descriptor"]["sel"] == descriptor["sel"]
     else:
         assert "sel" not in resolved["descriptor"]
+
+
+def test_device_stat_preserves_float64_geometry_and_endianness() -> None:
+    """Device neighbor statistics retain float64 wrapping and normalize byte order."""
+    coord = np.array([[[0.0, 0.0, 0.0], [4_000_000.125, 0.0, 0.0]]], dtype=">f8")
+    atype = np.array([[0, 0]], dtype=">i8")
+    cell = np.array([np.diag([4.0, 4.0, 4.0]).reshape(-1)], dtype=">f8")
+    ref_d2, ref_counts = NeighborStat(ntypes=1, rcut=2.0).op(
+        coord.astype(np.float64), atype.astype(np.int64), cell.astype(np.float64)
+    )
+    got_d2, got_counts = DeviceStat(ntypes=1, rcut=2.0)._execute(coord, atype, cell)
+    assert float(np.sqrt(got_d2.min())) == pytest.approx(0.125, abs=1e-12)
+    np.testing.assert_allclose(got_d2, ref_d2, rtol=1e-13, atol=1e-13)
+    np.testing.assert_array_equal(got_counts, ref_counts)

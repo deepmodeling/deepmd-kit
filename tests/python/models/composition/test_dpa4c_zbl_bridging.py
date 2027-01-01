@@ -9,8 +9,8 @@ use the original geometry.
 
 import copy
 import dataclasses
-from typing import (
-    Any,
+from pathlib import (
+    Path,
 )
 from unittest.mock import (
     patch,
@@ -44,8 +44,8 @@ from deepmd.execution.bindings.models import (
 from deepmd.execution.bindings.state import (
     ModelState,
 )
-from deepmd.execution.contract import (
-    CanonicalInputs,
+from deepmd.execution.kernels.dpa4c import (
+    graph_compress,
 )
 from deepmd.execution.kernels.dpa4c.graph_compress import (
     all_shapes_available,
@@ -56,6 +56,9 @@ from deepmd.execution.neighbor.canonical_graph import (
 )
 from deepmd.execution.programs.graph import (
     GraphInputs,
+)
+from deepmd.execution.programs.layout import (
+    CanonicalInputs,
 )
 from deepmd.execution.programs.metadata import (
     Communication,
@@ -85,6 +88,9 @@ from ...export.export_helpers import (
 )
 from ...support.bridged import (
     perturb_weights,
+)
+from ...support.dpa4c_graph import (
+    assert_graph_outputs,
 )
 
 TYPE_MAP = ["O", "H", "He"]
@@ -503,6 +509,7 @@ class TestDPA4CZBLBridgingWithNativeSpin:
         assert bridged["energy"].item() == pytest.approx(
             plain["energy"].item() + ZBL.total(coord, ATYPE), abs=1e-10
         )
+        assert plain["force_mag"].abs().max() > 1e-8
         torch.testing.assert_close(
             bridged["force_mag"], plain["force_mag"], rtol=0.0, atol=0.0
         )
@@ -524,7 +531,9 @@ def _compressed_config(bridged: bool) -> dict:
     return config
 
 
-def test_compression_keeps_the_default_charge_state() -> None:
+def test_compression_keeps_the_default_charge_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A bridged model reports the charge state its compressed tables hold.
 
     Compression folds the default condition of the learned model into its
@@ -534,10 +543,60 @@ def test_compression_keeps_the_default_charge_state() -> None:
     """
     config = _compressed_config(True)
     config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0.0, 1.0])
-    model = get_model(config).eval()
+    model = get_model(config).to(env.DEVICE).eval()
     model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
     assert model.get_dim_chg_spin() == 0
     assert model.get_default_chg_spin() == [0.0, 1.0]
+    coord = torch.tensor([[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]], device=env.DEVICE)
+    types = torch.tensor([[0, 1]], device=env.DEVICE)
+    frames = coord.repeat(2, 1, 1), types.repeat(2, 1)
+    state = torch.tensor([0, 1], device=env.DEVICE)
+    expected = model(*frames)
+    torch.testing.assert_close(model(*frames, charge_spin=state), expected)
+    for pairs in ([[0, 1], [0, 2]], [1e-12, 1]):
+        conflict = torch.tensor(pairs, dtype=torch.float64, device=env.DEVICE)
+        with pytest.raises(ValueError, match="folded"):
+            model(*frames, charge_spin=conflict)
+
+    # A shared pair must cover each batch of a residual fit.
+    monkeypatch.setenv("DP_INFER_BATCH_SIZE", "2")
+    sample = {
+        "coord": frames[0].cpu().numpy(),
+        "atype": frames[1].cpu().numpy(),
+        "natoms": np.array([[2, 2, 1, 1]] * 2),
+        "energy": expected["energy"].detach().cpu().numpy(),
+        "find_energy": True,
+        "charge_spin": np.array([[0, 1]]),
+    }
+    model.change_out_bias([sample])
+    before = model.get_out_bias().clone()
+    sample["charge_spin"] = np.array([[0, 1], [0, 2]])
+    with pytest.raises(ValueError, match="folded"):
+        model.change_out_bias([sample])
+    torch.testing.assert_close(model.get_out_bias(), before, atol=0, rtol=0)
+
+
+def test_compression_preserves_isolated_electronic_states() -> None:
+    """Shared tables use the molecular state after evaluating isolated references."""
+    config = _compressed_config(False)
+    config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[2.0, 3.0])
+    config["fitting_net"]["vacuum_ref"] = True
+    config["preset_out_bias"] = {
+        "energy": {"O": 0.1, "H": -0.2},
+        "@charge_spin": [[0, 1], [0, 1]],
+    }
+    learned = get_model(config).to(env.DEVICE).eval().atomic_model
+    with torch.no_grad():
+        learned.descriptor.charge_spin_embedding.network.layers[-1].w.fill_(0.2)
+    model = LinearEnergyModel([learned, learned], type_map=["O", "H"], weights="sum")
+    model.to(env.DEVICE).eval()
+    coord = torch.tensor([[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]], device=env.DEVICE)
+    types = torch.tensor([[0, 1]], device=env.DEVICE)
+    expected = model(coord, types)["energy"]
+    model.enable_compression()
+    torch.testing.assert_close(
+        model(coord, types)["energy"], expected, atol=1e-5, rtol=0
+    )
 
 
 class TestCompressedDPA4CZBLBridging:
@@ -611,18 +670,13 @@ class TestCompressedDPA4CZBLBridging:
         assert (zbl - offset).sum().item() > 1.0
         torch.testing.assert_close(reference["energy"], dp + zbl, atol=2e-4, rtol=2e-4)
 
-        descriptor = learned.descriptor
-        evaluate = descriptor.fused_energy_force_graph
-        calls = []
-
-        def record_fused(*args: Any, **kwargs: Any) -> Any:
-            result = evaluate(*args, **kwargs)
-            calls.append(result is not None)
-            return result
-
-        monkeypatch.setattr(descriptor, "fused_energy_force_graph", record_fused)
-        fused = self.model.forward_common_lower_graph(inputs, do_atomic_virial=True)
-        assert any(calls)
+        with patch.object(
+            graph_compress,
+            "dpa4c_graph_compress_energy_force",
+            wraps=graph_compress.dpa4c_graph_compress_energy_force,
+        ) as operator:
+            fused = self.model.forward_common_lower_graph(inputs, do_atomic_virial=True)
+            operator.assert_called_once()
         for key in (
             "energy",
             "energy_redu",
@@ -660,31 +714,39 @@ class TestCompressedDPA4CZBLBridging:
         fields = [arg.name for arg in operator.default._schema.arguments]
         assert invoke.call_args.args[fields.index("tile")] == int(tile)
         assert invoke.call_args.args[fields.index("pair_table")].numel() > 0
-        self._check_outputs(canonical, reference, compact=True)
+        assert_graph_outputs(
+            canonical, reference, compact=True, atomic=True, atol=2e-4, rtol=2e-4
+        )
 
-    @staticmethod
-    def _check_outputs(
-        actual: dict[str, torch.Tensor],
-        reference: dict[str, torch.Tensor],
-        *,
-        compact: bool = False,
+    @pytest.mark.skipif(
+        not is_nvidia(env.DEVICE), reason="the compact canonical route is CUDA only"
+    )
+    def test_automatic_compact_export(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        for key, reference_key in (
-            ("atom_energy", "energy"),
-            ("energy", "energy_redu"),
-            ("force", "energy_derv_r"),
-            ("atom_virial", "energy_derv_c"),
-            ("virial", "energy_derv_c_redu"),
-        ):
-            expected = reference[reference_key]
-            if key in ("force", "atom_virial", "virial"):
-                expected = expected.squeeze(-2)
-            if compact:
-                if key != "atom_virial":
-                    expected = expected.double()
-                if key in ("atom_virial", "virial"):
-                    expected = expected.unflatten(-1, (3, 3))
-            torch.testing.assert_close(actual[key], expected, atol=2e-4, rtol=2e-4)
+        """The automatic short-range package retains the clamp, ZBL and biases."""
+        from torch._inductor import (
+            aoti_load_package,
+        )
+
+        from deepmd.execution.programs.archive import (
+            read_archive,
+        )
+        from deepmd.export.serialization import (
+            export_model_record,
+        )
+
+        path = str(tmp_path / "bridged.pt2")
+        export_model_record(
+            path, {"model": self.model.serialize()}, lower_kind="auto", with_comm=False
+        )
+        assert read_archive(path).metadata["canonical_evaluator"] == "dpa4c"
+        inputs = CanonicalInputs.from_graph(self.inputs.graph, atype=self.inputs.atype)
+        deployed = aoti_load_package(path)(*inputs.tensor_args())
+        reference = self._autograd_lower(monkeypatch, self.inputs)
+        assert_graph_outputs(
+            deployed, reference, compact=True, atomic=True, atol=2e-4, rtol=2e-4
+        )
 
     def test_compressed_model_exports_like_its_learned_part(
         self, monkeypatch: pytest.MonkeyPatch
@@ -698,6 +760,133 @@ class TestCompressedDPA4CZBLBridging:
             do_atomic_virial=True,
         )
         result = lower.program.module()(*self.inputs.tensor_args(magnetic=False))
-        self._check_outputs(result, self._autograd_lower(monkeypatch, self.inputs))
+        reference = self._autograd_lower(monkeypatch, self.inputs)
+        assert_graph_outputs(result, reference, atomic=True, atol=2e-4, rtol=2e-4)
         assert lower.metadata["graph_edge_dtype"] == "float32"
         assert lower.metadata["has_comm_artifact"] is False
+
+
+def test_fp64_inner_potential_preserves_double_precision_edges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An FP64 analytical term declines FP32 fused/canonical paths and keeps FP64 accuracy."""
+    from deepmd.execution.bindings import (
+        forward,
+    )
+    from deepmd.execution.bindings.atomic_model import (
+        InnerPotentialAtomicModel,
+    )
+    from deepmd.execution.contract import (
+        CanonicalStatus,
+        graph_edge_dtype,
+        resolve_canonical_lower,
+    )
+    from deepmd.execution.geometry.batch import (
+        build_batch_graph,
+    )
+
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    types = ["O", "H"]
+    learned = get_model(_compressed_config(False)).to(env.DEVICE).eval()
+    learned.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
+    rcut = learned.get_rcut()
+    inner = InnerPotentialAtomicModel(
+        type_map=types, rcut=rcut, precision="float64"
+    ).to(env.DEVICE)
+    standalone = (
+        LinearEnergyModel([inner], type_map=types, weights="sum").to(env.DEVICE).eval()
+    )
+    assert (
+        resolve_canonical_lower(standalone, device=env.DEVICE).status
+        is CanonicalStatus.FALLBACK
+    )
+    target = resolve_export("model.pt2", {"model": standalone.serialize()}, "auto")
+    assert target.lower_kind == "graph"
+    assert graph_edge_dtype(target.model, target.lower_kind) == "float64"
+
+    mixed = (
+        LinearEnergyModel([learned.atomic_model, inner], type_map=types, weights="sum")
+        .to(env.DEVICE)
+        .eval()
+    )
+    assert mixed.atomic_model.fused_decomposition() == (
+        learned.atomic_model,
+        inner.potential,
+    )
+    assert graph_edge_dtype(mixed, "graph") == "float64"
+    assert (
+        resolve_canonical_lower(mixed, device=env.DEVICE).status
+        is CanonicalStatus.FALLBACK
+    )
+    mixed_target = resolve_export("model.pt2", {"model": mixed.serialize()}, "auto")
+    assert mixed_target.lower_kind == "graph"
+    assert graph_edge_dtype(mixed_target.model, mixed_target.lower_kind) == "float64"
+
+    # A non-binary-representable close contact distinguishes FP64 edges from FP32.
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.6, 0.1234567890123, 0.0]]],
+        dtype=torch.float64,
+        device=env.DEVICE,
+    )
+    atype = torch.tensor([[0, 1]], dtype=torch.int64, device=env.DEVICE)
+    batch = build_batch_graph(mixed, "dense", coord, atype, None, None, with_csr=True)
+    inputs = GraphInputs.from_batch(
+        mixed, batch, coord, fparam=None, aparam=None, charge_spin=None, spin=None
+    )
+    assert inputs.graph.edge_vec.dtype == torch.float64
+    total = mixed.forward_common_lower_graph(inputs, do_atomic_virial=True)
+    with monkeypatch.context() as patch_ctx:
+        patch_ctx.setattr(forward, "fused_energy_force_enabled", lambda: False)
+        base = learned.forward_common_lower_graph(inputs, do_atomic_virial=True)
+    pair_energy = (total["energy_redu"] - base["energy_redu"]).item()
+    pair_force = (total["energy_derv_r"] - base["energy_derv_r"]).detach().cpu().numpy()
+
+    vec = np.array([0.6, 0.1234567890123, 0.0], dtype=np.float64)
+    dist = float(np.linalg.norm(vec))
+    ref = ZBLReference(types, DEFAULT_TRUNCATION)
+    expected_energy = ref.pair(dist, 0, 1)
+    assert pair_energy == pytest.approx(expected_energy, rel=1e-11, abs=1e-11)
+    # Centered difference in FP64 checks the analytical pair force independently.
+    step = 1e-6
+    slope = (ref.pair(dist + step, 0, 1) - ref.pair(dist - step, 0, 1)) / (2 * step)
+    expected_force_on_1 = -slope * (vec / dist)
+    np.testing.assert_allclose(
+        pair_force[1, 0], expected_force_on_1, rtol=1e-8, atol=1e-8
+    )
+    np.testing.assert_allclose(
+        pair_force[0, 0], -expected_force_on_1, rtol=1e-8, atol=1e-8
+    )
+
+    # Casting a float32 pair table buffer to float64 also declines FP32 paths.
+    cast_inner = (
+        InnerPotentialAtomicModel(type_map=types, rcut=rcut, precision="float32")
+        .to(device=env.DEVICE, dtype=torch.float64)
+        .eval()
+    )
+    assert cast_inner.graph_edge_dtype() == "float64"
+    assert not cast_inner.supports_canonical_graph()
+    cast_mixed = (
+        LinearEnergyModel(
+            [learned.atomic_model, cast_inner], type_map=types, weights="sum"
+        )
+        .to(env.DEVICE)
+        .eval()
+    )
+    cast_total = cast_mixed.forward_common_lower_graph(inputs, do_atomic_virial=True)
+    assert torch.isfinite(cast_total["energy_redu"]).all()
+
+    if is_nvidia(env.DEVICE):
+        multiblock = _compressed_config(False)
+        multiblock["descriptor"]["n_blocks"] = 2
+        mb_learned = get_model(multiblock).to(env.DEVICE).eval()
+        mb_learned.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
+        mb_mixed = (
+            LinearEnergyModel(
+                [mb_learned.atomic_model, inner], type_map=types, weights="sum"
+            )
+            .to(env.DEVICE)
+            .eval()
+        )
+        route = resolve_canonical_lower(mb_mixed, device=env.DEVICE)
+        assert route.status is CanonicalStatus.REJECTED
+        assert route.reason is not None and "float64" in route.reason

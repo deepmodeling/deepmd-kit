@@ -46,7 +46,7 @@ def supports_cell_list(coord: Array, nloc: Any, *, periodic: bool) -> bool:
     the shape during tracing. Other devices and Array API namespaces also use
     dense search until their cell-list primitives have been validated.
     """
-    if not isinstance(nloc, int):
+    if not isinstance(nloc, int) or coord.shape[0] == 0:
         return False
     if array_api_compat.is_numpy_array(coord):
         return nloc >= (

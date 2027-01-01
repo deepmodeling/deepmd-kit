@@ -43,6 +43,8 @@ from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
+    xp_check_all,
+    xp_take_along_axis,
 )
 from deepmd.dpmodel.binding import (
     set_buffer,
@@ -56,6 +58,8 @@ from deepmd.dpmodel.neighbor.graph.segment import (
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_CLAMP,
     DEFAULT_SUPPORT,
+    clamp_fraction,
+    contact_support,
 )
 
 #: Edge of every pair that involves the padding type, in Å. Such edges are
@@ -76,49 +80,73 @@ def _row_order(xp: Any, rows: Array, values: Array) -> Array:
     return xp.take(order, xp.argsort(xp.take(rows, order), stable=True))
 
 
+def _distinct_slots(
+    values: Array, independent: Array, rows: Array | None = None
+) -> Array:
+    """Mask duplicates in sorted rows with independent copies ordered first."""
+    xp = array_api_compat.array_namespace(values)
+    bins = xp.floor(values * CONTACT_BIN_SCALE)
+    repeated = (bins[..., 1:] == bins[..., :-1]) & (
+        ~independent[..., 1:] | (values[..., 1:] == values[..., :-1])
+    )
+    if rows is not None:
+        repeated = repeated & (rows[1:] == rows[:-1])
+    repeated = xp.concat([xp.zeros_like(independent[..., :1]), repeated], axis=-1)
+    return xp.where(repeated, xp.full_like(values, xp.inf), values)
+
+
 def _smallest_distinct(
     records: Array,
     batch: tuple[Array, Array] | None = None,
 ) -> Array:
-    """Merge contact records and optional per-frame minima.
+    """Merge rank records or a single record and sparse per-frame minima.
 
-    Each record ends in two pair axes and one support axis. The optional
-    batch holds flat pair indices and distances. Observations in the same
-    bin compete for one slot. A checkpoint can contain distinct occupied
-    slots in a single bin due to rounding at a bin boundary. Retain such
-    slots across observations and rank merges until displaced by smaller
-    contacts.
+    Observations in the same bin compete for one slot. A checkpoint can
+    contain distinct occupied slots in a single bin due to rounding at a
+    bin boundary. Retain such slots across observations and rank merges
+    until displaced by smaller contacts.
     """
     xp = array_api_compat.array_namespace(records)
-    device = array_api_compat.device(records)
     stride, _, count = records.shape[-3:]
-    n_rows = stride * stride
-    values = xp.reshape(records, (-1,))
-    positions = xp.arange(values.shape[0], dtype=xp.int64, device=device)
-    rows = (positions // count) % n_rows
-    if batch is not None:
-        rows = xp.concat([rows, batch[0]])
-        values = xp.concat([values, batch[1]])
+    bins = xp.floor(records * CONTACT_BIN_SCALE)
+    independent = xp.concat(
+        [
+            xp.zeros_like(records[..., :1], dtype=xp.bool),
+            (bins[..., 1:] == bins[..., :-1]) & (records[..., 1:] != records[..., :-1]),
+        ],
+        axis=-1,
+    )
+    if batch is None:
+        # Keep each pair's ranks and slots together. An equal value may be
+        # independent on just one rank. Give that copy priority in the stable
+        # distance sort so the slot survives regardless of rank order.
+        def by_pair(array: Array) -> Array:
+            return xp.reshape(
+                xp.permute_dims(array, (1, 2, 0, 3)), (stride, stride, -1)
+            )
 
-    # Record entries precede fresh samples. A retained slot whose
-    # predecessor is in the same bin is independent of the first contact
-    # in that bin. Equal copies of the slot on other ranks still count once.
-    bins = xp.floor(values * CONTACT_BIN_SCALE)
+        values, independent = by_pair(records), by_pair(independent)
+        priority = xp.argsort(xp.astype(~independent, xp.int32), axis=-1)
+        distances = xp_take_along_axis(values, priority, axis=-1)
+        order = xp.argsort(distances, axis=-1, stable=True)
+        ordered = xp_take_along_axis(distances, order, axis=-1)
+        indices = xp_take_along_axis(priority, order, axis=-1)
+        flags = xp_take_along_axis(independent, indices, axis=-1)
+        return xp.sort(_distinct_slots(ordered, flags), axis=-1)[..., :count]
+
+    # A single record already precedes equal observations in the stable sort.
+    device = array_api_compat.device(records)
+    n_rows = stride * stride
+    row_ids = xp.arange(n_rows, dtype=xp.int64, device=device)
+    rows = xp.concat([xp.repeat(row_ids, count), batch[0]])
+    values = xp.concat([xp.reshape(records, (-1,)), batch[1]])
+    flags = xp.concat(
+        [xp.reshape(independent, (-1,)), xp.zeros_like(batch[1], dtype=xp.bool)]
+    )
     order = _row_order(xp, rows, values)
-    rows, values = xp.take(rows, order), xp.take(values, order)
-    ordered_bins = xp.take(bins, order)
-    repeated = (rows[1:] == rows[:-1]) & (ordered_bins[1:] == ordered_bins[:-1])
-    if count > 1:
-        index = order[1:]
-        retained = (index < positions.shape[0]) & (index % count != 0)
-        previous = xp.take(bins, xp.maximum(index - 1, xp.zeros_like(index)))
-        distinct = (
-            retained & (previous == ordered_bins[1:]) & (values[1:] != values[:-1])
-        )
-        repeated = repeated & ~distinct
-    repeated = xp.concat([xp.zeros((1,), dtype=xp.bool, device=device), repeated])
-    values = xp.where(repeated, xp.full_like(values, xp.inf), values)
-    first = xp.searchsorted(rows, xp.arange(n_rows, dtype=rows.dtype, device=device))
+    rows = xp.take(rows, order)
+    values = _distinct_slots(xp.take(values, order), xp.take(flags, order), rows)
+    first = xp.searchsorted(rows, row_ids)
     slots = first[:, None] + xp.arange(count, dtype=first.dtype, device=device)
     order = _row_order(xp, rows, values)
     selected = xp.take(order, xp.reshape(slots, (-1,)))
@@ -177,21 +205,15 @@ class ContactClamp(NativeOP):
         support: int = DEFAULT_SUPPORT,
     ) -> None:
         super().__init__()
-        inner = float(inner)
-        if not 0.0 < inner < 1.0:
-            raise ValueError(f"`inner` must lie strictly between 0 and 1, got {inner}")
-        support = int(support)
-        if support < 1:
-            raise ValueError(f"`support` must be at least 1, got {support}")
-        self.inner = inner
-        self.support = support
+        self.inner = clamp_fraction(inner)
+        self.support = contact_support(support)
         self.type_map = list(type_map)
         self.ntypes = len(self.type_map)
         start = self.initial_edges(self.type_map)
         # Only the covalent start can be reconstructed from the type map.
         set_buffer(self, "start", start, persistent=False)
         set_buffer(self, "edges", start.copy())
-        contacts = np.full((*start.shape, support), np.inf, dtype=np.float64)
+        contacts = np.full((*start.shape, self.support), np.inf, dtype=np.float64)
         set_buffer(self, "contacts", contacts)
 
     def remap_types(self, indices: list[int]) -> None:
@@ -387,7 +409,6 @@ class ContactClamp(NativeOP):
         xp = array_api_compat.array_namespace(distance)
         device = array_api_compat.device(distance)
         stride = self.ntypes + 1
-        n_pair = stride * stride
         pair = self.pair_index(center_type, neighbor_type)
         start = xp.reshape(
             xp_asarray_nodetach(xp, self.start, dtype=xp.float64, device=device),
@@ -400,22 +421,29 @@ class ContactClamp(NativeOP):
             xp.astype(xp.reshape(mask, (-1,)), xp.bool)
             & (pair // stride < self.ntypes)
             & (pair % stride < self.ntypes)
+            & (separation >= 0)
             & (separation < xp.take(start, pair))
         )
         index = xp.nonzero(keep)[0]
         pair = xp.take(pair, index)
         separation = xp.take(separation, index)
         frame = xp.astype(xp.take(xp.reshape(frame, (-1,)), index), xp.int64)
-        # Both orders of every pair, so the record is symmetric for a neighbor
-        # list of either kind.
+        # Group the shortest contacts by frame and unordered pair. Sorting
+        # the columns separately avoids overflow for sparse int64 frame IDs.
+        pair = xp.minimum(pair, (pair % stride) * stride + pair // stride)
+        order = _row_order(xp, frame, pair)
+        frame, pair = xp.take(frame, order), xp.take(pair, order)
+        changed = (frame[1:] != frame[:-1]) | (pair[1:] != pair[:-1])
+        first = xp.concat([xp.ones_like(pair[:1], dtype=xp.bool), changed])
+        group = xp.cumulative_sum(xp.astype(first, xp.int64)) - 1
+        pair = xp.take(pair, xp.nonzero(first)[0])
+        shortest = -segment_max(-xp.take(separation, order), group, pair.shape[0])
+
+        # Both orders of a pair receive the same per-frame minimum.
         pair = xp.concat([pair, (pair % stride) * stride + pair // stride])
-        separation = xp.concat([separation, separation])
-        frame = xp.concat([frame, frame])
-        # The shortest separation of every pair in every frame.
-        frame_pair, inverse = xp.unique_inverse(frame * n_pair + pair)
-        shortest = -segment_max(-separation, inverse, frame_pair.shape[0])
+        shortest = xp.concat([shortest, shortest])
         record = xp_asarray_nodetach(xp, self.contacts, dtype=xp.float64, device=device)
-        return _smallest_distinct(record, (frame_pair % n_pair, shortest))
+        return _smallest_distinct(record, (pair, shortest))
 
     def observe(
         self,
@@ -437,6 +465,8 @@ class ContactClamp(NativeOP):
         atype: Array,
         edge_mask: Array,
         node_frame: Array,
+        *,
+        nframes: int | None = None,
     ) -> None:
         """Record the contacts of a training graph and update the edges.
 
@@ -453,15 +483,28 @@ class ContactClamp(NativeOP):
             Whether each edge is a real pair, with shape (E,).
         node_frame : Array
             Training frame of every node with shape (N,).
+        nframes : int, optional
+            Upper bound for zero-based frame indices in a training graph.
+            Omit for arbitrary frame identifiers. Accelerated implementations
+            can use the bound to size their workspace.
         """
         xp = array_api_compat.array_namespace(edge_vec)
-        distance = xp.sqrt(xp.sum(edge_vec * edge_vec, axis=-1))
+        frame = xp.take(node_frame, edge_index[1, :], axis=0)
+        if nframes is not None:
+            if nframes < 0:
+                raise ValueError(f"Expected a nonnegative frame count, got {nframes}.")
+            if xp.any(edge_mask & ((frame < 0) | (frame >= nframes))):
+                raise ValueError(f"Expected active center frames in [0, {nframes}).")
+        # Match the two-lane CUDA reduction for a three-component row.
+        # A different summation order can cross a contact bin boundary.
+        squared = edge_vec * edge_vec
+        distance = xp.sqrt(squared[:, 0] + squared[:, 2] + squared[:, 1])
         self.observe(
             distance,
             xp.take(atype, edge_index[1, :], axis=0),
             xp.take(atype, edge_index[0, :], axis=0),
             edge_mask,
-            xp.take(node_frame, edge_index[1, :], axis=0),
+            frame,
         )
 
     def serialize(self) -> dict[str, Any]:
@@ -500,13 +543,38 @@ class ContactClamp(NativeOP):
         clamp._load_variables(variables)
         return clamp
 
+    def _check_record(self, edges: Array, contacts: Array) -> None:
+        """Check both tables before binding them or resizing their support."""
+        shape = tuple(self.start.shape)
+        if edges.shape != shape:
+            raise ValueError(
+                f"Expected contact_clamp.edges with shape {shape}, got {edges.shape}."
+            )
+        if contacts.shape[:-1] != shape or not contacts.shape[-1]:
+            raise ValueError(
+                f"Expected contact_clamp.contacts with shape {shape} followed by "
+                f"a positive support, got {contacts.shape}."
+            )
+        xp = array_api_compat.array_namespace(edges, contacts)
+        xp_check_all(
+            xp.isfinite(edges) & (edges > 0),
+            "Expected finite, positive contact_clamp.edges in Å.",
+        )
+        # An empty slot stores positive infinity. Coincident sites have distance zero.
+        xp_check_all(
+            contacts >= 0,
+            "Expected nonnegative contact_clamp.contacts in Å or +inf for empty slots.",
+        )
+
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Restore both contact tables for the configured elements and support."""
-        for name in ("edges", "contacts"):
-            shape = tuple(getattr(self, name).shape)
-            if name not in variables or np.shape(variables[name]) != shape:
-                actual = np.shape(variables[name]) if name in variables else None
-                raise ValueError(
-                    f"Expected contact_clamp.{name} with shape {shape}, got {actual}."
-                )
-            set_buffer(self, name, np.asarray(variables[name], dtype=np.float64))
+        edges = np.asarray(variables.get("edges"), dtype=np.float64)
+        contacts = np.asarray(variables.get("contacts"), dtype=np.float64)
+        self._check_record(edges, contacts)
+        if contacts.shape[-1] != self.support:
+            raise ValueError(
+                f"Expected contact_clamp.contacts with support {self.support}, "
+                f"got {contacts.shape[-1]}."
+            )
+        set_buffer(self, "edges", edges)
+        set_buffer(self, "contacts", contacts)

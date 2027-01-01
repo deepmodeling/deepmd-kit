@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""
-Activation helper modules for DPA4/SeZM.
-
-This module contains coefficient-space nonlinear operators, including
-GatedActivation and point-wise SwiGLU. Grid projectors and grid nets live in
-dedicated modules so coefficient-space and function-space logic remain separate.
-"""
+"""Coefficient-space gates for full and order-truncated DPA4 features."""
 
 from __future__ import (
     annotations,
@@ -19,9 +13,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.components import (
-    check_version_compatibility,
-)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
@@ -36,6 +27,9 @@ from deepmd.dpmodel.nn import (
 from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
     linear_with_experts,
+)
+from deepmd.dpmodel.nn.experts import (
+    expert_counts,
 )
 from deepmd.dpmodel.nn.network import (
     get_activation_fn,
@@ -61,6 +55,7 @@ from .so3 import (
 from .variables import (
     check_layout,
     collect_module_variables,
+    read_layer_record,
     restore_module_variables,
 )
 
@@ -72,22 +67,15 @@ if TYPE_CHECKING:
 
 class GatedActivation(ExpertContainer, NativeOP):
     """
-    Gated activation for SO(3) equivariant features with per-l independent gates.
+    Gate spherical coefficients with scalar features.
 
-    Standard mode (gate=None in call):
-        - l=0: Uses the specified activation function
-        - l>0: Each degree l has an independent gate derived from the l=0 scalar features.
-               The gate for each l is expanded to all m components within that l-block.
+    The scalar output is the configured activation of the scalar input,
+    or its product with the scalar value when a separate gate is provided.
+    For each higher degree and channel, all retained orders share a sigmoid
+    gate derived from the scalar input or the separate scalar gate.
 
-    GLU mode (gate provided in call, e.g., from split linear output):
-        - l=0: x0 * act(g0) (SwiGLU-style when act=silu, GeGLU when act=gelu, etc.)
-        - l>0: Uses gate's scalar (g0) to generate sigmoid gates for x's vector components.
-               This preserves SO(3) equivariance (scalar gates vector, not vector gates vector).
-
-    This module also supports the m-major reduced layout used inside SO(2) blocks.
-    If `mmax` is provided, the coefficient axis is assumed to follow the truncated
-    m-major order built by `build_m_major_index(lmax, mmax)`; otherwise, it is assumed
-    to be the full packed (l, m) layout with D=(lmax+1)^2.
+    Full degree blocks preserve SO(3) equivariance. The truncated m-major
+    layout retains SO(2) equivariance about the local axis.
 
     Parameters
     ----------
@@ -139,7 +127,7 @@ class GatedActivation(ExpertContainer, NativeOP):
         seed: int | list[int] | None = None,
     ) -> None:
         self.lmax = int(lmax)
-        self.experts = None if experts is None else [int(n) for n in experts]
+        self.experts = None if experts is None else expert_counts(experts)
         self.mmax = None if mmax is None else resolve_mmax(self.lmax, mmax)
         self.channels = int(channels)
         self.n_focus = int(n_focus)
@@ -203,8 +191,8 @@ class GatedActivation(ExpertContainer, NativeOP):
         xp = array_api_compat.array_namespace(x)
         # The coefficient axis follows the node axis in ndfc and the
         # node-focus pair in nfdc and fndc.
-        degree_axis = 1 if self.layout == "ndfc" else 2
-        prefix = (slice(None),) * degree_axis
+        coefficient_axis = 1 if self.layout == "ndfc" else 2
+        prefix = (slice(None),) * coefficient_axis
         l0 = (*prefix, slice(0, 1), ...)
         scalar = (*prefix, 0, ...)
         rest_idx = (*prefix, slice(1, None), ...)
@@ -228,17 +216,17 @@ class GatedActivation(ExpertContainer, NativeOP):
         )
         if self.layout == "fndc":
             gate_logits = xp.permute_dims(gate_logits, (1, 0, 2))
-        vectors = self._apply_vector_gate(x[rest_idx], gate_logits, input_dtype)
-        return xp.concat([x0, vectors], axis=degree_axis)
+        nonscalars = self._gate_nonscalars(x[rest_idx], gate_logits, input_dtype)
+        return xp.concat([x0, nonscalars], axis=coefficient_axis)
 
-    def _apply_vector_gate(self, values: Any, logits: Any, dtype: Any) -> Any:
+    def _gate_nonscalars(self, values: Any, logits: Any, dtype: Any) -> Any:
         """Apply per-degree sigmoid gates in their prescribed storage dtype."""
         xp = array_api_compat.array_namespace(values)
         gates = self._expand_gates(xp.astype(xp_sigmoid(logits), dtype, copy=False))
         return values * gates
 
     def _expand_gates(self, gating_scalars: Any) -> Any:
-        """Broadcast per-degree gates into the vector coefficient layout."""
+        """Broadcast per-degree gates into the nonscalar coefficient layout."""
         xp = array_api_compat.array_namespace(gating_scalars)
         gating_scalars = xp.reshape(
             gating_scalars,
@@ -279,14 +267,7 @@ class GatedActivation(ExpertContainer, NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> GatedActivation:
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "GatedActivation":
-            raise ValueError(f"Invalid class for GatedActivation: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, "GatedActivation")
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
@@ -295,20 +276,3 @@ class GatedActivation(ExpertContainer, NativeOP):
         check_layout(self, variables, "expand_index")
         if self.lmax > 0:
             restore_module_variables(self, variables, ("gate_linear",))
-
-
-def split_pair(pair: Any) -> tuple[Any, Any]:
-    """Split equal channel groups with a single backward concatenation."""
-    xp = array_api_compat.array_namespace(pair)
-    shape = (*pair.shape[:-1], 2, pair.shape[-1] // 2)
-    left, right = xp.unstack(xp.reshape(pair, shape), axis=-2)
-    return left, right
-
-
-class SwiGLU(NativeOP):
-    """Point-wise SwiGLU on the last feature axis."""
-
-    def call(self, inputs: Any) -> Any:
-        # Split the 2H channels into equal gate and value groups.
-        gate, value = split_pair(inputs)
-        return gate * xp_sigmoid(gate) * value

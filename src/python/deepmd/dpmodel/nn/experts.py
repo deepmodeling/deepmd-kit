@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Expert configuration and element slot assignment."""
 
+from collections.abc import (
+    Sequence,
+)
 from numbers import (
     Integral,
 )
@@ -12,7 +15,15 @@ from typing import (
 def _count(name: str, value: Any) -> int:
     if not isinstance(value, Integral) or isinstance(value, bool):
         raise ValueError(f"Expected an integer for {name}, got {value!r}.")
+    if value < 0:
+        raise ValueError(f"`{name}` is non-negative; got {value}")
     return int(value)
+
+
+def expert_counts(experts: Sequence[int]) -> list[int]:
+    """Read the expert and element counts shared by the maps of one unit."""
+    n_experts, n_elements = experts
+    return [_count("n_experts", n_experts), _count("n_elements", n_elements)]
 
 
 def normalize_moe(
@@ -66,8 +77,6 @@ def normalize_moe(
             f"got {unknown}"
         )
     n_experts = _count("n_experts", moe.get("n_experts", 8))
-    if n_experts < 0:
-        raise ValueError(f"`n_experts` is non-negative; got {n_experts}")
     element = moe.get("element", True)
     if isinstance(element, (list, tuple)):
         if not all(isinstance(name, str) and name for name in element):

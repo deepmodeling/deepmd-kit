@@ -12,10 +12,14 @@ from typing import (
 
 import numpy as np
 
+from deepmd.components import (
+    check_version_compatibility,
+)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.binding import (
+    parameter_list,
     set_buffer,
     set_parameter,
 )
@@ -23,7 +27,7 @@ from deepmd.dpmodel.nn.network import (
     Identity,
 )
 from deepmd.dpmodel.precision import (
-    PRECISION_DICT,
+    numpy_dtype,
 )
 
 if TYPE_CHECKING:
@@ -37,11 +41,43 @@ if TYPE_CHECKING:
     )
 
 
+def read_layer_record(
+    data: dict[str, Any], name: str
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Read a version-one layer's configuration and flat arrays without mutation."""
+    if data["@class"] != name:
+        raise ValueError(f"Invalid class for {name}: {data['@class']}")
+    check_version_compatibility(int(data["@version"]), 1, 1)
+    return data["config"], data["@variables"]
+
+
 def check_layout(owner: Any, variables: dict[str, np.ndarray], *names: str) -> None:
     """Reject coefficient tables that contradict the configured order."""
     for name in names:
         if not np.array_equal(variables[name], to_numpy_array(getattr(owner, name))):
             raise ValueError(f"{name} must match the configured degree layout")
+
+
+def read_weight(variables: dict[str, np.ndarray], name: str, target: Any) -> np.ndarray:
+    """Read one weight in the configured shape and storage precision."""
+    if variables.get(name) is None:
+        raise ValueError(f"Missing weight {name}")
+    value = np.asarray(variables[name], dtype=numpy_dtype(target))
+    expected = tuple(target.shape)
+    if value.shape != expected:
+        raise ValueError(f"{name} must have shape {expected}, got {value.shape}")
+    return value
+
+
+def restore_parameter_list(
+    owner: Any, variables: dict[str, np.ndarray], name: str
+) -> None:
+    """Restore an indexed family of weights in its configured order."""
+    values = [
+        read_weight(variables, f"{name}.{index}", target)
+        for index, target in enumerate(getattr(owner, name))
+    ]
+    setattr(owner, name, parameter_list(owner, values, trainable=owner.trainable))
 
 
 def restore_weights(
@@ -51,27 +87,12 @@ def restore_weights(
     buffers: tuple[str, ...] = (),
 ) -> None:
     """Restore floating-point arrays without permitting implicit broadcasting."""
-    dtype = PRECISION_DICT[owner.precision.lower()]
     for name in (*names, *buffers):
-        value = np.asarray(variables[name], dtype=dtype)
-        expected = tuple(getattr(owner, name).shape)
-        if value.shape != expected:
-            raise ValueError(f"{name} must have shape {expected}, got {value.shape}")
+        value = read_weight(variables, name, getattr(owner, name))
         if name in buffers:
             set_buffer(owner, name, value)
         else:
             set_parameter(owner, name, value, trainable=owner.trainable)
-
-
-def variables_with_prefix(
-    variables: dict[str, np.ndarray], prefix: str
-) -> dict[str, np.ndarray]:
-    """Extract a child module's variables relative to its checkpoint prefix."""
-    return {
-        key[len(prefix) :]: value
-        for key, value in variables.items()
-        if key.startswith(prefix)
-    }
 
 
 def _checkpoint_children(
@@ -118,4 +139,7 @@ def restore_module_variables(
         if name in by_child:
             by_child[name][suffix] = value
     for name, module in children.items():
-        module._load_variables(by_child[name])
+        try:
+            module._load_variables(by_child[name])
+        except ValueError as error:
+            raise ValueError(f"{name}.{error}") from error

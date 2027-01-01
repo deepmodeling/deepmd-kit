@@ -22,16 +22,19 @@ from deepmd.config.training import (
     resolve_full_validation_start_step,
     validate_full_validation_task,
 )
+from deepmd.data.fields import (
+    ATOM_ENER_COEFF,
+    ENERGY_LABELS,
+    MAGNETIC_FORCE_LABEL,
+)
 from deepmd.data.sampling import (
     test_chunk_atoms,
 )
 from deepmd.data.sources import (
     iter_test_systems,
 )
-from deepmd.evaluation.inputs import (
-    ATOM_ENER_COEFF,
-    ENERGY_LABELS,
-    MAGNETIC_FORCE_LABEL,
+from deepmd.dpmodel.charge_state import (
+    validate_charge_states,
 )
 from deepmd.execution.programs.graph import (
     forward_graph,
@@ -81,6 +84,9 @@ if TYPE_CHECKING:
     from deepmd.execution.runtime.precision import (
         MatmulPrecisionPolicy,
     )
+    from deepmd.metrics.reduction import (
+        MetricTotal,
+    )
     from deepmd.train.objective import (
         TrainingObjective,
     )
@@ -117,6 +123,8 @@ class _ValidationBatches:
         task: TrainingTask,
         matmul_precision: MatmulPrecisionPolicy,
         model_ema: ModelEMA | None,
+        *,
+        included_types: set[int] | None,
     ) -> None:
         self.validation_data = task.validation_data
         self.model = task.model
@@ -126,7 +134,7 @@ class _ValidationBatches:
         self.model_ema = model_ema
         self.auto_batch_size = AutoBatchSize(silent=True, device=env.DEVICE)
         self.profile = task.loss.validation_profile
-        self.included_types = self.model.atomic_model.contributing_types()
+        self.included_types = included_types
         self.conditions = [field for field in task.conditions if field.key != "grid"]
         self.symm_virial = task.loss.symm_virial
         self.enable_atom_ener_coeff = task.loss.enable_atom_ener_coeff
@@ -137,7 +145,7 @@ class _ValidationBatches:
         if self.enable_atom_ener_coeff:
             self.requirements.append(ATOM_ENER_COEFF)
 
-    def __iter__(self) -> Iterator[dict[str, tuple[float, float]]]:
+    def __iter__(self) -> Iterator[dict[str, MetricTotal]]:
         """Yield each bounded batch and restore live weights before serialization."""
         was_training = self.model.training
         self.model.eval()
@@ -160,7 +168,7 @@ class _ValidationBatches:
 
     def _evaluate_system(
         self, data_system: TestSystem
-    ) -> Iterator[dict[str, tuple[float, float]]]:
+    ) -> Iterator[dict[str, MetricTotal]]:
         """Respect both the reader work budget and the current device capacity."""
         budget = min(test_chunk_atoms(), self.auto_batch_size.current_batch_size)
         data = data_system.for_evaluation(self.requirements)
@@ -169,7 +177,7 @@ class _ValidationBatches:
 
     def _evaluate_test_data(
         self, test_data: dict[str, Any], *, has_pbc: bool
-    ) -> dict[str, tuple[float, float]]:
+    ) -> dict[str, MetricTotal]:
         """Select only quantities with a valid reference in this reader batch."""
         nframes, natoms = test_data["type"].shape
         request = energy_outputs(
@@ -192,8 +200,12 @@ class _ValidationBatches:
         for field in self.conditions:
             if not field.must and not test_data.get(f"find_{field.key}"):
                 continue
-            axes = (nframes, natoms) if field.atomic else (nframes,)
-            inputs[field.key] = test_data[field.key].reshape(*axes, field.ndof)
+            values = test_data[field.key]
+            if field.key == "charge_spin":
+                inputs[field.key] = validate_charge_states(values, nframes=nframes)
+            else:
+                axes = (nframes, natoms) if field.atomic else (nframes,)
+                inputs[field.key] = values.reshape(*axes, field.ndof)
         prediction = self._predict_outputs(
             request=frozenset(request),
             coord=test_data["coord"].reshape(nframes, natoms, 3),
@@ -298,19 +310,34 @@ def build_full_validators(
     distributed = dist.is_available() and dist.is_initialized()
     log_file = validating_params.get("full_val_file", "val.log")
     sources = tuple(name for _, name in iter_test_systems(task.validation_data))
+    included_types = task.model.atomic_model.contributing_types()
+    report = task.loss.validation_profile.report(
+        str(validating_params.get("validation_metric", "E:MAE")),
+        symm_virial=task.loss.symm_virial,
+    )
+    ranking_id = report.ranking_id(
+        sources,
+        energy_coefficients=task.loss.enable_atom_ener_coeff,
+        included_types=included_types,
+    )
+    validation_freq = int(validating_params.get("validation_freq", 5000))
+    save_best = bool(validating_params.get("save_best", True))
+    max_best_ckpt = int(validating_params.get("max_best_ckpt", 1))
 
     def make(*, averaged: bool) -> FullValidator:
         batches = _ValidationBatches(
-            task, wrapper.matmul_precision, model_ema if averaged else None
+            task,
+            wrapper.matmul_precision,
+            model_ema if averaged else None,
+            included_types=included_types,
         )
         return FullValidator(
             batches=batches,
-            profile=batches.profile,
-            validation_sources=sources,
-            energy_coefficients=batches.enable_atom_ener_coeff,
-            included_types=batches.included_types,
-            symm_virial=batches.symm_virial,
-            validating_params=validating_params,
+            report=report,
+            ranking_id=ranking_id,
+            validation_freq=validation_freq,
+            save_best=save_best,
+            max_best_ckpt=max_best_ckpt,
             state_store=model_ema.validation_state if averaged else wrapper.train_infos,
             num_steps=num_steps,
             start_step=start_step,

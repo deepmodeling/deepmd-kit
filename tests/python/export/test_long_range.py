@@ -50,9 +50,6 @@ from deepmd.export.serialization import (
     export_model_record,
     serialize_from_file,
 )
-from deepmd.export.snapshot import (
-    compressed_export_unsupported_reason,
-)
 from deepmd.infer import (
     DeepPot,
 )
@@ -72,6 +69,9 @@ from ...cases.models.dpa1 import (
 from ...cases.models.long_range import (
     _config,
 )
+from ..support.dpa4_parity import (
+    message_sensitive_descriptor,
+)
 from ..support.energy import (
     OUTPUT_NAMES,
     _assert_energy_outputs,
@@ -82,9 +82,6 @@ from ..support.long_range import (
     _fused_config,
     _perturbed_model,
     _tensor,
-)
-from ..support.torch_module import (
-    message_sensitive_descriptor,
 )
 
 
@@ -658,15 +655,18 @@ def test_compressed_export_accounts_for_charge_folding(
     model = get_model(config).to("cpu").eval()
     initial = resolve_canonical_lower(model, device=nvidia_target)
     assert initial.status is not CanonicalStatus.REJECTED
-    before = compressed_export_unsupported_reason(model, device=nvidia_target)
+    before = resolve_canonical_lower(model, device=nvidia_target, as_compressed=True)
     model.atomic_model.enable_compression(0.5)
     after = resolve_canonical_lower(model, device=nvidia_target)
     if channels == 1:
-        assert before is None
+        assert before.status is not CanonicalStatus.REJECTED
         assert after.readout is ReadoutMode.FUSED
     else:
-        assert before is not None and "fused long-range operator" in before
-        assert after.status is CanonicalStatus.REJECTED and after.reason == before
+        assert before.status is CanonicalStatus.REJECTED
+        assert "fused long-range operator" in before.reason
+        assert (
+            after.status is CanonicalStatus.REJECTED and after.reason == before.reason
+        )
 
 
 def test_compressing_the_descriptor_alone_is_rejected() -> None:

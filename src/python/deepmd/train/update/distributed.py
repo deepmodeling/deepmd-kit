@@ -19,6 +19,7 @@ import torch.distributed as dist
 
 from deepmd.config.training import (
     validate_ema_stage,
+    validate_zero_stage,
 )
 from deepmd.execution.neighbor.contact_clamp import (
     ContactClamp,
@@ -28,9 +29,6 @@ if TYPE_CHECKING:
     from deepmd.train.objective import (
         TrainingObjective,
     )
-
-
-_MAX_STAGE = 3
 
 
 @dataclass(frozen=True)
@@ -47,10 +45,7 @@ class ShardingPolicy:
     stage: int = 0
 
     def __post_init__(self) -> None:
-        if not 0 <= self.stage <= _MAX_STAGE:
-            raise ValueError(
-                f"training.zero_stage must be 0, 1, 2, or 3, got {self.stage}"
-            )
+        validate_zero_stage(self.stage)
 
     @classmethod
     def from_training_params(
@@ -80,7 +75,7 @@ class ShardingPolicy:
         """
         # Construct first, so that an out-of-range stage is rejected whether or
         # not this run is in a position to honour it.
-        policy = cls(stage=int(training_params.get("zero_stage", 0)))
+        policy = cls(stage=training_params.get("zero_stage", 0))
         if not is_distributed:
             return cls()
         policy._validate(training_params, named=named)

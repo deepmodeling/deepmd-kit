@@ -282,10 +282,10 @@ def derive_bispectrum_ranks(
 ) -> list[int]:
     """Derive the fixed degree-wise bispectrum probe ranks.
 
-    The exact degree Gram determines a degree-one block up to the physical
-    rotation group, but for degree two it determines the packed coefficients
-    only up to O(5), of which the physical rotations form a three-parameter
-    subgroup. The cubic contractions probe the remaining orientation.
+    The degree-one Gram determines its vectors up to O(3), including
+    reflections. The degree-two Gram permits O(5) transformations of the
+    packed coefficients, a larger group than that induced by spatial
+    rotations. The cubic contractions probe the remaining orientation.
     The probe ranks are ``K_1 = C_2``, ``K_2 = 2`` and ``K_l = 1`` for ``l > 2``,
     where ``C_2`` is the number of degree-two channels. ``K_2`` affects the
     widths of both the cubic and quartic blocks.

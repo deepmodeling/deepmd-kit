@@ -20,6 +20,7 @@ from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
     to_numpy_array,
+    xp_asarray_nodetach,
     xp_matmul,
 )
 from deepmd.dpmodel.binding import (
@@ -32,11 +33,14 @@ from deepmd.dpmodel.nn import (
     layers,
 )
 from deepmd.dpmodel.nn.expert_linear import (
+    MAP_EXPERT_ATTRS,
     ExpertContainer,
     ExpertWeights,
-    expert_shapes,
     linear_with_experts,
     map_args,
+)
+from deepmd.dpmodel.nn.experts import (
+    expert_counts,
 )
 from deepmd.dpmodel.nn.network import (
     NetworkCollection,
@@ -52,7 +56,10 @@ from deepmd.dpmodel.precision import (
 )
 
 from .general_fitting import (
+    ElementRows,
     fitting_input_width,
+    fold_case_columns,
+    valid_hidden_widths,
 )
 from .invar_fitting import (
     InvarFitting,
@@ -160,10 +167,15 @@ class CaseFiLMConditioner(NativeOP):
     def modulation(self, case_code: Array, target_idx: int) -> tuple[Array, Array]:
         """Return the fractional gain and shift for one target's feature axis."""
         xp = array_api_compat.array_namespace(case_code)
-        film = xp_matmul(case_code, self.projectors[target_idx])[0]
+        device = array_api_compat.device(case_code)
+
+        def target(values: Array) -> Array:
+            return xp_asarray_nodetach(xp, values[target_idx], device=device)
+
+        film = xp_matmul(case_code, target(self.projectors))[0]
         dim = self.target_dims[target_idx]
-        scale = xp.exp(self.adam_case_film_scale_strength_log[target_idx])
-        shift = xp.exp(self.adam_case_film_shift_strength_log[target_idx])
+        scale = xp.exp(target(self.adam_case_film_scale_strength_log))
+        shift = xp.exp(target(self.adam_case_film_shift_strength_log))
         return scale * xp.tanh(film[:dim]), shift * xp.tanh(film[dim:])
 
     def modulate(self, xx: Array, case_code: Array, target_idx: int) -> Array:
@@ -280,7 +292,7 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         )
         self.dim_case_embd = int(dim_case_embd)
         self.case_film_embd = bool(case_film_embd and self.dim_case_embd > 0)
-        self.experts = None if experts is None else [int(n) for n in experts]
+        self.experts = None if experts is None else expert_counts(experts)
 
         def projection(
             prefix: str, index: int, dim_in: int, dim_out: int, bias: bool
@@ -290,12 +302,13 @@ class GLUFittingNet(ExpertContainer, NativeOP):
                 weights = {"w": _variables[f"{prefix}.matrix"]}
                 if bias:
                     weights["b"] = _variables[f"{prefix}.bias"]
-                if self.experts is not None:
-                    names = expert_shapes(
-                        *self.experts, (dim_in, dim_out), (dim_out,) if bias else None
-                    )
-                    for name in names:
-                        weights[name] = _variables[f"{prefix}.{name}"]
+                for name in MAP_EXPERT_ATTRS:
+                    key = f"{prefix}.{name}"
+                    if key not in _variables:
+                        continue
+                    if self.experts is None:
+                        raise ValueError(f"Unexpected expert parameter {key}.")
+                    weights[name] = _variables[key]
             return linear_with_experts(
                 layers(self).NativeLayer,
                 self.experts,
@@ -391,7 +404,11 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         if self.case_film_embd:
             assert self.case_film is not None and case_embd is not None
             xp = array_api_compat.array_namespace(xx)
-            case_code = self.case_film(case_embd)
+            case_code = self.case_film(
+                xp_asarray_nodetach(
+                    xp, case_embd, dtype=xx.dtype, device=array_api_compat.device(xx)
+                )
+            )
             descriptor = self.case_film.modulate(
                 xx[..., : self.descriptor_dim], case_code, 0
             )
@@ -555,17 +572,7 @@ class SeZMNetworkCollection(NetworkCollection):
                 net.case_film = None
                 net.case_film_embd = False
             else:
-                layer = layers[0]
-                weight = to_numpy_array(layer.w)
-                kept = weight.shape[0] - net.dim_case_embd
-                bias = (
-                    np.zeros(weight.shape[1], dtype=weight.dtype)
-                    if layer.b is None
-                    else to_numpy_array(layer.b)
-                )
-                layer.set_weight("w", weight[:kept].copy())
-                layer.set_weight("b", bias + case @ weight[kept:])
-                net.in_dim = kept
+                net.in_dim = fold_case_columns(layers[0], case)
             net.dim_case_embd = 0
 
 
@@ -595,9 +602,9 @@ def resolve_auto_neuron(
     **options: Any,
 ) -> list[int]:
     """Resolve zero widths from the input columns of a GLU fitting configuration."""
-    widths = [0] if neuron is None else [int(width) for width in neuron]
-    if any(width < 0 for width in widths):
-        raise ValueError("`fitting_net.neuron` entries must be >= 0")
+    widths = [0] if neuron is None else list(neuron)
+    if not valid_hidden_widths(widths, allow_auto=True):
+        raise ValueError("fitting_net.neuron entries must be integers >= 0")
     if 0 not in widths:
         return widths
     dim_in = fitting_input_width(
@@ -712,6 +719,40 @@ class SeZMEnergyFittingNet(InvarFitting):
     def bias_out(self) -> bool:
         """Whether every output projection includes a bias."""
         return all(net.bias_out for net in self.nets.networks)
+
+    def _element_readout(self, rows: ElementRows, x: Array) -> tuple[Array, Array]:
+        """Evaluate each element's GLU maps and optional case modulation."""
+        xp = array_api_compat.array_namespace(x)
+        nets = self.nets.networks
+        codes = []
+        if self.case_film_embd:
+            case = xp_asarray_nodetach(
+                xp, self.case_embd, dtype=x.dtype, device=array_api_compat.device(x)
+            )
+            codes = [(net.case_film, net.case_film(case)) for net in nets]
+
+        def modulate(xx: Array, index: int) -> Array:
+            gains, shifts = zip(
+                *(film.modulation(code, index) for film, code in codes), strict=True
+            )
+            return (
+                xx
+                + xx * rows.select(gains)[:, None, :]
+                + rows.select(shifts)[:, None, :]
+            )
+
+        if codes:
+            x = xp.concat(
+                [modulate(x[..., : self.dim_descrpt], 0), x[..., self.dim_descrpt :]],
+                axis=-1,
+            )
+        act = get_activation_fn(self.activation_function)
+        for index, width in enumerate(self.neuron):
+            y = rows.project(x, [net.hidden_layers[index] for net in nets])
+            x = y[..., :width] * act(y[..., width:])
+            if codes:
+                x = modulate(x, index + 1)
+        return x, rows.project(x, [net.output_layer for net in nets])
 
     def _case_args(self) -> tuple[Array, ...]:
         return (self.case_embd,) if self.case_film_embd else ()

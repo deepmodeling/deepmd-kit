@@ -7,7 +7,7 @@ from types import (
 
 import torch
 
-from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     compact_degree_kernel_size,
 )
 from deepmd.execution.kernels.dpa4.topology import (
@@ -194,6 +194,7 @@ class _ValuePathCase:
         names = ["fwd"] + [f"d/d {name}" for name in self.active_names]
         if second:
             names += [f"d2/d {name}" for name in self.active_names]
+            names.append("d2/d cotangent")
         return names
 
     def restrict(self, name: str, tensor: torch.Tensor) -> torch.Tensor:

@@ -17,9 +17,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.components import (
-    check_version_compatibility,
-)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
@@ -37,10 +34,12 @@ from deepmd.dpmodel.precision import (
 )
 
 from .indexing import (
+    build_m_major_l_index,
     map_degree_idx,
 )
 from .variables import (
     check_layout,
+    read_layer_record,
     restore_weights,
 )
 
@@ -150,14 +149,7 @@ class RMSNorm(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> RMSNorm:
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "RMSNorm":
-            raise ValueError(f"Invalid class for RMSNorm: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, "RMSNorm")
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
@@ -313,14 +305,7 @@ class EquivariantRMSNorm(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> EquivariantRMSNorm:
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "EquivariantRMSNorm":
-            raise ValueError(f"Invalid class for EquivariantRMSNorm: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, "EquivariantRMSNorm")
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
@@ -493,18 +478,12 @@ class ReducedEquivariantRMSNorm(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> ReducedEquivariantRMSNorm:
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "ReducedEquivariantRMSNorm":
-            raise ValueError(f"Invalid class for ReducedEquivariantRMSNorm: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = dict(data.pop("config"))
-        variables = data.pop("@variables")
-        # The version-one configuration repeats the index for standalone
-        # readers. The checkpoint buffer determines the actual layout.
-        config["degree_index_m"] = variables["degree_index_m"]
-        obj = cls(**config)
+        config, variables = read_layer_record(data, "ReducedEquivariantRMSNorm")
+        # The angular limits determine the layout of both version-one copies.
+        canonical = build_m_major_l_index(config["lmax"], config["mmax"])
+        if not np.array_equal(config.get("degree_index_m", canonical), canonical):
+            raise ValueError("degree_index_m must match the configured degree layout")
+        obj = cls(**{**config, "degree_index_m": canonical})
         obj._load_variables(variables)
         return obj
 
@@ -591,14 +570,7 @@ class ScalarRMSNorm(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> ScalarRMSNorm:
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "ScalarRMSNorm":
-            raise ValueError(f"Invalid class for ScalarRMSNorm: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, "ScalarRMSNorm")
         obj = cls(**config)
         obj._load_variables(variables)
         return obj

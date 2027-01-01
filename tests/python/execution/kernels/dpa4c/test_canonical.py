@@ -42,6 +42,7 @@ from .canonical import (
 )
 from .support import (
     _CLAMP,
+    _CPU,
     _GPU,
     _WIDE_TYPE_MAP,
     _arguments,
@@ -78,25 +79,26 @@ def _compact_arguments(arguments: tuple, index_dtype: torch.dtype) -> tuple:
 
 
 @pytest.mark.parametrize(
-    ("channels", "index_dtype", "clamped", "spin_mode"),
+    ("channels", "lmax", "index_dtype", "clamped", "spin_mode"),
     [
-        (8, torch.int64, False, None),
-        (64, torch.uint32, True, None),
-        (64, torch.int64, True, "exchange"),
-        (64, torch.uint32, False, "orbit"),
-        (128, torch.uint32, False, None),
-        (128, torch.int64, False, "exchange"),
+        (8, 2, torch.int64, False, None),
+        (64, 2, torch.uint32, True, None),
+        (64, 2, torch.int64, True, "exchange"),
+        (64, 2, torch.uint32, False, "orbit"),
+        (128, 3, torch.uint32, False, None),
+        (128, 3, torch.int64, False, "exchange"),
     ],
 )
 @_GPU
 def test_compact_canonical_parity(
     channels: int,
+    lmax: int,
     index_dtype: torch.dtype,
     clamped: bool,
     spin_mode: str | None,
 ) -> None:
     descriptor = _build_descriptor(
-        channels, spin_mode=spin_mode, **(_CLAMP if clamped else {})
+        channels, lmax, spin_mode=spin_mode, **(_CLAMP if clamped else {})
     )
     graph, atype = _build_graph(descriptor, canonical=True)
     spin = _moments(len(atype), atype.device, seed=13) if spin_mode else None
@@ -134,10 +136,10 @@ def test_compact_canonical_parity(
     )
 
 
-@pytest.mark.parametrize("channels", [8, 128])
+@pytest.mark.parametrize(("channels", "lmax"), [(8, 2), (128, 3)])
 @_GPU
-def test_compact_inplace_backward_reuses_state(channels: int) -> None:
-    descriptor = _build_descriptor(channels)
+def test_compact_inplace_backward_reuses_state(channels: int, lmax: int) -> None:
+    descriptor = _build_descriptor(channels, lmax)
     graph, atype = _build_graph(descriptor, canonical=True, node_count=23)
     arguments = _arguments(descriptor, graph, atype)
     canonical_arguments = _compact_arguments(arguments, torch.uint32)
@@ -164,16 +166,17 @@ def test_compact_inplace_backward_reuses_state(channels: int) -> None:
 
 
 @pytest.mark.parametrize(
-    ("channels", "fitting_width", "fitting_depth"),
-    [(8, 32, 1), (8, 64, 2), (128, 256, 3)],
+    ("channels", "lmax", "fitting_width", "fitting_depth"),
+    [(8, 2, 32, 1), (8, 2, 64, 2), (128, 3, 256, 3)],
 )
 @_GPU
 def test_fused_energy_force_parity(
     channels: int,
+    lmax: int,
     fitting_width: int,
     fitting_depth: int,
 ) -> None:
-    descriptor = _build_descriptor(channels)
+    descriptor = _build_descriptor(channels, lmax)
     graph, atype = _build_graph(descriptor, canonical=False)
     artifacts = build_compression_artifacts(descriptor)
     descriptor._set_compression(artifacts)
@@ -184,10 +187,11 @@ def test_fused_energy_force_parity(
         device="cuda",
     )
     ownership = torch.ones(atype.shape[0], dtype=torch.bool, device="cuda")
-    fused = descriptor.fused_energy_force_graph(
-        fitting, graph, atype, ownership, lambda: fitting.bias_atom_e[:, 0], True
+    operator = descriptor.resolve_fused_energy_force(fitting, graph)
+    assert operator is not None
+    fused = operator(
+        graph, atype, ownership, fitting.bias_atom_e[:, 0], atype.shape[0], True
     )
-    assert fused is not None
 
     edge_vec = graph.edge_vec.detach().clone().requires_grad_(True)
     arguments = _arguments(descriptor, graph, atype, artifacts)
@@ -367,6 +371,44 @@ def test_canonical_halo_nodes_match_the_reference(
         assert not kernel[4].any()
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("cpu", marks=_CPU), pytest.param("cuda", marks=_CANONICAL)]
+)
+def test_canonical_frame_capacity(device: str) -> None:
+    """Only rows inside the frame blocks can supply types and magnetic moments."""
+    descriptor = _build_descriptor(32, spin_mode="orbit", device=device)
+    descriptor._set_compression(build_compression_artifacts(descriptor))
+    fitting = _energy_fitting(descriptor)
+    _, graph, types = _canonical_cluster(descriptor, node_count=5, side=1.5, halo=1)
+    spin = _moments(len(types), types.device, seed=13)
+    bias = fitting.bias_atom_e[:, 0]
+    reference = dpa4c_canonical_compress_energy_force(
+        descriptor, fitting, graph, types, bias, spin
+    )
+    # The last real row is a magnetic halo atom with no energy of its own.
+    assert not reference[1][-1].count_nonzero()
+    assert reference[5][-1].count_nonzero()
+    padded = dataclasses.replace(
+        graph,
+        destination_row_ptr=torch.cat(
+            [graph.destination_row_ptr, graph.destination_row_ptr[-1:]]
+        ),
+        source_row_ptr=torch.cat([graph.source_row_ptr, graph.source_row_ptr[-1:]]),
+    )
+    padded_types = torch.cat([types, types.new_tensor([17])])
+    results = dpa4c_canonical_compress_energy_force(
+        descriptor,
+        fitting,
+        padded,
+        padded_types.int().repeat_interleave(2)[::2],
+        bias,
+        torch.cat([spin, spin.new_full((1, 3), torch.nan)]),
+    )
+    for actual, expected in zip(results, reference, strict=True):
+        torch.testing.assert_close(actual[: len(expected)], expected)
+        assert not actual[len(expected) :].count_nonzero()
+
+
 def _force_case(
     frames: int, spin: bool, nodes: int = 40
 ) -> tuple[DescrptDPA4C, Any, Any, torch.Tensor, torch.Tensor | None]:
@@ -496,7 +538,7 @@ def test_an_empty_graph_has_no_energy(
     )
 
     tensors = (
-        graph.edge_vec,
+        graph.edge_vec.T.contiguous().T,
         graph.source,
         graph.destination_row_ptr,
         empty,
@@ -512,6 +554,7 @@ def test_an_empty_graph_has_no_energy(
             torch.ops.deepmd.dpa4c_canonical_compress_backward_inplace,
         ):
             edge, onsite, neighbor = backward(values, state, *args)
+            assert edge.is_contiguous()
             assert onsite.shape == ((0, 3) if spin else (0,))
             assert neighbor.shape == ((2, 3) if spin else (0,))
             torch.testing.assert_close(edge, torch.zeros_like(args[0]))
@@ -622,26 +665,41 @@ def test_out_of_range_forces_mark_their_frame(
                 )
 
 
-@_CANONICAL
-@pytest.mark.parametrize("physical_edges", [0, 1, 2], ids=["E0", "E1", "E2"])
-def test_gpu_n1_storage2_boundary(physical_edges: int) -> None:
-    """Two edge slots may hold a source permutation or two unused zeros."""
-    descriptor = _build_descriptor(32, n_blocks=2 if physical_edges == 2 else 1)
+@pytest.mark.parametrize(
+    ("device", "physical_edges", "blocks"),
+    [
+        pytest.param("cpu", 2, 2, marks=_CPU),
+        pytest.param("cuda", 0, 1, marks=_CANONICAL),
+        pytest.param("cuda", 1, 1, marks=_CANONICAL),
+        pytest.param("cuda", 2, 1, marks=_CANONICAL),
+        pytest.param("cuda", 2, 2, marks=_CANONICAL),
+    ],
+)
+def test_single_node_self_images(device: str, physical_edges: int, blocks: int) -> None:
+    """Two slots can hold a source permutation or two unused zeros.
+
+    Image edges carry stress even when their gradients exceed the fixed-point
+    force range. Translating the only node leaves both images unchanged.
+    """
+    descriptor = _build_descriptor(32, n_blocks=blocks, device=device)
     if descriptor.n_blocks > 1:
         activate_blocks(descriptor, seed=97)
     descriptor._set_compression(build_compression_artifacts(descriptor))
     fitting = _energy_fitting(descriptor)
+    if physical_edges == 2:
+        with torch.no_grad():
+            fitting.nets[0].layers[-1].w.mul_(2.0**46)
     vectors = {
         0: [],
         1: [[1.0, 0.0, 0.0]],
         2: [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
     }[physical_edges]
-    center = torch.zeros(physical_edges, dtype=torch.int64, device="cuda")
-    source = torch.zeros(physical_edges, dtype=torch.int64, device="cuda")
-    vec = torch.tensor(vectors, dtype=torch.float32, device="cuda").reshape(
+    center = torch.zeros(physical_edges, dtype=torch.int64, device=device)
+    source = torch.zeros(physical_edges, dtype=torch.int64, device=device)
+    vec = torch.tensor(vectors, dtype=torch.float32, device=device).reshape(
         physical_edges, 3
     )
-    atype = torch.zeros(1, dtype=torch.int64, device="cuda")
+    atype = torch.zeros(1, dtype=torch.int64, device=device)
 
     results = []
     for with_source_csr in (True, False):
@@ -649,13 +707,15 @@ def test_gpu_n1_storage2_boundary(physical_edges: int) -> None:
             center,
             source,
             vec,
-            torch.ones(1, dtype=torch.int64, device="cuda"),
+            torch.ones(1, dtype=torch.int64, device=device),
             1,
             with_source_csr=with_source_csr,
         )
         energy, _, force, virial, atomic, _, _ = dpa4c_canonical_compress_energy_force(
             descriptor, fitting, graph, atype, fitting.bias_atom_e[:, 0]
         )
+        assert torch.isfinite(energy).all()
+        assert torch.count_nonzero(force) == 0
         if with_source_csr:
             torch.testing.assert_close(atomic.double(), virial, atol=1e-6, rtol=1e-5)
             if physical_edges:
@@ -663,6 +723,25 @@ def test_gpu_n1_storage2_boundary(physical_edges: int) -> None:
         else:
             assert torch.count_nonzero(atomic) == 0
         results.append((energy, force, virial))
+
+    if physical_edges == 2:
+        # The two unit bonds are parallel to the strain axis.
+        assert abs(virial[0, 0, 0]) > 2.0**31
+        step = 1.0 / 128
+        energies = []
+        for strain in (-step, step):
+            strained = dataclasses.replace(
+                graph, edge_vec=graph.edge_vec * (1 + strain)
+            )
+            energies.append(
+                dpa4c_canonical_compress_energy_force(
+                    descriptor, fitting, strained, atype, fitting.bias_atom_e[:, 0]
+                )[0]
+            )
+        derivative = (energies[0] - energies[1]) / (2 * step)
+        torch.testing.assert_close(
+            virial[0, 0, 0], derivative.squeeze(), rtol=0.01, atol=0.0
+        )
 
     full, lean = results
     for actual, expected in zip(lean, full, strict=True):

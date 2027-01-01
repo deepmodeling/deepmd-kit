@@ -23,8 +23,10 @@ from deepmd.infer import (
     DeepPot,
 )
 
+from ...cases.models.dpa4c import (
+    water_model,
+)
 from ...cases.training.checkpoints import (
-    _build_graph_dpa1_model_and_params,
     _save_pt_checkpoint,
 )
 
@@ -67,9 +69,10 @@ def test_force_spread_at_single_precision() -> None:
 
 def test_real_error_mixed_frames(tmp_path: Path) -> None:
     """Compare the output file with compact, individually evaluated systems."""
-    model, params = _build_graph_dpa1_model_and_params()
+    params = water_model(precision="float64")
+    params["type_map"] = ["H", "O"]
     path = str(tmp_path / "model.pt")
-    _save_pt_checkpoint(model, params, path)
+    _save_pt_checkpoint(get_model(params), params, path)
     types = np.array([[0, 1, 1], [1, -1, 0]])
     coords = np.array(
         [
@@ -169,9 +172,10 @@ def test_ensemble_conditions_and_reference_axes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A flat force table retains its frame axis, including one-atom frames."""
-    model, params = _build_graph_dpa1_model_and_params()
+    params = water_model(precision="float64")
+    params["type_map"] = ["H", "O"]
     plain = tmp_path / "plain.pt"
-    _save_pt_checkpoint(model, params, plain)
+    _save_pt_checkpoint(get_model(params), params, plain)
     params["fitting_net"].update(numb_fparam=1, default_fparam=[0.5])
     conditioned = tmp_path / "conditioned.pt"
     _save_pt_checkpoint(get_model(params), params, conditioned)

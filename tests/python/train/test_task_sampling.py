@@ -189,11 +189,10 @@ def test_explicit_task_sampling_requires_multiple_models(
         Trainer(deepcopy(config))
 
 
-@pytest.mark.parametrize("missing_rank", [0, 1])
-def test_independent_restart_requires_every_rank_rng(missing_rank: int) -> None:
+@pytest.mark.parametrize("invalid", [{}, {"task_rng": {"bit_generator": "PCG64"}}])
+def test_independent_restart_requires_every_rank_rng(invalid: dict) -> None:
     rng = np.random.default_rng(19).bit_generator.state
-    ranks = [{"task_rng": rng}, {"task_rng": rng}]
-    ranks[missing_rank] = {}
+    ranks = [{"task_rng": rng}, invalid]
     progress = {
         "format": "per_rank_task_rng",
         "task_sampling": "independent",
@@ -202,8 +201,9 @@ def test_independent_restart_requires_every_rank_rng(missing_rank: int) -> None:
         "task_rng": rng,
         "ranks": ranks,
     }
-    with pytest.raises(ValueError, match="every rank's RNG state"):
-        restore_task_rng(progress, seed=19, rank=0)
+    for rank in range(2):
+        with pytest.raises(ValueError, match="RNG state"):
+            restore_task_rng(progress, seed=19, rank=rank)
 
 
 @pytest.mark.usefixtures("preserve_data_rng")

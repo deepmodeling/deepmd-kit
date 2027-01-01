@@ -32,10 +32,16 @@ from pathlib import (
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
 )
 
 import numpy as np
 
+from deepmd.dpmodel.charge_state import (
+    CHARGE_STATE_TABLE_RANGES,
+    CHARGE_STATE_WIDTH,
+    validate_charge_state,
+)
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     PME_MESH,
@@ -57,6 +63,9 @@ from deepmd.dpmodel.serialization import (
 )
 from deepmd.execution.programs.layout import (
     check_layout,
+)
+from deepmd.numeric import (
+    is_finite_number,
 )
 
 if TYPE_CHECKING:
@@ -339,7 +348,24 @@ def _deployment_metadata(raw: str | bytes, model_file: str) -> dict[str, Any]:
 
 def _check_program_inputs(metadata: Mapping[str, Any], model_file: str) -> None:
     """Check the graph declarations required to bind an executable."""
-    flags = ["is_spin", "graph_reads_owner", "graph_main_halo", "has_comm_artifact"]
+    names = metadata.get("type_map")
+    if (
+        not isinstance(names, list)
+        or type(metadata.get("ntypes")) is not int
+        or len(names) != metadata["ntypes"]
+        or not all(isinstance(name, str) for name in names)
+    ):
+        raise ValueError(f"Expected one name per atom type in {model_file!r}.")
+    cutoff = metadata.get("rcut")
+    if not is_finite_number(cutoff) or cutoff < 0:
+        raise ValueError(f"Expected a finite nonnegative rcut in {model_file!r}.")
+    flags = [
+        "is_spin",
+        "has_message_passing",
+        "graph_reads_owner",
+        "graph_main_halo",
+        "has_comm_artifact",
+    ]
     if metadata["lower_input_kind"] == "graph":
         flags.append("graph_source_csr")
     if metadata["bounded_neighbors"]:
@@ -379,7 +405,15 @@ def _check_program_inputs(metadata: Mapping[str, Any], model_file: str) -> None:
         raise ValueError(
             f"Unexpected bounded inputs in a full graph in {model_file!r}."
         )
-    if metadata["lower_input_kind"] != CANONICAL_LOWER_KIND:
+    compact = metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
+    main_exchange = compact or metadata.get("spin_scheme") == "native"
+    if (metadata["graph_main_halo"] and not main_exchange) or (
+        metadata["has_comm_artifact"] and main_exchange
+    ):
+        raise ValueError(
+            f"Feature exchange does not match the graph layout in {model_file!r}."
+        )
+    if not compact:
         return
     for field, expected in (
         *COMPACT_INDEX_LAYOUT.items(),
@@ -493,8 +527,51 @@ class ArchiveMember:
             yield stream
 
 
+def _check_charge_state(metadata: Mapping[str, Any], label: str) -> None:
+    """Validate the rows addressed by the prediction or table rebuild program."""
+    width = metadata["dim_chg_spin"]
+    rebuild = "charge_state_constants" in metadata
+    if not width and not rebuild:
+        return
+    if width != (0 if rebuild else CHARGE_STATE_WIDTH):
+        raise ValueError(f"Invalid dim_chg_spin {width} in {label!r}.")
+    expected = [list(bounds) for bounds in CHARGE_STATE_TABLE_RANGES]
+    ranges = metadata.get("chg_spin_table_ranges")
+    if ranges != expected or any(
+        type(value) is not int for bounds in ranges for value in bounds
+    ):
+        raise ValueError(
+            f"Expected integer chg_spin_table_ranges {expected} in {label!r}."
+        )
+    default = metadata.get("default_chg_spin")
+    if default is None and not rebuild and "default_chg_spin" in metadata:
+        return
+    if (
+        not isinstance(default, list)
+        or len(default) != CHARGE_STATE_WIDTH
+        or any(type(value) not in (int, float) for value in default)
+    ):
+        raise ValueError(f"Invalid default_chg_spin in {label!r}.")
+    validate_charge_state(default)
+
+
 def _check_programs(metadata: Mapping[str, Any], label: str) -> None:
     """Validate tensor order, output arity and device before binding a program."""
+    _check_program_inputs(metadata, label)
+    if Path(label).suffix == ".pte":
+        if "charge_state_constants" in metadata:
+            raise ValueError(
+                f"Only .pt2 packages can rebuild charge tables, got {label!r}."
+            )
+        if metadata.get("canonical_checkpoint"):
+            raise ValueError(
+                f"Only .pt2 packages can include a checkpointed program, got {label!r}."
+            )
+        if metadata.get("has_comm_artifact"):
+            raise ValueError(
+                f"Only .pt2 packages can include a communication program, got {label!r}."
+            )
+    _check_charge_state(metadata, label)
     primary = metadata.get("program_layout")
     device = primary.get("device") if isinstance(primary, dict) else None
     if device not in ("cpu", "cuda"):
@@ -509,7 +586,7 @@ def _check_programs(metadata: Mapping[str, Any], label: str) -> None:
         or not all(isinstance(key, str) and key for key in keys)
         or len(set(keys)) != len(keys)
     ):
-        raise ValueError(f"Invalid .pt2 output_keys in {label!r}.")
+        raise ValueError(f"Invalid output_keys in {label!r}.")
     edge_dtype = metadata.get("graph_edge_dtype")
     if not isinstance(edge_dtype, str) or edge_dtype not in VALID_PRECISION - {
         "default"
@@ -521,17 +598,28 @@ def _check_programs(metadata: Mapping[str, Any], label: str) -> None:
         [ALL_PAIRS],
         [ALL_PAIRS, PME_MESH],
     ):
-        raise ValueError(f"Invalid .pt2 topology order in {label!r}.")
+        raise ValueError(f"Invalid topology order in {label!r}.")
     check_layout(metadata, "program_layout", label)
-    if metadata.get("canonical_checkpoint"):
+    if "canonical_checkpoint" in metadata:
+        profile = metadata["canonical_checkpoint"]
+        if (
+            metadata["lower_input_kind"] != CANONICAL_LOWER_KIND
+            or device != "cuda"
+            or not isinstance(profile, dict)
+        ):
+            raise ValueError(f"Invalid canonical_checkpoint in {label!r}.")
+        for variant in ("standard", "checkpoint"):
+            costs = [
+                profile.get(f"{variant}_bytes_per_{axis}") for axis in ("node", "edge")
+            ]
+            if not all(
+                is_finite_number(cost) and cost >= 0 for cost in costs
+            ) or not any(costs):
+                raise ValueError(f"Invalid {variant} memory estimate in {label!r}.")
         check_layout(metadata, "checkpoint_layout", label)
+    if metadata.get("has_comm_artifact"):
+        check_layout(metadata, "comm_layout", label, exchange=True)
     if "charge_state_constants" in metadata:
-        default = metadata.get("default_chg_spin")
-        if not isinstance(default, list) or not default or metadata["dim_chg_spin"]:
-            raise ValueError(
-                f"Invalid .pt2 file '{label}': a charge-state fold "
-                "requires default_chg_spin to define the charge-state width"
-            )
         constants = metadata["charge_state_constants"]
         if (
             not isinstance(constants, list)
@@ -546,23 +634,46 @@ def _check_programs(metadata: Mapping[str, Any], label: str) -> None:
         check_layout(metadata, "charge_state_layout", label)
 
 
+def _require_pt2_members(
+    archive: zipfile.ZipFile,
+    names: set[str],
+    metadata: Mapping[str, Any],
+    model_file: str,
+) -> None:
+    """Verify that every nested program declared by metadata is present and non-empty."""
+    for enabled, entry in (
+        (metadata.get("canonical_checkpoint"), CHECKPOINT_PROGRAM),
+        (metadata.get("has_comm_artifact"), COMM_PROGRAM),
+        ("charge_state_constants" in metadata, CHARGE_STATE_PROGRAM),
+    ):
+        if not enabled:
+            continue
+        name = PT2_BINARY_PREFIX + entry
+        if name not in names or not archive.getinfo(name).file_size:
+            raise ValueError(f"Invalid .pt2 file '{model_file}': missing '{name}'")
+
+
 def read_archive(
     model_file: str,
     *,
-    for_inference: bool = False,
+    mode: Literal["weights", "inspect", "inference"] = "weights",
     metadata_only: Callable[[dict[str, Any]], bool] | None = None,
 ) -> ArchiveRecords:
     """Read the requested deployment records without deserializing a program.
 
-    Prediction binds the portable weights and nested programs to the same
-    generation as the executable. The records are read only when requested.
-    Inspection can stop at the model definition. Conversion and training
-    require the portable weights.
+    Weight extraction only requires the model record. Inspection verifies
+    the deployment layout and companion programs without binding an executable.
+    Inference pins each compiled package so deferred reads use the same model
+    generation. The metadata callback can omit weight reads for inspection.
     """
+    if mode not in ("weights", "inspect", "inference"):
+        raise ValueError(f"Unknown archive read mode {mode!r}.")
     suffix = Path(model_file).suffix
     if suffix not in (".pt2", ".pte"):
         raise ValueError(f"Expected a .pt2 or .pte archive, got {model_file!r}.")
-    package = PackageFile(model_file) if for_inference and suffix == ".pt2" else None
+    package = (
+        PackageFile(model_file) if mode == "inference" and suffix == ".pt2" else None
+    )
     with zipfile.ZipFile(
         package.path if package is not None else model_file
     ) as archive:
@@ -584,33 +695,36 @@ def read_archive(
         metadata = _deployment_metadata(read(prefix + "metadata.json"), model_file)
         raw_script = read(prefix + "model_def_script.json", required=False)
         script = _model_script(raw_script, model_file)
-        if metadata_only is not None and metadata_only(script or {}):
+        if mode != "weights":
+            _check_programs(metadata, model_file)
+            if suffix == ".pt2":
+                _require_pt2_members(archive, names, metadata, model_file)
+        if (metadata_only is None and mode == "inspect") or (
+            metadata_only is not None and metadata_only(script or {})
+        ):
             return ArchiveRecords(metadata, b"", script)
-        if for_inference:
-            _check_program_inputs(metadata, model_file)
         model_name = prefix + "model.json"
         if package is None:
             return ArchiveRecords(
-                metadata, read(model_name, required=not for_inference), script
+                metadata, read(model_name, required=mode == "weights"), script
             )
-        _check_programs(metadata, model_file)
 
-        def member(name: str, *, required: bool = True) -> ArchiveMember | None:
-            if name in names and archive.getinfo(name).file_size:
-                return ArchiveMember(package, name)
-            if required:
-                raise ValueError(f"Invalid .pt2 file '{model_file}': missing '{name}'")
-            return None
-
+        weights: bytes | ArchiveMember = (
+            ArchiveMember(package, model_name)
+            if model_name in names and archive.getinfo(model_name).file_size
+            else b""
+        )
         return ArchiveRecords(
             metadata,
-            member(model_name, required=False) or b"",
+            weights,
             script,
             package=package,
-            checkpoint=member(PT2_BINARY_PREFIX + CHECKPOINT_PROGRAM)
+            checkpoint=ArchiveMember(package, PT2_BINARY_PREFIX + CHECKPOINT_PROGRAM)
             if metadata.get("canonical_checkpoint")
             else None,
-            charge_state=member(PT2_BINARY_PREFIX + CHARGE_STATE_PROGRAM)
+            charge_state=ArchiveMember(
+                package, PT2_BINARY_PREFIX + CHARGE_STATE_PROGRAM
+            )
             if "charge_state_constants" in metadata
             else None,
         )
@@ -631,7 +745,7 @@ def load_pte(model_file: str) -> tuple[torch.export.ExportedProgram, ArchiveReco
         raise ValueError(f"Invalid .pte file '{model_file}': missing 'metadata.json'")
     script = _model_script(extra["model_def_script.json"], model_file)
     metadata = _deployment_metadata(extra["metadata.json"], model_file)
-    _check_program_inputs(metadata, model_file)
+    _check_programs(metadata, model_file)
     return program, ArchiveRecords(metadata, extra["model.json"], script)
 
 

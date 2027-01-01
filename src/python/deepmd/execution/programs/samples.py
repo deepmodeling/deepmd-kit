@@ -19,6 +19,9 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.dpmodel.atomic_model.linear_atomic_model import (
+    learned_atomic_models,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -86,8 +89,14 @@ def forbidden_dims_from_model(
         if dim > 1
     }
     forbidden.update(
-        dim for dim in (model.get_dim_fparam(), model.get_dim_aparam()) if dim > 1
+        dim
+        for dim in (model.get_dim_fparam(), model.get_dim_aparam(), model.get_ntypes())
+        if dim > 1
     )
+    for learned in learned_atomic_models(getattr(model, "atomic_model", None)):
+        dim = learned.descriptor.get_dim_out()
+        if dim > 1:
+            forbidden.add(dim)
     return forbidden
 
 
@@ -325,7 +334,7 @@ def build_graph_sample(
             # A molecule's nominal cutoff represents an unbounded radius.
             # Use molecular distances while retaining one sparse frame for
             # any local descriptor that shares the parent selection.
-            first = 1 if molecule.uses_neighbor_slots else 0
+            first = 1 if molecule.uses_ranked_neighbors() else 0
             coord[first:] /= model.get_rcut()
         if want_spin and not single_frame and limit == 1:
             # Even an isolated spin can select its own partner. A padded
@@ -366,8 +375,8 @@ def build_graph_sample(
         if canonicalize:
             graph = canonicalize_neighbor_graph(graph, nodes)
         graph.edge_vec = graph.edge_vec.to(edge_dtype or dtype)
-        # The ownership split keeps local and total counts distinct.
-        n_local = graph.n_node - (2 if single_frame else 1)
+        if single_frame:
+            graph.n_local = graph.n_node - 2
     taken.add(edges)
 
     def condition(enabled: bool, rows: int, width: int) -> torch.Tensor | None:
@@ -384,8 +393,9 @@ def build_graph_sample(
     if bounded and not (canonicalize or single_frame):
         inputs = GraphInputs.from_batch(model, batch, coord, **conditions)
     else:
-        if bounded:
-            n_local = graph.n_local if single_frame else graph.n_node.clone()
+        # Complete frames own every node, including during compiler trials.
+        # Keep the two count inputs independent for partitioned calls.
+        n_local = graph.n_local if single_frame else graph.n_node.clone()
         inputs = GraphInputs.from_graph(
             graph, atype.reshape(-1), n_local=n_local, **conditions
         )

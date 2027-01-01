@@ -173,6 +173,8 @@ class SmoothAttention(NamedTuple):
     @classmethod
     def full(cls, sw: Array, dst: Array, n_total: int, capacity: int) -> Self:
         """Assign slots once per center, with zero switch on masked edges."""
+        xp = array_api_compat.array_namespace(sw)
+        sw = xp.astype(sw, xp.result_type(sw.dtype, xp.float32), copy=False)
         occupancy, vacant = slot_occupancy(sw, dst, n_total, capacity)
         return cls(sw, vacant, occupancy)
 
@@ -190,17 +192,22 @@ class SmoothAttention(NamedTuple):
     ) -> Array:
         """Apply the envelopes before and after the segmented softmax.
 
-        An edge query carries an envelope constant across its row. At a
-        vanishing key envelope the logit reaches the vacant logit -shift.
+        Work relative to the vacant logit. Subtracting the shift before
+        normalization would erase small but significant differences from
+        that logit. Only the final switched weights fit in half precision.
         """
-        logits = logits + shift
+        xp = array_api_compat.array_namespace(logits)
+        dtype = logits.dtype
+        logits = (
+            xp.astype(logits, xp.result_type(dtype, xp.float32), copy=False) + shift
+        )
         if self.query_switch is not None:
             logits = logits * self.query_switch[:, None]
-        logits = logits * self.key_switch[:, None] - shift
-        weights = self.weights(logits, query, n_queries, -shift, mask)
+        logits = logits * self.key_switch[:, None]
+        weights = self.weights(logits, query, n_queries, 0.0, mask)
         if self.query_switch is not None:
             weights = weights * self.query_switch[:, None]
-        return weights * self.key_switch[:, None]
+        return xp.astype(weights * self.key_switch[:, None], dtype, copy=False)
 
     def weights(
         self,

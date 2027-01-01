@@ -7,6 +7,10 @@ import torch
 
 from deepmd.dpmodel.nn.network import EmbeddingNet as DPEmbeddingNet
 from deepmd.dpmodel.nn.network import FittingNet as DPFittingNet
+from deepmd.dpmodel.nn.network import LayerNorm as DPLayerNorm
+from deepmd.dpmodel.precision import (
+    PRECISION_DICT,
+)
 from deepmd.execution.layers.network import (
     EmbeddingNet,
     FittingNet,
@@ -41,6 +45,38 @@ def test_native_layer_storage(trainable: bool, precision: str) -> None:
     layer.w = None
     assert layer.w is None
     assert "w" not in dict(weights())
+
+
+@pytest.mark.parametrize("precision", ["float16", "bfloat16"])
+def test_layer_norm_half_precision(precision: str) -> None:
+    """Large finite inputs retain the normalized signal and its derivatives."""
+    layer = LayerNorm(3, precision=precision).to(env.DEVICE)
+    reference = DPLayerNorm.deserialize(layer.serialize())
+    values = np.array(
+        [[-1000, 1000, 0], [-2, 1, 3], [3, 3, 3]], dtype=PRECISION_DICT[precision]
+    )
+    x = torch.tensor(
+        values.astype(np.float32),
+        dtype=layer.w.dtype,
+        device=env.DEVICE,
+        requires_grad=True,
+    )
+    # Compute the reference moments in double precision. The symmetric
+    # row has an exact zero mean, even though its FP16 variance overflows.
+    coordinates = x.double()
+    centered = coordinates - coordinates.mean(dim=-1, keepdim=True)
+    variance = centered.square().mean(dim=-1, keepdim=True)
+    expected = (centered * torch.rsqrt(variance + layer.eps)).to(x.dtype)
+    actual = layer(x)
+    torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+    (grad,) = torch.autograd.grad(actual[:, 0].sum(), x)
+    (target,) = torch.autograd.grad(expected[:, 0].sum(), x)
+    torch.testing.assert_close(grad, target)
+    result = reference(values)
+    assert result.dtype == values.dtype
+    np.testing.assert_array_equal(
+        result.astype(np.float32), expected.detach().float().cpu().numpy()
+    )
 
 
 @pytest.mark.filterwarnings("error:var.*degrees of freedom")

@@ -30,7 +30,6 @@ from deepmd.train.progress.checkpoint import (
 )
 from deepmd.train.run import (
     Trainer,
-    TrainStepResult,
 )
 from deepmd.train.tasks import (
     TrainingBindings,
@@ -41,6 +40,7 @@ from ...cases.training.restart import (
     _assert_records_equal,
     _config,
     _record_training,
+    _snapshot_update,
     _write_directory,
     _write_lmdb,
 )
@@ -74,33 +74,6 @@ def _check_task_draws(config: dict, sampling: str) -> None:
         assert (ranks[0] == ranks[1]) == (sampling == "synchronized")
     finally:
         trainer.close()
-
-
-def _snapshot_update(trainer: Trainer, result: TrainStepResult) -> dict:
-    """Match each rank's gradients and optimizer slots by model parameter name."""
-    assert result.step_applied
-    model = trainer._unwrapped
-    parameters = dict(model.named_parameters())
-    return {
-        "learning_rate": result.learning_rate,
-        "weights": {
-            name: value.detach().clone()
-            for name, value in (parameters | dict(model.named_buffers())).items()
-        },
-        "gradients": {
-            name: value.grad.detach().clone()
-            for name, value in parameters.items()
-            if value.grad is not None
-        },
-        "optimizer": {
-            name: deepcopy(trainer.optimizer.state[value])
-            for name, value in parameters.items()
-            if value in trainer.optimizer.state
-        },
-        "ema": trainer.model_ema.state_dict()
-        if trainer.model_ema is not None
-        else None,
-    }
 
 
 def _ddp_restart_worker(
@@ -167,6 +140,12 @@ def _ddp_restart_worker(
     assert torch.equal(torch.rand(8), expected_draw)
 
     if mode == "directory":
+        source = TrainingSource.load(restart_model="model.ckpt-5.pt")
+        source.progress.data_progress["ranks"][1]["rng"] = None
+        reason = "Rank 1" if rank == 0 else "data selection RNG"
+        with pytest.raises(ValueError, match=reason):
+            Trainer(deepcopy(config), TrainingBindings(source=source))
+
         single = _config(path, mode=mode, multitask=False)
         trainer = Trainer(single)
         message = (
@@ -203,7 +182,33 @@ def test_two_rank_restart_preserves_each_rank(
         _write_directory(tmp_path / "data")
     else:
         _write_lmdb(tmp_path / "data.lmdb", mixed=False)
-    spawn_two_ranks(_ddp_restart_worker, tmp_path, mode, sampling, seed)
+    spawn_two_ranks(_ddp_restart_worker, tmp_path, mode, sampling, seed, timeout=60)
+
+
+def _event_failure_worker(rank: int) -> None:
+    config = _config(Path.cwd() / "data", mode="directory", multitask=False)
+    config["training"].update(numb_steps=1, tensorboard=True, disp_training=False)
+    trainer = Trainer(config)
+    pattern = "unavailable" if rank == 0 else "Rank 0 failed during"
+    with (
+        patch.object(
+            trainer.tensorboard,
+            "open",
+            side_effect=ImportError("unavailable") if rank == 0 else None,
+        ),
+        patch.object(
+            trainer, "train_step", side_effect=AssertionError("entered training")
+        ) as step,
+        pytest.raises(ImportError if rank == 0 else RuntimeError, match=pattern),
+    ):
+        trainer.run()
+    step.assert_not_called()
+
+
+def test_tensorboard_failure_reaches_every_rank(tmp_path: Path) -> None:
+    """Peers must see a writer failure before any training collective."""
+    _write_directory(tmp_path / "data")
+    spawn_two_ranks(_event_failure_worker, tmp_path, timeout=30)
 
 
 def _ddp_event_worker(rank: int) -> dict[int, float]:

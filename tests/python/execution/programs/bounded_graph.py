@@ -94,7 +94,15 @@ def _energy_derivatives(
         atomic = inputs.evaluate(model, {}, request=frozenset({"atom_energy"}))[
             "atom_energy"
         ]
-    return _image_derivatives(atomic, centers, points, delta, owners, shape)
+    return _image_derivatives(
+        atomic,
+        centers,
+        points,
+        delta,
+        owners,
+        shape,
+        differentiate_moment=not model.atomic_model.uses_multihop_geometry(),
+    )
 
 
 def _slot_inputs[Array: (np.ndarray, torch.Tensor)](
@@ -146,7 +154,13 @@ def _slot_prediction(
     centers = image[:, :nloc].reshape(-1, 3)
     owners = owners + torch.arange(nf, device=owners.device)[:, None] * nloc
     return _image_derivatives(
-        atomic.reshape(-1, 1), centers, points, delta, owners.flatten(), atype.shape
+        atomic.reshape(-1, 1),
+        centers,
+        points,
+        delta,
+        owners.flatten(),
+        atype.shape,
+        differentiate_moment=not model.atomic_model.uses_multihop_geometry(),
     )
 
 
@@ -157,17 +171,25 @@ def _image_derivatives(
     delta: torch.Tensor,
     owners: torch.Tensor,
     shape: torch.Size,
+    *,
+    differentiate_moment: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Fold image forces and site-centered virials onto the physical atoms."""
     count = len(atomic)
     force = -torch.autograd.grad(atomic.sum(), delta, create_graph=True)[0]
 
     # Each image contributes its force times its position relative to the
-    # center of each differentiated atomic energy. The first energy moment
-    # redistributes virial between sites and is constant for parameter VJPs.
+    # center of each differentiated atomic energy. Multihop models hold the
+    # first energy moment constant for parameter VJPs; single-hop models need
+    # no redistribution and retain the exact site-centered virial gradient.
     moment = (atomic * centers).sum(dim=0)
     correction = torch.stack(
-        [torch.autograd.grad(x, delta, retain_graph=True)[0] for x in moment],
+        [
+            torch.autograd.grad(
+                x, delta, create_graph=differentiate_moment, retain_graph=True
+            )[0]
+            for x in moment
+        ],
         dim=-1,
     )
     virial = force[:, :, None] * points[:, None, :] + correction
@@ -365,7 +387,10 @@ def _assert_full_neighbors(
     images = positions[None] + shifts[:, None]
     vectors = images[None] - positions[:, None, None]
     distance = vectors.norm(dim=-1)
-    dst, shift, src = torch.where((distance > 0) & (distance <= model.get_rcut()))
+    within = distance <= model.get_rcut()
+    # The central lattice shift is the middle of the symmetric product.
+    within[:, len(shifts) // 2, :].fill_diagonal_(False)
+    dst, shift, src = torch.where(within)
     graph = NeighborGraph(
         n_node=atype.new_tensor([len(positions)]),
         edge_index=torch.stack((src, dst)),

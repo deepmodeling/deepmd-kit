@@ -65,8 +65,10 @@ def test_native_spin_graph_without_edges(
         edge_vec=torch.empty((0, 3), dtype=dtype, device=env.DEVICE),
         edge_mask=torch.empty((0,), dtype=torch.bool, device=env.DEVICE),
     )
-    spin = torch.ones(
-        (node_count, 3), dtype=dtype, device=env.DEVICE, requires_grad=True
+    spin = (
+        torch.tensor([[1.0, -2.0, 0.5]] * node_count, dtype=dtype, device=env.DEVICE)
+        .reshape(node_count, 3)
+        .requires_grad_()
     )
     features = descriptor.call_graph(
         graph,
@@ -79,10 +81,13 @@ def test_native_spin_graph_without_edges(
     assert output.device == spin.device
     assert torch.isfinite(output).all()
     assert rot_mat is None
-    output.sum().backward()
-    assert spin.grad is not None
-    assert spin.grad.shape == spin.shape
-    assert torch.isfinite(spin.grad).all()
+    onsite = output[:, descriptor.spin_output_slice()]
+    onsite[:, 0].sum().backward()
+    expected = torch.zeros_like(spin)
+    if node_count:
+        weight = descriptor.spin.adam_spin_vector_weight[0].detach()
+        expected[0] = 2 * weight.square() * spin[0].detach()
+    torch.testing.assert_close(spin.grad, expected)
 
 
 def test_closed_gate_still_receives_a_gradient() -> None:
@@ -197,12 +202,26 @@ class TestSpinGradients:
 
 
 @pytest.mark.cpu_ci
-def test_restored_spin_layers_retain_compute_precision() -> None:
-    descriptor = DescrptDPA4C(**{**SPIN_CONFIG, "precision": "float32"})
+@pytest.mark.parametrize(
+    ("use_spin", "expected"), [([True, False], torch.float32), (None, torch.bfloat16)]
+)
+def test_restored_radial_compute_precision(
+    use_spin: list[bool] | None, expected: torch.dtype
+) -> None:
+    descriptor = DescrptDPA4C(
+        **{
+            **SPIN_CONFIG,
+            "precision": "float32",
+            "use_spin": use_spin,
+            "radial_modes": 2,
+        }
+    )
     restored = DescrptDPA4C.deserialize(descriptor.serialize()).cpu()
     radial = restored.radial_basis(torch.ones(1, 1, dtype=torch.float32, device="cpu"))
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        assert restored.radial_embedding(radial).dtype == torch.float32
+        hidden = restored.radial_embedding.call_hidden(radial)
+        assert restored.radial_embedding.call_output(hidden).dtype == expected
+        assert restored.radial_mode_head(hidden).dtype == expected
 
 
 def test_exchange_mode_spin_rotation_and_magnetic_gradient() -> None:

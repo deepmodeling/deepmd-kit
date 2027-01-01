@@ -341,10 +341,8 @@ class DeepmdDataSystem:
         """Each system defines one statistical population, including all sets."""
         return self.nsystems
 
-    def iter_stat_batches(
-        self, sys_idx: int, *, include_undeclared: bool = True
-    ) -> Iterator[dict[str, Any]]:
-        """Yield rectangular statistics batches. Arrays load declared fields only."""
+    def iter_stat_batches(self, sys_idx: int) -> Iterator[dict[str, Any]]:
+        """Yield rectangular statistics batches in source order."""
         counts = self.natoms_vec[sys_idx].astype(np.int32, copy=False)
         system = self.data_systems[sys_idx]
         for batch in system.iter_stat_batches(self.batch_size[sys_idx]):

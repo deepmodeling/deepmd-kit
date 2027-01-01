@@ -6,6 +6,7 @@ from deepmd.config.loss import (
     check_smooth_l1_beta,
 )
 from deepmd.data.fields import (
+    POPULATION_LABEL,
     DataRequirementItem,
 )
 from deepmd.dpmodel.array_api import (
@@ -16,9 +17,6 @@ from deepmd.dpmodel.neighbor.graph.graph import (
 )
 from deepmd.dpmodel.neighbor.graph.segment import (
     segment_sum,
-)
-from deepmd.evaluation.inputs import (
-    POPULATION_LABEL,
 )
 from deepmd.metrics.reduction import (
     Diagnostic,
@@ -75,6 +73,7 @@ class PopulationLoss(ScheduledLoss):
         Weights of total beta population errors.
     """
 
+    output_kind = "population"
     required_outputs = frozenset({"population"})
 
     def __init__(
@@ -222,7 +221,9 @@ class PopulationLoss(ScheduledLoss):
             )
         for name in ("mae", "rmse"):
             if name in self.metric:
-                metrics[name] = Diagnostic("atom")
+                metrics[name] = Diagnostic(
+                    "atom", reduction="rms" if name == "rmse" else "mean"
+                )
         return metrics
 
     @property

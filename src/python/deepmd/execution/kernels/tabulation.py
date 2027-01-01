@@ -8,11 +8,18 @@ from torch._subclasses.fake_tensor import (
 from torch.fx.experimental.proxy_tensor import (
     get_proxy_mode,
 )
+from torch.utils.weak import (
+    WeakIdRef,
+    WeakTensorKeyDictionary,
+)
 
 from deepmd.dpmodel.compression.tabulate import tabulate_points as _tabulate_points
 from deepmd.execution.runtime.precision import (
     hvp_method,
 )
+
+# Grid copies follow their device tensors and stay outside serialized modules.
+_HOST_GRIDS = WeakTensorKeyDictionary()
 
 
 def _host_table_info(table_info: torch.nn.ParameterList, index: int) -> torch.Tensor:
@@ -21,13 +28,20 @@ def _host_table_info(table_info: torch.nn.ParameterList, index: int) -> torch.Te
     if info.is_cpu or table_info.training:
         return info.cpu().contiguous()
 
-    # Each species pair uses one grid. A module transfer can replace its
-    # storage without changing the parameter identity or version.
-    cache = table_info.__dict__.setdefault("_host_grids", {})
+    # A module transfer or a new view of the same storage can change the
+    # grid without changing the parameter identity or version. The cache
+    # must not extend the lifetime of the device allocation.
     stamp = None
     if not info.is_inference():
-        stamp = (id(info), info.untyped_storage(), info._version)
-        entry = cache.get(index)
+        stamp = (
+            WeakIdRef(info.untyped_storage()),
+            info.data_ptr(),
+            info.shape,
+            info.stride(),
+            info.dtype,
+            info._version,
+        )
+        entry = _HOST_GRIDS.get(info)
         if entry is not None and entry[0] == stamp:
             return entry[1]
 
@@ -35,7 +49,7 @@ def _host_table_info(table_info: torch.nn.ParameterList, index: int) -> torch.Te
     with torch.inference_mode(False):
         grid = info.detach().cpu().contiguous()
     if stamp is not None:
-        cache[index] = stamp, grid
+        _HOST_GRIDS[info] = stamp, grid
     return grid
 
 

@@ -73,6 +73,7 @@ def slot_env_mat(
     protection: float,
     *,
     precision: str,
+    keep: Array | None = None,
     radial_only: bool = False,
     use_exp_switch: bool = False,
 ) -> SlotEnvMat:
@@ -82,6 +83,8 @@ def slot_env_mat(
     and D = 4 for full rows. Each index in ``edges`` pairs with an absolute
     column in ``slot``, including the offset of its species block.
     Each selected edge has a real displacement, including at zero distance.
+    The optional eligibility vector ``keep`` protects excluded inverse distances
+    while retaining the slot order and occupancy.
     The length and switch both have shape (E, 1). Geometry and normalized
     rows use the descriptor precision independently of the statistics dtype.
     """
@@ -97,6 +100,7 @@ def slot_env_mat(
         rcut_smth,
         protection,
         radial_only=radial_only,
+        keep=keep,
         use_exp_switch=use_exp_switch,
     )
     _, nnei, dim = davg.shape

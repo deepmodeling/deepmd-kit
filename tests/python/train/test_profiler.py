@@ -297,17 +297,51 @@ def test_incomplete_export_preserves_previous_trace(profile_outputs, partial):
     assert not list(profile_outputs.profile_log_dir.iterdir())
 
 
-def test_failed_event_copy_preserves_outputs(profile_outputs, monkeypatch):
-    def partial_copy(src, dst):
-        Path(dst).write_bytes(b"partial")
+@pytest.mark.parametrize("failure", ["copy", "replace", "collision", "superseded"])
+def test_failed_trace_publication_preserves_outputs(
+    profile_outputs: TraceOutput, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    events = profile_outputs.profile_log_dir
+    events.mkdir()
+    trace = profile_outputs.profile_file
+    suffix = "".join(trace.suffixes)
+    existing = events / f"rank0.1.pt.trace{suffix}"
+    event = events / f"rank0.2.pt.trace{suffix}"
+    existing.write_bytes(b"retained")
+    replace = Path.replace
+
+    def partial_copy(src: Path, dst: Path) -> None:
+        dst.write_bytes(b"partial")
         raise OSError("copy interrupted")
 
-    profiler = _trace_exporter()
-    monkeypatch.setattr("shutil.copyfile", partial_copy)
-    with pytest.raises(OSError, match="copy interrupted"):
-        profile_outputs.write(profiler)
-    assert profile_outputs.profile_file.read_text() == "previous"
-    assert not list(profile_outputs.profile_log_dir.iterdir())
+    def fail_trace(src: Path, dst: Path) -> Path:
+        if dst == trace:
+            if failure == "superseded":
+                other = events / "other"
+                other.write_bytes(b"concurrent")
+                replace(other, event)
+            raise OSError("replace interrupted")
+        return replace(src, dst)
+
+    monkeypatch.setattr("time.time_ns", lambda: 1 if failure == "collision" else 2)
+    if failure == "copy":
+        monkeypatch.setattr("shutil.copyfile", partial_copy)
+    elif failure != "collision":
+        monkeypatch.setattr(Path, "replace", fail_trace)
+    if failure == "collision":
+        expected_error = pytest.raises(FileExistsError)
+    else:
+        stage = "copy" if failure == "copy" else "replace"
+        expected_error = pytest.raises(OSError, match=f"{stage} interrupted")
+    with expected_error:
+        profile_outputs.write(_trace_exporter())
+    assert trace.read_text() == "previous"
+    expected = {existing}
+    if failure == "superseded":
+        assert event.read_bytes() == b"concurrent"
+        expected.add(event)
+    assert set(events.iterdir()) == expected
+    assert existing.read_bytes() == b"retained"
 
 
 def test_successful_training_reports_profiler_error_inside_except(

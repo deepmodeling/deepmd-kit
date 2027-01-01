@@ -28,6 +28,9 @@ from deepmd.data.fields import (
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.dpmodel.model.base_model import (
+    model_output_kind,
+)
 from deepmd.metrics.reduction import (
     Diagnostic,
 )
@@ -64,6 +67,18 @@ class Loss(ABC, PluginRegistry, registry="loss"):
     required_outputs: frozenset[str] | None = None
     hessian_method: str | None = None
     may_have_unused_parameters: bool = False
+    output_kind: str | None = None
+
+    @classmethod
+    def _check_output_kind(cls, model: Any) -> None:
+        """Reject same-named fields from a different physical readout."""
+        if cls.output_kind is None:
+            return
+        kind = model_output_kind(model)
+        if kind != cls.output_kind:
+            raise ValueError(
+                f"{cls.__name__} requires output kind {cls.output_kind!r}, got {kind!r}."
+            )
 
     @classmethod
     def from_config(cls, model: Any, start_lr: float, **params: Any) -> "Loss":
@@ -157,5 +172,6 @@ class ScheduledLoss(Loss):
     @classmethod
     def from_config(cls, model: Any, start_lr: float, **params: Any) -> Self:
         """Use the training schedule's reference rate for weight interpolation."""
+        cls._check_output_kind(model)
         params["starter_learning_rate"] = start_lr
         return cls(**params)

@@ -37,6 +37,7 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_INNER_MODE,
     DEFAULT_TRUNCATION,
+    truncation_fraction,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -294,13 +295,8 @@ class InnerPotential:
             raise ValueError(
                 f"Unknown InnerPotential mode {mode!r}. Expected zbl or nlh."
             )
-        truncation = float(truncation)
-        if not (math.isfinite(truncation) and truncation > 0.0):
-            raise ValueError(
-                f"`truncation` must be finite and positive, got {truncation}"
-            )
         self.mode = mode
-        self.truncation = truncation
+        self.truncation = truncation_fraction(truncation)
         self.precision = np.dtype(get_promoted_dtype(PRECISION_DICT[precision])).name
         self.change_type_map(type_map)
 
@@ -494,27 +490,27 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         """No atomic parameters."""
         return 0
 
-    def requires_full_neighbor_list(self) -> bool:
+    def supports_full_neighbors(self) -> bool:
         """The graph-only pair potential retains every neighbor in range."""
         return True
 
-    def uses_graph_lower(self) -> bool:
-        """Evaluate every edge of the full neighbor graph."""
-        return True
+    def _uses_float32_table(self) -> bool:
+        """Whether both the declared precision and live pair table use float32."""
+        table = self.potential.pair_table
+        xp = array_api_compat.array_namespace(table)
+        return self.potential.precision == "float32" and table.dtype == xp.float32
 
     def graph_edge_dtype(self) -> str:
-        """The term accepts single-precision edges, so under the composition
-        rule the learned sibling decides the dtype of the shared edge tensor.
-        """
-        return "float32"
+        """Preserve the precision of the pair table when forming displacements."""
+        return "float32" if self._uses_float32_table() else "float64"
 
     def fused_decomposition(self) -> tuple[None, InnerPotential]:
         """The term is a pair potential with no learned part."""
         return None, self.potential
 
     def supports_canonical_graph(self) -> bool:
-        """The term sums over the edges of any graph, without pair exclusion."""
-        return self.pair_excl is None
+        """The compact graph carries float32 edges and every pair inside the cutoff."""
+        return self.pair_excl is None and self._uses_float32_table()
 
     def enable_compression(
         self,
@@ -544,7 +540,6 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
     ) -> dict[str, Array]:
         """Return per-atom energies for the flat nodes across all frames."""
         self.check_graph_selection(graph)
-        xp = array_api_compat.array_namespace(graph.edge_vec)
         energy = atomic_pair_energies(
             graph.edge_vec,
             graph.edge_index,
@@ -553,7 +548,7 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
             self.potential.pair_table,
             atype.shape[0],
         )
-        return {"energy": xp.astype(energy, graph.edge_vec.dtype, copy=False)}
+        return {"energy": energy}
 
     def serialize(self) -> dict:
         data = super().serialize()

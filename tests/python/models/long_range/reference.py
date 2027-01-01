@@ -16,6 +16,11 @@ from ....cases.models.long_range import (
     KERNELS,
 )
 
+CHARGES = {
+    "les": np.array([[1.0], [-0.5]]),
+    "sog": np.array([[1.0, -0.25, 0.75], [-0.5, 0.5, 0.25]]),
+}
+
 
 def _long_range(*, numb_fparam: int = 0, **options: object) -> LatentChargeLongRange:
     charge_net = LatentChargeFitting(
@@ -43,10 +48,10 @@ def _kspace_reference(
     bounds: np.ndarray | None = None,
     *,
     alpha: float = KERNELS["les"]["alpha"],
-) -> float:
-    """Independent k-space evaluation of the periodic long-range energy, in eV.
+) -> np.ndarray:
+    """Independent k-space evaluation of the periodic energy per atom, in eV.
 
-    E = k_e [ 1/(2V) sum_{k != 0} K_hat(k) |rho(k)|^2 - K(0)/2 sum_i |q_i|^2 ],
+    Each channel contributes half the charge times its self-corrected potential,
     truncated where the weight of the slowest-decaying mode falls below
     ``tolerance`` or at the integer bounds of a fixed grid.
     """
@@ -66,9 +71,8 @@ def _kspace_reference(
     k2 = np.sum(k * k, axis=-1)
     keep = (k2 > 0) & (k2 <= k_max * k_max)
     k, k2 = k[keep], k2[keep]
-    phase = k @ coord.T  # (nk, N)
-    rho = np.exp(1j * phase) @ charge  # (nk, C)
-    s_sq = (np.abs(rho) ** 2).sum(axis=-1)
+    phase = np.exp(1j * (k @ coord.T))  # (nk, N)
+    rho = phase @ charge  # (nk, C)
     if kernel == "les":
         k_hat = 4.0 * np.pi * np.exp(-k2 / (4.0 * alpha**2)) / k2
         k0 = 2.0 * alpha / np.sqrt(np.pi)
@@ -83,7 +87,5 @@ def _kspace_reference(
         )
         k0 = amplitude.sum()
     volume = abs(np.linalg.det(box))
-    return float(
-        COULOMB_CONSTANT
-        * ((k_hat * s_sq).sum() / (2 * volume) - 0.5 * k0 * (charge * charge).sum())
-    )
+    potential = (phase.conj().T @ (k_hat[:, None] * rho)).real / volume
+    return 0.5 * COULOMB_CONSTANT * np.sum(charge * (potential - k0 * charge), axis=1)

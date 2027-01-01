@@ -4,8 +4,14 @@
 import copy
 import json
 import zipfile
+from contextlib import (
+    nullcontext,
+)
 from pathlib import (
     Path,
+)
+from unittest import (
+    mock,
 )
 
 import numpy as np
@@ -19,7 +25,6 @@ from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.execution.contract import (
-    CanonicalInputs,
     CanonicalRoute,
     CanonicalStatus,
 )
@@ -38,6 +43,9 @@ from deepmd.execution.neighbor.canonical_graph import (
 from deepmd.execution.neighbor.vesin.search import (
     is_vesin_torch_available,
 )
+from deepmd.execution.programs.layout import (
+    CanonicalInputs,
+)
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
@@ -52,6 +60,12 @@ from deepmd.infer import (
 )
 from deepmd.infer.graph.program import (
     BoxedGraph,
+    GraphRequest,
+    _Tally,
+    native_tally,
+)
+from deepmd.infer.graph.verlet import (
+    VerletCache,
 )
 from deepmd.infer.session.torch import (
     InferenceSession,
@@ -109,14 +123,13 @@ def _canonical_evaluator(requires_source_csr: bool, native_spin: bool) -> DeepPo
     return canonical_evaluator(model, config, route, method="vesin")
 
 
-def _check_packed_requests(
-    packed: list[CanonicalInputs], *, edges: int, nodes: int, required: bool
+def _check_packed_request(
+    inputs: CanonicalInputs, *, edges: int, nodes: int, required: bool
 ) -> None:
-    """A source transpose is optional only for frame virials."""
-    for inputs, atomic in zip(packed, (False, True, False), strict=True):
-        assert int(inputs.destination_row_ptr[-1]) == edges
-        assert inputs.source_order.numel() == (edges if atomic or required else 2)
-        assert inputs.source_row_ptr.numel() == (nodes + 1 if atomic or required else 2)
+    """An optional source transpose uses two placeholder slots when omitted."""
+    assert int(inputs.destination_row_ptr[-1]) == edges
+    assert inputs.source_order.numel() == (edges if required else 2)
+    assert inputs.source_row_ptr.numel() == (nodes + 1 if required else 2)
 
 
 @pytest.mark.parametrize("bounded", [False, True])
@@ -191,7 +204,10 @@ def test_real_vesin_request_sequence_packs_source_csr(
                 )
         for inputs in packed[1:]:
             torch.testing.assert_close(inputs[:6], packed[0][:6], rtol=0, atol=0)
-    _check_packed_requests(packed, edges=6, nodes=4, required=requires_source_csr)
+    for inputs, atomic in zip(packed, (False, True, False), strict=True):
+        _check_packed_request(
+            inputs, edges=6, nodes=4, required=requires_source_csr or atomic
+        )
 
 
 @pytest.fixture(
@@ -256,22 +272,45 @@ def test_live_canonical_weights(
             for frame in geometries
         ]
         assert not np.allclose(references[0]["force"], references[1]["force"])
-        for index in (0, 1, 0, 1, 0):
-            result = live.predict(
-                geometries[index], None, atype, atomic=True, spin=moments
+        replayable = VerletCache.supports("vesin", DEVICE)
+        offsets = {"energy": 0.5 * atype.size, "atom_energy": 0.5}
+
+        def check(
+            index: int, *, updated: bool = False, replay: bool | None = None
+        ) -> dict[str, np.ndarray]:
+            profile = (
+                torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU])
+                if replayable and replay is not None
+                else nullcontext()
             )
+            with profile as trace:
+                result = live.predict(
+                    geometries[index], None, atype, atomic=True, spin=moments
+                )
+            if trace is not None:
+                events = {event.name for event in trace.events()}
+                assert ("deepmd::canonical_graph_replay" in events) is replay
+                assert ("deepmd::_graph_submit" in events) is not replay
             for name, value in references[index].items():
-                np.testing.assert_allclose(result[name], value, atol=1e-6, rtol=1e-5)
+                target = value + offsets[name] if updated and name in offsets else value
+                np.testing.assert_allclose(result[name], target, atol=1e-6, rtol=1e-5)
+            return result
+
+        early = check(0)
+        original = {name: value.copy() for name, value in early.items()}
+        for index in (1, 0, 1):
+            check(index)
+        check(0, replay=True)
 
         model = live.get_model()
         atomic = copy.deepcopy(model.atomic_model)
         atomic.fitting_net.bias_atom_e = atomic.fitting_net.bias_atom_e + 0.5
         model.atomic_model = atomic
-        updated = live.predict(coord, None, atype, atomic=True, spin=moments)
-        offsets = {"energy": 0.5 * atype.size, "atom_energy": 0.5}
-        for name, value in references[0].items():
-            expected = value + offsets[name] if name in offsets else value
-            np.testing.assert_allclose(updated[name], expected, atol=1e-6, rtol=1e-5)
+        check(0, updated=True, replay=False)
+        check(1, updated=True)
+        check(0, updated=True, replay=True)
+        for name, value in early.items():
+            np.testing.assert_array_equal(value, original[name])
 
 
 @_GPU
@@ -316,12 +355,14 @@ def test_gpu_frozen_request_sequence(
     monkeypatch.setattr(
         canonical_graph, "validate_reciprocal_canonical_graph", inspect_reciprocal
     )
-    runner = evaluator.graph.runner
+    run = evaluator.graph.runner._run
 
-    def inspect_inputs(*inputs: torch.Tensor) -> dict[str, torch.Tensor]:
-        # The compact program can append communication tensors after spin.
-        width = 9 if native_spin else 8
-        fields = CanonicalInputs(*(value.clone() for value in inputs[:width]))
+    def inspect_inputs(*inputs: torch.Tensor | None) -> dict[str, torch.Tensor]:
+        # A cloned n_local disassociates the full-CSR control from the tally
+        # bound to the requested program's owned-count address.
+        fields = CanonicalInputs(
+            *(value.clone() if value is not None else None for value in inputs)
+        )
         packed.append(fields)
         source = canonical_index_words(fields.source).to(torch.int64)
         order = torch.argsort(source, stable=True)
@@ -330,44 +371,55 @@ def test_gpu_frozen_request_sequence(
             torch.arange(fields.destination_row_ptr.numel(), device=source.device),
         )
         full = fields._replace(source_order=order, source_row_ptr=rows)
-        reference = runner(*full.tensor_args(), *inputs[width:])
+        reference = run(*full.tensor_args())
         assert all(torch.isfinite(value).all() for value in reference.values())
         references.append(reference)
-        return runner(*inputs)
+        return run(*inputs)
 
-    monkeypatch.setattr(evaluator.graph, "runner", inspect_inputs)
+    monkeypatch.setattr(evaluator.graph.runner, "_run", inspect_inputs)
+    requests = [{}, {"atomic": True}, {}]
+    if nframes == 2:
+        requests.extend(
+            [
+                {"output": "energy"},
+                {"request_virial": False},
+                {"atomic": True},
+                {"request_virial": False},
+            ]
+        )
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CPU]
     ) as profile:
         results = [
-            dp.eval(
-                coord,
-                cell,
-                atype,
-                atomic=atomic,
-                **({"spin": spin} if native_spin else {}),
+            dp.predict(
+                coord, cell, atype, spin=spin if native_spin else None, **request
             )
-            for atomic in (False, True, False)
+            for request in requests
         ]
         torch.cuda.synchronize()
 
     operators = {event.key: event.count for event in profile.key_averages()}
-    assert operators["deepmd::dpa4c_canonical_compress_energy_force"] == 6
+    assert operators["deepmd::dpa4c_canonical_compress_energy_force"] == 2 * len(
+        requests
+    )
     assert not any("edge_force_virial" in name for name in operators)
 
     natoms = coord.shape[1]
-    _check_packed_requests(
-        packed,
-        edges=12 * nframes,
-        nodes=natoms * nframes,
-        required=requires_source_csr,
-    )
     # Vesin emits both orientations of each image pair.
     assert not reciprocal_checks
     # The 20 Å box excludes all periodic images of the four-atom cluster.
     expected = neighbors + np.arange(nframes)[:, None, None] * natoms
-    for inputs in packed:
-        assert all(value.is_cuda for value in inputs.tensor_args())
+    for inputs, request in zip(packed, requests, strict=True):
+        _check_packed_request(
+            inputs,
+            edges=12 * nframes,
+            nodes=natoms * nframes,
+            required=requires_source_csr or request.get("atomic", False),
+        )
+        for name, tensor in inputs.named_tensors():
+            # The MPI handle and swap schedule are host data even for GPU graphs.
+            device = "cpu" if name in ("communicator", "halo_swaps") else "cuda"
+            assert tensor.device.type == device, name
         np.testing.assert_array_equal(
             inputs.destination_row_ptr.cpu().numpy(),
             np.arange(nframes * natoms + 1) * 3,
@@ -382,27 +434,89 @@ def test_gpu_frozen_request_sequence(
             atol=1e-6,
         )
 
-    for result, atomic, reference in zip(
-        results, (False, True, False), references, strict=True
-    ):
-        shapes = {
-            "energy": (nframes, 1),
-            "force": (nframes, natoms, 3),
-            "virial": (nframes, 9),
-        }
-        if atomic:
+    for result, request, reference in zip(results, requests, references, strict=True):
+        shapes = {"energy": (nframes, 1)}
+        if "output" not in request:
+            shapes["force"] = (nframes, natoms, 3)
+            if request.get("request_virial", True):
+                shapes["virial"] = (nframes, 9)
+            if native_spin:
+                shapes["force_mag"] = (nframes, natoms, 3)
+                shapes["mask_mag"] = (nframes, natoms, 1)
+        if request.get("atomic"):
             shapes["atom_energy"] = (nframes, natoms, 1)
             shapes["atom_virial"] = (nframes, natoms, 9)
-        if native_spin:
-            shapes["force_mag"] = (nframes, natoms, 3)
-            shapes["mask_mag"] = (nframes, natoms, 1)
-        for value, (name, shape) in zip(result, shapes.items(), strict=True):
-            assert value.shape == shape
+            shapes["mask"] = (nframes, natoms, 1)
+        assert result.keys() == shapes.keys()
+        for name, shape in shapes.items():
+            assert result[name].shape == shape
             expected = reference[name].detach().cpu().numpy().reshape(shape)
-            np.testing.assert_array_equal(value, expected, err_msg=name)
+            np.testing.assert_array_equal(result[name], expected, err_msg=name)
 
-    assert np.max(np.abs(results[1][1])) > 0
-    assert np.max(np.abs(results[1][4])) > 0
+    atomic = results[1]
+    assert np.max(np.abs(atomic["force"])) > 0
+    assert np.max(np.abs(atomic["atom_virial"])) > 0
     if native_spin:
-        assert np.max(np.abs(results[1][5])) > 1e-8
-        assert np.count_nonzero(results[1][5][0, atype[0] == 1]) == 0
+        assert np.max(np.abs(atomic["force_mag"])) > 1e-8
+        assert np.count_nonzero(atomic["force_mag"][0, atype[0] == 1]) == 0
+
+
+def test_graph_request_fields_and_explicit_session_ownership() -> None:
+    """Requests resolve physical OutputRequest once and reject foreign replay sessions."""
+    spin_model = get_model(_dpa4c_config(1, True)).cpu().eval()
+    spin_def = spin_model.model_output_def()
+    energy_req = GraphRequest.select(("energy",), spin_def, "ener")
+    mag_req = GraphRequest.select(("force_mag",), spin_def, "ener")
+    virial_req = GraphRequest.select(("virial",), spin_def, "ener")
+    atomic_req = GraphRequest.select(("atom_virial",), spin_def, "ener")
+    hessian_req = GraphRequest.select(("hessian",), spin_def, "ener")
+
+    assert not energy_req.fields.needs_derivatives
+    assert native_tally(energy_req.fields) is _Tally.ENERGY_ONLY
+    assert mag_req.fields.magnetic and not mag_req.fields.spatial
+    assert mag_req.fields.needs_derivatives
+    assert native_tally(mag_req.fields) is _Tally.FORCES
+    assert virial_req.fields.virial and not virial_req.atomic_virial
+    assert native_tally(virial_req.fields) is _Tally.GLOBAL
+    assert atomic_req.atomic_virial and not atomic_req.fields.force
+    assert native_tally(atomic_req.fields) is _Tally.ATOMIC
+    assert hessian_req.hessian and hessian_req.fields.needs_derivatives
+    assert native_tally(hessian_req.fields) is _Tally.FORCES
+
+    coord, atype, spin, _ = four_atom_spin_inputs()
+    with DeepPot(spin_model, device="cpu", auto_batch_size=False) as dp:
+        full = dp.predict(coord, None, atype, atomic=True, spin=spin)
+        live = dp.session.graph.runner.model
+        with mock.patch.object(
+            live,
+            "forward_common_lower_graph",
+            wraps=live.forward_common_lower_graph,
+        ) as lower:
+            energy_only = dp.predict(coord, None, atype, output="energy", spin=spin)
+            mag_only = dp.predict(coord, None, atype, output="force_mag", spin=spin)
+            atomic_v = dp.predict(coord, None, atype, output="atom_virial", spin=spin)
+        assert [call.kwargs["fields"] for call in lower.call_args_list] == [
+            energy_req.fields,
+            mag_req.fields,
+            atomic_req.fields,
+        ]
+        assert energy_only.keys() == {"energy"}
+        assert mag_only.keys() == {"force_mag"}
+        assert atomic_v.keys() == {"atom_virial"}
+        np.testing.assert_allclose(
+            energy_only["energy"], full["energy"], rtol=1e-5, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            mag_only["force_mag"], full["force_mag"], rtol=1e-5, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            atomic_v["atom_virial"], full["atom_virial"], rtol=1e-5, atol=1e-6
+        )
+
+        with pytest.raises(ValueError, match="replay session"):
+            dp.session.graph.evaluate_graph(
+                mock.Mock(),
+                torch.zeros(1, dtype=torch.int64),
+                energy_req,
+                session=mock.Mock(),
+            )

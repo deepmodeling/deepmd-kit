@@ -24,11 +24,11 @@ from deepmd.dpmodel.binding import (
     module_list,
     parameter_list,
 )
-from deepmd.dpmodel.math.safe_gradient import (
-    safe_for_vector_norm,
-)
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
+    compute_smooth_weight,
+    edge_geometry,
+    slot_displacements,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExclusions,
@@ -62,6 +62,7 @@ from deepmd.dpmodel.nn.seed import (
 )
 from deepmd.dpmodel.precision import (
     PRECISION_DICT,
+    get_xp_precision,
 )
 from deepmd.dpmodel.stats.env_mat import (
     compute_env_stats,
@@ -90,7 +91,7 @@ from .message_passing import (
     combine_updates,
     get_residual,
     local_feature_mapping,
-    restore_layers,
+    restore_block,
     symmetrization_op,
     validate_update,
 )
@@ -217,6 +218,8 @@ class Atten2Map(NativeOP):
     factor :math:`G_{ijk}/\sqrt 3` multiplies the returned map unconditionally,
     including when ``has_gate=False``.
     """
+
+    _projections = ("mapqk",)
 
     def __init__(
         self,
@@ -399,6 +402,8 @@ class Atten2MultiHeadApply(NativeOP):
         O_{ij}^{(h)}\right).
     """
 
+    _projections = ("mapv", "head_map")
+
     def __init__(
         self,
         input_dim: int,
@@ -524,6 +529,8 @@ class Atten2EquiVarApply(NativeOP):
     output follows the same rotation law as :math:`\mathbf h`.
     """
 
+    _projections = ("head_map",)
+
     def __init__(
         self,
         input_dim: int,
@@ -623,6 +630,8 @@ class LocalAtten(NativeOP):
         O_i=\operatorname{HeadMap}\!\left(\operatorname{concat}_h
         \sum_j A_{ij}^{(h)}v_{ij}^{(h)}\right).
     """
+
+    _projections = ("mapq", "mapkv", "head_map")
 
     def __init__(
         self,
@@ -1380,7 +1389,7 @@ class DescrptBlockRepformers(DescriptorBlock):
         self,
         rcut: float,
         rcut_smth: float,
-        sel: int,
+        sel: int | list[int],
         ntypes: int,
         nlayers: int = 3,
         g1_dim: int = 128,
@@ -1558,13 +1567,21 @@ class DescrptBlockRepformers(DescriptorBlock):
             "Graph communication requires a backend with halo exchange."
         )
 
+    def _distance_features(self, vec: Array, mask: Array) -> tuple[Array, Array, Array]:
+        """Scale raw geometry and switch active edges without inverse distances."""
+        xp = array_api_compat.array_namespace(vec)
+        _, distance = edge_geometry(vec)
+        sw = compute_smooth_weight(distance[..., 0], self.rcut_smth, self.rcut)
+        sw = xp.where(mask, sw, xp.zeros_like(sw))
+        length = xp.astype(distance, vec.dtype, copy=False)
+        return length / self.rcut, vec / self.rcut, xp.astype(sw, vec.dtype, copy=False)
+
     def call_graph(
         self,
         graph: NeighborGraph,
         atype: Array,
         g1_input: Array,
         comm_dict: dict | None = None,
-        static_nnei: int | None = None,
         *,
         slots: TypeSlots | None = None,
     ) -> tuple[Array, Array, Array, Array, Array]:
@@ -1583,12 +1600,6 @@ class DescrptBlockRepformers(DescriptorBlock):
         comm_dict
             Local owner indices or a single-frame inter-rank exchange plan.
             Omit when edges address local owners directly.
-        static_nnei
-            When the graph uses the shape-static center-major layout
-            (``graph_from_dense_quartet`` / ``from_dense_quartet(compact=False)``,
-            ``E = n_center * nnei``), pass ``nnei`` so the attention edge-pair
-            enumeration avoids ``nonzero`` during export. ``None``
-            (carry-all / compact graphs) selects the dynamic eager form.
         slots
             Occupied slots after the block cutoff and neighbor limit. Block
             exclusions keep the slot numbers of the remaining neighbors.
@@ -1608,16 +1619,37 @@ class DescrptBlockRepformers(DescriptorBlock):
         sw : Array
             (E,) smooth switch, zeroed on padding edges.
         """
-        xp = array_api_compat.array_namespace(graph.edge_vec, atype)
+        xp = array_api_compat.array_namespace(graph.edge_vec)
+        atype = xp.asarray(atype, device=array_api_compat.device(graph.edge_vec))
         n_total = atype.shape[0]
         graph = apply_pair_exclusion(graph, atype, self.emask)
         if slots is None:
             src, dst = graph.edge_index[0, :], graph.edge_index[1, :]
             edge_mask = graph.edge_mask
-            vec, length = graph.edge_vec, None
+        else:
+            # Exclusions leave the remaining slots in their original positions.
+            if self.emask.excluded_pair_count:
+                keep = xp_take_rows(graph.edge_mask, slots.edges)
+                slots = subslots(graph, slots, keep)
+            src = xp_take_rows(graph.edge_index[0, :], slots.edges)
+            edge_mask = xp.ones_like(src, dtype=xp.bool)
+        if self.direct_dist:
+            vec = graph.edge_vec
+            if slots is not None:
+                dst = xp_take_rows(graph.edge_index[1, :], slots.edges)
+                vec = xp.astype(
+                    xp_take_rows(vec, slots.edges),
+                    get_xp_precision(xp, self.precision),
+                    copy=False,
+                )
+            g2, h2, sw = self._distance_features(vec, edge_mask)
+        elif slots is None:
+            # A static graph retains masked rows for virtual centers. Only
+            # real elements have statistics, so use a valid placeholder row.
+            safe_atype = xp.where(atype >= 0, atype, xp.zeros_like(atype))
             rr, sw_e = edge_env_mat(
-                vec,
-                xp.take(atype, dst, axis=0),
+                graph.edge_vec,
+                xp.take(safe_atype, dst, axis=0),
                 self.mean[:, 0, :],
                 self.stddev[:, 0, :],
                 self.rcut,
@@ -1626,13 +1658,8 @@ class DescrptBlockRepformers(DescriptorBlock):
                 edge_mask=edge_mask,
                 return_sw=True,
             )
+            g2, h2, sw = rr[:, :1], rr[:, 1:], sw_e[:, 0]
         else:
-            # Every reduction masks vacant slots, even when normalization
-            # gives them nonzero features. Only smooth attention counts
-            # their keys in its fixed-width softmax denominator.
-            if self.emask.get_exclude_types():
-                keep = xp_take_rows(graph.edge_mask, slots.edges)
-                slots = subslots(graph, slots, keep)
             rows = slot_env_mat(
                 graph,
                 atype,
@@ -1645,19 +1672,9 @@ class DescrptBlockRepformers(DescriptorBlock):
                 self.env_protection,
                 precision=self.precision,
             )
-            src = xp_take_rows(graph.edge_index[0, :], slots.edges)
             dst = rows.dst
-            edge_mask = xp.ones_like(dst, dtype=xp.bool)
-            vec, length = rows.vec, rows.length
-            rr, sw_e = rows.env, rows.sw
-        sw = sw_e[:, 0]
-        g1 = self.act(g1_input)  # (N, g1_dim)
-        if self.direct_dist:
-            if length is None:
-                length = safe_for_vector_norm(vec, axis=-1, keepdims=True)
-            g2, h2 = length / self.rcut, vec / self.rcut
-        else:
-            g2, h2 = rr[:, :1], rr[:, 1:]
+            g2, h2, sw = rows.env[:, :1], rows.env[:, 1:], rows.sw[:, 0]
+        g1 = self.act(g1_input)
         g2 = self.act(self.g2_embd(g2))  # (E, ng2)
         pairs = None
         # All attention layers share the ordered pairs, including the diagonal.
@@ -1667,7 +1684,6 @@ class DescrptBlockRepformers(DescriptorBlock):
                     dst,
                     edge_mask,
                     n_total,
-                    static_nnei=static_nnei,
                     presorted=graph.destination_sorted,
                 )
             else:
@@ -1681,9 +1697,6 @@ class DescrptBlockRepformers(DescriptorBlock):
         ):
             if slots is not None:
                 node_attention = SmoothAttention(sw, self.nnei - slots.count)
-            elif static_nnei is not None and static_nnei <= self.nnei:
-                degree = segment_sum(xp.astype(edge_mask, xp.int64), dst, n_total)
-                node_attention = SmoothAttention(sw, self.nnei - degree)
             else:
                 node_attention = SmoothAttention.full(sw, dst, n_total, self.nnei)
             if pairs is not None:
@@ -1733,32 +1746,26 @@ class DescrptBlockRepformers(DescriptorBlock):
         xp = array_api_compat.array_namespace(nlist, coord_ext, atype_ext)
         keep_mask = xp.astype(self.emask(nlist, atype_ext), xp.bool)
         nlist = xp.where(keep_mask, nlist, xp.full_like(nlist, -1))
-        # nf x nloc x nnei x 4
-        dmatrix, diff, sw = self.env_mat.call(
-            coord_ext,
-            atype_ext,
-            nlist,
-            self.mean,
-            self.stddev,
-        )
-        nf, nloc, nnei, _ = dmatrix.shape
-        # nf x nloc x nnei
-        nlist_mask = nlist != -1
-        # nf x nloc x nnei
-        sw = xp.reshape(sw, (nf, nloc, nnei))
-        sw = xp.where(nlist_mask, sw, xp.zeros_like(sw))
+        nf, nloc, _ = nlist.shape
+        if self.direct_dist:
+            diff, occupied = slot_displacements(coord_ext, nlist)
+            nlist_mask = occupied[..., 0]
+            g2, h2, sw = self._distance_features(diff, nlist_mask)
+        else:
+            nlist_mask = nlist != -1
+            dmatrix, _, sw = self.env_mat.call(
+                coord_ext,
+                atype_ext,
+                nlist,
+                self.mean,
+                self.stddev,
+            )
+            g2, h2, sw = dmatrix[..., :1], dmatrix[..., 1:], sw[..., 0]
         assert atype_embd_ext is not None
         atype_embd = xp_take_first_n(atype_embd_ext, 1, nloc)
         assert statically_compatible_shape(atype_embd.shape, (nf, nloc, self.g1_dim))
 
         g1 = self.act(atype_embd)
-        # nf x nloc x nnei x 1,  nf x nloc x nnei x 3
-        if not self.direct_dist:
-            g2, h2 = dmatrix[..., :1], dmatrix[..., 1:]
-        else:
-            g2, h2 = safe_for_vector_norm(diff, axis=-1, keepdims=True), diff
-            g2 = g2 / self.rcut
-            h2 = h2 / self.rcut
         # nf x nloc x nnei x ng2
         g2 = self.act(self.g2_embd(g2))
         # Masked slots use index zero for a valid gather.
@@ -1827,7 +1834,4 @@ class DescrptBlockRepformers(DescriptorBlock):
 
     def _restore_variables(self, data: dict) -> None:
         """Restore the descriptor weights and normalization arrays."""
-        self.g2_embd = layers(self).NativeLayer.deserialize(data["g2_embd"])
-        restore_layers(self, data["repformer_layers"])
-        variables = data["@variables"]
-        self.set_stat_mean_and_stddev(variables["davg"], variables["dstd"])
+        restore_block(self, data, "repformer_layers", ("g2_embd",))

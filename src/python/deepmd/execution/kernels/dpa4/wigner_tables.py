@@ -10,6 +10,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
+import numpy as np
 import torch
 from torch._subclasses.fake_tensor import (
     FakeTensor,
@@ -18,8 +19,10 @@ from torch._subclasses.fake_tensor import (
 from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     build_m_major_index,
 )
-from deepmd.execution.runtime.target import (
-    parameter_device,
+from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
+    generate_monomials,
+    lift_monomial_coefficients,
+    wigner_monomial_coefficients,
 )
 
 if TYPE_CHECKING:
@@ -91,48 +94,20 @@ def cached_wigner_runs(
     return store[lmax]
 
 
-def monomial_exponents(degree: int) -> torch.Tensor:
-    """Exponent tuples of every quaternion monomial of the given total degree.
-
-    Returns
-    -------
-    torch.Tensor
-        Exponents with shape (M, 4), int64.
-    """
-    from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
-        generate_monomials,
-    )
-
-    return torch.tensor(generate_monomials(4, degree), dtype=torch.long, device="cpu")
-
-
-def monomials(q: torch.Tensor, exps: torch.Tensor) -> torch.Tensor:
-    """Evaluate the monomial basis of quaternions, shape (E, M)."""
-    # The exponent table lives on the host. Determine the common degree
-    # there before transferring the indices to the fit device.
-    degree = int(exps.max())
-    exps = exps.to(q.device)
-    powers = q[:, :, None] ** torch.arange(degree + 1, device=q.device, dtype=q.dtype)
-    out = powers[:, 0, exps[:, 0]]
-    for i in range(1, 4):
-        out = out * powers[:, i, exps[:, i]]
-    return out
-
-
-def wigner_samples(lmax: int, n_monomials: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Evaluate the reference rotation on a reproducible FP64 fit sample."""
-    from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
-        WignerDCalculator,
-        quaternion_normalize,
-    )
-
-    generator = torch.Generator().manual_seed(2026)
-    n_fit = max(4 * n_monomials, 4096)
-    q = quaternion_normalize(
-        torch.randn(n_fit, 4, dtype=torch.float64, generator=generator, device="cpu")
-    ).to(parameter_device())
-    d_full, _ = WignerDCalculator(lmax, precision="float64")(q)
-    return q, d_full
+def _run_coefficients(lmax: int) -> np.ndarray:
+    """Select the structural entries before raising the polynomial degree."""
+    entries = list(wigner_entries(lmax))
+    coeff = np.zeros((len(entries), 1), dtype=np.float64)
+    for degree in range(lmax + 1):
+        if degree:
+            coeff = lift_monomial_coefficients(coeff, degree - 1)
+        block = wigner_monomial_coefficients(degree)
+        start = degree**2
+        width = 2 * degree + 1
+        for slot, (_, row, column) in enumerate(entries):
+            if start <= row < start + width:
+                coeff[slot] = block[(row - start) * width + column - start]
+    return coeff
 
 
 def wigner_run_tables(lmax: int, *, derivative: bool = False) -> WignerTables:
@@ -142,19 +117,16 @@ def wigner_run_tables(lmax: int, *, derivative: bool = False) -> WignerTables:
     Every entry of the packed block-diagonal run of degree ``l`` is a
     homogeneous polynomial of degree ``2 l`` in the quaternion; multiplying by
     powers of ``|q|^2 = 1`` lifts all entries onto the single degree
-    ``2 lmax`` monomial basis. The coefficients are fitted once per degree in
-    fp64 against the reference calculator (residual below 1e-11 across the
-    supported degrees), the derivative tables follow by exact exponent
-    manipulation, and the extension ambiguity off the unit sphere is
-    immaterial because the quaternion normalization upstream projects the
-    radial gradient component out.
+    ``2 lmax`` monomial basis. The derivative tables follow by exact exponent
+    manipulation. Quaternion normalization projects the radial component
+    out of the gradient.
 
     Parameters
     ----------
     lmax : int
         Maximum spherical-harmonic degree of the run.
     derivative : bool, default=False
-        Select the derivative of the same fit with respect to the quaternion.
+        Select the derivative of the run with respect to the quaternion.
 
     Returns
     -------
@@ -166,30 +138,25 @@ def wigner_run_tables(lmax: int, *, derivative: bool = False) -> WignerTables:
     cached = _RUN_TABLE_CACHE.get(lmax)
     if cached is not None:
         return cached[int(derivative)]
-    exps = monomial_exponents(2 * lmax)
-    dexps = monomial_exponents(2 * lmax - 1)
-    q, d_full = wigner_samples(lmax, exps.shape[0])
-    _, rows, columns = zip(*wigner_entries(lmax), strict=True)
-    run = d_full[:, rows, columns]
-    coeff = torch.linalg.lstsq(monomials(q, exps), run).solution.cpu()  # (M, NW)
+    exps = generate_monomials(4, 2 * lmax)
+    dexps = generate_monomials(4, 2 * lmax - 1)
+    index = {term: i for i, term in enumerate(dexps)}
+    coeff = _run_coefficients(lmax)
+    dcoeff = np.empty((len(coeff), 4, len(dexps)), dtype=np.float32)
+    for column, powers in enumerate(exps):
+        for axis, power in enumerate(powers):
+            if power:
+                lower = list(powers)
+                lower[axis] -= 1
+                dcoeff[:, axis, index[tuple(lower)]] = power * coeff[:, column]
 
-    index = {tuple(int(v) for v in e): i for i, e in enumerate(dexps)}
-    dcoeff = torch.zeros(
-        4, dexps.shape[0], run.shape[1], dtype=torch.float64, device="cpu"
+    forward = WignerTables(
+        torch.from_numpy(coeff.astype(np.float32)),
+        torch.tensor(exps, dtype=torch.int8, device="cpu"),
     )
-    for m, e in enumerate(exps):
-        e = [int(v) for v in e]
-        for i in range(4):
-            if e[i] > 0:
-                lower = list(e)
-                lower[i] -= 1
-                dcoeff[i, index[tuple(lower)]] += e[i] * coeff[m]
-
-    # The run coefficients are stored slot major so the in-kernel reduction
-    # over the basis reads each row contiguously.
-    forward = WignerTables(coeff.float().t().contiguous(), exps.to(torch.int8))
     backward = WignerTables(
-        dcoeff.float().permute(2, 0, 1).contiguous(), dexps.to(torch.int8)
+        torch.from_numpy(dcoeff),
+        torch.tensor(dexps, dtype=torch.int8, device="cpu").reshape(-1, 4),
     )
     if forward.cacheable and backward.cacheable:
         _RUN_TABLE_CACHE[lmax] = forward, backward

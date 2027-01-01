@@ -43,8 +43,12 @@ from deepmd.execution.runtime.env import (
 from deepmd.infer.session.torch import (
     InferenceSession,
 )
+from deepmd.metrics.reduction import (
+    MetricTotal,
+)
 from deepmd.train.progress.checkpoint import (
     TrainingSource,
+    optimizer_parameters,
 )
 from deepmd.train.run import (
     Trainer,
@@ -66,18 +70,19 @@ from ...cases.models.energy import (
 from ...cases.paths import (
     SYNTHETIC_THREE_TYPE_TABLE,
 )
-from ...cases.training.config import (
-    _create_small_system,
-    _make_config,
-)
-from ..support.stat_file import (
-    assert_energy_stat_cache_round_trip,
-)
-from .compiled import (
+from ...cases.training.compiled import (
     assert_compiled_predictions_match,
     assert_compiled_training_matches_eager,
     compare_training_step,
     paired_trainers,
+)
+from ...cases.training.config import (
+    _create_small_system,
+    _make_config,
+    se_a_water_model,
+)
+from ..support.stat_file import (
+    assert_energy_stat_cache_round_trip,
 )
 
 _DESCRIPTOR_DPA1_NO_ATTN = {
@@ -159,10 +164,33 @@ def test_property_resume_with_omitted_distinguish_types(
     stored_state["_extra_state"]["model_params"]["fitting_net"].pop("distinguish_types")
     stored_path = tmp_path / "without_distinguish_types.pt"
     torch.save(
-        {"model": stored_state, "optimizer": optimizer.state_dict()}, stored_path
+        {
+            "model": stored_state,
+            "optimizer": optimizer.state_dict(),
+            "optimizer_parameters": optimizer_parameters(source),
+        },
+        stored_path,
     )
 
     record = TrainingSource.load(**{resume_kind: str(stored_path)})
+    if resume_kind == "init_model":
+        # Named and unnamed Default share weight paths and the same legacy
+        # statistics convention when neither input declares the mode.
+        named = _make_config()
+        branch = copy.deepcopy(config["model"])
+        del branch["fitting_net"]["distinguish_types"]
+        named["model"] = {"model_dict": {"Default": branch}}
+        del named["loss"]
+        named["loss_dict"] = {"Default": {"type": "property"}}
+        training = named["training"]
+        training["data_dict"] = {
+            "Default": {
+                key: training.pop(key) for key in ("training_data", "validation_data")
+            }
+        }
+        resolved, _ = resolve_training(named, record)
+        branch = resolved["model"]["model_dict"]["Default"]
+        assert branch["fitting_net"]["distinguish_types"] is False
     trainer = Trainer(*resolve_training(config, record))
     expected_train_infos = (
         saved_train_infos if resume_kind == "restart_model" else {"lr": 0, "step": 0}
@@ -432,6 +460,7 @@ def test_zero_start_warmup(
 
 
 def test_invalid_training_options(water: dict) -> None:
+    water["model"] = se_a_water_model()
     config, _ = resolve_training(water)
     config["training"]["neighbor_graph_method"] = "nv"
     with pytest.raises(ValueError, match="full-neighborhood model"):
@@ -464,8 +493,8 @@ def test_ema_full_validation_selects_its_own_best(water: dict) -> None:
         def __init__(self, *metrics: float) -> None:
             self.metrics = iter(metrics)
 
-        def __iter__(self) -> Iterator[dict[str, tuple[float, float]]]:
-            yield {"mae_e_per_atom": (next(self.metrics), 1.0)}
+        def __iter__(self) -> Iterator[dict[str, MetricTotal]]:
+            yield {"mae_e_per_atom": MetricTotal(next(self.metrics), 1.0)}
 
     trainer.full_validator.batches = Batches(1.0, 3.0)
     trainer.ema_full_validator.batches = Batches(2.0, 0.5)
@@ -638,6 +667,7 @@ def test_compiled_bridge_records_contacts(water: dict) -> None:
 
 def test_compiled_zbl(water: dict) -> None:
     """Compiled switching derivatives and continuation use the archived table."""
+    water["model"] = se_a_water_model()
     table = Path("water.table")
     table.write_bytes(Path(SYNTHETIC_THREE_TYPE_TABLE).read_bytes())
     water["model"].update(
@@ -676,6 +706,7 @@ def test_compiled_zbl(water: dict) -> None:
 
 def test_compiled_silu_validation(water: dict) -> None:
     """Validation preserves SiLU energy derivatives without retaining gradients."""
+    water["model"] = se_a_water_model()
     water["loss"].update(start_pref_v=1.0, limit_pref_v=1.0)
     water["model"]["descriptor"]["activation_function"] = "silu"
     water["model"]["fitting_net"]["activation_function"] = "silu"
@@ -790,6 +821,7 @@ def test_bridge_filter_is_opt_in(water: dict) -> None:
 
 def test_bounded_neighbors_persist_across_restart(water: dict) -> None:
     """Automatic search honors the explicit limit recorded by a bounded descriptor."""
+    water["model"] = se_a_water_model()
     water["model"]["descriptor"] = copy.deepcopy(_DESCRIPTOR_DPA1_NO_ATTN)
     config, _ = resolve_training(water)
     with patch(
@@ -800,8 +832,8 @@ def test_bounded_neighbors_persist_across_restart(water: dict) -> None:
     task = trainer.tasks["Default"]
     assert task.model.neighbor_graph_method == "dense"
     descriptor = task.model.atomic_model.descriptor
-    assert descriptor.uses_graph_lower()
-    descriptor.disable_graph_lower()
+    assert descriptor.uses_full_neighbors()
+    descriptor.select_ranked_neighbors()
     trainer.run()
 
     config["training"].update(numb_steps=2, save_freq=2)
@@ -809,7 +841,7 @@ def test_bounded_neighbors_persist_across_restart(water: dict) -> None:
         *resolve_training(config, TrainingSource.load(restart_model="model.ckpt.pt"))
     )
     model = resumed.tasks["Default"].model
-    assert not model.atomic_model.descriptor.uses_graph_lower()
+    assert not model.atomic_model.descriptor.uses_full_neighbors()
     assert model.neighbor_graph_method == "auto"
     resumed.run()
     assert Path("model.ckpt-2.pt").is_file()
@@ -894,6 +926,7 @@ def test_checkpoint_retention_and_ema_restart(water: dict) -> None:
 
 def test_compiled_restart(water: dict) -> None:
     """Resume eager weights with compilation, reload the result and continue."""
+    water["model"] = se_a_water_model()
     water["training"].update(numb_steps=3, disp_freq=1, save_freq=1)
     config, _ = resolve_training(water)
     reference = copy.deepcopy(config)
@@ -950,6 +983,7 @@ def test_diverged_interval_is_not_checkpointed(water: dict) -> None:
 @pytest.mark.parametrize("descriptor", ["se_e2_a", "dpa1"])
 def test_compiled_batch_shapes(water: dict, descriptor: str) -> None:
     """Reuse one executor cache entry across changes of frame, node and edge count."""
+    water["model"] = se_a_water_model()
     _create_small_system("small")
     training = water["training"]["training_data"]
     training["systems"].append("small")
@@ -975,6 +1009,7 @@ def test_compiled_batch_shapes(water: dict, descriptor: str) -> None:
 
 def test_compiled_varying_nframes_with_params(water: dict) -> None:
     """Frame and atom feature widths must stay fixed when batch sizes equal them."""
+    water["model"] = se_a_water_model()
     from ...cases.training.multitask import (
         _generate_random_data_dir,
     )
@@ -1007,6 +1042,7 @@ def test_compiled_varying_nframes_with_params(water: dict) -> None:
 def test_compile_warns_dpa1_with_attention(
     water: dict, caplog: pytest.LogCaptureFixture
 ) -> None:
+    water["model"] = se_a_water_model()
     water["model"]["descriptor"] = {**_DESCRIPTOR_DPA1_NO_ATTN, "attn_layer": 2}
     water["training"]["enable_compile"] = True
     config, _ = resolve_training(water)

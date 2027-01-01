@@ -40,6 +40,7 @@ from deepmd.execution.vacuum import (
 class BaseAtomicModel(Module, dp.BaseAtomicModel, registry=dp.BaseAtomicModel):
     """Evaluate masked and calibrated atomic predictions on a neighbor graph."""
 
+    calibration_buffers = ("out_bias", "out_std")
     _atom_exclusions_cls = AtomExclusions
     _pair_exclusions_cls = PairExclusions
     forward = dp.BaseAtomicModel.forward_common_atomic_graph

@@ -193,13 +193,18 @@ class TestDpa1GraphLower:
         positions[0, :3], positions[1, -3:] = coord[0], coord[0]
         types[0, :3], types[1, -3:] = atype[0], atype[0]
         coord, atype = positions, types
-        for positions in (coord, coord * 1.3):
-            expected = forward_graph(model, positions, atype, compute_hessian=True)[
+        for positions, labels in (
+            (coord, atype),
+            (coord[:, :0], atype[:, :0]),
+            (coord, atype.new_full(atype.shape, -1)),
+            (coord * 1.3, atype),
+        ):
+            expected = forward_graph(model, positions, labels, compute_hessian=True)[
                 "hessian"
             ]
             with torch.inference_mode():
                 actual = forward_graph(
-                    model, positions, atype, compute_hessian=True, executor=runner
+                    model, positions, labels, compute_hessian=True, executor=runner
                 )["hessian"]
             assert len(runner._graphs) == 1
             torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
@@ -223,7 +228,7 @@ class TestDpa1GraphLower:
             full = model(self.coord, self.atype, box=self.cell)
         assert vacancies == [None]
         _assert_full_neighbors(model, self.coord, self.atype, self.cell, full)
-        model.get_descriptor().disable_graph_lower()
+        model.get_descriptor().select_ranked_neighbors()
         with attention.register_forward_pre_hook(capture):
             bounded = model(self.coord, self.atype, box=self.cell)
         assert len(vacancies) == 2 and (vacancies[1] > 0).any()
@@ -267,7 +272,7 @@ class TestDpa1GraphLower:
             seed=GLOBAL_SEED,
             **options,
         ).to(self.device)
-        descriptor.disable_graph_lower()
+        descriptor.select_ranked_neighbors()
         if options["attn_layer"]:
             # Type-only attention reads distinct normalized vacancies.
             template, _ = descriptor.get_stat_mean_and_stddev()
@@ -328,6 +333,8 @@ def test_graph_forward_aparam_flattened_frames(training: bool) -> None:
     ).reshape(nframes, nloc, nda)
     kwargs = {"box": box, "do_atomic_virial": True}
     ref = model(coord, atype, aparam=aparam, **kwargs)
+    with pytest.raises(ValueError, match="aparam"):
+        model(coord, atype, aparam=aparam.transpose(0, 1), **kwargs)
     out = model(coord, atype, aparam=aparam.reshape(nframes, nloc * nda), **kwargs)
     for key in ("atom_energy", "energy", "force", "virial", "atom_virial"):
         assert torch.isfinite(out[key]).all()

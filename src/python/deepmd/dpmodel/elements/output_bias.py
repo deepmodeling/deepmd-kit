@@ -206,11 +206,15 @@ def canonical_bias(
             if entry is None:
                 values.append(None)
                 continue
-            if any(
-                isinstance(v, (bool, np.bool_))
-                for v in np.asarray(entry, dtype=object).flat
-            ):
-                raise ValueError(f"Boolean preset value {entry!r} for output {key!r}.")
+            for number in np.asarray(entry, dtype=object).flat:
+                if isinstance(number, (bool, np.bool_)):
+                    raise ValueError(
+                        f"Boolean preset value {entry!r} for output {key!r}."
+                    )
+                if isinstance(number, (complex, np.complexfloating)):
+                    raise ValueError(
+                        f"Complex preset value {entry!r} for output {key!r}."
+                    )
             try:
                 value = np.atleast_1d(np.array(entry, dtype=np.float64))
             except (TypeError, ValueError) as err:

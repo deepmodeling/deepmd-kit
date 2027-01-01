@@ -26,6 +26,9 @@ from deepmd.dpmodel.nn.unimol import (
     TransformerEncoderWithPair,
     coord_update,
 )
+from deepmd.dpmodel.precision import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
 from deepmd.execution.bindings.unimol import (
     apply_unimol_backbone,
 )
@@ -225,6 +228,20 @@ class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
         ):
             np.testing.assert_array_equal(actual, expected)
 
+    def test_normalization_layout(self) -> None:
+        enc = self.build_encoder()
+        record = enc.serialize()
+        record["final_head_layer_norm"] = None
+        with self.assertRaisesRegex(ValueError, "no_final_head_layer_norm"):
+            TransformerEncoderWithPair.deserialize(record)
+        for name in ("emb_layer_norm", "final_layer_norm", "final_head_layer_norm"):
+            record = enc.serialize()
+            weights = record[name]["@variables"]
+            for key in ("w", "b"):
+                weights[key] = weights[key][:1]
+            with self.assertRaisesRegex(ValueError, "width"):
+                TransformerEncoderWithPair.deserialize(record)
+
     def test_encoder_matches_upstream_in_fp64(self) -> None:
         enc = self.build_encoder()
         emb = self.golden["small_fp64/enc_in/emb"].astype(np.float64)
@@ -249,13 +266,13 @@ class TestUniMolEncoder(UniMolGoldenMixin, unittest.TestCase):
             atol=1e-10,
         )
         np.testing.assert_allclose(
-            float(x_norm),
+            float(x_norm.mean()),
             float(self.golden["small_fp64/enc_out/x_norm"]),
             rtol=1e-6,
             atol=1e-8,
         )
         np.testing.assert_allclose(
-            float(delta_norm),
+            float(delta_norm.mean()),
             float(self.golden["small_fp64/enc_out/delta_pair_norm"]),
             rtol=1e-6,
             atol=1e-8,
@@ -307,12 +324,14 @@ class TestUniMolNormRegularisers(unittest.TestCase):
         value = np.array([[1.0, 2.0, 99.0], [4.0, 99.0, 99.0]])
         mask = np.array([[1.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
         # Per row: 1.5 and 4.0, then the mean over rows.
-        np.testing.assert_allclose(float(masked_mean(mask, value)), 2.75, atol=1e-12)
+        per_frame = masked_mean(mask, value)
+        np.testing.assert_allclose(per_frame, [1.5, 4.0], atol=1e-10)
+        np.testing.assert_allclose(float(per_frame.mean()), 2.75, atol=1e-12)
         # An all-padding row returns zero rather than dividing by zero, which
         # is what upstream's epsilon in the denominator is for.
         empty = masked_mean(np.zeros((1, 3)), np.ones((1, 3)))
-        self.assertTrue(np.isfinite(float(empty)))
-        np.testing.assert_allclose(float(empty), 0.0, atol=1e-6)
+        self.assertTrue(np.isfinite(empty).all())
+        np.testing.assert_allclose(empty, [0.0], atol=1e-6)
 
 
 class TestUniMolHeads(UniMolGoldenMixin, unittest.TestCase):
@@ -360,6 +379,28 @@ class TestUniMolHeads(UniMolGoldenMixin, unittest.TestCase):
             rtol=1e-11,
             atol=1e-11,
         )
+
+
+def test_half_precision_centroid_translation() -> None:
+    """Representable centroids can have sums outside the half-precision range."""
+    descriptor = DescrptUniMol(
+        ["O"],
+        encoder_layers=2,
+        encoder_embed_dim=8,
+        encoder_ffn_embed_dim=8,
+        encoder_attention_heads=2,
+        gaussian_kernels=8,
+        precision="float16",
+        seed=17,
+    )
+    coord = np.indices((5, 5, 4)).reshape(3, -1).T.astype(np.float64)
+    coord = np.vstack([coord, np.zeros(3)])[None]
+    types = np.zeros((1, 101), dtype=np.int64)
+    types[0, -1] = -1
+    with np.errstate(over="raise", invalid="raise"):
+        expected = descriptor.forward_tokens(coord, types)["node_ebd"]
+        shifted = descriptor.forward_tokens(coord + 1000.0, types)["node_ebd"]
+    np.testing.assert_array_equal(shifted, expected)
 
 
 class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
@@ -418,6 +459,24 @@ class TestUniMolDescriptor(UniMolGoldenMixin, unittest.TestCase):
         lonely = np.full_like(nlist[:, :1, :], -1)
         with self.assertRaisesRegex(ValueError, "two real atoms"):
             desc.forward_tokens(coord[:, :1], atype[:, :1], lonely)
+
+    def test_bfloat16_features(self) -> None:
+        desc = DescrptUniMol(
+            type_map=["O", "H"],
+            encoder_layers=1,
+            encoder_embed_dim=8,
+            encoder_ffn_embed_dim=8,
+            encoder_attention_heads=2,
+            precision="bfloat16",
+            seed=2,
+        )
+        coord = np.array([[[0, 0, 0], [1, 0, 0]]], dtype=GLOBAL_NP_FLOAT_PRECISION)
+        out = desc.forward_tokens(coord, np.array([[0, 1]]))
+        for key in ("node_ebd", "pair_rep", "delta_pair_rep"):
+            self.assertEqual(out[key].dtype, coord.dtype)
+            self.assertTrue(np.isfinite(out[key]).all())
+        for key in ("x_norm", "delta_pair_norm"):
+            self.assertEqual(out[key].dtype, np.float32)
 
     def test_serialize_round_trip(self) -> None:
         desc = self.build_descriptor()
@@ -543,20 +602,44 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
             "delta_pair_norm": np.zeros((nf, nloc, 1)),
             "mask": mask,
         }
+        # Direct callers may compact all non-padding logits before filtering frames.
+        compact = {
+            **pred,
+            "token_logits": pred["token_logits"][labels["unimol_token_target"] != 0],
+        }
+        gathered, _ = UniMolLoss()(
+            1.0, 0, compact, {**labels, "frame_mask": np.arange(nf) == 0}
+        )
+        expected, _ = UniMolLoss()(
+            1.0,
+            0,
+            {k: v[:1] for k, v in pred.items()},
+            {k: v[:1] for k, v in labels.items()},
+        )
+        np.testing.assert_allclose(gathered, expected)
+        extra = np.concatenate([compact["token_logits"], compact["token_logits"][:1]])
+        with self.assertRaisesRegex(ValueError, "token_logits"):
+            UniMolLoss()(1.0, 0, {**pred, "token_logits": extra}, labels)
         explicit, _ = UniMolLoss()(1.0, 0, pred, labels)
         self.assertTrue(np.isfinite(explicit))
         labels["unimol_token_target"][mask == 0] = -1
         labels["unimol_coord_target"][mask == 0] = np.nan
         pred["x_norm"][mask == 0] = np.nan
-        derived, _ = UniMolLoss()(
-            1.0,
-            0,
-            pred,
-            {
-                k: v
-                for k, v in labels.items()
-                if k not in ("unimol_dist_target", "unimol_token_mask")
-            },
-        )
+        targets = {
+            k: v
+            for k, v in labels.items()
+            if k not in ("unimol_dist_target", "unimol_token_mask")
+        }
+        derived, _ = UniMolLoss()(1.0, 0, pred, targets)
         # The upstream distances are stored in float32 before comparison.
         np.testing.assert_allclose(float(derived), float(explicit), rtol=1e-7)
+
+        # The last column holds EOS for the longest molecule and padding
+        # for every shorter molecule.
+        short = {**pred, "pair_dist": pred["pair_dist"][..., :-1]}
+        with self.assertRaisesRegex(ValueError, "pair_dist"):
+            UniMolLoss()(1.0, 0, short, targets)
+        targets["frame_mask"] = self.n_real < nloc
+        expected, _ = UniMolLoss()(1.0, 0, pred, targets)
+        actual, _ = UniMolLoss()(1.0, 0, short, targets)
+        np.testing.assert_allclose(actual, expected)

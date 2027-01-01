@@ -15,59 +15,15 @@ from typing import (
 )
 
 from deepmd.dpmodel.charge_state import (
-    CHARGE_STATE_WIDTH,
     charge_state_values,
     validate_charge_states,
 )
 
 if TYPE_CHECKING:
-    import numpy as np
     import torch
     from torch._inductor.package import (
         AOTICompiledModel,
     )
-
-
-def charge_states(charge_spin: Any, width: int) -> np.ndarray:
-    """Check the model's declared width and validate its frame conditions."""
-    if width != CHARGE_STATE_WIDTH:
-        raise ValueError(
-            f"Expected charge states of width {CHARGE_STATE_WIDTH}, got {width}"
-        )
-    return validate_charge_states(charge_spin)
-
-
-def charge_states_per_frame(
-    charge_spin: Any, nframes: int, dim_chg_spin: int
-) -> np.ndarray:
-    """Read a requested condition as one validated state per frame.
-
-    Parameters
-    ----------
-    charge_spin : Any
-        Requested condition, holding one state for each frame.
-    nframes : int
-        Number of frames the forward covers.
-    dim_chg_spin : int
-        Number of values in one charge state.
-
-    Returns
-    -------
-    np.ndarray
-        The requested states with shape ``(nframes, dim_chg_spin)``.
-
-    Raises
-    ------
-    ValueError
-        If the request does not hold exactly one valid state per frame.
-    """
-    states = charge_states(charge_spin, dim_chg_spin)
-    if states.shape[0] != nframes:
-        raise ValueError(
-            f"charge_spin must hold one charge state per frame: expected "
-            f"{nframes} states of width {dim_chg_spin}, got {states.shape[0]}."
-        )
-    return states
 
 
 def single_charge_state(
@@ -83,9 +39,11 @@ def single_charge_state(
     Parameters
     ----------
     charge_spin : Any
-        Requested condition, of any shape holding a whole number of states.
+        One shared pair or one identical pair per frame, optionally flattened.
     width : int
         Number of values in one charge state.
+    nframes : int
+        Number of frames sharing the folded tables.
 
     Returns
     -------
@@ -98,7 +56,7 @@ def single_charge_state(
         If the request does not hold at least one valid state, or holds
         several states that are not all equal.
     """
-    states = charge_states(charge_spin, width)
+    states = validate_charge_states(charge_spin, width=width)
     if len(states) not in (1, nframes):
         raise ValueError(
             f"Expected one shared charge_spin pair or {nframes} pairs, got {len(states)}."

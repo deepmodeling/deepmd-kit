@@ -8,14 +8,14 @@ from collections.abc import (
 import torch
 
 from deepmd.dpmodel.descriptor import dpa4c_nn as reference
-from deepmd.dpmodel.descriptor.dpa4_nn.mlp import SwiGLUMLP as SwiGLUMLPDP
+from deepmd.dpmodel.descriptor.dpa4c_nn.mlp import SwiGLUMLP as SwiGLUMLPDP
 from deepmd.execution.layers.module import (
     Module,
 )
-
-from .dpa4_nn.activation import (
+from deepmd.execution.layers.network import (
     SwiGLU,
 )
+
 from .type_tables import (
     SeZMTypeEmbedding,
 )

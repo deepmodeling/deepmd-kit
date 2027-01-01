@@ -31,10 +31,8 @@ from __future__ import (
 import dataclasses
 
 from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
-    get_so3_dim_of_lmax,
-)
-from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     compact_degree_kernel_size,
+    get_so3_dim_of_lmax,
 )
 from deepmd.execution.kernels.dpa4.wigner_tables import (
     wigner_entries,

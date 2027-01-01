@@ -12,6 +12,9 @@ from deepmd.dpmodel.atomic_model import (
 from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
+from deepmd.dpmodel.descriptor.hybrid import (
+    DescrptHybrid,
+)
 from deepmd.dpmodel.fitting.dpa4_ener import (
     SeZMEnergyFittingNet,
 )
@@ -171,12 +174,12 @@ def test_call_graph_exclude_types_matches_dense() -> None:
 
 def test_capability_flags() -> None:
     dd = make_descriptor()
-    assert dd.requires_full_neighbor_list()
-    assert dd.uses_graph_lower() is True
+    assert dd.requires_full_neighbors()
+    assert dd.uses_full_neighbors() is True
     assert dd.graph_type_embedding_table() is None
     with pytest.raises(NotImplementedError, match="full neighbor list"):
-        dd.disable_graph_lower()
-    assert dd.uses_graph_lower()
+        dd.select_ranked_neighbors()
+    assert dd.uses_full_neighbors()
     for count, seed, exchange in (
         (0, True, False),
         (1, False, False),
@@ -188,11 +191,25 @@ def test_capability_flags() -> None:
         assert descriptor.has_message_passing_across_ranks() is exchange
 
 
-def test_supports_native_spin_capability_gate() -> None:
-    """The atomic model inherits both spin capabilities from DPA4."""
-    dd = make_descriptor()
-    assert dd.supports_native_spin() is True
-    assert dd.supports_charge_spin() is True
+def test_unnamed_types_use_the_hybrid_element_order() -> None:
+    order = ["O", "H", "C"]
+    hybrid = DescrptHybrid(list=[make_descriptor(), make_descriptor(type_map=order)])
+    assert hybrid.get_type_map() == order
+    with pytest.raises(ValueError, match="type_map"):
+        make_descriptor(type_map=[])
+
+
+@pytest.mark.parametrize("magnetic", [False, True])
+@pytest.mark.parametrize("charged", [False, True])
+def test_descriptor_conditions(magnetic: bool, charged: bool) -> None:
+    """Per-node moments and frame conditions are independent model inputs."""
+    dd = make_descriptor(
+        use_spin=[True, False, True] if magnetic else None,
+        add_chg_spin_ebd=charged,
+    )
+    assert dd.accepts_native_spin
+    assert dd.supports_native_spin() is magnetic
+    assert dd.supports_charge_spin() is charged
     ft = SeZMEnergyFittingNet(
         ntypes=3,
         dim_descrpt=dd.get_dim_out(),
@@ -201,8 +218,9 @@ def test_supports_native_spin_capability_gate() -> None:
         seed=5,
     )
     dpa4_model = DPAtomicModel(dd, ft, type_map=["A", "B", "C"])
-    assert dpa4_model.supports_native_spin() is True
-    assert dpa4_model.supports_charge_spin is True
+    assert dpa4_model.supports_native_spin() is magnetic
+    assert dpa4_model.add_spin_ebd is magnetic
+    assert dpa4_model.supports_charge_spin is charged
 
 
 def make_bridging_descriptor() -> DescrptDPA4:

@@ -231,7 +231,7 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
     config["descriptor"]["sel"] = 1
     model = get_model(config).eval()
     if descriptor == "dpa4":
-        from ..support.torch_module import (
+        from ..support.dpa4_parity import (
             message_sensitive_descriptor,
         )
 
@@ -252,7 +252,7 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
     # All four atoms have three neighbors inside the cutoff.
     coord, atype, _, _ = four_atom_spin_inputs()
     if bounded:
-        model.get_descriptor().disable_graph_lower()
+        model.get_descriptor().select_ranked_neighbors()
     expected = model.cpu()(torch.from_numpy(coord), torch.from_numpy(atype))
     isolated = model(torch.from_numpy(coord * 20), torch.from_numpy(atype))
     for name in ("property", "atom_property"):

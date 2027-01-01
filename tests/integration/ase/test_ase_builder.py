@@ -99,6 +99,15 @@ def test_virtual_atoms_and_exclusions(backend: str) -> None:
 
 def test_empty_graphs() -> None:
     """Empty frames preserve valid CSR pointers and packed node offsets."""
+    images = ase_image_edges(
+        NewPrimitiveNeighborList(1.0),
+        np.empty((0, 4, 3)),
+        np.empty((0, 4), dtype=int),
+        None,
+        1.0,
+    )
+    assert images.images.shape == images.centers.shape == (0, 3)
+    assert images.src.shape == images.dst.shape == (0,)
     for packed in (False, True):
         shape = (0,) if packed else (2, 0)
         graph = build_neighbor_graph_ase(
@@ -184,6 +193,17 @@ def test_ase_reuses_complete_neighborhoods() -> None:
     types = np.array([0, -1, 0])
     nl.update(np.zeros(3, dtype=bool), np.zeros((3, 3)), coords)
     np.testing.assert_array_equal(neighbors(nl, coords, types), [[0, 2], [2, 0]])
+
+    # A nonfinite placeholder must not hide the real pair's displacement
+    # or pin the owner IDs to the columns used for the previous search.
+    coords[:, 0] = [np.nan, 0, 4]
+    types = np.array([-1, 0, 0])
+    assert neighbors(nl, coords, types).shape == (2, 0)
+    coords[:, 0] = [0, 0, 0.5]
+    np.testing.assert_array_equal(neighbors(nl, coords, types), [[1, 2], [2, 1]])
+    types = np.array([0, -1, 0])
+    np.testing.assert_array_equal(neighbors(nl, coords, types), [[0, 2], [2, 0]])
+    assert neighbors(nl, coords, np.full(3, -1)).shape == (2, 0)
 
     # Both atoms can move within the skin and close a gap larger than it.
     pair = np.array([[0.0, 0, 0], [2.4, 0, 0]])

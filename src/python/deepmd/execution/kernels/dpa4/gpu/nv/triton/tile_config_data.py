@@ -363,7 +363,7 @@ BUILTIN_TILE_CONFIGS: dict[
             (96, 4): None,
             (96, 5): None,
             (96, 6): None,
-            (128, 1): (16, 8, 1),
+            (128, 1): None,
             (128, 2): None,
             (128, 3): None,
             (128, 4): None,

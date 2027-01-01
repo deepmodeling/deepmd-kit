@@ -72,7 +72,7 @@ from .se import (
 )
 from .se_angular import (
     AngularRows,
-    angular_dot,
+    angular_matrix,
     angular_pairs,
     angular_rows,
     has_angular_mean,
@@ -113,9 +113,9 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
     Parameters
     ----------
     rcut : float
-        The cut-off radius.
+        Cutoff radius in Å.
     rcut_smth : float
-        Where to start smoothing.
+        Distance in Å at which the cutoff switch starts to decrease.
     sel : list[int] or int
         One limit shared by all atom types, equal to the sum for a list.
     ntypes : int
@@ -133,7 +133,7 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
     precision : str, optional
         The precision of the embedding net parameters.
     resnet_dt : bool, optional
-        Time-step `dt` in the resnet construction.
+        Include a per-channel residual scale for equal or doubled widths.
     exclude_types : list[tuple[int, int]], optional
         Excluded pairs retain their slots with zero normalized rows.
     env_protection : float, optional
@@ -145,6 +145,8 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
     trainable : bool, optional
         If the parameters are trainable.
     """
+
+    _angular_matrix = staticmethod(angular_matrix)
 
     def __init__(
         self,
@@ -254,6 +256,10 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
         The pair sum has shape (N, dim_out).
         """
         xp = array_api_compat.array_namespace(atype)
+        keep = None
+        if self.emask.excluded_pair_count:
+            edge_keep = self.emask.edge_keep_mask(graph.edge_index, atype)
+            keep = xp.astype(xp_take_rows(edge_keep, slots.edges), xp.bool)
         geometry = slot_env_mat(
             graph,
             atype,
@@ -265,12 +271,9 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
             self.rcut_smth,
             self.env_protection,
             precision=self.precision,
+            keep=keep,
         )
         src = xp_take_rows(graph.edge_index[0, :], slots.edges)
-        keep = None
-        if self.emask.get_exclude_types():
-            edges = xp.stack([src, geometry.dst], axis=0)
-            keep = xp.astype(self.emask.edge_keep_mask(edges, atype), xp.bool)
         rows = angular_rows(
             geometry.dst,
             slots.count,
@@ -328,22 +331,23 @@ class DescrptBlockSeTTebd(TypeEmbeddingBlock):
     ) -> tuple[Array, None, None, None, Array]:
         xp = array_api_compat.array_namespace(nlist, coord_ext, atype_ext)
         # nf x nloc x nnei x 4
+        keep = xp.astype(self.emask(nlist, atype_ext), xp.bool)
         dmatrix, _, sw = self.env_mat(
             coord_ext,
             atype_ext,
             nlist,
             self.mean[...],
             self.stddev[...],
+            keep=keep if self.emask.excluded_pair_count else None,
         )
         nf, nloc, nnei, _ = dmatrix.shape
-        keep = xp.astype(self.emask(nlist, atype_ext), xp.bool)
         valid = keep & (nlist != -1)
         sw = xp.where(valid[..., None], sw, xp.zeros_like(sw))
         sw = xp.reshape(sw, (nf * nloc, nnei, 1))
         directions = dmatrix[..., 1:] * xp.astype(keep[..., None], dmatrix.dtype)
         directions = xp.reshape(directions, (nf * nloc, nnei, 3))
         # The ordered square of a mixed neighborhood includes its diagonal.
-        dot = angular_dot(directions[:, :, None, :], directions[:, None, :, :])
+        dot = self._angular_matrix(directions, directions)
         neighbor = self._slot_type_inputs(nlist, valid, atype_ext, atype_embd_ext)
         if self.tebd_input_mode == "concat":
             shape = (nf * nloc, nnei, nnei, self.tebd_dim)
@@ -420,9 +424,9 @@ class DescrptSeTTebd(BaseDescriptor):
     Parameters
     ----------
     rcut
-            The cut-off radius
+            Cutoff radius in Å.
     rcut_smth
-            From where the environment matrix should be smoothed
+            Distance in Å at which the cutoff switch starts to decrease.
     sel : list[int] or int
             Mixed neighbor capacity. A list contributes its sum across types.
     ntypes : int
@@ -434,8 +438,8 @@ class DescrptSeTTebd(BaseDescriptor):
     tebd_input_mode : str
             Combine type embeddings by ``concat`` or ``strip`` as defined above.
     resnet_dt
-            Time-step `dt` in the resnet construction:
-            y = x + dt * \phi (Wx + b)
+            Include a per-channel residual scale when the layer width is
+            unchanged or doubled. The scale follows ``trainable``.
     set_davg_zero
             Set the shift of embedding net input to zero.
     activation_function
@@ -453,7 +457,7 @@ class DescrptSeTTebd(BaseDescriptor):
     type_map: list[str], Optional
             Element names in type-map order.
     concat_output_tebd: bool
-            Whether to concat type embedding at the output of the descriptor.
+            Append the central atom's type embedding to the invariant features.
     use_econf_tebd: bool, Optional
             Whether to use electronic configuration type embedding.
     use_tebd_bias : bool, Optional
@@ -468,7 +472,9 @@ class DescrptSeTTebd(BaseDescriptor):
     _type_embedding_cls = TypeEmbedNet
     _tabulate_points = staticmethod(tabulate_points)
 
-    uses_neighbor_slots = True
+    def supports_ranked_neighbors(self) -> bool:
+        """Evaluate a distance-ranked mixed neighborhood."""
+        return True
 
     def __init__(
         self,

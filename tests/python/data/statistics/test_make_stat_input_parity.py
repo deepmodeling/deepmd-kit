@@ -200,18 +200,21 @@ def sparse_sources(tmp_path: Path) -> tuple[str, str, str]:
 
 
 def _datasets(
-    paths: tuple[str, str, str], labels: list[DataRequirementItem]
+    paths: tuple[str, str, str], labels: list[DataRequirementItem], batch_size: int = 2
 ) -> GroupedDataSystem:
     types = ["O", "H"]
-    sources = [DeepmdDataSystem([path], 2, type_map=types) for path in paths[:2]]
-    sources.append(LmdbDataSystem(paths[2], types, 2, num_workers=0, seed=4))
+    sources = [
+        DeepmdDataSystem([path], batch_size, type_map=types) for path in paths[:2]
+    ]
+    sources.append(LmdbDataSystem(paths[2], types, batch_size, num_workers=0, seed=4))
     group = GroupedDataSystem(sources, [0.1, 0.6, 0.3], seed=8)
     group.add_data_requirements(labels)
     return group
 
 
+@pytest.mark.parametrize("batch_size", [1, 2, 3])
 def test_cached_energy_label_sources(
-    tmp_path: Path, sparse_sources: tuple[str, str, str]
+    tmp_path: Path, sparse_sources: tuple[str, str, str], batch_size: int
 ) -> None:
     """The same dataset supports distinct frame and atomic calibrations."""
     force = DataRequirementItem("force", 3, atomic=True)
@@ -220,9 +223,10 @@ def test_cached_energy_label_sources(
     for fields, expected, scale in (
         ([force, energy], [2, 2], 4),
         ([force, atomic], [4, 0], 2),
+        ([force, energy, atomic], [4, 0], 2),
         ([force], [], None),
     ):
-        with closing(_datasets(sparse_sources, fields)) as group:
+        with closing(_datasets(sparse_sources, fields, batch_size)) as group:
             for i, data in enumerate((*group.children, group)):
                 target = tmp_path / f"cache-{i}"
                 target.mkdir(exist_ok=True)
@@ -271,12 +275,12 @@ def test_sparse_sample_weights_and_training_progress(
         before = collect_training_data_progress({"training": group})
         for data in (*group.children, group):
             systems = 3 if data is group else 1
-            limited = make_stat_input(data, 1, one_pass=True)
+            limited = make_stat_input(data, 1)
             with pytest.raises(
                 RuntimeError, match="No available labels for output 'energy'"
             ):
                 compute_output_stats(limited, 2, "energy")
-            sample = make_stat_input(data, 1)
+            sample = make_stat_sampler(data, 1, labels=labels)()
             assert len(sample) == systems
             for row in sample:
                 np.testing.assert_array_equal(row["coord"].reshape(2, -1)[:, 0], [0, 1])

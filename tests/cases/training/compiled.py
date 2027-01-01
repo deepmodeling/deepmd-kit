@@ -15,6 +15,9 @@ from copy import (
 from typing import (
     TYPE_CHECKING,
 )
+from unittest.mock import (
+    patch,
+)
 
 import torch
 
@@ -31,6 +34,10 @@ from deepmd.train.workflow import (
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
+    )
+
+    from deepmd.train.tasks import (
+        TrainingTask,
     )
 
 
@@ -51,6 +58,19 @@ def paired_trainers(
             assert all(task.executor is None for task in eager.tasks.values())
             assert all(not task.executor._graphs for task in compiled.tasks.values())
             yield eager, compiled
+
+
+@contextmanager
+def expect_compiled_training(task: TrainingTask) -> Iterator[None]:
+    """Observe the selected task only during its training objective."""
+    executor = task.executor
+    assert executor.model.training
+    with patch.object(
+        executor, "compiled_graph_lower", wraps=executor.compiled_graph_lower
+    ) as lower:
+        yield
+    lower.assert_called_once()
+    assert any(key.training for key in executor._graphs)
 
 
 def assert_compiled_predictions_match(
@@ -93,9 +113,9 @@ def assert_compiled_training_matches_eager(
         return loss.detach()
 
     loss_eager = backward(eager)
-    loss_compiled = backward(compiled)
+    with expect_compiled_training(compiled.tasks[task_key]):
+        loss_compiled = backward(compiled)
     executor = compiled.tasks[task_key].executor
-    assert executor._graphs
     torch.testing.assert_close(loss_compiled, loss_eager, **_TOL)
 
     def gradients(trainer: Trainer) -> dict[str, torch.Tensor | None]:

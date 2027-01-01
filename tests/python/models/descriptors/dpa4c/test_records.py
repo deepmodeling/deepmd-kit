@@ -11,6 +11,9 @@ import pytest
 from deepmd.dpmodel.descriptor.dpa4c import (
     DescrptDPA4C,
 )
+from deepmd.dpmodel.descriptor.dpa4c_nn import (
+    OrderedPairFiLM,
+)
 
 from .support import (
     BLOCK_CONFIG,
@@ -42,8 +45,8 @@ pytestmark = pytest.mark.cpu_ci
         ({"radial_modes": -1}, ValueError, "radial_modes"),
         ({"spin": {}}, NotImplementedError, "use_spin"),
         ({"contact_clamp": 0.75}, ValueError, "type_map"),
-        ({"contact_clamp": 1.0, "type_map": ["H"]}, ValueError, "inner"),
-        ({"contact_clamp": 0.0, "type_map": ["H"]}, ValueError, "inner"),
+        ({"contact_clamp": 1.0, "type_map": ["H"]}, ValueError, "clamp"),
+        ({"contact_clamp": 0.0, "type_map": ["H"]}, ValueError, "clamp"),
     ],
 )
 def test_configuration_boundaries(
@@ -150,3 +153,50 @@ def test_record_dimensions_and_required_weights() -> None:
     assert default_data["channels"] == 32
     assert default_data["lmax"] == 2
     assert default_data["radial_modes"] == 0
+
+
+def test_record_preserves_radial_maps_and_contact_order() -> None:
+    symbols = ["H", "C"]
+    descriptor = DescrptDPA4C(
+        **CONFIG, type_map=symbols, contact_clamp=0.75, radial_modes=2
+    )
+    symbols.reverse()
+    data = descriptor.serialize()
+    assert data["type_map"] == ["H", "C"]
+    np.testing.assert_array_equal(
+        evaluate(DescrptDPA4C.deserialize(data)), evaluate(descriptor)
+    )
+    for field, value in (("exponent", 5), ("basis_type", "gaussian"), ("rcut", 2.5)):
+        data = descriptor.serialize()
+        data["radial_basis"]["config"][field] = value
+        with pytest.raises(ValueError, match="radial_basis"):
+            DescrptDPA4C.deserialize(data)
+    data = descriptor.serialize()
+    data["radial_embedding"]["output_scale"] = 0.0
+    with pytest.raises(ValueError, match="radial_embedding"):
+        DescrptDPA4C.deserialize(data)
+    data = descriptor.serialize()
+    data["contact_clamp"]["type_map"] = ["C", "H"]
+    with pytest.raises(ValueError, match="type_map"):
+        DescrptDPA4C.deserialize(data)
+    data = descriptor.serialize()
+    weights = data["radial_mode_head"]["@variables"]
+    weights["w"] = weights["w"][:, :1]
+    with pytest.raises(ValueError, match="radial_mode_head"):
+        DescrptDPA4C.deserialize(data)
+
+
+def test_sharing_checks_the_recorded_pair_projections_before_binding() -> None:
+    base = DescrptDPA4C(**CONFIG)
+    for options in ({"n_layers": 2}, {"soc_channels": 1}):
+        data = base.serialize()
+        data["pair_film"] = OrderedPairFiLM(8, **options, seed=11).serialize()
+        replica = DescrptDPA4C.deserialize(data)
+        reference = evaluate(replica)
+        original = replica.type_embedding.adam_type_embedding
+        with pytest.raises(ValueError, match="pair_film"):
+            replica.share_params(base, 0)
+        assert replica.type_embedding.adam_type_embedding is original
+        restored = DescrptDPA4C.deserialize(replica.serialize())
+        restored.share_params(replica, 0)
+        np.testing.assert_array_equal(evaluate(restored), reference)

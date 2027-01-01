@@ -90,11 +90,16 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
         src = torch.tensor([0, 1, 1, 2, 0], device=env.DEVICE)
         dst = torch.tensor([1, 0, 2, 1, 2], device=env.DEVICE)
         real = coord[src[:-1]] - coord[dst[:-1]]
-        # A large nonzero gradient on the guard would affect distinct endpoints.
-        vec = torch.cat((real + real @ strain.T, coord.new_full((1, 3), 99.0)))
+        # The guard carries a nonzero gradient and unread coordinates.
+        guard = coord.new_tensor([[99.0, torch.nan, torch.inf]])
+        vec = torch.cat((real + real @ strain.T, guard))
         mask = src.new_tensor([True, True, True, True, False], dtype=torch.bool)
         graph = NeighborGraph(src.new_tensor([3]), torch.stack((src, dst)), vec, mask)
-        energy = vec.square().sum() + torch.sin(vec).sum(-1).square().sum()
+        energy = (
+            vec[:-1].square().sum()
+            + torch.sin(vec[:-1]).sum(-1).square().sum()
+            + vec[-1, 0].square()
+        )
         # The frame has three nodes even when the CSR contains padding rows.
         force, atomic, frame, _ = edge_energy_deriv(
             energy, attach_edge_csr(graph, 5), do_atomic_virial=True
@@ -304,6 +309,63 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
                 (dw,) = torch.autograd.grad(result["energy_derv_c"][2, 0, 0], weight)
                 torch.testing.assert_close(dw, weight.new_tensor(-15.0))
 
+    def test_single_hop_coordinate_virial_is_translation_invariant(self) -> None:
+        """Single-hop relative graphs omit redistribution and keep exact derivatives."""
+        edge_index = torch.tensor(
+            [[1, 2, 0, 2, 0, 1], [0, 0, 1, 1, 2, 2]], device=env.DEVICE
+        )
+        base_coord = torch.tensor(
+            [[0.2, -0.3, 0.5], [1.4, 0.7, -0.2], [-0.6, 1.3, 0.9]],
+            dtype=torch.float64,
+            device=env.DEVICE,
+        )
+        shift = base_coord.new_tensor([100.0, -50.0, 25.0])
+        mask = torch.tensor([True, True, False], dtype=torch.bool, device=env.DEVICE)
+        weights = base_coord.new_tensor([1.0, 2.5, 4.0])[:, None, None]
+        for intensive in (False, True):
+            with self.subTest(intensive=intensive):
+                outputs = []
+                for offset in (torch.zeros_like(shift), shift):
+                    coord = (base_coord + offset).requires_grad_(True)
+                    vec = coord[edge_index[0]] - coord[edge_index[1]]
+                    scale = base_coord.new_tensor(1.5, requires_grad=True)
+                    edge_e = scale * (vec.square().sum(dim=-1) + torch.sin(vec[:, 0]))
+                    atomic = torch.zeros(
+                        3, dtype=coord.dtype, device=coord.device
+                    ).index_add(0, edge_index[1], edge_e)[:, None]
+                    graph = NeighborGraph(
+                        n_node=edge_index.new_tensor([3]),
+                        edge_index=edge_index,
+                        edge_vec=vec,
+                        edge_mask=torch.ones(6, dtype=torch.bool, device=env.DEVICE),
+                        selection=NeighborSelection(4, coord, None),
+                    )
+                    proj = CoordinateVirial(coord, multihop=False)
+                    self.assertFalse(proj.active)
+                    self.assertIsNone(proj.component(graph, atomic, 0))
+                    res = fit_output_to_model_output_graph(
+                        {"energy": atomic},
+                        self._energy_def(intensive=intensive),
+                        graph,
+                        do_atomic_virial=True,
+                        mask=mask if intensive else None,
+                        coordinate_virial=proj,
+                        create_graph=True,
+                    )
+                    loss = (res["energy_derv_c"] * weights).sum()
+                    gc, gs = torch.autograd.grad(loss, (coord, scale))
+                    torch.testing.assert_close(
+                        gc.sum(dim=0), torch.zeros_like(gc[0]), atol=1e-12, rtol=0.0
+                    )
+                    outputs.append((res["energy_derv_c"].detach(), gc, gs))
+                for actual, expected in zip(outputs[1], outputs[0], strict=True):
+                    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+                # Verify parameter derivative against closed-form linear scaling in scale.
+                expected_ds = (outputs[0][0] * weights).sum() / 1.5
+                torch.testing.assert_close(
+                    outputs[0][2], expected_ds, rtol=1e-12, atol=1e-12
+                )
+
     def test_empty_domain_gradients(self) -> None:
         """An empty rank retains zero parameter gradients through every derivative."""
         vec = torch.zeros((2, 3), device=env.DEVICE, requires_grad=True)
@@ -508,7 +570,7 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
             src.shape[0], 3, dtype=torch.float32, device=device, generator=generator
         )
         edge_value[-2, 0] = 2**13  # A self image dominates the virial only.
-        edge_value[-1] = 100.0
+        edge_value[-1] = edge_value.new_tensor([100.0, torch.nan, torch.inf])
         n_nodes = 9
 
         def run(
@@ -518,10 +580,13 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
             do_atomic_virial: bool = True,
         ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
             edge_vec = edge_value.detach().clone().requires_grad_(True)
-            energy = (edge_vec**3).sum()
+            energy = (edge_vec[:-1] ** 3).sum() + edge_vec[-1, 0] ** 3
+            # Keep the excluded edge inside both CSR rows.
             graph = attach_edge_csr(
-                NeighborGraph(n_node, edge_index, edge_vec, edge_mask), n_nodes
+                NeighborGraph(n_node, edge_index, edge_vec, torch.ones_like(edge_mask)),
+                n_nodes,
             )
+            graph.edge_mask = edge_mask
             # Interleave unused entries to distinguish strides from shapes.
             for name in (
                 "destination_order",
@@ -547,14 +612,12 @@ class TestEdgeEnergyDeriv(unittest.TestCase):
                 )
             return force, atom_virial, virial
 
-        edge_grad = torch.where(
-            edge_mask[:, None], 3.0 * edge_value**2, torch.zeros_like(edge_value)
-        )
-        edge_virial = -torch.einsum("ek,ej->ekj", edge_grad, edge_value)
+        active = edge_value[:-1]
+        edge_virial = -torch.einsum("ek,ej->ekj", 3.0 * active**2, active)
         expected_atom_virial = torch.zeros(
             n_nodes, 3, 3, dtype=edge_value.dtype, device=device
         )
-        expected_atom_virial.index_add_(0, src, edge_virial)
+        expected_atom_virial.index_add_(0, src[:-1], edge_virial)
         backends = []
         if FORCE_ASSEMBLY_TRITON_AVAILABLE:
             from deepmd.execution.kernels.graph.gpu.nv import (

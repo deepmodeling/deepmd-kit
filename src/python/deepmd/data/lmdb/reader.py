@@ -9,9 +9,6 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
-from copy import (
-    copy,
-)
 from functools import (
     cached_property,
 )
@@ -376,7 +373,6 @@ class LmdbDataReader:
             _FRAME_LEVEL_KEYS
             | _RECORD_METADATA
             | config.batch_fields
-            | config.optional_labels
             | config.atom_strides.keys()
         )
         fields = {
@@ -423,7 +419,6 @@ class LmdbDataReader:
         *,
         ragged: bool | None = None,
         draw: tuple[int, ...] = (),
-        include_undeclared: bool = False,
     ) -> dict[str, Any]:
         """Decode one batch directly into contiguous NumPy arrays.
 
@@ -436,8 +431,6 @@ class LmdbDataReader:
             batches. See :meth:`batch_layout`.
         draw : tuple[int, ...]
             Logical batch key for transforms that sample per occurrence.
-        include_undeclared : bool
-            Include alternative observation columns for direct statistical queries.
 
         Returns
         -------
@@ -445,15 +438,11 @@ class LmdbDataReader:
             One collated batch of contiguous NumPy arrays.
         """
         self._data_requirements_frozen = True
-        config = self._decode_config
-        if include_undeclared and config.select_fields:
-            config = copy(config)
-            config.batch_fields |= config.optional_labels
         return decode_lmdb_batch(
             self._transaction(),
             self.original_keys(indices),
             self.frame_format,
-            config,
+            self._decode_config,
             self.batch_layout(indices, ragged=ragged, draw=draw),
         )
 

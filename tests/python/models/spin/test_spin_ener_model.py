@@ -120,6 +120,8 @@ def test_mixed_size_padding_mask_is_public() -> None:
     reference = _make_model()(coord, atype, spin, box)
     spin[atype < 0] = torch.nan
     model = get_model(normalize_model(SPIN_DATA)).to(env.DEVICE).eval()
+    with pytest.raises(ValueError, match="spin"):
+        model(coord, atype, spin.transpose(0, 1), box)
     result = model(coord, atype, spin, box)
     torch.testing.assert_close(result, reference, rtol=1e-10, atol=1e-10)
     torch.testing.assert_close(result["mask"].bool(), atype >= 0)
@@ -162,7 +164,7 @@ def test_signed_spin_image_derivatives() -> None:
     batch = build_spin_graph(
         model,
         images,
-        atype[0, owners],
+        atype[0, owners].short(),
         moments,
         torch.tensor([4]),
         torch.tensor([2]),

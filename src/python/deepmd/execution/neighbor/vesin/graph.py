@@ -46,6 +46,16 @@ from deepmd.execution.neighbor.vesin.search import (
 )
 
 
+def _wrapped_coordinates(coord: torch.Tensor, box: torch.Tensor | None) -> torch.Tensor:
+    # Vesin represents lattice shifts with bounded integer indices. Use
+    # the same wrapped endpoints for search and differentiable reconstruction.
+    if box is None or not coord.numel():
+        return coord
+    cells = box.reshape(-1, 3, 3)
+    wrapped = normalize_coord(coord.reshape(cells.shape[0], -1, 3), cells)
+    return wrapped.reshape_as(coord)
+
+
 def build_neighbor_graph_vesin(
     coord: torch.Tensor,
     atype: torch.Tensor,
@@ -106,7 +116,7 @@ def build_neighbor_graph_vesin(
         return search.compute(positions, cell, rcut, frame=frame)
 
     return build_neighbor_graph_from_frames(
-        coord,
+        _wrapped_coordinates(coord, box),
         atype,
         box,
         layout,
@@ -190,11 +200,13 @@ def build_canonical_graph_vesin(
         models with explicit forces.
     """
     nf, nloc, _ = coord.shape
-    if box is not None and nloc:
-        # Vesin represents lattice shifts with bounded integer indices.
-        coord = normalize_coord(coord, box)
     center, source, edge_vec = vesin_pairs(
-        coord, box, rcut, search, node_mask, return_vectors=True
+        _wrapped_coordinates(coord, box),
+        box,
+        rcut,
+        search,
+        node_mask,
+        return_vectors=True,
     )
     return canonical_graph_from_pairs(
         center,

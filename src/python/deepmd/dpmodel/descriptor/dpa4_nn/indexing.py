@@ -226,6 +226,59 @@ def build_l_major_index(lmax: int, mmax: int) -> np.ndarray:
     return np.array(indices, dtype=np.int64)
 
 
+def _order_blocks(lmax: int, mmax: int) -> list[tuple[int, int, int, int]]:
+    """Return (signed order, first row, first shared slot, degree count)."""
+    blocks = []
+    row = slot = 0
+    for m in range(mmax + 1):
+        count = lmax - m + 1
+        for order in (-m, m) if m else (0,):
+            blocks.append((order, row, slot, count))
+            row += count
+        slot += count * count
+    return blocks
+
+
+def compact_degree_kernel_blocks(lmax: int, mmax: int) -> list[tuple[int, int, int]]:
+    """Return (first row, first slot, degree count) for each signed order.
+
+    The two signs of each nonzero order share the same square kernel.
+    Coefficients follow the m-major order 0, -1, +1, -2, +2, ...
+    """
+    return [(row, slot, count) for _, row, slot, count in _order_blocks(lmax, mmax)]
+
+
+def compact_degree_kernel_entries(
+    lmax: int, mmax: int
+) -> list[tuple[int, int, int, int, int]]:
+    """Enumerate dense entries of the compact per-order degree kernel.
+
+    The ``m = 0`` block comes first, followed by each ``|m| > 0`` block whose
+    negative- and positive-order rows share the same compact slots.
+
+    Returns
+    -------
+    list[tuple[int, int, int, int, int]]
+        Entries ``(slot, l_in, l_out, row_in, row_out)`` indexing the m-major
+        reduced layout.
+    """
+    entries: list[tuple[int, int, int, int, int]] = []
+    for row, slot, count in compact_degree_kernel_blocks(lmax, mmax):
+        first_degree = lmax + 1 - count
+        entries.extend(
+            (slot + i * count + o, first_degree + i, first_degree + o, row + i, row + o)
+            for i in range(count)
+            for o in range(count)
+        )
+    return entries
+
+
+def compact_degree_kernel_size(lmax: int, mmax: int) -> int:
+    """Count independent degree pairs, sharing the two signs of each order."""
+    _, _, slot, count = _order_blocks(lmax, mmax)[-1]
+    return slot + count * count
+
+
 def build_m_major_index(lmax: int, mmax: int) -> np.ndarray:
     """
     Build coefficient indices for m-major layout truncated by mmax.
@@ -262,19 +315,14 @@ def build_m_major_index(lmax: int, mmax: int) -> np.ndarray:
     lmax_i = int(lmax)
     mmax_i = resolve_mmax(lmax_i, mmax)
 
-    indices: list[int] = []
-    # === Step 1. m = 0 group (l = 0..lmax) ===
-    for degree in range(lmax_i + 1):
-        indices.append(so3_packed_index(degree, 0))
-
-    # === Step 2. m > 0 groups (neg then pos) ===
-    for m in range(1, mmax_i + 1):
-        for degree in range(m, lmax_i + 1):
-            indices.append(so3_packed_index(degree, -m))
-        for degree in range(m, lmax_i + 1):
-            indices.append(so3_packed_index(degree, m))
-
-    return np.array(indices, dtype=np.int64)
+    return np.array(
+        [
+            so3_packed_index(degree, order)
+            for order, _, _, count in _order_blocks(lmax_i, mmax_i)
+            for degree in range(lmax_i + 1 - count, lmax_i + 1)
+        ],
+        dtype=np.int64,
+    )
 
 
 def coefficient_layout(

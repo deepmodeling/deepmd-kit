@@ -3,7 +3,7 @@
 
 Sweep one shape or the missing inference entries of a training checkpoint::
 
-    python tools/kernels/sweep_triton_dpa4.py --cf 32 --lmax 2 --kernels point_train
+    python tools/kernels/sweep_triton_dpa4.py --cf 32 --lmax 2 --focus 1 --kernels point_train
     python tools/kernels/sweep_triton_dpa4.py --model model.pt --level 3
 
 For an explicit shape, --kernels accepts the inference groups and two training
@@ -13,7 +13,9 @@ shapes from all model branches. Freeze tunes only active Triton paths. Both
 use the same numerical checks. Merge the printed shape entries
 into BUILTIN_TILE_CONFIGS in deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_config_data.
 Use a saturated edge count for table generation. A small --edges value
-is suitable for checking launches.
+is suitable for checking launches. To reproduce the H20 training entries,
+pass --focus 1. The focus count changes the launch grid but is absent from
+the training table keys.
 
 The tile_configs module documents the keys and defaults. The tuning module
 defines numerical checks and speedup thresholds. Explicit shape mode measures
@@ -175,12 +177,38 @@ def sweep_gated_second_order(
     )
     expected = (dg + add, dz, dw)
 
+    # The standalone gate shares this key, always projects the logit locally
+    # and can receive just the pre-activation cotangent. Round the operands
+    # before evaluating its reference so both paths see the same inputs.
+    dtype = (
+        torch.bfloat16
+        if torch.cuda.is_bf16_supported(including_emulation=False)
+        else torch.float32
+    )
+    hz_only, g, activation, weight = (
+        t.to(dtype) for t in (cotangents[0], *cotangents[2:], gw)
+    )
+    standalone = (hz_only, None, g, activation, weight, weight.mT.contiguous())
+    standalone_expected = gated_activation_second_order_reference(
+        hz_only.float(),
+        None,
+        g.float(),
+        activation.float(),
+        weight.float(),
+        lmax,
+        cf,
+        False,
+    )
+
     def validate(bm: int, warps: int, stages: int) -> bool:
         install((bm, warps, stages))
         outputs = gated_activation_second_order(
             *cotangents, gw, gwt, lmax, cf, fold_logit, add_to=add
         )
-        return launch_matches(outputs, expected)
+        if not launch_matches(outputs, expected):
+            return False
+        outputs = gated_activation_second_order(*standalone, lmax, cf, False)
+        return launch_matches(outputs, standalone_expected)
 
     family, key = "gated_second_order", (cf, lmax)
     blocks, warps, stages = POINTWISE_AXES

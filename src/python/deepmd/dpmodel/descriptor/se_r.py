@@ -49,22 +49,24 @@ class DescrptSeR(RadialEmbeddingSE):
     Parameters
     ----------
     rcut
-            The cut-off radius :math:`r_c`
+            Cutoff radius in Å.
     rcut_smth
-            From where the environment matrix should be smoothed :math:`r_s`
+            Distance in Å at which the cutoff switch starts to decrease.
     sel : list[int]
             Neighbor capacity of each species, in type-map order.
     neuron : list[int]
             Widths of the embedding layers.
     resnet_dt
-            Time-step `dt` in the resnet construction:
-            y = x + dt * \phi (Wx + b)
+            Include a per-channel residual scale when the layer width is
+            unchanged or doubled. The scale follows ``trainable``.
     trainable
             Whether to train the embedding network weights.
     type_one_side
             Must be ``True``. Each neighbor species has one embedding network.
     exclude_types : list[list[int]]
             Excluded pairs retain their slots with zero normalized rows.
+            With a nonzero radial mean, replacing an excluded pair with a vacant
+            slot at the cutoff can cause an energy discontinuity.
             The radial network still evaluates its zero input.
     env_protection : float
             Distance offset in the reciprocal radial feature, in Å.
@@ -164,6 +166,7 @@ class DescrptSeR(RadialEmbeddingSE):
         xp = array_api_compat.array_namespace(coord_ext)
         del mapping
         # nf x nloc x nnei x 1
+        keep_mask = self.emask(nlist, atype_ext)
         rr, _, ww = self.env_mat(
             coord_ext,
             atype_ext,
@@ -171,6 +174,7 @@ class DescrptSeR(RadialEmbeddingSE):
             self.davg[...],
             self.dstd[...],
             True,
+            keep=keep_mask if self.emask.excluded_pair_count else None,
         )
         nf, nloc = rr.shape[:2]
         sec = self.sel_cumsum
@@ -181,7 +185,6 @@ class DescrptSeR(RadialEmbeddingSE):
             dtype=xp.result_type(self.dstd.dtype, xp.float32),
             device=array_api_compat.device(coord_ext),
         )
-        keep_mask = self.emask(nlist, atype_ext)
         rr = xp.astype(rr, self.dstd.dtype, copy=False)
         for tt in range(self.ntypes):
             mm = keep_mask[:, :, sec[tt] : sec[tt + 1]]

@@ -39,6 +39,9 @@ def test_query_vacancies() -> None:
             },
         }
     ).eval()
+    assert model.get_descriptor().uses_ranked_neighbors()
+    with pytest.raises(ValueError, match="full neighborhood"):
+        model.restore_neighborhood(bounded=False)
     device = next(model.parameters()).device
     coord = torch.tensor(
         [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64, device=device

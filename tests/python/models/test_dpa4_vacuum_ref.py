@@ -48,7 +48,7 @@ from ...cases.models.vacuum_reference import (
     PRESET,
     TYPE_MAP,
 )
-from ..support.torch_module import (
+from ..support.dpa4_parity import (
     message_sensitive_descriptor,
 )
 
@@ -485,25 +485,23 @@ def test_reference_rows_follow_a_padded_node_axis() -> None:
     atomic_model = model.atomic_model
     graph = build_neighbor_graph(coord, atype, None, CONFIG["descriptor"]["rcut"])
     atype_flat = atype.reshape(-1)
-    spin_flat = spin.reshape(-1, 3)
+    spin_flat = spin.reshape(-1, 3).requires_grad_()
     reference = atomic_model.forward_common_atomic_graph(
         graph, atype_flat, charge_spin=charge_spin, spin=spin_flat
     )["energy"]
 
-    n_pad = 3
-    atype_padded = torch.cat(
-        [atype_flat, torch.full((n_pad,), -1, dtype=torch.long, device=env.DEVICE)]
+    # None of the tail rows belongs to a frame, regardless of its stored type.
+    atype_padded = torch.cat([atype_flat, atype_flat.new_tensor([0, -1, 17])]).to(
+        torch.int8
     )
-    spin_padded = torch.cat(
-        [spin_flat, torch.zeros((n_pad, 3), dtype=torch.float64, device=env.DEVICE)]
-    )
+    spin_padded = torch.cat([spin_flat, spin_flat.new_full((3, 3), torch.nan)])
     padded = atomic_model.forward_common_atomic_graph(
         graph, atype_padded, charge_spin=charge_spin, spin=spin_padded
     )["energy"]
-    np.testing.assert_allclose(
-        padded[: atype_flat.shape[0]].detach().cpu().numpy(),
-        reference.detach().cpu().numpy(),
-        rtol=1e-12,
-        atol=1e-12,
-    )
-    assert torch.all(padded[atype_flat.shape[0] :] == 0.0)
+    count = atype_flat.numel()
+    torch.testing.assert_close(padded[:count], reference, rtol=1e-12, atol=1e-12)
+    assert not padded[count:].count_nonzero()
+    (grad,) = torch.autograd.grad(reference.sum(), spin_flat)
+    (padded_grad,) = torch.autograd.grad(padded.sum(), spin_padded)
+    torch.testing.assert_close(padded_grad[:count], grad)
+    assert not padded_grad[count:].count_nonzero()

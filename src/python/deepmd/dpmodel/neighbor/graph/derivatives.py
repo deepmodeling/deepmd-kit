@@ -51,7 +51,7 @@ def edge_force_virial(
     g_e
         (E, 3) per-edge gradient ``dE/d(edge_vec)``.
     edge_vec
-        (E, 3) per-edge displacement ``r_src - r_dst``, zero for padding.
+        (E, 3) per-edge displacement ``r_src - r_dst``. Masked values are ignored.
     edge_index
         (2, E) ``[src, dst]`` node endpoints of each edge.
     edge_mask
@@ -169,7 +169,11 @@ def _displacement_derivatives(
     else:
         # Modulo leaves real endpoints unchanged and bounds masked sentinels after
         # export removes symbolic equalities between the input and output axes.
-        g = xp.where(mask[:, None], gradient, xp.zeros_like(gradient))
+        # Both factors of the virial must be finite on inactive slots.
+        # A zero cotangent alone cannot suppress a nonfinite displacement.
+        g = xp.where(mask[:, None], gradient, 0.0)
+        if vector is not None:
+            vector = xp.where(mask[:, None], vector, 0.0)
         src = index[0, ...] % n_out
         dst = index[1, ...] % n_out
     # Forces between two sites of one owner cancel identically. Keeping
@@ -185,7 +189,7 @@ def _displacement_derivatives(
         half = -0.5 * outer
         atom_virial = segment_sum(half, src, n_out) + segment_sum(half, dst, n_out)
     else:
-        atom_virial = segment_sum(-outer, src, n_out)
+        atom_virial = -segment_sum(outer, src, n_out)
     # Both endpoints share a frame. Reducing the N nodes instead of the E
     # edges avoids contended updates to the same per-frame accumulator.
     node_frame = frame_id_from_n_node(n_node, n_total=n_out)

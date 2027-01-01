@@ -5,8 +5,14 @@ import os
 import shutil
 import tempfile
 import unittest
+from contextlib import (
+    closing,
+)
 from copy import (
     deepcopy,
+)
+from dataclasses import (
+    replace,
 )
 from pathlib import (
     Path,
@@ -23,6 +29,7 @@ from deepmd import (
     sampling_rng,
 )
 from deepmd.config.multi_task import (
+    SharedGroup,
     preprocess_shared_params,
 )
 from deepmd.data.array.system import (
@@ -63,14 +70,14 @@ from ...cases.models.bounded_descriptors import (
 from ...cases.paths import (
     WATER_TRAIN,
 )
+from ...cases.training.compiled import (
+    compare_training_step,
+    paired_trainers,
+)
 from ...cases.training.multitask import (
     _descriptor_se_e2_a,
     _generate_random_data_dir,
     _make_multitask_config,
-)
-from .compiled import (
-    compare_training_step,
-    paired_trainers,
 )
 
 _energy_data_requirement = [
@@ -313,14 +320,15 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
             groups["model_2"]["descriptor"],
             groups["model_1"]["descriptor"],
         )
-        for path in ("model.ckpt.pt", "without_parameter_names_and_links.pt"):
-            source = TrainingSource.load(restart_model=path)
-            resumed = Trainer(*resolve_training(deepcopy(config), source))
-            self.assertEqual(resumed.start_step, 1)
-            resumed.close()
-            for changed in (frozen, rebound):
-                with self.assertRaisesRegex(ValueError, "optimizer parameter"):
-                    Trainer(*resolve_training(deepcopy(changed), source))
+        with self.assertRaisesRegex(ValueError, "optimizer_parameters"):
+            TrainingSource.load(restart_model="without_parameter_names_and_links.pt")
+        source = TrainingSource.load(restart_model="model.ckpt.pt")
+        resumed = Trainer(*resolve_training(deepcopy(config), source))
+        self.assertEqual(resumed.start_step, 1)
+        resumed.close()
+        for changed in (frozen, rebound):
+            with self.assertRaisesRegex(ValueError, "optimizer parameter"):
+                Trainer(*resolve_training(deepcopy(changed), source))
 
     def test_multitask_finetune_model_params(self) -> None:
         """Pretrained settings may replace the cutoff but preserve trainability."""
@@ -538,6 +546,8 @@ def test_change_type_map_stat(descriptor: dict) -> None:
     new_types = [*old_types, "B"]
     source = model_with_stats(old_types)
     extended = model_with_stats(new_types)
+    extended.atomic_model.out_bias[:, 2] = -2.5
+    extended.atomic_model.out_std[:, 2] = 1.25
     suffixes = ("mean", "stddev", "out_bias", "out_std")
     for reference in (None, extended):
         model = deepcopy(source)
@@ -564,13 +574,11 @@ def test_change_type_map_stat(descriptor: dict) -> None:
                     expected = torch.ones_like(added)
                 else:
                     expected = torch.zeros_like(added)
-                torch.testing.assert_close(added, expected, msg=key)
-            elif key.endswith("stddev"):
-                # The water data have no B atoms. The reference still supplies
-                # a descriptor scale for an unobserved type.
+            else:
                 expected = reference.state_dict()[key].select(axis, len(old_types))
-                assert not torch.allclose(added, torch.ones_like(added)), key
-                torch.testing.assert_close(added, expected, msg=key)
+                if key.endswith("stddev"):
+                    assert not torch.allclose(expected, torch.ones_like(expected)), key
+            torch.testing.assert_close(added, expected, msg=key)
             checked.add(key.rsplit(".", 1)[-1])
         assert checked == set(suffixes)
 
@@ -591,6 +599,59 @@ def test_steps_and_prob_follow_epoch_targets(
         [task.probability for task in trainer.tasks.values()], [0.25, 0.75]
     )
     trainer.close()
+
+
+def test_shared_fitting_checks_features_before_statistics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The input width of a shared fitting is determined by each descriptor."""
+    monkeypatch.chdir(tmp_path)
+    script = _make_multitask_config(_descriptor_se_e2_a, share_fitting=True)
+    branch = script["model"]["model_dict"]["model_2"]
+    branch["descriptor"] = {**_descriptor_se_e2_a, "axis_neuron": 2}
+    with pytest.raises(ValueError, match="matching dim_descrpt"):
+        Trainer(*resolve_training(script))
+    assert not Path("stat_files").exists()
+
+
+def test_partial_sharing_checks_owner_before_statistics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Require compatible embedding widths and preserve recorded link order."""
+    monkeypatch.chdir(tmp_path)
+    _generate_random_data_dir("data", [0, 1, 1], nframes=2, seed=1)
+    script = _make_multitask_config({**_descriptor_dpa1, "attn_layer": 0}, "data")
+    branch = script["model"]["model_dict"]["model_2"]
+    branch["descriptor"] = "my_descriptor:1"
+    branch["spin"] = {"use_spin": [0], "virtual_scale": 0.2}
+    with pytest.raises(ValueError, match=r"embedding_net.*matching shape"):
+        Trainer(*resolve_training(deepcopy(script)))
+    assert not Path("stat_files").exists()
+
+    # Retain the partial link first, as in the spin-first record, with two
+    # compatible embeddings. Only the full link can own the group.
+    del branch["spin"]
+    original = deepcopy(script)
+    config, bindings = resolve_training(script)
+    assert script == original
+    assert resolve_training(script)[1].shared_links == bindings.shared_links
+    expected = tuple(reversed(bindings.shared_links["my_descriptor"].links))
+    bindings = replace(bindings, shared_links={"my_descriptor": SharedGroup(expected)})
+    Trainer(deepcopy(config), bindings).run()
+    saved = torch.load("model.ckpt.pt", map_location="cpu", weights_only=True)
+    assert saved["model"]["_extra_state"]["shared_links"]["my_descriptor"] == {
+        "type": "DescrptDPA1",
+        "links": [ref.link() for ref in expected],
+    }
+    source = TrainingSource.load(restart_model="model.ckpt.pt")
+    resumed = Trainer(*resolve_training(config, source))
+    try:
+        assert source.shared_links["my_descriptor"].links == expected
+        left, right = (task.model.get_descriptor() for task in resumed.tasks.values())
+        aliases = set(left.parameters()).intersection(right.parameters())
+        assert aliases and aliases == set(left.type_embedding.parameters())
+    finally:
+        resumed.close()
 
 
 @pytest.mark.parametrize("shared", ["descriptor", "fitting", "embedding", "both"])
@@ -791,30 +852,58 @@ def test_shared_statistics_use_the_pooled_floor(
             "seed": 11,
         }
     )
+    probabilities = {"model_1": 0.25, "model_2": 0.75}
+    config["training"]["model_prob"] = probabilities
     for i, (key, data) in enumerate(config["training"]["data_dict"].items()):
         path = str(tmp_path / key)
-        _generate_random_data_dir(path, atom_types=[0, 1] * 4, nframes=1, seed=12 + i)
+        _generate_random_data_dir(
+            path, atom_types=[0, 1] * (4 + i), nframes=1, seed=12 + i
+        )
         for split in ("training_data", "validation_data"):
             data[split].update(systems=[path], batch_size=1)
     config, bindings = resolve_training(config)
     config["model"]["model_dict"]["model_2"]["descriptor"]["exclude_types"] = [[0, 1]]
-    trainer = Trainer(config, bindings)
-    first, second = (task.model.get_descriptor() for task in trainer.tasks.values())
-    assert first.envelope_mass is second.envelope_mass
-    assert not torch.equal(first.stddev, second.stddev)
-    for task in trainer.tasks.values():
-        descriptor = task.model.get_descriptor()
-        (sample,) = task.sample()
-        coord = torch.as_tensor(sample["coord"], device=DEVICE).reshape(-1, 8, 3)
-        types = torch.as_tensor(sample["atype"], device=DEVICE).reshape(-1, 8)
-        box = torch.as_tensor(sample["box"], device=DEVICE).reshape(-1, 9)
-        graph = build_neighbor_graph(coord, types, box, descriptor.get_rcut())
-        values = descriptor.call_graph(graph, types.flatten()).invariant
-        geometry = values[:, : -descriptor.channels]
-        target = descriptor.type_embedding()[: descriptor.ntypes].square().mean().sqrt()
-        rms = geometry.square().mean(0).sqrt()
-        torch.testing.assert_close(rms, target.expand_as(rms), atol=1e-12, rtol=1e-12)
-        assert geometry[:, -2:].mean(0).abs().max() < 1e-12
+    with closing(Trainer(config, bindings)) as trainer:
+        first, second = (task.model.get_descriptor() for task in trainer.tasks.values())
+        assert first.envelope_mass is second.envelope_mass
+        assert not torch.equal(first.stddev, second.stddev)
+
+        # Each task caches its own atom count and mean before parameter sharing.
+        masses, weights = [], []
+        for key, probability in probabilities.items():
+            directory = Path(config["training"]["data_dict"][key]["stat_file"])
+            (record,) = directory.rglob("dpa4_envelope_mass_*")
+            count, mass = np.load(record)
+            masses.append(mass)
+            weights.append(probability * count)
+        assert not np.isclose(*masses)
+        assert first.envelope_mass.item() == pytest.approx(
+            np.average(masses, weights=weights), rel=1e-12
+        )
+
+        for task in trainer.tasks.values():
+            descriptor = task.model.get_descriptor()
+            (sample,) = task.sample()
+            # Calibration constructs the graph in the descriptor's FP64
+            # geometry precision, even when the reader supplies FP32 samples.
+            coord = torch.as_tensor(
+                sample["coord"], dtype=torch.float64, device=DEVICE
+            ).reshape(1, -1, 3)
+            types = torch.as_tensor(sample["atype"], device=DEVICE).reshape(1, -1)
+            box = torch.as_tensor(
+                sample["box"], dtype=torch.float64, device=DEVICE
+            ).reshape(-1, 9)
+            graph = build_neighbor_graph(coord, types, box, descriptor.get_rcut())
+            values = descriptor.call_graph(graph, types.flatten()).invariant
+            geometry = values[:, : -descriptor.channels]
+            target = (
+                descriptor.type_embedding()[: descriptor.ntypes].square().mean().sqrt()
+            )
+            rms = geometry.square().mean(0).sqrt()
+            torch.testing.assert_close(
+                rms, target.expand_as(rms), atol=1e-12, rtol=1e-12
+            )
+            assert geometry[:, -2:].mean(0).abs().max() < 1e-12
 
 
 def _shared_potential_config() -> dict:

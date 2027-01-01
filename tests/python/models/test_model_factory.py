@@ -118,3 +118,7 @@ def test_uncalibrated_outputs_reject_assigned_bias(
     with pytest.raises(ValueError, match="do not apply an output bias"):
         model.change_out_bias([], preset_out_bias=preset)
     np.testing.assert_array_equal(model.get_out_bias(), before)
+    record = model.serialize()
+    del record["@variables"]
+    restored = BaseModel.deserialize(record)
+    np.testing.assert_array_equal(restored.get_out_bias(), before)

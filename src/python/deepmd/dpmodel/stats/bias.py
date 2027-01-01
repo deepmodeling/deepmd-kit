@@ -96,11 +96,11 @@ def _predict_samples(
         atype = to_numpy_array(system["atype"])
         box = to_numpy_array(system.get("box"))
         fparam = _condition(system, "fparam")
-        aparam = to_numpy_array(system.get("aparam"))
+        aparam = _condition(system, "aparam")
         charge_spin = _condition(system, "charge_spin")
         # A moment conditions the descriptor or displaces a virtual site.
         # In both cases it belongs to the physical atom carrying the label.
-        spin = to_numpy_array(system.get("spin"))
+        spin = _condition(system, "spin")
 
         sample_predict = model_forward(
             coord,

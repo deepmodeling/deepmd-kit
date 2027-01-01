@@ -141,6 +141,9 @@ def test_operator_rejects_invalid_launch_inputs(device: str, channels: int) -> N
         reject("table_max", reach, "table_max must cover rcut within")
         reject("table_max", descriptor.rcut / 2, "table_max must cover rcut within")
         if device == "cpu":
+            # A cached address may be reused through a different dtype view.
+            operator(graph.edge_vec, *arguments)
+            reject("table", table.view(torch.int32), "Float")
             return
         reject("atype", atype[:, None], "atype must be one-dimensional")
         reject(
@@ -279,14 +282,10 @@ def test_fused_energy_force_refuses_ineligible_fitting() -> None:
     energy that no reference path produces.
     """
     descriptor = _build_descriptor(8)
-    graph, atype = _build_graph(descriptor, canonical=False)
+    graph, _ = _build_graph(descriptor, canonical=False)
     descriptor._set_compression(build_compression_artifacts(descriptor))
     fitting = _energy_fitting(descriptor, 64, resnet_dt=True)
-    ownership = torch.ones(atype.shape[0], dtype=torch.bool, device="cuda")
-    result = descriptor.fused_energy_force_graph(
-        fitting, graph, atype, ownership, lambda: fitting.bias_atom_e[:, 0], True
-    )
-    assert result is None
+    assert descriptor.resolve_fused_energy_force(fitting, graph) is None
 
 
 @_GPU

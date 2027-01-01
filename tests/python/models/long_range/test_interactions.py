@@ -73,6 +73,9 @@ def test_pair_index_matches_brute_force(counts: list[int], masked: bool) -> None
     for frame in np.split(nodes, np.cumsum(counts)[:-1]):
         valid = frame if mask is None else frame[mask[frame]]
         pairs.append(valid[np.array(np.triu_indices(len(valid), k=1))])
+    if mask is not None:
+        # Type-based selection alone may also accept the unused capacity.
+        mask = np.append(mask, [True, True])
     index = unordered_pair_index(np.asarray(counts), mask)
     np.testing.assert_array_equal(index, np.concatenate(pairs, axis=1))
 
@@ -394,3 +397,16 @@ def test_multipole_periodic_fields(mode: str) -> None:
         op.interaction(left, source).sum(),
         atol=1e-12,
     )
+
+
+def test_les_kernel_uses_1d_parameter_and_loads_legacy_scalar() -> None:
+    """LESKernel stores log_alpha as a 1D parameter while accepting 0D records."""
+    kernel = LESKernel(alpha=0.5)
+    assert kernel.log_alpha.shape == (1,)
+    assert kernel.coefficients(np.zeros(1))["alpha"].shape == ()
+
+    record = kernel.serialize()
+    record["@variables"]["log_alpha"] = np.asarray(np.log(0.5), dtype=np.float64)
+    restored = LESKernel.deserialize(record)
+    assert restored.log_alpha.shape == (1,)
+    np.testing.assert_allclose(restored.log_alpha, kernel.log_alpha)

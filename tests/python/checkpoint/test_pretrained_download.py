@@ -6,10 +6,12 @@ from __future__ import (
 )
 
 import hashlib
+import http.client
 import tempfile
 import unittest
 import urllib.error
 from contextlib import (
+    chdir,
     redirect_stdout,
 )
 from io import (
@@ -62,7 +64,7 @@ class TestPretrainedDownload(unittest.TestCase):
 
             fetch.reset_mock()
             fetch.side_effect = [
-                urllib.error.URLError("timeout"),
+                http.client.IncompleteRead(b"truncated"),
                 BytesIO(b"corrupt"),
                 BytesIO(payload),
             ]
@@ -96,6 +98,12 @@ class TestPretrainedDownload(unittest.TestCase):
             target.write_bytes(payload)
             self.assertEqual(available_model_names(), ["Example"])
             command = ["pretrained", "download"]
+            options = main_parser().parse_args(
+                ["pretrained", "-v", "DEBUG", "download", "Example", "-l", "run.log"]
+            )
+            self.assertEqual(
+                (options.log_level, options.log_path), ("DEBUG", "run.log")
+            )
             with (
                 patch("deepmd.loggers.set_log_handles"),
                 patch.object(dl, "DEFAULT_CACHE_DIR", Path(td) / "unused"),
@@ -114,6 +122,23 @@ class TestPretrainedDownload(unittest.TestCase):
                     with self.assertRaises(FileNotFoundError):
                         resolve_model_path(path)
             download.assert_not_called()
+
+    def test_local_selection_survives_a_registered_filename(self) -> None:
+        """A resolved prefix remains local even if its filename is a model name."""
+        with tempfile.TemporaryDirectory() as td, chdir(td):
+            Path("water.pt").touch()
+            cached = Path("cache") / "source.pt"
+            entry = {"filename": cached.name, "sha256": "", "urls": []}
+            with (
+                patch.dict(dl.MODEL_REGISTRY, {"water.pt": entry}, clear=True),
+                patch.object(dl, "download_model", return_value=cached) as download,
+            ):
+                for prefix in ("water", "./water"):
+                    selected = Path(resolve_model_path(prefix))
+                    self.assertEqual(resolve_model_path(selected), "water.pt")
+                download.assert_not_called()
+                self.assertEqual(resolve_model_path("water.pt"), str(cached))
+                download.assert_called_once_with("water.pt")
 
     def test_local_model_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as td:

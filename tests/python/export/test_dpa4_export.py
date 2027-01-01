@@ -600,3 +600,151 @@ def test_native_spin_chg_spin_graph_freeze(tmp_path: Path) -> None:
         _assert_spin_outputs(outputs, _nio_reference(model, state), atomic=False)
         energies.append(outputs[0])
     assert np.max(np.abs(energies[0] - energies[1])) > 1e-10
+
+
+def test_dpa4_cuda_amp_export_requires_cuda_device(
+    monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
+) -> None:
+    """CUDA export with DP_AMP_INFER=1 fails fast when no CUDA device is available."""
+    from deepmd.execution.runtime.target import (
+        kernel_target,
+    )
+    from deepmd.export.snapshot import (
+        prepare_model,
+        resolve_export,
+    )
+    from deepmd.export.tracing import (
+        _amp_trace_device,
+        trace_lower,
+    )
+
+    config = dpa4_model_config()
+    config["descriptor"].update(precision="float32", channels=16, lmax=2, n_blocks=1)
+    config["fitting_net"]["precision"] = "float32"
+    with kernel_target(torch.device("cpu")):
+        record = {
+            "model": get_model(copy.deepcopy(config)).to("cpu").eval().serialize()
+        }
+    monkeypatch.setenv("DP_AMP_INFER", "1")
+    snap = resolve_export("model.pt2", record, "graph", device=nvidia_target)
+    with snap.kernel_policy(), pytest.raises(RuntimeError, match="DP_AMP_INFER=1"):
+        prepared = prepare_model(snap, do_atomic_virial=True, with_comm=False)
+        trace_lower(prepared)
+
+    # Float64 descriptors never downcast under BF16 autocast, so they keep CPU tracing.
+    config_f64 = copy.deepcopy(config)
+    config_f64["descriptor"]["precision"] = "float64"
+    config_f64["fitting_net"]["precision"] = "float64"
+    with kernel_target(torch.device("cpu")):
+        record_f64 = {"model": get_model(config_f64).to("cpu").eval().serialize()}
+    snap_f64 = resolve_export("model.pte", record_f64, "graph", device=nvidia_target)
+    with snap_f64.kernel_policy():
+        prepared_f64 = prepare_model(snap_f64, do_atomic_virial=True, with_comm=False)
+        assert _amp_trace_device(prepared_f64.snapshot.model, nvidia_target) is None
+
+
+def test_dpa4_cuda_export_retains_triton_ops_and_amp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CUDA export binds Triton ops on CPU traces and bakes DP_AMP_INFER=1 on GPU."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+        TRITON_AVAILABLE,
+    )
+    from deepmd.execution.runtime.target import (
+        kernel_target,
+    )
+    from deepmd.export.snapshot import (
+        prepare_model,
+        resolve_export,
+    )
+    from deepmd.export.tracing import (
+        trace_lower,
+    )
+
+    if not (TRITON_AVAILABLE and is_nvidia(_env.DEVICE) and torch.cuda.is_available()):
+        pytest.skip("requires an NVIDIA GPU with Triton")
+    target = torch.device("cuda", torch.cuda.current_device())
+    monkeypatch.setenv("DP_CUTILE_INFER", "0")
+    monkeypatch.setenv("DP_CUTE_INFER", "0")
+    config = dpa4_model_config()
+    config["descriptor"].update(
+        precision="float32",
+        channels=32,
+        lmax=2,
+        n_blocks=1,
+        n_radial=8,
+        n_atten_head=2,
+        mixing_layers=2,
+        s2_activation=[False, False],
+        ffn_so3_grid=False,
+    )
+    config["fitting_net"]["precision"] = "float32"
+    with kernel_target(torch.device("cpu")):
+        model = get_model(copy.deepcopy(config)).to("cpu").eval()
+        perturb_parameters(model, 107)
+        record = {"model": model.serialize()}
+
+    # CPU-traced CUDA export must emit segment_softmax, gated_act and wigner_monomials.
+    monkeypatch.setenv("DP_AMP_INFER", "0")
+    monkeypatch.setenv("DP_TRITON_INFER", "1")
+    monkeypatch.setenv("DP_CUDA_INFER", "0")
+    snap = resolve_export("model.pt2", record, "graph", device=target)
+    with snap.kernel_policy():
+        prepared = prepare_model(snap, do_atomic_virial=True, with_comm=False)
+        lower = trace_lower(prepared)
+    targets = {str(node.target) for node in lower.program.graph.nodes}
+    for op in (
+        "sezm_triton.segment_softmax.default",
+        "sezm_triton.gated_act.default",
+        "sezm_triton.wigner_monomials.default",
+    ):
+        assert op in targets
+
+    sample = graph_example(
+        model, nframes=1, nloc=6, dtype=torch.float64, device=torch.device("cpu")
+    )
+    with kernel_target(torch.device("cpu")):
+        reference = graph_from_sample(sample).evaluate(model, {}, do_atomic_virial=True)
+    actual = {
+        key: value.cpu()
+        for key, value in lower.program.module()(
+            *(t if t is None else t.to(target) for t in sample.args)
+        ).items()
+    }
+    torch.testing.assert_close(actual, reference, rtol=1e-4, atol=1e-5)
+
+    # DP_AMP_INFER=1 traces on CUDA and bakes bfloat16 casts into the exported graph.
+    monkeypatch.setenv("DP_AMP_INFER", "1")
+    snap_amp = resolve_export("model.pt2", record, "graph", device=target)
+    with snap_amp.kernel_policy():
+        prepared_amp = prepare_model(snap_amp, do_atomic_virial=True, with_comm=False)
+        lower_amp = trace_lower(prepared_amp)
+    has_bf16 = any(
+        isinstance(node.meta.get("val"), torch.Tensor)
+        and node.meta["val"].dtype == torch.bfloat16
+        for node in lower_amp.program.graph.nodes
+    )
+    assert has_bf16
+    with kernel_target(target):
+        eager_amp = get_model(copy.deepcopy(config)).to(target).eval()
+        eager_amp.load_state_dict(model.state_dict())
+        sample_gpu = graph_example(
+            eager_amp, nframes=1, nloc=6, dtype=torch.float64, device=target
+        )
+        eager_ref = {
+            key: value.cpu()
+            for key, value in graph_from_sample(sample_gpu)
+            .evaluate(eager_amp, {}, do_atomic_virial=True)
+            .items()
+        }
+    amp_out = {
+        key: value.cpu()
+        for key, value in lower_amp.program.module()(*sample_gpu.args).items()
+    }
+    assert all(torch.isfinite(value).all() for value in amp_out.values())
+    torch.testing.assert_close(
+        amp_out["energy"], eager_ref["energy"], rtol=1e-3, atol=1e-3
+    )
+    torch.testing.assert_close(
+        amp_out["force"], eager_ref["force"], rtol=1e-3, atol=1e-3
+    )

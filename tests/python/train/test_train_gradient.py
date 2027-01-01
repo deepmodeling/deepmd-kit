@@ -143,7 +143,7 @@ class TestClipGradNorm(unittest.TestCase):
                 self.assertFalse(torch.isfinite(total_norm))
                 guard = NonFiniteGradGuard()
                 guard.update(total_norm)
-                with self.assertRaisesRegex(RuntimeError, r"layer\.weight: grad_norm="):
+                with self.assertRaisesRegex(RuntimeError, r"layer\.weight: max_abs="):
                     guard.raise_if_nonfinite(lambda: [("layer.weight", p)])
 
 
@@ -162,8 +162,8 @@ class TestNonFiniteGradGuard(unittest.TestCase):
         guard.raise_if_nonfinite(self._named(1.0))
 
     def test_remote_failure_is_agreed_before_diagnostics(self) -> None:
-        # Even a rank with no local update must join the agreement. In FSDP,
-        # accessing the gradients for diagnostics may itself be collective.
+        # Even a rank with no local update must join the agreement before
+        # inspecting its own gradients or entering checkpoint collectives.
         guard = NonFiniteGradGuard()
         events = []
 
@@ -193,7 +193,7 @@ class TestNonFiniteGradGuard(unittest.TestCase):
         guard = NonFiniteGradGuard()
         guard.update(torch.tensor(float("inf"), device="cpu"))
         with self.assertRaisesRegex(RuntimeError, "checkpoint interval"):
-            guard.raise_if_nonfinite(self._named(1.0))
+            guard.raise_if_nonfinite(self._named(1.0e25))
 
         # A later finite interval starts with a clear flag.
         guard.update(torch.tensor(1.0, device="cpu"))

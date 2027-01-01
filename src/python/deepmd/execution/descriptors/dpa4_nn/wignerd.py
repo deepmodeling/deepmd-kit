@@ -29,6 +29,9 @@ from deepmd.execution.kernels.dispatch import (
 from deepmd.execution.layers.module import (
     Module,
 )
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
 from deepmd.execution.runtime.precision import (
     supports_block_kernels,
 )
@@ -39,6 +42,12 @@ if TYPE_CHECKING:
 
 class WignerDCalculator(Module, WignerDCalculatorDP):
     """Wigner-D calculator with an opt-in accelerated monomial inference path."""
+
+    _export_cuda: bool | None = None
+
+    def set_export_device(self, device: torch.device) -> None:
+        """Select the deployment device when tracing with CPU tensors."""
+        self._export_cuda = is_nvidia(device)
 
     def _set_small_order_kernels(self, kernels: dict[str, np.ndarray]) -> None:
         """Prepare fused monomials in host precision before device placement."""
@@ -68,14 +77,23 @@ class WignerDCalculator(Module, WignerDCalculatorDP):
     ) -> torch.Tensor | None:
         """Evaluate a supported inference basis on the selected CUDA backend."""
         exponents = self._monomial_exponents_flat.get(exp_name)
+        target_cuda = (
+            edge_quaternion.is_cuda if self._export_cuda is None else self._export_cuda
+        )
+        # cuTile supports eager evaluation only; Triton follows the export target.
+        use_cutile = (
+            self._use_cutile_monomials
+            and self._export_cuda is None
+            and edge_quaternion.is_cuda
+        )
+        use_triton = self._use_triton_monomials and target_cuda
         if (
             exponents is not None
-            and edge_quaternion.is_cuda
             and not self.training
-            and (self._use_triton_monomials or self._use_cutile_monomials)
+            and (use_triton or use_cutile)
             and supports_block_kernels(self.training)
         ):
-            if self._use_cutile_monomials:
+            if use_cutile:
                 from deepmd.execution.kernels.dpa4.gpu.nv.cutile.wigner_monomials import (
                     wigner_monomials as monomial_basis,
                 )

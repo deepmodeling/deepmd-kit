@@ -12,6 +12,7 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_asarray_nodetach,
     xp_matmul,
 )
 from deepmd.dpmodel.binding import (
@@ -206,16 +207,27 @@ class PolarFitting(GeneralFitting):
             ]
         )
 
+    def _type_scale(self, atype: Array, like: Array) -> Array:
+        """Gather per-element scales in the precision and namespace of the output."""
+        xp = array_api_compat.array_namespace(like)
+        scale = xp_asarray_nodetach(
+            xp, self.scale, dtype=like.dtype, device=array_api_compat.device(like)
+        )
+        rows = xp.take(scale, xp.reshape(atype, (-1,)), axis=0)
+        return xp.reshape(rows, (*atype.shape, 1))
+
     def calibrate_output(
         self, value: Array, atype: Array, bias: Array, std: Array
     ) -> Array:
         """Shift only the isotropic component to preserve rotational equivariance."""
         if not self.shift_diag:
             return value
-        xp = array_api_compat.array_namespace(atype)
+        xp = array_api_compat.array_namespace(value)
+        device = array_api_compat.device(value)
+        bias = xp_asarray_nodetach(xp, bias, dtype=value.dtype, device=device)
         trace_mean = xp.mean(xp.linalg.diagonal(bias), axis=-1)
-        shift = trace_mean[atype][..., None] * self.scale[atype]
-        eye = xp.eye(3, dtype=bias.dtype, device=array_api_compat.device(bias))
+        shift = trace_mean[atype][..., None] * self._type_scale(atype, value)
+        eye = xp.eye(3, dtype=value.dtype, device=device)
         return value + shift[..., None] * eye
 
     @cast_precision
@@ -244,16 +256,7 @@ class PolarFitting(GeneralFitting):
             return_middle_output=return_middle_output,
         )
         out = results.pop(self.var_name)
-        # Scale and diagonal shifts are serialized as NumPy arrays. Keep that
-        # portable representation, but gather them on the prediction backend
-        # so direct dpmodel use does not depend on eager wrapper conversion.
-        scale = xp.asarray(
-            self.scale,
-            dtype=out.dtype,
-            device=array_api_compat.device(out),
-        )
-        types = xp.reshape(atype, (-1,))
-        scale_atype = xp.reshape(xp.take(scale, types, axis=0), (*atype.shape, 1))
+        scale_atype = self._type_scale(atype, out)
         out = out * scale_atype
 
         # Contract R^T P R on each node. Diagonal P scales the rows of R.
@@ -267,11 +270,13 @@ class PolarFitting(GeneralFitting):
             out = xp_matmul(out, gr)
         out = xp_matmul(xp.matrix_transpose(gr), out)
         if self.shift_diag:
-            constant_matrix = xp.asarray(
+            constant_matrix = xp_asarray_nodetach(
+                xp,
                 self.constant_matrix,
                 dtype=out.dtype,
                 device=array_api_compat.device(out),
             )
+            types = xp.reshape(atype, (-1,))
             bias = xp.reshape(xp.take(constant_matrix, types, axis=0), atype.shape)
             bias = bias[..., None] * scale_atype
             eye = xp.eye(3, dtype=out.dtype, device=array_api_compat.device(out))

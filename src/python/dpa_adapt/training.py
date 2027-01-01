@@ -6,6 +6,7 @@ from __future__ import (
 )
 
 import copy
+import hashlib
 import json
 import tempfile
 from contextlib import (
@@ -20,6 +21,10 @@ from itertools import (
 from pathlib import (
     Path,
 )
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
 
 from deepmd.config.bridging import (
     BRIDGING_OPTIONS,
@@ -32,6 +37,10 @@ from deepmd.config.model import (
     TASK_OPTIONS,
     canonical_fields,
     descriptor_leaves,
+    fitting_output_kind,
+)
+from deepmd.data.config import (
+    BatchRule,
 )
 from deepmd.data.paths import (
     system_files,
@@ -39,6 +48,10 @@ from deepmd.data.paths import (
 from deepmd.dpmodel.elements.type_map import (
     map_pair_exclude_types,
     source_rows_for_target_types,
+)
+from deepmd.execution.checkpoint import (
+    load_model_state,
+    select_checkpoint_head,
 )
 from deepmd.files import (
     check_output_paths,
@@ -61,6 +74,18 @@ from deepmd.train.progress.storage import (
 from dpa_adapt._validation import (
     validate_property,
 )
+from dpa_adapt.data.loader import (
+    training_selection,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Sequence,
+    )
+
+    from deepmd.data.sources import (
+        DataSelection,
+    )
 
 DEFAULT_FITTING_NET = {
     "type": "property",
@@ -94,11 +119,95 @@ def check_training_log(log_path: str, output_dir: str, *, joint: bool) -> None:
     check_output_paths([log_path], [store.alias, *outputs])
 
 
-def training_checkpoint(output_dir: str) -> str:
-    checkpoint, _ = checkpoint_store(output_dir).latest()
-    if checkpoint is None:
-        raise RuntimeError(f"No checkpoint found in {output_dir}. Call fit() first.")
-    return str(checkpoint)
+def checkpoint_digest(path: str) -> str:
+    """Return the SHA-256 content digest of a resolved checkpoint file."""
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def completed_model(
+    path: Path,
+    step: int,
+    expected: dict,
+    *,
+    head: str | None = None,
+) -> dict:
+    """Check the recorded step and select the intended task of a numbered file."""
+    state = load_model_state(str(path))
+    selected = select_checkpoint_head(state, head, require_head=True)
+    recorded = (state["_extra_state"].get("train_infos") or {}).get("step")
+    model = selected.params
+    planned = (model.get("info") or {}).get("adaptation_steps")
+    if (
+        not any(key.startswith("model.") for key in selected.state)
+        or type(recorded) is not int
+        or recorded != step
+        or type(planned) is not int
+        or planned != step
+    ):
+        raise ValueError(
+            f"Checkpoint {path} does not match completed step {step}. "
+            f"Recorded step {recorded}, planned steps {planned}. Choose a fresh output_dir."
+        )
+    fitting = _adaptation_model(model)["fitting_net"]
+    kind = expected["type"]
+    fields = ("numb_fparam",)
+    if kind == "property":
+        fields += ("property_name", "task_dim", "intensive")
+    if fitting_output_kind(fitting.get("type")) != kind or any(
+        expected.get(key) is not None and fitting.get(key, 0) != expected[key]
+        for key in fields
+    ):
+        raise ValueError(
+            f"Checkpoint {path} does not match the requested {kind} head. "
+            "Choose a fresh output_dir."
+        )
+    if kind == "property":
+        validate_property(fitting.get("property_name"), fitting.get("task_dim"))
+    return model
+
+
+def training_checkpoint(
+    output_dir: str,
+    *,
+    step: int | None,
+    expected: dict,
+    head: str | None = None,
+) -> str:
+    """Open a completed task without requiring its training data or source model."""
+    store = checkpoint_store(output_dir)
+    if step is None:
+        path, step = store.latest()
+        if path is None:
+            raise RuntimeError(
+                f"No checkpoint found in {output_dir}. Call fit() first."
+            )
+    else:
+        path = store.path_for(step)
+        if not path.is_file():
+            raise RuntimeError(
+                f"Expected checkpoint {path} not found. Call fit() first."
+            )
+
+    completed_model(path, step, expected, head=head)
+    return str(path)
+
+
+def prepare_data_split(
+    spec: str | Sequence[str | Path] | DataSelection,
+    label: str,
+    *,
+    batch_size: str | int,
+    fparam_dim: int = 0,
+) -> tuple[dict[str, Any], list[str]]:
+    """Validate batch rules and bind root paths and discovered systems once.
+
+    Keep root paths in the training configuration so nested parent and child
+    systems are not duplicated when the configuration is expanded again.
+    """
+    BatchRule.parse(batch_size)
+    selection = training_selection(spec, label, fparam_dim)
+    return {**selection.config, "batch_size": batch_size}, list(selection.systems)
 
 
 def _adaptation_model(params: dict) -> dict:
@@ -142,7 +251,7 @@ def _adaptation_model(params: dict) -> dict:
     return model
 
 
-def resolve_pretrained(path: str) -> str:
+def resolve_pretrained(path: str | Path) -> str:
     """Resolve registered names and prefixes within the training input formats."""
     return resolve_model_path(path, suffixes=TORCH_MODEL_SUFFIXES)
 
@@ -217,7 +326,7 @@ class TrainingSchedule:
     stop_lr: float
     decay_steps: int | None
     warmup_steps: int
-    max_steps: int
+    max_steps: int | None
     seed: int
     output_dir: str
     save_freq: int
@@ -237,7 +346,7 @@ class TrainingSchedule:
         if self.warmup_steps > 0:
             schedule["warmup_steps"] = self.warmup_steps
         training = {
-            "numb_steps": self.max_steps,
+            "numb_steps": 100_000 if self.max_steps is None else self.max_steps,
             "seed": self.seed,
             "disp_freq": self.disp_freq,
             "save_freq": self.save_freq,
@@ -255,8 +364,8 @@ def train_model(
     systems: dict[str, list[str]],
     *,
     preserve_descriptor_task: bool = False,
-) -> None:
-    """Record the input and run property or joint training on the selected source."""
+) -> str:
+    """Record the input, train on the selected source and return the final checkpoint."""
     import torch.distributed as dist
 
     from deepmd.execution.runtime import (
@@ -272,6 +381,8 @@ def train_model(
 
     training = config["training"]
     directory = Path(training["save_ckpt"]).parent
+    steps = training["numb_steps"]
+    checkpoint = checkpoint_store(str(directory)).path_for(steps)
     joint = "data_dict" in training
     input_path = directory / (_JOINT_INPUT if joint else TRAINING_INPUT)
     staged = {}
@@ -298,6 +409,11 @@ def train_model(
             target.write_text(text)
             staged[path] = target
 
+    def publish_records() -> None:
+        if not checkpoint.is_file():
+            raise RuntimeError(f"Expected training checkpoint {checkpoint} not found.")
+        publish_dataset(staged, directory)
+
     def broadcast_failure(failed: bool) -> bool:
         status = [failed]
         dist.broadcast_object_list(status, src=0, device=env.DEVICE)
@@ -320,8 +436,9 @@ def train_model(
             input_file=str(input_path),
         )
         run_on_chief(
-            lambda: publish_dataset(staged, directory),
+            publish_records,
             is_chief=chief,
             synchronize_failure=synchronize,
             operation="publishing adaptation records",
         )
+    return str(checkpoint)

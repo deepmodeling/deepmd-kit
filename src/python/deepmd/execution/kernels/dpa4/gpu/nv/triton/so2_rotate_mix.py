@@ -26,10 +26,10 @@ from torch.library import (
 )
 
 from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
+    compact_degree_kernel_size,
     expand_degree_axis,
 )
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
-    compact_degree_kernel_size,
     destination_operand,
 )
 from deepmd.execution.kernels.dpa4.so2 import (
@@ -54,10 +54,8 @@ from .radial_mix import (
 )
 from .second_order import (
     accumulate,
-    trilinear_substitutions,
 )
 from .so2_rotation import (
-    rotate_to_local_block,
     rotate_to_local_edge_grad,
     rotate_to_local_reference,
 )
@@ -68,6 +66,7 @@ from .tile_configs import (
 from .wigner_packed import (
     dense_to_packed,
     packed_to_dense,
+    wigner_gradient,
     wigner_strides,
 )
 
@@ -142,11 +141,12 @@ def _rotate_mix_backward_reference(
     lmax: int,
     n_focus: int,
     rank: int,
-) -> tuple[Tensor, Tensor, Tensor]:
+    need_basis: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Closed-form eager backward of ``so2_rotate_mix``.
 
-    Returns ``(grad_x_edge, grad_wigner, grad_kc)`` where ``grad_x_edge`` is
-    the per-edge source gradient (the caller segment-sums it over ``src``).
+    The caller reduces the per-edge message gradient over both endpoints.
+    The fourth output is empty when the channel basis is fixed or absent.
     A closed form (not a nested ``autograd.grad``) is required because the
     backward operator is dispatched under ``_AutoDispatchBelowAutograd`` when
     the frozen force graph replays under ``torch.no_grad``.
@@ -176,22 +176,25 @@ def _rotate_mix_backward_reference(
         grad_kc[:, 1:] += prod[:, n_deg : n_deg + lmax]
         grad_kc[:, 1:] += prod[:, n_deg + lmax :]
         grad_kc = grad_kc.reshape(kc.shape)
+        grad_cb = cb.new_empty(0)
     else:
+        kernel = kc.view(n_edge, compact_degree_kernel_size(lmax, 1), rank)
         grad_kc, g_local = radial_mix_backward_reference(
-            g_y,
-            kc.view(n_edge, compact_degree_kernel_size(lmax, 1), rank),
-            x_local,
-            cb.view(rank, c_wide),
-            lmax,
+            g_y, kernel, x_local, cb.view(rank, c_wide), lmax
         )
         grad_kc = grad_kc.reshape_as(kc)
+        grad_cb = (
+            channel_basis_grad(g_y, kernel, x_local, lmax).view_as(cb)
+            if need_basis
+            else cb.new_empty(0)
+        )
 
     grad_x_edge, grad_wigner = rotate_to_local_edge_grad(
-        g_local, x, src, wigner, coeff, dim
+        g_local, x, src, wigner, coeff, dim, memory_format=torch.contiguous_format
     )
     if packed:
         grad_wigner = dense_to_packed(grad_wigner, int(lmax))
-    return grad_x_edge, grad_wigner, grad_kc
+    return grad_x_edge, grad_wigner, grad_kc, grad_cb
 
 
 if TRITON_AVAILABLE:
@@ -422,6 +425,38 @@ if TRITON_AVAILABLE:
                 tl.store(u_ptr + f_off + (NS0 + L + o) * CF, accq, mask=cmask)
 
     @triton.jit
+    def _basis_grad_degree(
+        total,
+        kc,
+        gy,
+        xl0,
+        xlm,
+        xlp,
+        DEGREE: tl.constexpr,
+        L: tl.constexpr,
+        RANK: tl.constexpr,
+    ):
+        """Add one input degree to dB[r,c] = sum_{e,i,o} K[e,i,o,r] x[e,i,c] g[e,o,c].
+
+        The two signed orders share degree coefficients. The upstream rows
+        here exclude the rank-one basis factor used by the other gradients.
+        """
+        NS0: tl.constexpr = L + 1
+        result = ()
+        for r in tl.static_range(RANK):
+            acc = total[r]
+            for o in tl.static_range(NS0):
+                k = tl.load(kc + (DEGREE * NS0 + o) * RANK + r)
+                acc += k * (xl0 * gy[o])
+            if DEGREE > 0:
+                for o in tl.static_range(L):
+                    slot = NS0 * NS0 + (DEGREE - 1) * L + o
+                    k = tl.load(kc + slot * RANK + r)
+                    acc += k * (xlm * gy[NS0 + o] + xlp * gy[NS0 + L + o])
+            result = result + (acc,)
+        return result
+
+    @triton.jit
     def _rotate_mix_bwd_kernel(
         gu_ptr,  # (F, E, ROW) upstream gradient (focus-major)
         x_ptr,
@@ -430,8 +465,9 @@ if TRITON_AVAILABLE:
         kc_ptr,
         cb_ptr,
         gxe_ptr,  # (E, D, CW) per-edge node gradient (segment-summed by the caller)
-        gw_ptr,  # (E, D, D) Wigner gradient (structural non-zeros; pre-zeroed)
+        gw_ptr,  # Wigner gradient, dense or packed as for w_ptr
         gkc_ptr,  # gradient of kc, same layout as kc
+        gcb_ptr,  # (program, RANK, CW) partial basis gradients
         n_edge,
         x_sn,
         x_sd,
@@ -448,6 +484,7 @@ if TRITON_AVAILABLE:
         RANK: tl.constexpr,
         KCW: tl.constexpr,
         PACKED: tl.constexpr,
+        NEED_BASIS: tl.constexpr,
         xd_ptr=None,  # (N, D, CW) destination operand (HAS_DST)
         dst_ptr=None,  # (E,) destination endpoint (HAS_DST)
         xd_sn=0,
@@ -458,16 +495,10 @@ if TRITON_AVAILABLE:
     ):
         """Backward of the fused front end (one program per edge).
 
-        The rotated pre-mix rows are recomputed from ``x`` / ``W`` in
-        registers (the program reads both anyway), so the forward saves no
-        per-edge intermediate.  With ``HAS_DST`` the recomputed input row is
-        the two-source sum ``x[src] + xd[dst]``; the per-edge node gradient is
-        the cotangent of that sum and is reduced onto both endpoints outside.  The node gradient is written densely per edge
-        and reduced by a segment sum outside: a direct row-atomic scatter
-        serializes on the colliding edges of each atom.  ``RANK == 0``: the
-        degree-kernel phase becomes the degree-wise product rule on the radial
-        features.
-
+        The kernel recomputes the rotated rows from the gathered endpoint
+        sum in registers. Each edge writes one message gradient. CSR
+        reductions send it to each active endpoint. At rank zero the
+        degree-kernel phase differentiates the radial product.
         """
         NS0: tl.constexpr = L + 1
         RED: tl.constexpr = 3 * L + 1
@@ -515,10 +546,13 @@ if TRITON_AVAILABLE:
         # At rank one the channel basis is folded into the upstream rows once;
         # the generic path applies cb inside the contractions.
         gy = ()
+        upstream = ()
         for r in tl.static_range(RED):
             gval = tl.load(gu_ptr + f_off + r * CF, mask=cmask, other=0.0).to(
                 tl.float32
             )
+            if NEED_BASIS:
+                upstream = upstream + (gval,)
             if RANK == 1:
                 gval = gval * cb[0]
             gy = gy + (gval,)
@@ -559,6 +593,25 @@ if TRITON_AVAILABLE:
                             gkc_base + (NS0 * NS0 + i * L + o) * RANK + r,
                             tl.sum(t * cb[r]),
                         )
+
+        if NEED_BASIS:
+            basis = ()
+            for r in tl.static_range(RANK):
+                basis = basis + (tl.zeros((BC,), dtype=tl.float32),)
+            for l in tl.static_range(L + 1):
+                basis = _basis_grad_degree(
+                    basis,
+                    kc_base,
+                    upstream,
+                    xl[l],
+                    xl[L + l],
+                    xl[2 * L + l],
+                    l,
+                    L,
+                    RANK,
+                )
+            for r in tl.static_range(RANK):
+                tl.store(gcb_ptr + (edge * RANK + r) * CW + chan, basis[r], mask=cmask)
 
         # === Phase 2. Rotation backward with g_local formed on the fly ===
         gd_base = gw_ptr + edge * gw_se
@@ -656,6 +709,7 @@ if TRITON_AVAILABLE:
         gxe_ptr,  # (E, D, CW) per-edge node gradient out
         gw_ptr,  # Wigner gradient, dense or packed as for w_ptr
         gkc_ptr,  # gradient of kc out, same layout as kc
+        gcb_ptr,  # (program, RANK, CW) partial basis gradients
         n_edge,
         x_sn,
         x_sd,
@@ -673,6 +727,7 @@ if TRITON_AVAILABLE:
         KCW: tl.constexpr,
         BLOCK_E: tl.constexpr,
         PACKED: tl.constexpr,
+        NEED_BASIS: tl.constexpr,
         xd_ptr=None,  # (N, D, CW) destination operand (HAS_DST)
         dst_ptr=None,  # (E,) destination endpoint (HAS_DST)
         xd_sn=0,
@@ -733,6 +788,7 @@ if TRITON_AVAILABLE:
 
         # === Phase 0. Upstream rows (channel basis folded once at rank one) ===
         gy = ()
+        upstream = ()
         if RANK == 1:
             cbv = tl.load(cb_ptr + chan, mask=(chan < CW), other=0.0)[None, :]
         else:
@@ -745,9 +801,16 @@ if TRITON_AVAILABLE:
                 )
         for r in tl.static_range(RED):
             gval = tl.load(f_off + r * CF, mask=em, other=0.0).to(tl.float32)
+            if NEED_BASIS:
+                upstream = upstream + (gval,)
             if RANK == 1:
                 gval = gval * cbv
             gy = gy + (gval,)
+
+        if NEED_BASIS:
+            basis = ()
+            for r in tl.static_range(RANK):
+                basis = basis + (tl.zeros((BLOCK_E, BC), dtype=tl.float32),)
 
         # === Phase 1. Per degree: recompute rotation, kernel grads, gx, gD ===
         for l in tl.static_range(L + 1):
@@ -799,6 +862,13 @@ if TRITON_AVAILABLE:
                     )
                     xlm += wm[:, None] * xv
                     xlp += wp[:, None] * xv
+
+            if NEED_BASIS:
+                # Invalid lanes gather edge zero and have zero features and
+                # cotangents, so the partial sum has no tail contribution.
+                basis = _basis_grad_degree(
+                    basis, kc_base[:, None], upstream, xl0, xlm, xlp, l, L, RANK
+                )
 
             # Kernel gradient rows of input degree l.
             if RANK == 0:
@@ -943,6 +1013,14 @@ if TRITON_AVAILABLE:
                     )
                 tl.store(gxe_base + col * CW + chan[None, :], gx_row, mask=em)
 
+        if NEED_BASIS:
+            for r in tl.static_range(RANK):
+                tl.store(
+                    gcb_ptr + (pid.to(tl.int64) * RANK + r) * CW + chan,
+                    tl.sum(basis[r], axis=0),
+                    mask=chan < CW,
+                )
+
     @triton.jit
     def _segment_sum_kernel(
         rows_ptr,  # (E, P) per-edge rows
@@ -1023,19 +1101,21 @@ _segment_sum_op.register_autograd(
 _segment_sum_op.register_autocast("cuda", torch.bfloat16)
 
 
-def _rotate_mix_edge_reference(
-    x: Tensor, src: Tensor, x_dst: Tensor | None, dst: Tensor | None
-) -> tuple[Tensor, Tensor]:
-    """Node operand and gather index of the eager fallback.
-
-    A two-source message is materialized as the per-edge sum
-    ``x[src] + x_dst[dst]`` under the identity gather; a one-sided message
-    keeps the node operand and the source index.
-    """
-    if x_dst is None:
-        return x, src
-    edge = torch.arange(src.shape[0], device=src.device, dtype=src.dtype)
-    return x.index_select(0, src) + x_dst.index_select(0, dst), edge
+def _reference_operands(
+    x: Tensor,
+    src: Tensor,
+    wigner: Tensor,
+    kc: Tensor,
+    cb: Tensor,
+    x_dst: Tensor | None,
+    dst: Tensor | None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Match the kernel's accumulation precision from the endpoint sum onward."""
+    dtype = torch.promote_types(x.dtype, torch.float32)
+    if x_dst is not None:
+        x = x.index_select(0, src).to(dtype) + x_dst.index_select(0, dst).to(dtype)
+        src = torch.arange(src.shape[0], device=src.device, dtype=src.dtype)
+    return x.to(dtype), src, wigner.to(dtype), kc.to(dtype), cb.to(dtype)
 
 
 def _destination_launch_args(
@@ -1089,10 +1169,10 @@ def _rotate_mix_impl(
     # The backward reduces the gathered message over each active endpoint.
     del src_order, src_rowptr, dst_order, dst_rowptr
     if not supports_tensor(x):
-        operand, index = _rotate_mix_edge_reference(x, src, x_dst, dst)
-        return _rotate_mix_reference(
-            operand, index, wigner, kc, cb, lmax, n_focus, rank
-        )
+        operands = _reference_operands(x, src, wigner, kc, cb, x_dst, dst)
+        # Outer autocast must not round the gathered sum before the contraction.
+        with torch.autocast(x.device.type, enabled=False):
+            return _rotate_mix_reference(*operands, lmax, n_focus, rank).to(x.dtype)
     n_edge = src.shape[0]
     c_wide = int(x.shape[2])
     focus_dim = c_wide // int(n_focus)
@@ -1153,8 +1233,9 @@ def _rotate_mix_bwd_impl(
     dst: Tensor | None = None,
     dst_order: Tensor | None = None,
     dst_rowptr: Tensor | None = None,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """One-launch backward: per-edge message gradient, Wigner and kernel grads.
+    need_basis: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Differentiate the message, Wigner matrix, degree kernel and optional basis.
 
     The per-edge rows are the cotangent of the gathered message; the caller
     reduces them onto the source nodes and, for a two-source block, onto the
@@ -1163,40 +1244,39 @@ def _rotate_mix_bwd_impl(
     # Force training applies the endpoint reductions again at second order.
     del src_order, src_rowptr, dst_order, dst_rowptr
     if not supports_tensor(x):
-        operand, index = _rotate_mix_edge_reference(x, src, x_dst, dst)
-        return _rotate_mix_backward_reference(
-            grad_u, operand, index, wigner, kc, cb, lmax, n_focus, rank
-        )
+        operands = _reference_operands(x, src, wigner, kc, cb, x_dst, dst)
+        with torch.autocast(x.device.type, enabled=False):
+            gx, gw, gk, gb = _rotate_mix_backward_reference(
+                grad_u.to(operands[0].dtype), *operands, lmax, n_focus, rank, need_basis
+            )
+        return gx.to(x.dtype), gw.to(wigner.dtype), gk.to(kc.dtype), gb
     n_edge = src.shape[0]
     c_wide = int(x.shape[2])
     dim = (int(lmax) + 1) ** 2
     grad_x_edge = torch.empty(n_edge, dim, c_wide, device=x.device, dtype=x.dtype)
-    grad_wigner = wigner.new_zeros(wigner.shape)
+    grad_wigner = wigner_gradient(wigner, lmax)
     grad_kc = kc.new_empty(kc.shape)
     if has_no_edges(n_edge):
-        return grad_x_edge, grad_wigner, grad_kc
+        grad_cb = cb.new_zeros(cb.shape if need_basis else (0,), dtype=torch.float32)
+        return grad_x_edge, grad_wigner, grad_kc, grad_cb
     xd, dd, xd_sn, xd_sd = _destination_launch_args(x, src, x_dst, dst)
-    # The edge-block schedule engages on swept-and-winning keys. The shape
-    # key ``(C_wide, lmax)`` covers every mixer rank up to
-    # ``ROTATE_MIX_BWD_BLOCK_MAX_RANK``; a wider mixer is looked up under its
-    # own rank-bearing key and keeps the per-edge kernel without one, because
-    # its reduction count per slot and its register footprint differ from the
-    # narrow mixers the shape key was swept at. The branch resolves at trace
-    # time, so exactly one kernel reaches the compiled graph.
     block_cfg = rotate_mix_bwd_block_config(c_wide, int(lmax), int(rank))
     packed, w_se, w_sr, w_sk = wigner_strides(wigner)
     _, gw_se, gw_sr, gw_sk = wigner_strides(grad_wigner)
     kcw = _projection_width(kc, cb, lmax, rank, c_wide)
     if block_cfg is None:
         warps, stages = _ROTATE_MIX_BWD_CONFIG
-        launch = wrap_triton(_rotate_mix_bwd_kernel)[(n_edge,)]
+        programs = n_edge
+        launch = wrap_triton(_rotate_mix_bwd_kernel)[(programs,)]
         extra = {}
     else:
         block_e, warps, stages = block_cfg
-        launch = wrap_triton(_rotate_mix_bwd_block_kernel)[
-            (triton.cdiv(n_edge, block_e),)
-        ]
+        programs = triton.cdiv(n_edge, block_e)
+        launch = wrap_triton(_rotate_mix_bwd_block_kernel)[(programs,)]
         extra = {"BLOCK_E": block_e}
+    partials = cb.new_empty(
+        (programs, rank, c_wide) if need_basis else (0,), dtype=torch.float32
+    )
     launch(
         grad_u,
         x,
@@ -1207,6 +1287,7 @@ def _rotate_mix_bwd_impl(
         grad_x_edge,
         grad_wigner,
         grad_kc,
+        partials,
         n_edge,
         x.stride(0),
         x.stride(1),
@@ -1230,11 +1311,13 @@ def _rotate_mix_bwd_impl(
         src_stride=src.stride(0),
         dst_stride=dd.stride(0),
         HAS_DST=x_dst is not None,
+        NEED_BASIS=need_basis,
         num_warps=warps,
         num_stages=stages,
         **extra,
     )
-    return grad_x_edge, grad_wigner, grad_kc
+    grad_cb = partials.sum(0).view_as(cb) if need_basis else partials
+    return grad_x_edge, grad_wigner, grad_kc, grad_cb
 
 
 _rotate_mix_op = torch.library.triton_op(
@@ -1283,79 +1366,17 @@ def _(
     dst=None,
     dst_order=None,
     dst_rowptr=None,
+    need_basis=False,
 ):
     return (
         x.new_empty((src.shape[0], (lmax + 1) ** 2, x.shape[2])),
         wigner.new_empty(wigner.shape),
         kc.new_empty(kc.shape),
+        cb.new_empty(
+            cb.shape if need_basis else (0,),
+            dtype=torch.promote_types(x.dtype, torch.float32),
+        ),
     )
-
-
-def rotate_mix_basis_grad(
-    grad_u: Tensor,
-    x: Tensor,
-    src: Tensor,
-    wigner: Tensor,
-    kc: Tensor,
-    cb: Tensor,
-    lmax: int,
-    n_focus: int,
-    rank: int,
-    x_dst: Tensor | None = None,
-    dst: Tensor | None = None,
-) -> Tensor:
-    """Contract the degree kernel and the rotated feature against the cotangent.
-
-    The operator is linear in the channel basis, so its gradient
-    ``sum_{e,i,o} K[e,i,o,r] x_local[e,i,c] g[e,o,c]`` does not involve ``cb``.
-    The rotated feature is recomputed with rotate_to_local_block so no
-    extra activation needs to cross the autograd boundary.
-
-    Parameters
-    ----------
-    grad_u : Tensor
-        Upstream gradient in the focus-major layout ``(F, E, ROW)``.
-    x : Tensor
-        Node features with shape ``(N, D, C_wide)``.
-    src : Tensor
-        Source node index of each edge, with shape ``(E,)``.
-    wigner : Tensor
-        Dense (E, D, D) Wigner matrices or packed (E, 3 * D - 2) runs.
-    kc : Tensor
-        Projected degree kernel, flattened per edge.
-    cb : Tensor
-        Per-rank channel basis with shape (R, C_wide) or flattened.
-    lmax : int
-        Maximum degree.
-    n_focus : int
-        Number of focus streams.
-    rank : int
-        Channel-basis rank; the mixer is basis-free when zero.
-    x_dst : Tensor, optional
-        Destination operand of a two-source message, with shape
-        ``(N, D, C_wide)``; its rotated rows add to the source rows.
-    dst : Tensor, optional
-        Destination node index of each edge, with shape ``(E,)``.
-
-    Returns
-    -------
-    Tensor
-        Gradient of the channel basis, shaped like ``cb``.
-    """
-    if wigner.dim() == 2:
-        wigner = packed_to_dense(wigner, int(lmax))
-    x_local = rotate_to_local_block(x, src, wigner, int(lmax))  # (E, reduced, C_wide)
-    if x_dst is not None:
-        x_local = x_local + rotate_to_local_block(x_dst, dst, wigner, int(lmax))
-    n_edge, reduced, c_wide = x_local.shape
-    focus_dim = c_wide // int(n_focus)
-    grad_y = (
-        grad_u.view(int(n_focus), n_edge, reduced, focus_dim)
-        .permute(1, 2, 0, 3)
-        .reshape(n_edge, reduced, c_wide)
-    )
-    kernel = kc.view(n_edge, compact_degree_kernel_size(lmax, 1), int(rank))
-    return channel_basis_grad(grad_y, kernel, x_local, lmax).to(cb.dtype).view_as(cb)
 
 
 def _rotate_mix_setup_context(ctx, inputs, output):
@@ -1371,18 +1392,24 @@ def _rotate_mix_backward(ctx, grad_u):
     grad_u = grad_u.contiguous()
     operands = (wigner, kc, cb, ctx.lmax, ctx.n_focus, ctx.rank)
     needs = ctx.needs_input_grad
-    grad_edge, grad_wigner, grad_kc = _rotate_mix_bwd_op(
-        grad_u, x, src, order, rowptr, *operands, x_dst, dst, dst_order, dst_rowptr
+    need_basis = ctx.rank > 0 and needs[6]
+    grad_edge, grad_wigner, grad_kc, grad_cb = _rotate_mix_bwd_op(
+        grad_u,
+        x,
+        src,
+        order,
+        rowptr,
+        *operands,
+        x_dst,
+        dst,
+        dst_order,
+        dst_rowptr,
+        need_basis,
     )
     grad_x = _segment_sum_op(grad_edge, src, order, rowptr) if needs[0] else None
     grad_dst = (
         _segment_sum_op(grad_edge, dst, dst_order, dst_rowptr)
         if x_dst is not None and needs[10]
-        else None
-    )
-    grad_cb = (
-        rotate_mix_basis_grad(grad_u, x, src, *operands, x_dst=x_dst, dst=dst)
-        if ctx.rank > 0 and needs[6]
         else None
     )
     return (
@@ -1392,7 +1419,7 @@ def _rotate_mix_backward(ctx, grad_u):
         None,
         grad_wigner,
         grad_kc,
-        grad_cb,
+        grad_cb.to(cb.dtype) if need_basis else None,
         None,
         None,
         None,
@@ -1405,12 +1432,12 @@ def _rotate_mix_backward(ctx, grad_u):
 
 def _rotate_mix_bwd_setup_context(ctx, inputs, output):
     ctx.lmax, ctx.n_focus, ctx.rank = inputs[8:11]
-    ctx.save_for_backward(*inputs[:8], *inputs[11:])
+    ctx.save_for_backward(*inputs[:8], *inputs[11:15])
     ctx.set_materialize_grads(False)
 
 
-def _rotate_mix_bwd_backward(ctx, h_x, h_wigner, h_kc):
-    """Differentiate the message, Wigner and degree-kernel gradients.
+def _rotate_mix_bwd_backward(ctx, h_x, h_wigner, h_kc, h_cb):
+    """Differentiate the message, Wigner, degree-kernel and basis gradients.
 
     The message cotangent already belongs to edges, so it enters with an
     identity gather. The other substitutions retain the original endpoints
@@ -1421,35 +1448,36 @@ def _rotate_mix_bwd_backward(ctx, h_x, h_wigner, h_kc):
     )
     needs = ctx.needs_input_grad
     grad_grad_u = grad_edge = grad_wigner = grad_kc = grad_cb = None
-    for replaced, features, matrix, kernel in trilinear_substitutions(
-        x, wigner, kc, h_x, h_wigner, h_kc
-    ):
+    for replaced, cotangent in enumerate((h_x, h_wigner, h_kc, h_cb)):
+        if cotangent is None:
+            continue
         if replaced == 0:
             offsets = torch.arange(
                 src.shape[0] + 1, device=src.device, dtype=torch.int64
             )
             index = offsets[:-1]
-            source = (features.contiguous(), index, index, offsets)
+            source = (cotangent.contiguous(), index, index, offsets)
             destination = (None, None, None, None)
         else:
-            source = (features, src, order, rowptr)
+            source = (x, src, order, rowptr)
             destination = (x_dst, dst, dst_order, dst_rowptr)
-        operands = (matrix, kernel.contiguous(), cb, ctx.lmax, ctx.n_focus, ctx.rank)
+        matrix = cotangent if replaced == 1 else wigner
+        kernel = cotangent.contiguous() if replaced == 2 else kc
+        basis = cotangent.to(cb.dtype).contiguous() if replaced == 3 else cb
+        operands = (matrix, kernel, basis, ctx.lmax, ctx.n_focus, ctx.rank)
         if needs[0]:
             term = _rotate_mix_op(*source, *operands, *destination)
             grad_grad_u = accumulate(grad_grad_u, term)
-        terms = _rotate_mix_bwd_op(grad_u, *source, *operands, *destination)
+        need_basis = ctx.rank > 0 and needs[7] and replaced != 3
+        terms = _rotate_mix_bwd_op(grad_u, *source, *operands, *destination, need_basis)
         if replaced != 0:
             grad_edge = accumulate(grad_edge, terms[0])
         if replaced != 1:
             grad_wigner = accumulate(grad_wigner, terms[1])
         if replaced != 2:
             grad_kc = accumulate(grad_kc, terms[2])
-        if ctx.rank > 0 and needs[7]:
-            basis = rotate_mix_basis_grad(
-                grad_u, *source[:2], *operands, *destination[:2]
-            )
-            grad_cb = accumulate(grad_cb, basis)
+        if need_basis:
+            grad_cb = accumulate(grad_cb, terms[3])
 
     grad_x = grad_dst = None
     if grad_edge is not None:
@@ -1465,11 +1493,12 @@ def _rotate_mix_bwd_backward(ctx, h_x, h_wigner, h_kc):
         None,
         grad_wigner,
         grad_kc,
-        grad_cb,
+        grad_cb.to(cb.dtype) if grad_cb is not None else None,
         None,
         None,
         None,
         grad_dst,
+        None,
         None,
         None,
         None,

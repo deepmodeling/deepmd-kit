@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Bias-free SwiGLU multilayer perceptrons for DPA4-family descriptors."""
+"""Bias-free SwiGLU multilayer perceptrons for DPA4C."""
 
 from __future__ import (
     annotations,
@@ -25,6 +25,9 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.nn import (
     layers,
 )
+from deepmd.dpmodel.nn.network import (
+    SwiGLU,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -32,10 +35,6 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     precision_name,
-)
-
-from .activation import (
-    SwiGLU,
 )
 
 if TYPE_CHECKING:

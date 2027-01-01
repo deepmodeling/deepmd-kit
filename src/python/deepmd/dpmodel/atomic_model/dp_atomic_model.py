@@ -39,8 +39,13 @@ from deepmd.dpmodel.charge_state import (
     CHARGE_STATE_WIDTH,
     canonicalize_charge_spin,
 )
+from deepmd.dpmodel.conditions import (
+    bind_model_charge_spin,
+)
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
+    CompressionSettings,
+    prepare_descriptor_tables,
 )
 from deepmd.dpmodel.descriptor.features import (
     GraphFeatures,
@@ -76,6 +81,10 @@ from deepmd.dpmodel.precision import (
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
 )
+from deepmd.dpmodel.stats.env_mat import (
+    compute_group_env_stats,
+    pair_exclusion_stat_path,
+)
 from deepmd.dpmodel.stats.samples import (
     StatSampler,
 )
@@ -91,6 +100,22 @@ from .vacuum import (
     frame_reference_indices,
     reference_rows,
 )
+
+
+def compress_learned_models(
+    models: list["DPAtomicModel"], settings: CompressionSettings
+) -> None:
+    """Specialize the learned terms of one model to their deployment state."""
+    bindings = prepare_descriptor_tables((m.descriptor for m in models), settings)
+    # Isolated atoms can have electronic states different from the frame.
+    # Evaluate them with the live networks before any shared table is bound.
+    for model in models:
+        if model.has_chg_spin_ebd():
+            model.fold_vacuum_reference()
+    for bind in bindings:
+        bind()
+    for model in models:
+        model.fold_compressed_charge_state()
 
 
 @BaseAtomicModel.register("standard")
@@ -156,6 +181,11 @@ class DPAtomicModel(BaseAtomicModel):
                 f"Descriptor type_map {descriptor_types} must match the atomic "
                 f"model type_map {type_map}."
             )
+        ntypes = descriptor.get_ntypes()
+        if ntypes != len(type_map):
+            raise ValueError(
+                f"Expected {len(type_map)} descriptor types, got {ntypes}."
+            )
         fitting_types = fitting.get_type_map()
         if fitting_types and fitting_types != type_map:
             raise ValueError(
@@ -171,7 +201,6 @@ class DPAtomicModel(BaseAtomicModel):
         outputs = self.fitting_output_def()
         self._has_energy_output = outputs.is_energy()
         self._has_query_output = any(field.query for field in outputs.values())
-        self.fitting_net.reinit_exclude(self.atom_exclude_types)
         self._check_experts()
         set_module(self, "long_range", long_range)
         self.uses_output_scale = fitting.uses_output_scale
@@ -184,6 +213,7 @@ class DPAtomicModel(BaseAtomicModel):
             fitting.vacuum_ref = preset_assigns(self.preset_out_bias, fitting.var_name)
         if self.long_range is not None:
             self._check_long_range()
+        self.fitting_net.reinit_exclude(self.atom_exclude_types)
         self.init_vacuum_conditions()
 
     def _check_output_bias(
@@ -250,9 +280,11 @@ class DPAtomicModel(BaseAtomicModel):
 
     def _check_long_range_contract(self) -> None:
         """Verify graph domain, topologies, l=1, conditions, ownership and vacuum."""
-        self._check_long_range_geometry()
+        self._check_long_range_geometry(
+            self.atom_exclude_types, self.pair_exclude_types
+        )
         if (
-            self.uses_neighbor_slots
+            self.uses_ranked_neighbors()
             or not self.mixed_types()
             or self.requires_complete_frames()
         ):
@@ -323,10 +355,10 @@ class DPAtomicModel(BaseAtomicModel):
         fitting references the isolated atoms (see
         :mod:`deepmd.dpmodel.elements.vacuum_reference`). With the native spin, a type
         whose spin moment the preset does not name must be named by its
-        element symbol. A type whose charge/spin condition the preset does not
-        name is referenced to the default condition of the model; that
-        condition is stored with the preset, so it belongs to the model from
-        then on rather than following a later change of the default condition.
+        element symbol. The preset stores explicit charge and multiplicity
+        values and the resolved default for each assigned reference energy.
+        Unassigned types without a recorded condition use the current
+        default, or [0, 1] if none is set.
         """
         set_buffer(self, "_folded_vacuum_site_energy", None, persistent=False)
         set_buffer(self, "_folded_vacuum_onsite_energy", None, persistent=False)
@@ -384,7 +416,7 @@ class DPAtomicModel(BaseAtomicModel):
     @property
     def add_spin_ebd(self) -> bool:
         """Whether native spin inputs are enabled on the descriptor."""
-        return self.supports_native_spin() and self.descriptor.use_spin is not None
+        return self.supports_native_spin()
 
     def has_chg_spin_ebd(self) -> bool:
         """Check if the model has charge spin embedding."""
@@ -402,30 +434,35 @@ class DPAtomicModel(BaseAtomicModel):
             return self.descriptor.get_default_chg_spin()
         return None
 
-    def requires_full_neighbor_list(self) -> bool:
+    def calibration_uses_charge_spin(self) -> bool:
+        """Whether descriptor calibration reads the frame charge/spin condition."""
+        return self.descriptor.calibration_uses_charge_spin()
+
+    def folded_charge_states(self) -> tuple[tuple[float, ...] | None, ...]:
+        """Return distinct electronic states baked into compressed descriptor tables."""
+        return self.descriptor.folded_charge_states()
+
+    def requires_full_neighbors(self) -> bool:
         """Require the full neighborhood whenever the descriptor or long-range term does."""
-        return (
-            self.long_range is not None or self.descriptor.requires_full_neighbor_list()
-        )
+        return self.long_range is not None or self.descriptor.requires_full_neighbors()
 
-    @property
-    def uses_neighbor_slots(self) -> bool:
+    def uses_ranked_neighbors(self) -> bool:
         """Read the effective neighborhood after loading or sharing the descriptor."""
-        return self.descriptor.uses_neighbor_slots
+        return self.descriptor.uses_ranked_neighbors()
 
-    def uses_graph_lower(self) -> bool:
+    def uses_full_neighbors(self) -> bool:
         """Whether the selected descriptor uses a full neighbor graph."""
-        return self.descriptor.uses_graph_lower()
+        return self.descriptor.uses_full_neighbors() and self.mixed_types()
 
-    def supports_graph_lower(self) -> bool:
+    def supports_full_neighbors(self) -> bool:
         """Query the descriptor independently of the selected neighborhood."""
-        return self.descriptor.supports_graph_lower()
+        return self.descriptor.supports_full_neighbors()
 
-    def supports_ranked_graph(self) -> bool:
+    def supports_ranked_neighbors(self) -> bool:
         """Require a selected neighborhood, a flat fitting interface and no long-range term."""
         return (
             self.long_range is None
-            and self.descriptor.supports_ranked_graph()
+            and self.descriptor.supports_ranked_neighbors()
             and callable(getattr(type(self.fitting_net), "call_graph", None))
         )
 
@@ -459,6 +496,7 @@ class DPAtomicModel(BaseAtomicModel):
                 atype,
                 graph.edge_mask,
                 frame_id_from_n_node(graph.n_node, n_total=atype.shape[0]),
+                nframes=graph.n_node.shape[0],
             )
 
     def fused_decomposition(self) -> "tuple[DPAtomicModel, None]":
@@ -566,7 +604,10 @@ class DPAtomicModel(BaseAtomicModel):
         self,
     ) -> Callable[[Array, Array, Array, Array], Array] | None:
         """Use the fitting head's transformation for every calibrated output."""
-        return self.fitting_net.calibrate_output
+        fitting = self.fitting_net
+        if not fitting.allows_preset_bias and not fitting.uses_output_scale:
+            return None
+        return fitting.calibrate_output
 
     def get_rcut(self) -> float:
         """Get the cut-off radius."""
@@ -605,7 +646,7 @@ class DPAtomicModel(BaseAtomicModel):
         table_stride_2: float = 0.1,
         check_frequency: int = -1,
     ) -> None:
-        """Call descriptor enable_compression().
+        """Tabulate the descriptor and bind the matching electronic state.
 
         Compression must preserve all features read by the long-range
         module, whose own networks remain unchanged. A compressed
@@ -624,16 +665,20 @@ class DPAtomicModel(BaseAtomicModel):
         table_stride_2
             The uniform stride of the second table
         check_frequency
-            The overflow check frequency
+            Check frequency recorded in the table metadata.
         """
         self.check_compression_features()
-        self.descriptor.enable_compression(
+        settings = CompressionSettings(
             min_nbor_dist,
             table_extrapolate,
             table_stride_1,
             table_stride_2,
             check_frequency,
         )
+        compress_learned_models([self], settings)
+
+    def fold_compressed_charge_state(self) -> None:
+        """Apply the descriptor's fixed electronic state to this term's charges."""
         if self.long_range is not None and self.long_range.uses_charge_spin():
             self.long_range.fold_charge_state(self.descriptor.get_default_chg_spin())
 
@@ -784,9 +829,9 @@ class DPAtomicModel(BaseAtomicModel):
             name: xp.asarray(table, dtype=bias.dtype, device=device)
             for name, table in self.vacuum_conditions().items()
         }
-        ranked = self.descriptor.supports_ranked_graph()
+        ranked = self.descriptor.supports_ranked_neighbors()
         if not ranked and not (
-            self.uses_graph_lower() and self.descriptor.supports_graph_vacuum()
+            self.uses_full_neighbors() and self.descriptor.supports_graph_vacuum()
         ):
             raise NotImplementedError(
                 "Isolated references require either ranked slots or a "
@@ -1421,7 +1466,7 @@ class DPAtomicModel(BaseAtomicModel):
         precision regardless of the descriptor's working precision.
         """
         if ranked is None:
-            ranked = self.uses_neighbor_slots
+            ranked = self.uses_ranked_neighbors()
         dtype = (
             get_xp_precision(xp, "global")
             if ranked
@@ -1522,16 +1567,13 @@ class DPAtomicModel(BaseAtomicModel):
             The condition with shape (nf, 2), or None when the model takes no
             charge/spin condition or it has no default.
         """
-        if not self.add_chg_spin_ebd:
-            return None
+        if not self.get_dim_chg_spin():
+            return bind_model_charge_spin(self, nf, charge_spin)
         default = None
         if charge_spin is None:
             default = self.descriptor.get_default_chg_spin()
             if default is None:
                 return None
-        else:
-            xp = array_api_compat.array_namespace(reference)
-            charge_spin = xp.reshape(charge_spin, (-1, CHARGE_STATE_WIDTH))
         return canonicalize_charge_spin(
             charge_spin, default, nf=nf, ref=reference, cast=False
         )
@@ -1539,13 +1581,28 @@ class DPAtomicModel(BaseAtomicModel):
     def _compute_input_stats(
         self, sampler: StatSampler, *, root: DPPath | None, path: DPPath | None
     ) -> None:
-        self.descriptor.compute_input_stats(sampler, path)
+        selection = sampler.selection
+        if (
+            selection is not None
+            and (targets := self.descriptor._env_stat_targets(selection)) is not None
+        ):
+            compute_group_env_stats(targets, sampler, path)
+        else:
+            desc_path = (
+                path
+                if selection is not None
+                else pair_exclusion_stat_path(
+                    path,
+                    (*sampler.pair_exclude_types, *self.get_pair_exclude_types()),
+                )
+            )
+            self.descriptor.compute_input_stats(sampler, desc_path)
         self.compute_fitting_input_stats(sampler, path)
 
-    def reinit_atom_exclude(self, exclude_types: list[int] | None = None) -> None:
+    def _set_atom_exclude(self, exclude_types: list[int] | None) -> None:
         """Replace both masks after the fitting accepts the exclusions."""
         self.fitting_net.reinit_exclude(exclude_types)
-        super().reinit_atom_exclude(exclude_types)
+        super()._set_atom_exclude(exclude_types)
 
     def validate_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None

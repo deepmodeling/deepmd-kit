@@ -19,9 +19,6 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
 )
-from deepmd.dpmodel.compression.tables import (
-    build_tables,
-)
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_points,
 )
@@ -54,13 +51,14 @@ from .attention import (
 )
 from .base_descriptor import (
     BaseDescriptor,
+    CompressionSettings,
     SelectableDescriptor,
 )
 from .features import (
     GraphFeatures,
 )
 from .se import (
-    refresh_type_table,
+    prepare_embedding_tables,
     remap_type_embedding,
 )
 
@@ -76,14 +74,18 @@ class DescrptDPA1(SelectableDescriptor):
 
     For center :math:`i`, let :math:`N_c` denote the configured capacity
     and :math:`\mathcal{R}^i` the normalized environment matrix
-    for ``lmax=1``. Higher degrees append the weighted angular channels of
+    for ``lmax=1``. Higher degrees append the angular channels of
     :func:`~deepmd.dpmodel.descriptor.attention.build_dpa1_moment_basis`.
     The descriptor contracts the attention output :math:`\hat{\mathcal{G}}^i`
     and its first ``axis_neuron`` channels:
 
     .. math::
         \mathcal{D}^i = \frac{1}{N_c^2}(\hat{\mathcal{G}}^i)^T
-        \mathcal{R}^i (\mathcal{R}^i)^T \hat{\mathcal{G}}^i_<.
+        \mathcal{R}^i W (\mathcal{R}^i)^T \hat{\mathcal{G}}^i_<.
+
+    The diagonal matrix :math:`W` starts with four ones. Each degree
+    :math:`\ell \geq 2` contributes :math:`2\ell+1` entries equal to the
+    square of its learned gain.
 
     Each :class:`~deepmd.dpmodel.descriptor.attention.NeighborGatedAttentionLayer`
     returns ``LayerNorm(H + Attention(H))``. The logit multiplier is
@@ -95,9 +97,9 @@ class DescrptDPA1(SelectableDescriptor):
     Parameters
     ----------
     rcut: float
-            The cut-off radius :math:`r_c`
+            Cutoff radius in Å.
     rcut_smth: float
-            From where the environment matrix should be smoothed :math:`r_s`
+            Distance in Å at which the cutoff switch starts to decrease.
     sel : list[int], int
             All atom types share one neighbor limit. A list contributes
             its sum. Ranked neighborhoods truncate at this capacity while
@@ -115,8 +117,8 @@ class DescrptDPA1(SelectableDescriptor):
             - "concat": Concatenate the type embedding with the smoothed radial information as the union input for the embedding network.
             - "strip": Use a separated embedding network for the type embedding and combine the output with the radial embedding network output.
     resnet_dt: bool
-            Time-step `dt` in the resnet construction:
-            y = x + dt * \phi (Wx + b)
+            Include a per-channel residual scale when the layer width is
+            unchanged or doubled. The scale follows ``trainable``.
     trainable: bool
             Whether to train the descriptor weights.
     trainable_ln: bool
@@ -153,15 +155,12 @@ class DescrptDPA1(SelectableDescriptor):
     temperature: float
             If not None, the scaling of attention weights is `temperature` itself.
     smooth_type_embedding: bool
-            Whether to use smooth process in attention weights calculation.
+            Apply the cutoff switch to attention and to the type gate in strip mode.
     concat_output_tebd: bool
-            Whether to concat type embedding at the output of the descriptor.
+            Append the central atom's type embedding to the invariant features.
     stripped_type_embedding: bool, Optional
-            (Deprecated, kept only for compatibility.)
-            Whether to strip the type embedding into a separate embedding network.
-            Setting this parameter to `True` is equivalent to setting `tebd_input_mode` to 'strip'.
-            Setting it to `False` is equivalent to setting `tebd_input_mode` to 'concat'.
-            The default value is `None`, which means the `tebd_input_mode` setting will be used instead.
+            Deprecated. When supplied, this overrides ``tebd_input_mode``.
+            True selects ``strip`` and false selects ``concat``.
     use_econf_tebd: bool, Optional
             Whether to use electronic configuration type embedding.
     use_tebd_bias : bool, Optional
@@ -341,7 +340,7 @@ class DescrptDPA1(SelectableDescriptor):
         """Returns the number of se_atten attention layers."""
         return self.se_atten.attn_layer
 
-    def supports_graph_lower(self) -> bool:
+    def supports_full_neighbors(self) -> bool:
         """Both embedding modes can operate on the full neighborhood."""
         return True
 
@@ -445,7 +444,6 @@ class DescrptDPA1(SelectableDescriptor):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        static_nnei: int | None = None,
         comm_dict: dict | None = None,
     ) -> GraphFeatures:
         """Evaluate the attention block and optional type features on a flat node axis.
@@ -459,8 +457,7 @@ class DescrptDPA1(SelectableDescriptor):
         vacant slots. Ordinary attention masks missing keys. In smooth
         attention each missing key contributes
         ``exp(-attnw_shift)`` to the softmax denominator. A full graph attends
-        over the physical keys alone. A shape-static layout already contains
-        its padding keys explicitly.
+        over the physical keys alone.
 
         Parameters
         ----------
@@ -470,8 +467,6 @@ class DescrptDPA1(SelectableDescriptor):
             Local atom types with shape (N,), where ``N = sum(n_node)``.
         type_embedding
             Type table with shape (ntypes_with_padding, tebd_dim).
-        static_nnei
-            Width of an explicitly padded, center-major graph when present.
         comm_dict
             Unused. A single attention block needs no cross-rank messages.
 
@@ -498,7 +493,6 @@ class DescrptDPA1(SelectableDescriptor):
             graph,
             atype,
             type_embedding=type_embedding,
-            static_nnei=static_nnei,
             slots=slots,
             compression=attention_tables(self),
         )
@@ -520,41 +514,16 @@ class DescrptDPA1(SelectableDescriptor):
             raise ValueError("Compression is already enabled.")
         self.se_atten.validate_compression(check_exclusions=True)
 
-    def enable_compression(
-        self,
-        min_nbor_dist: float,
-        table_extrapolate: float = 5,
-        table_stride_1: float = 0.01,
-        table_stride_2: float = 0.1,
-        check_frequency: int = -1,
-    ) -> None:
-        """Enable descriptor compression.
-
-        For DPA-1, compression is available for stripped type embeddings. The
-        type gate is precomputed for every pair. The radial embedding uses a
-        spline table only when the descriptor has no attention layers.
-        """
-        self.validate_compression()
-
-        if self.compression_needs_min_nbor_dist():
-            self.compress_data, self.compress_info = build_tables(
-                self.se_atten,
-                min_nbor_dist,
-                table_extrapolate,
-                table_stride_1,
-                table_stride_2,
-                check_frequency,
-            )
-            self.geo_compress = True
-        else:
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
+        """Tabulate stripped type gates and the optional radial embedding."""
+        radial = self.compression_needs_min_nbor_dist()
+        if not radial:
             warnings.warn(
                 "When attn_layer > 0, only type embedding is compressed.",
                 UserWarning,
                 stacklevel=2,
             )
-
-        self.compress = True
-        refresh_type_table(self, self.se_atten)
+        return prepare_embedding_tables(self, self.se_atten, settings, tabulate=radial)
 
     def _type_options(self) -> dict:
         return {
@@ -581,7 +550,7 @@ class DescrptDPA1(SelectableDescriptor):
         data.update(
             self._type_options(), type_embedding=self.type_embedding.serialize()
         )
-        if self._graph_lower_disabled:
+        if self._ranked_neighbors:
             data["@variables"]["graph_lower_disabled"] = True
         if self.compress:
             data["compress"] = serialize_attention_tables(self)
@@ -604,7 +573,7 @@ class DescrptDPA1(SelectableDescriptor):
         obj = cls(**data)
 
         if bounded:
-            obj.disable_graph_lower()
+            obj.select_ranked_neighbors()
         obj.se_atten.restore_state(*state)
         obj.type_embedding = cls._type_embedding_cls.deserialize(type_embedding)
         if compress is not None:

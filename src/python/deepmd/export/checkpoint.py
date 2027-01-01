@@ -26,13 +26,13 @@ from deepmd.pretrained import (
 log = logging.getLogger(__name__)
 
 
-def _resolve_checkpoint(model: str) -> str:
+def _resolve_checkpoint(model: str | Path) -> str:
     """Resolve a freeze input to one training checkpoint."""
     checkpoint = Path(model)
     if checkpoint.is_dir():
         checkpoint = checkpoint / "model.ckpt.pt"
     else:
-        checkpoint = Path(resolve_model_path(str(checkpoint), suffixes=(".pt",)))
+        checkpoint = Path(resolve_model_path(model, suffixes=(".pt",)))
     if checkpoint.suffix != ".pt":
         raise ValueError(f"Freezing requires a .pt checkpoint, got '{checkpoint}'.")
     if not checkpoint.is_file():
@@ -41,7 +41,7 @@ def _resolve_checkpoint(model: str) -> str:
 
 
 def export_checkpoint(
-    model: str,
+    model: str | Path,
     output: str = "frozen_model",
     head: str | None = None,
     lower_kind: str = "auto",
@@ -72,7 +72,14 @@ def export_checkpoint(
     checkpoint = _resolve_checkpoint(model)
     output = resolve_export_path(output)
     check_output_paths([output, *log_destinations()], [checkpoint])
+    from deepmd.export.snapshot import (
+        resolve_lower_request,
+    )
+
+    layout, force_bounded = resolve_lower_request(lower_kind)
     module, params = serialization.restore_export_head(checkpoint, head)
+    if force_bounded:
+        module.restore_neighborhood(bounded=True)
 
     if compress:
         from deepmd.export.compress import (
@@ -83,15 +90,14 @@ def export_checkpoint(
             module,
             output,
             model_def_script=params,
-            lower_kind=lower_kind,
+            lower_kind=layout,
             with_comm=with_comm,
         )
 
+    record = serialize_model(module, params)
+    del module
     keys = serialization.export_model_record(
-        output,
-        serialize_model(module, params),
-        lower_kind=lower_kind,
-        with_comm=with_comm,
+        output, record, lower_kind=layout, with_comm=with_comm
     )
     log.info("Saved frozen model to %s", output)
     return keys

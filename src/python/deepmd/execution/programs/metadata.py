@@ -78,7 +78,7 @@ def input_metadata(
     meta = model_constants(model)
     meta["supports_embedding"] = model_supports_embedding(model)
     meta["ntypes"] = len(meta["type_map"])
-    meta["full_neighbor_list"] = model.atomic_model.requires_full_neighbor_list()
+    meta["full_neighbor_list"] = model.atomic_model.requires_full_neighbors()
     meta["has_default_chg_spin"] = meta["default_chg_spin"] is not None
     # Embedding-table row ranges let native runtimes check the state before
     # the condition reaches an unchecked gather.

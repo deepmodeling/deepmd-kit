@@ -36,6 +36,9 @@ from deepmd.execution.neighbor.canonical_graph import (
     CanonicalGraph,
     canonical_graph_from_rows,
 )
+from deepmd.execution.neighbor.edge_list import (
+    order_full_neighbors,
+)
 from deepmd.execution.neighbor.nvalchemi.runtime import (
     is_nv_available,
 )
@@ -500,7 +503,7 @@ def _finalize_graph(
         edge_mask=pairs.mask,
     )
     return finalize_neighbor_graph(
-        graph,
+        order_full_neighbors(graph, len(pairs.rows) - 1),
         len(pairs.rows) - 1,
         atype=atype,
         pair_excl=pair_excl,

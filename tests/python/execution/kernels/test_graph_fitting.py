@@ -14,6 +14,7 @@ from deepmd.execution.heads.ener_fitting import (
 from deepmd.execution.kernels.fitting.graph import (
     ACT_CODES,
     FittingArguments,
+    fitting_energy_and_gradient,
     fitting_operator_arguments,
     op_available,
 )
@@ -59,11 +60,20 @@ def _fitting(
 @pytest.mark.skipif(not op_available(), reason="Requires native graph fitting")
 @pytest.mark.usefixtures("tf32_disabled")
 @pytest.mark.parametrize(
-    ("activation", "width", "depth"),
-    [("tanh", 48, 3), ("silu", 64, 1), ("silu", 32, 3)],
+    ("activation", "width", "depth", "sliced"),
+    [
+        ("tanh", 48, 3, False),
+        ("silu", 64, 1, False),
+        ("silu", 32, 3, False),
+        ("silu", 32, 3, True),
+    ],
 )
 def test_energy_and_descriptor_gradient(
-    activation: str, width: int, depth: int, monkeypatch: pytest.MonkeyPatch
+    activation: str,
+    width: int,
+    depth: int,
+    sliced: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check the selected operator and its autograd rule against the unfused MLP."""
     monkeypatch.setenv("DP_CUDA_INFER", "1")
@@ -73,19 +83,39 @@ def test_energy_and_descriptor_gradient(
         37, 64, generator=generator, device=DEVICE, dtype=torch.float32
     ).requires_grad_()
     atype = torch.arange(37, device=DEVICE) % 2
+    if sliced:
+        atype = atype.int().repeat_interleave(2)[::2]
+        # ZeRO can bind contiguous parameters at arbitrary bucket offsets.
+        with torch.no_grad():
+            for parameter in fit.parameters():
+                bucket = parameter.new_empty(parameter.numel() + 1)
+                view = bucket[1:].view_as(parameter)
+                parameter.set_(view.copy_(parameter))
     traced = make_fx(lambda x: fit.call_graph(x, atype)["energy"])(x)
     assert any(
         node.target == torch.ops.deepmd.graph_fitting.default
         for node in traced.graph.nodes
     )
     energy = traced(x)
-    expected = ReferenceFitting.call_graph(fit, x, atype)["energy"]
+    expected = ReferenceFitting.call_graph(fit, x, atype.long())["energy"]
     seed = torch.linspace(-1, 1, len(x), device=DEVICE, dtype=torch.float64)[:, None]
     (gradient,) = torch.autograd.grad(energy, x, seed)
     (reference,) = torch.autograd.grad(expected, x, seed)
     assert energy.dtype == torch.float64
     torch.testing.assert_close(energy, expected.double(), atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(gradient, reference, atol=1e-5, rtol=1e-5)
+    if sliced:
+        joint, dx = fitting_energy_and_gradient(
+            fitting_operator_arguments(fit),
+            x.detach().clone(),
+            atype,
+            seed,
+            fit.bias_atom_e[:, 0],
+        )
+        torch.testing.assert_close(joint, energy * seed)
+        torch.testing.assert_close(dx, reference, atol=1e-5, rtol=1e-5)
+        with pytest.raises(TypeError, match="atom types"):
+            fit.call_graph(x, atype.float())
 
 
 @pytest.mark.skipif(not op_available(), reason="Requires native graph fitting")
@@ -188,7 +218,8 @@ def _check_joint(
     x = torch.randn(
         nodes, inputs, generator=generator, device=DEVICE, dtype=torch.float32
     )
-    atype = torch.arange(nodes, device=DEVICE) % 2
+    # A period of three distinguishes the CPU tiles starting at rows 0, 4 and 8.
+    atype = (torch.arange(nodes, device=DEVICE) % 3 == 0).long()
     seed = torch.rand(nodes, generator=generator, device=DEVICE, dtype=torch.float64)
     args = (atype, *layers, head_bias, bias, network.activation)
     energy, saved = torch.ops.deepmd.graph_fitting(x, *args)
@@ -272,3 +303,34 @@ def test_cpu_fitting_input_contract() -> None:
     network.residuals[0] = 1
     with pytest.raises(RuntimeError, match="width-doubling residual"):
         evaluate(values[:, :16].contiguous(), atype, bias)
+
+
+@pytest.mark.skipif(not op_available(), reason="Requires native graph fitting")
+def test_empty_joint_fitting_contract() -> None:
+    """A zero-row run still binds the layer chain and one seed per row."""
+    fit = _fitting(inputs=24, width=32, depth=1)
+    net = fitting_operator_arguments(fit)
+    x = net.head_weight.new_empty(0, 16)
+    types = x.new_empty(0, dtype=torch.long)
+    bias = fit.bias_atom_e[:, 0]
+
+    def joint(seed: torch.Tensor, residual: int) -> torch.Tensor:
+        return torch.ops.deepmd.graph_fitting_energy_gradient(
+            x,
+            types,
+            [net.weights[0][:16]],
+            net.biases,
+            [residual],
+            net.head_weight,
+            net.head_bias,
+            bias,
+            net.activation,
+            seed,
+            0,
+        )
+
+    assert joint(bias[:0], 0).shape == (0, 1)
+    with pytest.raises(RuntimeError, match="seed"):
+        joint(bias[:1], 0)
+    with pytest.raises(RuntimeError, match="width-doubling residual"):
+        joint(bias[:0], 1)

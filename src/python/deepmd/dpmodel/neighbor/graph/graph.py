@@ -103,6 +103,16 @@ class NeighborGraph:
     Ranked rows may contain masked interior slots when there is no CSR.
     """
 
+    def zero_edge_response(self) -> Array:
+        """Represent the geometry term of a feature with no interactions.
+
+        An empty sum of squared displacements has exactly zero first and
+        second derivatives on the edge axis. It reads no displacement values
+        and leaves any other contributions to the energy differentiable.
+        """
+        xp = array_api_compat.array_namespace(self.edge_vec)
+        return xp.sum(xp.square(self.edge_vec[:0]))
+
     def mask_edges(self, keep: Array) -> NeighborGraph:
         """Filter edges without changing the layout.
 
@@ -260,9 +270,10 @@ def frame_id_from_n_node(n_node: Array, n_total: int | None = None) -> Array:
     """
     xp = array_api_compat.array_namespace(n_node)
     dev = array_api_compat.device(n_node)
+    n_node = xp.astype(n_node, xp.int64, copy=False)
     if n_total is None:
         n_total = int(xp.sum(n_node))
-    idx = xp.arange(n_total, dtype=n_node.dtype, device=dev)
+    idx = xp.arange(n_total, dtype=xp.int64, device=dev)
     boundaries = xp.cumulative_sum(n_node)  # (nf,) upper bounds, exclusive
     frame_id = xp.astype(xp.searchsorted(boundaries, idx, side="right"), xp.int64)
     # Attribute padding to the final frame. Construct its index from the
@@ -301,7 +312,7 @@ def append_isolated_frames(
     """
     xp = array_api_compat.array_namespace(graph.n_node)
     device = array_api_compat.device(graph.n_node)
-    n_node = graph.n_node
+    n_node = xp.astype(graph.n_node, xp.int64, copy=False)
     padding = xp.reshape(n_total - xp.sum(n_node), (1,))
     ones = xp.ones((count,), dtype=n_node.dtype, device=device)
 
@@ -309,7 +320,7 @@ def append_isolated_frames(
         origins = xp.zeros((count, 3), dtype=coord.dtype, device=device)
         return xp.concat((coord, origins), axis=0)
 
-    fields = {"n_node": xp.concat([n_node, xp.astype(padding, n_node.dtype), ones])}
+    fields = {"n_node": xp.concat([n_node, padding, ones])}
     if graph.coord is not None:
         fields["coord"] = append_origins(graph.coord)
     if graph.selection is not None:
@@ -331,6 +342,24 @@ def append_isolated_frames(
         if row_ptr is not None:
             fields[name] = xp.concat([row_ptr, xp.broadcast_to(row_ptr[-1:], (count,))])
     return dataclasses.replace(graph, **fields)
+
+
+def count_frame_nodes(
+    n_node: Array, mask: Array, n_local: Array | None = None
+) -> Array:
+    """Count selected nodes in each frame's owned prefix.
+
+    Prefix differences stop at the frame boundaries even if the mask
+    includes rows from the unused capacity after the last frame.
+    """
+    xp = array_api_compat.array_namespace(n_node, mask)
+    n_node = xp.astype(n_node, xp.int64, copy=False)
+    end = xp.cumulative_sum(n_node)
+    start = end - n_node
+    if n_local is not None:
+        end = start + xp.astype(n_local, xp.int64, copy=False)
+    prefix = xp.cumulative_sum(xp.astype(mask, xp.int64), include_initial=True)
+    return xp.take(prefix, end, axis=0) - xp.take(prefix, start, axis=0)
 
 
 def node_ownership_mask(
@@ -368,7 +397,9 @@ def owned_node_indices(
     """
     xp = array_api_compat.array_namespace(n_node, n_local)
     device = array_api_compat.device(n_node)
-    node_index = xp.arange(n_total, dtype=n_node.dtype, device=device)
+    n_node = xp.astype(n_node, xp.int64, copy=False)
+    n_local = xp.astype(n_local, xp.int64, copy=False)
+    node_index = xp.arange(n_total, dtype=xp.int64, device=device)
     if frame_id is None:
         frame_id = frame_id_from_n_node(n_node, n_total=n_total)
     frame_end = xp.cumulative_sum(n_node)
@@ -415,15 +446,13 @@ def apply_pair_exclusion(
     The native ``applyPairExclusion`` uses the same flat table index
     ``atype[dst] * (ntypes + 1) + atype[src]`` for each edge.
     """
-    if pair_excl is None or len(pair_excl.get_exclude_types()) == 0:
+    if pair_excl is None or pair_excl.excluded_pair_count == 0:
         return graph
     if compact and graph.selection is not None:
         raise ValueError("Pair exclusions must preserve ranked neighbor positions.")
     xp = array_api_compat.array_namespace(graph.edge_mask)
     keep = (
-        pair_excl.edge_keep_mask(
-            graph.edge_index, xp.maximum(atype, xp.zeros_like(atype))
-        )
+        pair_excl.edge_keep_mask(graph.edge_index, atype)
         if atype.shape[0]
         else xp.zeros_like(graph.edge_mask)
     )
@@ -601,5 +630,5 @@ def node_validity_mask(n_node: Array, n_total: int) -> Array:
         Boolean mask with shape (n_total,), false beyond the frame blocks.
     """
     xp = array_api_compat.array_namespace(n_node)
-    idx = xp.arange(n_total, dtype=n_node.dtype, device=array_api_compat.device(n_node))
-    return idx < xp.sum(n_node)
+    idx = xp.arange(n_total, dtype=xp.int64, device=array_api_compat.device(n_node))
+    return idx < xp.sum(n_node, dtype=xp.int64)

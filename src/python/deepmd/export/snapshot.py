@@ -40,6 +40,7 @@ from deepmd.execution.bindings.records import (
 from deepmd.execution.contract import (
     CanonicalRoute,
     CanonicalStatus,
+    ModelParts,
     can_export_selected_graph,
     resolve_canonical_lower,
 )
@@ -229,6 +230,82 @@ class ExportSnapshot:
             yield
 
 
+def _folded_copy(model: torch.nn.Module, target: torch.device) -> torch.nn.Module:
+    if not _case_fittings(model):
+        return model
+    with _kernel_levels({}, target):
+        copy = deserialize_export_model(serialize_model(model, None)).eval()
+        _fold_case_embeddings(copy)
+    return copy
+
+
+def resolve_lower_request(lower_kind: str | None) -> tuple[str, bool]:
+    """Separate an explicit bounded-neighborhood request from the graph layout."""
+    if lower_kind in (None, "auto"):
+        return "auto", False
+    if lower_kind == "nlist":
+        return "graph", True
+    if lower_kind in LOWER_INPUT_KINDS:
+        return lower_kind, False
+    raise ValueError(
+        f"Unsupported lower_kind {lower_kind!r}; expected 'auto', 'nlist' "
+        f"or one of {sorted(LOWER_INPUT_KINDS)}."
+    )
+
+
+def _auto_compression_route(
+    model: torch.nn.Module, target: torch.device
+) -> CanonicalRoute | None:
+    """Select a stat-free compressed program for an already folded fitting."""
+    if model.compression_needs_min_nbor_dist():
+        return None
+    parts = ModelParts.resolve(model.atomic_model)
+    if parts is None:
+        return None
+    descriptor = parts.learned.descriptor
+    check = getattr(descriptor, "auto_compression_ineligibility_reason", None)
+    if check is None or getattr(descriptor, "compress", False):
+        return None
+
+    reason = model.atomic_model.compression_feature_error() or check()
+    if reason is None:
+        route = resolve_canonical_lower(model, device=target, as_compressed=True)
+        if route.status is not CanonicalStatus.REJECTED:
+            return route
+        reason = route.reason
+    log.warning(
+        "Automatic compression is unavailable: %s Freezing without compression.",
+        reason,
+    )
+    return None
+
+
+def select_auto_export(
+    model: torch.nn.Module, *, device: torch.device | None = None, freeze: bool = True
+) -> bool | None:
+    """Return compression choice for single-domain auto-freeze, or None to stay eager."""
+    from deepmd.dpmodel.model.expert_merge import (
+        has_expert_router,
+    )
+
+    if model_uses_bounded_neighbors(model) or has_expert_router(model):
+        return None
+    target = backend_device(device)
+    with kernel_target(target):
+        candidate = _folded_copy(model, target) if freeze else model
+        route = _auto_compression_route(candidate, target) if freeze else None
+        compress = route is not None
+        if route is None:
+            route = resolve_canonical_lower(candidate, device=target)
+        if route.status is CanonicalStatus.REJECTED:
+            return None
+        if route.status is CanonicalStatus.SELECTED or can_export_selected_graph(
+            candidate
+        ):
+            return compress
+    return None
+
+
 def resolve_export(
     model_file: str,
     data: dict,
@@ -238,17 +315,9 @@ def resolve_export(
 ) -> ExportSnapshot:
     """Preserve the source neighborhood and select the target graph layout."""
     package = model_file.endswith(".pt2")
-    automatic = lower_kind in (None, "auto")
-    if lower_kind == "nlist":
-        # The CLI accepts an explicit request for selection-limited physics.
-        # The restored model owns that choice independently of its layout.
+    lower_kind, force_bounded = resolve_lower_request(lower_kind)
+    if force_bounded:
         data = {**data, "bounded_neighbors": True}
-        lower_kind = "graph"
-    elif not automatic and lower_kind not in LOWER_INPUT_KINDS:
-        raise ValueError(
-            f"Unsupported lower_kind {lower_kind!r}; expected 'auto', 'nlist' "
-            f"or one of {sorted(LOWER_INPUT_KINDS)}."
-        )
 
     target = backend_device(device)
     descriptors = tuple(
@@ -285,14 +354,14 @@ def resolve_export(
         route = resolve_canonical_lower(model, device=target)
         if route.status is CanonicalStatus.REJECTED:
             raise ValueError(route.reason)
-        if automatic:
+        if lower_kind == "auto":
             lower_kind = (
                 CANONICAL_LOWER_KIND
                 if package and route.status is CanonicalStatus.SELECTED
                 else "graph"
             )
         if lower_kind != CANONICAL_LOWER_KIND and not can_export_selected_graph(model):
-            if model.atomic_model.requires_full_neighbor_list():
+            if model.atomic_model.requires_full_neighbors():
                 raise ValueError(
                     f"{type(model).__name__} requires all neighbors within the cutoff "
                     "and has no full-neighborhood export interface."
@@ -326,41 +395,6 @@ def resolve_export(
         descriptors,
         dpa4,
     )
-
-
-def compressed_export_unsupported_reason(
-    model: torch.nn.Module,
-    *,
-    device: torch.device | None = None,
-) -> str | None:
-    """Return why the compressed export of a model would be refused on the target.
-
-    Only case folding changes the fitting layout. That check uses a host
-    snapshot so the deployed widths are visible without mutating shared layers.
-
-    Parameters
-    ----------
-    model
-        Uncompressed model to freeze.
-    device
-        Explicit deployment target device. ``None`` resolves against the
-        configured device.
-
-    Returns
-    -------
-    str or None
-        Diagnostic of the refusal, or ``None`` when the compressed archive
-        deploys on the target.
-    """
-    if (reason := model.atomic_model.compression_feature_error()) is not None:
-        return reason
-    target = backend_device(device)
-    if _case_fittings(model):
-        with _kernel_levels({}, target):
-            model = deserialize_export_model(serialize_model(model, None)).eval()
-            _fold_case_embeddings(model)
-    route = resolve_canonical_lower(model, device=target, as_compressed=True)
-    return route.reason if route.status is CanonicalStatus.REJECTED else None
 
 
 @dataclasses.dataclass(frozen=True)

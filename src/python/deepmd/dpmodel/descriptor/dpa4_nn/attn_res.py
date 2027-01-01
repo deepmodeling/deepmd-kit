@@ -18,9 +18,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.components import (
-    check_version_compatibility,
-)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
@@ -45,6 +42,7 @@ from .so3 import (
 )
 from .variables import (
     collect_module_variables,
+    read_layer_record,
     restore_module_variables,
     restore_weights,
 )
@@ -262,14 +260,7 @@ class DepthAttnRes(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> DepthAttnRes:
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "DepthAttnRes":
-            raise ValueError(f"Invalid class for DepthAttnRes: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, "DepthAttnRes")
         obj = cls(**config)
         obj._load_variables(variables)
         return obj

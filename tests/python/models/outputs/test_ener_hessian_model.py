@@ -19,6 +19,9 @@ from deepmd.dpmodel.model.ener_model import EnergyModel as DPEnergyModel
 from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
@@ -26,11 +29,37 @@ from deepmd.execution.runtime import (
     env,
 )
 
+from ....cases.models.dpa3 import (
+    deployment_config,
+)
+from ....cases.models.dpa4 import (
+    dpa4_model_config,
+)
 from ....cases.seed import (
     GLOBAL_SEED,
 )
 
 dtype = torch.float64
+
+
+@pytest.mark.parametrize("family", ["dpa3", "dpa4"])
+def test_noninteracting_energy(family: str) -> None:
+    """Without any geometric updates a scalar readout is constant in position."""
+    if family == "dpa3":
+        config = deployment_config()
+        config["descriptor"]["repflow"]["nlayers"] = 0
+    else:
+        config = dpa4_model_config()
+        config["descriptor"].update(n_blocks=0, use_env_seed=False)
+    model = get_model(config).to(env.DEVICE)
+    model.enable_hessian()
+    coord = torch.zeros(2, 2, 3, dtype=dtype, device=env.DEVICE)
+    coord[:, 1, 0] = torch.arange(1, 3, device=env.DEVICE)
+    atype = torch.tensor([[0, 1], [0, 1]], device=env.DEVICE)
+    result = model(coord, atype, do_atomic_virial=True)
+    torch.testing.assert_close(result["energy"][0], result["energy"][1])
+    for name in ("force", "virial", "atom_virial", "hessian"):
+        assert not torch.count_nonzero(result[name])
 
 
 def finite_hessian(

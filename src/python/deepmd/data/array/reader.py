@@ -47,6 +47,7 @@ from deepmd.data.fields import (
     model_indices_for_source_types,
     source_columns,
     validate_atom_types,
+    validate_stored_types,
 )
 from deepmd.data.paths import (
     SystemPath,
@@ -204,10 +205,7 @@ class DeepmdData:
         # A compact type selection can have a different width in each frame.
         # Only the rows requested together must share one output shape.
         self._compact_mixed = self.mixed_type and any(
-            field.atomic
-            and field.type_sel is not None
-            and not field.output_natoms_for_type_sel
-            for field in self.requirements.values()
+            field.compact for field in self.requirements.values()
         )
         # Column layouts affect decoded data and test work budgets. The
         # current shuffle and test row order depend only on copy counts.
@@ -891,10 +889,11 @@ class DeepmdData:
 
     def _load_type_map(self, sys_path: DPPath) -> list[str] | None:
         fname = sys_path / "type_map.raw"
-        if fname.is_file():
-            return fname.load_txt(dtype=str, ndmin=1).tolist()
-        else:
+        if not fname.is_file():
             return None
+        names = fname.load_txt(dtype=str, ndmin=1).tolist()
+        validate_stored_types(names, str(fname))
+        return names
 
     def _check_mode(self, set_path: DPPath) -> bool:
         return (set_path / "real_atom_types.npy").is_file()

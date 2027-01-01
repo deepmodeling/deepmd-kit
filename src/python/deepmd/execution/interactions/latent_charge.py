@@ -16,6 +16,7 @@ from deepmd.execution.heads import (
 from deepmd.execution.layers.module import (
     Module,
     cached_inference_weights,
+    matching_weights,
     share_parameters,
 )
 from deepmd.execution.layers.radial import (
@@ -37,6 +38,7 @@ class BaseLongRange(Module, BaseLongRangeDP, registry=BaseLongRangeDP):
 class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
     """Energy of interacting latent charges on direct and reciprocal grids."""
 
+    calibration_buffers = ("k_grid_bounds",)
     charge_fitting_cls = LatentChargeFitting
     kernel_cls = BaseInteractionKernel
     charge_net: LatentChargeFitting
@@ -104,6 +106,16 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
         if case_embd is not None:
             self.charge_net.case_embd.copy_(case_embd)
 
+    def _check_shared_kernel(self, source: "LatentChargeLongRange") -> None:
+        if type(self.kernel) is not type(source.kernel):
+            raise ValueError("Shared long-range kernels require matching types.")
+
+    def validate_sharing(self, source: "LatentChargeLongRange", level: int) -> None:
+        """Check the charge readout and kernel independently of task grids."""
+        self._check_shared_kernel(source)
+        self.charge_net.validate_sharing(source.charge_net, level)
+        matching_weights(self.kernel, source.kernel)
+
     def share_params(
         self,
         base_class: "LatentChargeLongRange",
@@ -112,8 +124,7 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
         resume: bool = False,
     ) -> None:
         """Share the charge readout and kernel while keeping task conditions and grids."""
-        if type(self.kernel) is not type(base_class.kernel):
-            raise ValueError("Shared long-range kernels require matching types.")
+        self._check_shared_kernel(base_class)
         self.charge_net.share_params(
             base_class.charge_net,
             shared_level,
@@ -128,6 +139,7 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
         """Choose a fused scalar projection or the explicit charge-network pullback."""
         from deepmd.execution.contract import (
             ReadoutMode,
+            has_portable_long_range,
         )
         from deepmd.execution.kernels.fitting.graph import (
             fitting_rejection,
@@ -139,7 +151,12 @@ class LatentChargeLongRange(BaseLongRange, LatentChargeLongRangeDP):
             kernel_eligible,
             op_available,
         )
+        from deepmd.execution.programs.compiler import (
+            has_module_hooks,
+        )
 
+        if not has_portable_long_range(self) or has_module_hooks(*self.modules()):
+            return "the latent-charge module uses custom components or module hooks"
         if not (
             kernel_eligible(self.kernel)
             and self.charge_net.dim_out <= MAX_CHANNELS

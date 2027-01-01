@@ -42,6 +42,9 @@ from deepmd.files.paths import (
     DPOSPath,
     DPPath,
 )
+from dpa_adapt._validation import (
+    label_name,
+)
 from dpa_adapt.conditions import (
     DPAConditionError,
     check_condition_values,
@@ -522,23 +525,13 @@ def load_data(
 
 
 def _label_source(system: dpdata.System, key: str) -> np.ndarray | list[Path] | None:
-    """Resolve explicit file names before aliases and exclude structural metadata."""
+    """Resolve a validated label name against explicit files and dpdata aliases."""
     if key not in _LABEL_KEY_ALIASES:
         paths = _find_label_npys(system, key)
         if paths:
             return paths
     field = _LABEL_KEY_ALIASES.get(key, key)
-    if field in system.data and field not in {
-        "orig",
-        "atom_types",
-        "atom_names",
-        "atom_numbs",
-        "coords",
-        "cells",
-        "real_atom_types",
-        "real_atom_names",
-        "nopbc",
-    }:
+    if field in system.data:
         return np.asarray(system.data[field])
     return None
 
@@ -550,6 +543,7 @@ def load_dataset(data: _DataInput, label_key: str = "energy") -> list[dpdata.Sys
     missing this label are reported and excluded. At least one labeled
     system is required.
     """
+    label_name(label_key)
     validated = []
     missing = []
     for index, system in enumerate(load_data(data)):
@@ -579,6 +573,7 @@ def load_labels(
         raise DPADataError(f"Expected distinct, nonempty target names, got {keys!r}.")
     columns = []
     for key in keys:
+        label_name(key)
         labels = []
         for system in systems:
             source = _label_source(system, key)

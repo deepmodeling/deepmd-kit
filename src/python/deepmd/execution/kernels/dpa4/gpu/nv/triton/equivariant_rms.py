@@ -31,7 +31,9 @@ if TRITON_AVAILABLE:
 
     @triton.jit
     def _center(x: tl.tensor, scalar: tl.tensor, channels: tl.constexpr) -> tl.tensor:
-        mean = tl.sum(tl.where(scalar, x, 0.0), 0) / channels
+        # Round the mean before subtraction so a uniform translation
+        # cancels even when the channel count is not a power of two.
+        mean = tl.div_rn(tl.sum(tl.where(scalar, x, 0.0), 0), channels)
         return tl.where(scalar, x - mean, x)
 
     @triton.jit
@@ -62,19 +64,21 @@ if TRITON_AVAILABLE:
             result = y
         else:
             g = tl.load(G + index, live, 0.0)
-            pg = _center(g, scalar, channels)
             c = tl.sum(g * y, 0)
             if H is None:
-                result = r * (pg - a * y * c)
+                dz = r * (g - a * y * c)
             else:
                 # Differentiating Jᵀg along h gives the state cotangent.
                 # The gradient with respect to g is the directional derivative Jh.
                 h = tl.load(H + index, live, 0.0)
                 ph = _center(h, scalar, channels)
-                t = tl.sum(a * y * h, 0)
+                t = tl.sum(a * y * ph, 0)
                 u = tl.sum(ph * g, 0)
-                result = r * r * (a * (y * (3.0 * t * c - u) - ph * c) - pg * t)
+                dz = r * r * (a * (y * (3.0 * t * c - u) - ph * c) - g * t)
                 tl.store(DG + index, r * (ph - y * t), live)
+            # Centering in finite precision can leave y with a nonzero
+            # scalar mean. Apply P to the complete cotangent of z = P x.
+            result = _center(dz, scalar, channels)
         tl.store(Y + index, result, live)
 
 

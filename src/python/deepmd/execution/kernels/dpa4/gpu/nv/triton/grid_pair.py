@@ -49,6 +49,7 @@ from deepmd.execution.runtime.device import (
 
 from . import (
     TRITON_AVAILABLE,
+    supports_tensor,
     tile_width,
 )
 from .tile_config_data import (
@@ -109,6 +110,10 @@ if TRITON_AVAILABLE:
         C_ALL: tl.constexpr,
     ):
         """Map a packed ``(pair, slot, channel)`` tile onto an NDFC tensor."""
+        # A degree-major view can span more than 2**31 elements with
+        # individual strides that still fit in signed 32-bit integers.
+        slot = slot.to(tl.int64)
+        channel = channel.to(tl.int64)
         if PACKED:
             return (
                 pair * stride_batch
@@ -1094,15 +1099,14 @@ def _kernel_layout(
 ) -> tuple[tuple[Tensor, ...], int, _Shape | None]:
     """Select the coefficient layout used by the Triton kernels.
 
-    A single focus has no intervening focus axis, so packing only collapses
-    adjacent dimensions and the kernels retain linear coefficient addressing.
-    Packing multiple focuses requires a materializing permutation, so those
-    shapes stay in the native layout and consume the producer strides directly.
+    A contiguous single-focus operand admits a packed view. Multiple
+    focuses, split channel groups and broadcast gradients use the original
+    strides to avoid materializing a copy of each coefficient array.
     Physical strides remain runtime kernel arguments so a degree-major view
     whose coefficient stride depends on the node count reuses one compiled
     graph. The trailing coefficient geometry remains kernel-specialized.
     """
-    if values[0].shape[2] != 1:
+    if values[0].shape[2] != 1 or not all(value.is_contiguous() for value in values):
         return values, n_frames, None
     shape = (values[0].shape[0], *(int(size) for size in values[0].shape[1:]))
     packed = tuple(_pack(value, n_frames)[0].unsqueeze(2) for value in values)
@@ -1225,7 +1229,7 @@ def _eager_projected(
 
 def _grid_product(
     op: str,
-    kernel: JITFunction,
+    kernel: JITFunction | None,
     values: tuple[Tensor, ...],
     n_outputs: int,
     to_grid: Tensor,
@@ -1264,13 +1268,15 @@ def _grid_product(
 
     # The output operands mirror the last inputs in rank and dtype. Warmup
     # uses placeholder strides and needs no output storage.
-    prototypes = inputs[-n_outputs:]
-    signature = tuple(
-        arg.dtype if isinstance(arg, Tensor) else 2 for arg in arguments(prototypes)
-    )
-    config = _select_launch_config(
-        kernel, value.device, shape_key, signature, n_outputs, even_count
-    )
+    config = None
+    if kernel is not None:
+        prototypes = inputs[-n_outputs:]
+        signature = tuple(
+            arg.dtype if isinstance(arg, Tensor) else 2 for arg in arguments(prototypes)
+        )
+        config = _select_launch_config(
+            kernel, value.device, shape_key, signature, n_outputs, even_count
+        )
     if config is not None:
         outputs = tuple(
             torch.empty_like(operand, memory_format=torch.contiguous_format)
@@ -1293,6 +1299,28 @@ def _grid_product(
     return tuple(_unpack(out, shape, n_frames) for out in result)
 
 
+def _triton_kernel(
+    kernel: JITFunction | None,
+    values: tuple[Tensor, ...],
+    to_grid: Tensor,
+    from_grid: Tensor,
+    parity_order: Tensor | None,
+) -> JITFunction | None:
+    """Select the Triton kernel only when all operands match its device and dtype."""
+    reference = values[0]
+    if (
+        kernel is not None
+        and supports_tensor(reference)
+        and all(
+            tensor.device == reference.device and tensor.dtype is reference.dtype
+            for tensor in (*values[1:], to_grid, from_grid)
+        )
+        and (parity_order is None or parity_order.device == reference.device)
+    ):
+        return kernel
+    return None
+
+
 def _train_impl(
     left: Tensor,
     right: Tensor,
@@ -1302,10 +1330,12 @@ def _train_impl(
     parity_order: Tensor | None = None,
     even_count: int = 0,
 ) -> Tensor:
+    kernel = _grid_pair_fwd_kernel if TRITON_AVAILABLE else None
+    values = (left, right)
     return _grid_product(
         "fwd",
-        _grid_pair_fwd_kernel,
-        (left, right),
+        _triton_kernel(kernel, values, to_grid, from_grid, parity_order),
+        values,
         1,
         to_grid,
         from_grid,
@@ -1338,10 +1368,12 @@ def _train_bwd_impl(
     parity_order: Tensor | None = None,
     even_count: int = 0,
 ) -> tuple[Tensor, Tensor]:
+    kernel = _grid_pair_bwd_kernel if TRITON_AVAILABLE else None
+    values = (grad_out, left, right)
     return _grid_product(
         "bwd",
-        _grid_pair_bwd_kernel,
-        (grad_out, left, right),
+        _triton_kernel(kernel, values, to_grid, from_grid, parity_order),
+        values,
         2,
         to_grid,
         from_grid,
@@ -1378,10 +1410,12 @@ def _train_bwd2_impl(
     parity_order: Tensor | None = None,
     even_count: int = 0,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    kernel = _grid_pair_bwd2_kernel if TRITON_AVAILABLE else None
+    values = (h_gl, h_gr, grad_out, left, right)
     return _grid_product(
         "bwd2",
-        _grid_pair_bwd2_kernel,
-        (h_gl, h_gr, grad_out, left, right),
+        _triton_kernel(kernel, values, to_grid, from_grid, parity_order),
+        values,
         3,
         to_grid,
         from_grid,
@@ -1487,11 +1521,10 @@ def _train_backward(ctx: Any, grad_out: Tensor | None) -> tuple:
 
 _train_op.register_autograd(_train_backward, setup_context=_train_setup_context)
 
-# Under autocast the operands arrive in bfloat16 while the projector buffers
-# stay float32, a mix the kernels must not consume half-and-half. Align every
-# floating-point input to the autocast dtype exactly as the dense einsum
-# composition does; the casts are recorded by autograd. Inert outside an
-# autocast region.
+# Under CUDA bfloat16 autocast, cast every floating-point input to bfloat16
+# so the kernels do not mix bfloat16 activations with float32 projectors.
+# CUDA float16 autocast is gated out by callers because register_autocast
+# pins bfloat16 regardless of the active autocast dtype.
 _train_op.register_autocast("cuda", torch.bfloat16)
 _train_bwd_op.register_autocast("cuda", torch.bfloat16)
 

@@ -26,15 +26,15 @@ from ...cases.models.long_range import (
 from ...cases.training.checkpoints import (
     _save_pt_checkpoint,
 )
+from ..support.dpa4_parity import (
+    message_sensitive_descriptor,
+)
 from ..support.energy import (
     _assert_energy_outputs,
 )
 from ..support.long_range import (
     _batch,
     _tensor,
-)
-from ..support.torch_module import (
-    message_sensitive_descriptor,
 )
 
 

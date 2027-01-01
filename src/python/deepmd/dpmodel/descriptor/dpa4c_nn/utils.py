@@ -18,7 +18,7 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
 
-from ..dpa4_nn.mlp import (
+from .mlp import (
     SwiGLUMLP,
 )
 

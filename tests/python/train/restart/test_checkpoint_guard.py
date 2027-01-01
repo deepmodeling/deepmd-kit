@@ -11,9 +11,6 @@ from contextlib import (
 from copy import (
     deepcopy,
 )
-from dataclasses import (
-    replace,
-)
 from pathlib import (
     Path,
 )
@@ -77,6 +74,14 @@ def test_optimizer_group_is_valid_before_the_first_update() -> None:
         with pytest.raises(ValueError, match="adam_eps"):
             OptimizerPlan(model.half(), config)
         model.float()
+        opt = getattr(torch.optim, kind)(model.parameters())
+        model(torch.ones(2)).sum().backward()
+        opt.step()
+        for invalid in (float("nan"), -1, 1.5, [1.0]):
+            checkpoint = opt.state_dict()
+            checkpoint["state"][0]["step"] = torch.tensor(invalid)
+            with pytest.raises(ValueError, match=r"step.*slot 0"):
+                OptimizerPlan(model, config, checkpoint=checkpoint)
 
 
 @pytest.mark.parametrize("named_slots", [False, True])
@@ -136,16 +141,10 @@ def test_restart_checks_order_and_aliases_before_sharding(
     with pytest.raises(ValueError, match="sharing"):
         source.validate_parameters(wrapper, parameters)
 
-    if not named_slots:
-        # With no name table, whichever alias appears first owns the slot.
-        source = replace(
-            source, progress=replace(source.progress, optimizer_parameters=None)
-        )
-        state["model.right.weight"] = shared
-        source.validate_parameters(wrapper, parameters)
-        source = replace(source, model_state={"model.right.weight": shared, **state})
-        with pytest.raises(ValueError, match="order"):
-            source.validate_parameters(wrapper, parameters)
+    # Model serialization order cannot identify a slot after an alias moves.
+    torch.save({"model": wrapper.state_dict(), "optimizer": saved}, path)
+    with pytest.raises(ValueError, match=r"optimizer_parameters.*--init-model"):
+        TrainingSource.load(restart_model=str(path))
 
 
 @pytest.mark.parametrize("ema", [False, True])
@@ -298,3 +297,26 @@ def test_regular_checkpoint_checks_once_for_live_and_ema(trainer: Trainer) -> No
     collect.assert_not_called()
     assert not trainer.ckpt_store.path_for(2).exists()
     assert not trainer.ema_ckpt_store.path_for(2).exists()
+
+
+def test_checkpoint_rejects_nonfinite_update(trainer: Trainer) -> None:
+    """A finite gradient can still overflow a stored moment or model parameter."""
+    parameter = next(p for p in trainer.wrapper.parameters() if p.requires_grad)
+    parameter.grad = torch.ones_like(parameter)
+    trainer.optimizer.step()
+    for value in (trainer.optimizer.state[parameter]["exp_avg_sq"], parameter.detach()):
+        value.fill_(float("inf"))
+        with pytest.raises(RuntimeError, match="Non-finite"):
+            trainer.save_checkpoint(1)
+        assert not trainer.ckpt_store.path_for(1).exists()
+        value.zero_()
+
+
+def test_best_live_checkpoint_rejects_nonfinite_ema(trainer: Trainer) -> None:
+    """The best live checkpoint also carries the shadows needed for restart."""
+    validator = trainer.full_validator
+    next(iter(trainer.model_ema.shadow_params.values())).fill_(float("nan"))
+    with pytest.raises(RuntimeError, match="Non-finite"):
+        validate_candidate(trainer, validator, step=1, metric=1.0)
+    assert not validator.topk_records
+    assert not list(validator.store.directory.glob("*.pt"))

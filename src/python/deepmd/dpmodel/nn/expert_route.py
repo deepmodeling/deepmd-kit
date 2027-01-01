@@ -56,7 +56,6 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_hint_dynamic_size,
     xp_matmul,
-    xp_nonempty_count,
     xp_sigmoid,
     xp_softmax,
 )
@@ -73,6 +72,7 @@ from deepmd.dpmodel.nn.expert_linear import (
     ExpertWeights,
     chunk_weights,
     init_task_increments,
+    is_expert_parameter,
     load_task_variables,
     pair_task_increments,
     task_variables,
@@ -357,13 +357,11 @@ class RowLayout:
     partially filled chunks are required. Unfilled positions repeat a row
     whose extra outputs are discarded.
 
-    An empty layout has no chunks. For nonempty inputs, a static layout holds
-    ``(N + (chunk - 1) * n_groups) // chunk`` chunks, which bounds the chunks
-    any assignment of ``N`` rows needs; its shape follows from the number of
-    rows alone, which lets an exported graph plan its memory, at the price of
-    at most one idle chunk per group, so it serves few groups. Any other
-    layout holds exactly the chunks in use, whose number follows the groups
-    of the rows.
+    Every nonempty chunk contains at least one of the ``N`` rows. Each
+    group wastes at most ``chunk - 1`` rows of its last chunk. The smaller
+    of these two bounds gives a static capacity independent of the data,
+    so an exported graph can plan memory for a small number of groups.
+    A dynamic layout holds exactly the chunks in use.
 
     Attributes
     ----------
@@ -428,20 +426,21 @@ class RowLayout:
         chunk_end = xp.cumulative_sum(group_chunks)
         chunk_first = chunk_end - group_chunks
         if static:
-            # Idle chunks repeat a real row, which an empty layout cannot supply.
+            # Keep both bounds symbolic when exporting variable row counts.
             capacity = (n_rows + (chunk - 1) * n_groups) // chunk
+            minimum = xp.sym_min if array_api_compat.is_torch_namespace(xp) else min
             chunks = xp.arange(
-                xp_nonempty_count(n_rows, capacity), dtype=group.dtype, device=device
+                minimum(n_rows, capacity), dtype=group.dtype, device=device
             )
         else:
             # Every chunk in use holds a row, so the rows bound their number.
             chunks = xp.nonzero(rows < chunk_end[-1])[0]
             xp_hint_dynamic_size(chunks)
-        # A chunk belongs to the first group that ends behind it, which skips
-        # the groups without rows; the idle chunks behind the last group take
-        # its weights.
-        chunk_group = xp.clip(
-            xp.searchsorted(chunk_end, chunks, side="right"), max=n_groups - 1
+        # Idle chunks repeat the last populated group. Every padded row
+        # must use the weights of its own group. Evaluating unrelated rows
+        # can overflow even when their output gradients are zero.
+        chunk_group = xp.searchsorted(
+            chunk_end, xp.minimum(chunks, chunk_end[-1] - 1), side="right"
         )
 
         # === Step 3. Rows of the layout ===
@@ -453,13 +452,13 @@ class RowLayout:
         )
         position = xp_add_at(xp.zeros_like(sorted_position), order, sorted_position)
         # A layout row is filled by the row of its rank in the group of its
-        # chunk; the free rows repeat the first sorted row.
+        # chunk. Free rows repeat the first row of that group.
         rank = (chunks - xp.take(chunk_first, chunk_group, axis=0))[
             :, None
         ] * chunk + xp.arange(chunk, dtype=group.dtype, device=device)[None, :]
-        sorted_row = xp.where(
+        sorted_row = xp.take(group_first, chunk_group, axis=0)[:, None] + xp.where(
             rank < xp.take(counts, chunk_group, axis=0)[:, None],
-            xp.take(group_first, chunk_group, axis=0)[:, None] + rank,
+            rank,
             xp.zeros_like(rank),
         )
         source = xp.take(order, xp.reshape(sorted_row, (-1,)), axis=0)
@@ -1240,6 +1239,13 @@ class ExpertComponent:
             The variables that are not part of the task and the router.
         """
         maps, _ = self._unit_maps()
+        expected = self._expert_counts()
+        for index, layer in enumerate(maps):
+            counts = [layer.n_experts, layer.n_elements]
+            if counts != expected:
+                raise ValueError(
+                    f"Expected expert and element counts {expected} for map {index}, got {counts}."
+                )
         weights, biases, remaining = load_task_variables(maps, variables)
         self._set_task_increments(weights, biases)
         if self.expert_router is not None:
@@ -1265,4 +1271,10 @@ class ExpertComponent:
                 ),
                 trainable=self._task_trainable,
             )
+        # Active maps consume their own nested increments separately. A plain
+        # component has no consumer for expert parameters at any depth.
+        for key in remaining:
+            name = key if self.moe is None else key.partition(".")[0]
+            if is_expert_parameter(name):
+                raise ValueError(f"Unexpected expert parameter {key}.")
         return remaining

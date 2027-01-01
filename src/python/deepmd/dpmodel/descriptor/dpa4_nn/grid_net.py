@@ -53,6 +53,13 @@ from deepmd.dpmodel.nn.expert_linear import (
     linear_with_experts,
     map_args,
 )
+from deepmd.dpmodel.nn.experts import (
+    expert_counts,
+)
+from deepmd.dpmodel.nn.network import (
+    SwiGLU,
+    split_pair,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -63,10 +70,6 @@ from deepmd.dpmodel.precision import (
     precision_name,
 )
 
-from .activation import (
-    SwiGLU,
-    split_pair,
-)
 from .indexing import coefficient_layout as coefficient_indices
 from .projection import (
     BaseGridProjector,
@@ -80,7 +83,9 @@ from .so3 import (
 )
 from .variables import (
     collect_module_variables,
+    read_layer_record,
     restore_module_variables,
+    restore_weights,
 )
 
 if TYPE_CHECKING:
@@ -224,7 +229,7 @@ class GridMLP(ExpertContainer, NativeOP):
             raise ValueError("`mode` must be either 'self' or 'cross'")
         self.n_frames = int(n_frames)
         self.precision = precision
-        self.experts = None if experts is None else [int(n) for n in experts]
+        self.experts = None if experts is None else expert_counts(experts)
         self.trainable = bool(trainable)
         self.input_channels = (
             2 * self.channels if self.mode == "self" else self.channels
@@ -331,13 +336,7 @@ class GridMLP(ExpertContainer, NativeOP):
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> GridMLP:
         """Deserialize a GridMLP from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "GridMLP":
-            raise ValueError(f"Invalid class for GridMLP: {data_cls}")
-        check_version_compatibility(int(data.pop("@version")), 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, "GridMLP")
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
@@ -374,7 +373,7 @@ class GridBranch(ExpertContainer, NativeOP):
             raise ValueError("`n_branches` must be positive")
         self.n_frames = int(n_frames)
         self.precision = precision
-        self.experts = None if experts is None else [int(n) for n in experts]
+        self.experts = None if experts is None else expert_counts(experts)
         self.trainable = bool(trainable)
         self.left_proj = linear_with_experts(
             self._channel_linear_cls,
@@ -527,13 +526,7 @@ class GridBranch(ExpertContainer, NativeOP):
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> GridBranch:
         """Deserialize a GridBranch from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "GridBranch":
-            raise ValueError(f"Invalid class for GridBranch: {data_cls}")
-        check_version_compatibility(int(data.pop("@version")), 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, "GridBranch")
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
@@ -595,9 +588,7 @@ class _FrameMap(NativeOP):
         return xp_einsum("ndfi,dio->ndfo", coeff, weight)
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        prec = PRECISION_DICT[self.precision.lower()]
-        weight = np.asarray(variables["weight"], dtype=prec)
-        set_parameter(self, "weight", weight, trainable=self.trainable)
+        restore_weights(self, variables, "weight")
 
     def serialize(self) -> dict[str, Any]:
         """Serialize a degree-wise frame projection."""
@@ -704,7 +695,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
         experts: Sequence[int] | None = None,
         seed: int | list[int] | None = None,
     ) -> None:
-        self.experts = None if experts is None else [int(n) for n in experts]
+        self.experts = None if experts is None else expert_counts(experts)
         if self.experts is not None and (
             frame_expand is not None or residual_scale_init is not None
         ):
@@ -716,7 +707,6 @@ class BaseGridNet(ExpertContainer, NativeOP):
         self.parity = bool(parity)
         self.lmax = int(projector.lmax)
         self.precision = precision
-        self._set_grid_projection()
         self.channels = int(channels)
         self.n_focus = int(n_focus)
         self.n_frames = int(projector.n_frames)
@@ -767,6 +757,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
             persistent=False,
         )
 
+        self._set_grid_projection()
         self.scalar_act = self._scalar_activation_cls()
         self.scalar_gate = linear_with_experts(
             self._focus_linear_cls,
@@ -820,6 +811,16 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 trainable=self.trainable,
             )
 
+    def _grid_parity(self) -> np.ndarray:
+        """Return degree parity in the projector's coefficient and frame order."""
+        projector = self.projector
+        degrees = _build_frame_degree_index(
+            lmax=projector.lmax,
+            mmax=projector.mmax,
+            coefficient_layout=projector.coefficient_layout,
+        )
+        return np.repeat(degrees % 2, projector.n_frames)
+
     def _set_grid_projection(
         self,
         matrices: tuple[np.ndarray, np.ndarray] | None = None,
@@ -842,21 +843,16 @@ class BaseGridNet(ExpertContainer, NativeOP):
                 )
             )
         )
-        degree_index = _build_frame_degree_index(
-            lmax=projector.lmax,
-            mmax=projector.mmax,
-            coefficient_layout=projector.coefficient_layout,
-        )
         self._project_inversion = antipodal_half or project_inversion
-        slot_parity = np.repeat(degree_index % 2, projector.n_frames)
-        even = np.flatnonzero(slot_parity == 0)
-        odd = np.flatnonzero(slot_parity == 1)
-        order = np.concatenate([even, odd])
-        set_buffer(self, "_grid_even", even, persistent=False)
-        set_buffer(self, "_grid_odd", odd, persistent=False)
-        self._grid_even_count = int(even.shape[0])
+        order = restore = None
+        self._grid_even_count = 0
+        if self._project_inversion:
+            parity = self._grid_parity()
+            self._grid_even_count = int(np.count_nonzero(parity == 0))
+            order = np.argsort(parity, kind="stable")
+            restore = np.argsort(order)
         set_buffer(self, "_grid_order", order, persistent=False)
-        set_buffer(self, "_grid_restore", np.argsort(order), persistent=False)
+        set_buffer(self, "_grid_restore", restore, persistent=False)
         synthesis, analysis = (None, None) if matrices is None else matrices
         set_buffer(self, "_custom_synthesis", synthesis, persistent=False)
         set_buffer(self, "_custom_analysis", analysis, persistent=False)
@@ -1289,8 +1285,9 @@ class BaseGridNet(ExpertContainer, NativeOP):
         )
         synthesis = xp_asarray_nodetach(xp, self._to_grid_mat, device=device)
         analysis = xp_asarray_nodetach(xp, self._from_grid_mat, device=device)
-        even_index = xp_asarray_nodetach(xp, self._grid_even, device=device)
-        odd_index = xp_asarray_nodetach(xp, self._grid_odd, device=device)
+        order = xp_asarray_nodetach(xp, self._grid_order, device=device)
+        even_index = order[: self._grid_even_count]
+        odd_index = order[self._grid_even_count :]
         reads = []
         for index in (even_index, odd_index):
             matrix = xp.take(synthesis, index, axis=1)
@@ -1456,15 +1453,9 @@ class BaseGridNet(ExpertContainer, NativeOP):
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load weights keyed by PyTorch state-dict names."""
-        prec = PRECISION_DICT[self.precision.lower()]
         restore_module_variables(self, variables, self._checkpoint_modules())
         if self.residual_scale is not None:
-            set_parameter(
-                self,
-                "residual_scale",
-                np.asarray(variables["residual_scale"], dtype=prec),
-                trainable=self.trainable,
-            )
+            restore_weights(self, variables, "residual_scale")
 
     def serialize(self) -> dict[str, Any]:
         """Serialize grid parameters with the projector quadrature settings."""
@@ -1498,13 +1489,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> BaseGridNet:
         """Rebuild a grid network from its portable record."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != cls._record_name:
-            raise ValueError(f"Invalid class for {cls._record_name}: {data_cls}")
-        check_version_compatibility(int(data.pop("@version")), 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, cls._record_name)
         obj = cls(**config)
         obj._load_variables(variables)
         return obj

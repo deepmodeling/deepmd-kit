@@ -65,6 +65,56 @@ def test_wigner_kernels_are_device_buffers_outside_the_state_dict(lmax: int) -> 
     torch.testing.assert_close(rotation[0, 4:9, 4:9], torch.zeros_like(block))
 
 
+@pytest.mark.cpu_ci
+def test_transposed_rotation_gradients_replay_flatten() -> None:
+    """Reshaping gradients in a fake-tensor trace must also work on real tensors."""
+    from torch.fx.experimental.proxy_tensor import (
+        make_fx,
+    )
+
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_rotate_mix import (
+        _rotate_mix_op,
+    )
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_rotation import (
+        rotate_back_dense,
+    )
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.wigner_monomials import (
+        wigner_monomials,
+    )
+
+    def flattened(
+        q: torch.Tensor, wigner: torch.Tensor, local: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        edge = torch.arange(q.shape[0])
+        offsets = torch.arange(q.shape[0] + 1)
+        monomials = wigner_monomials(q, [1, 1, 0, 0], 1)
+        inverse = rotate_back_dense(local, wigner.detach(), torch.arange(4), 4)
+        mix = _rotate_mix_op(
+            local.detach(),
+            edge,
+            edge,
+            offsets,
+            wigner,
+            q.new_ones(q.shape[0], 2, 8),
+            q.new_empty(0),
+            1,
+            1,
+            0,
+        )
+        dq, dw, dx = torch.autograd.grad(
+            monomials.sum() + inverse.sum() + mix.sum(), (q, wigner, local)
+        )
+        return dq.flatten(), dw.flatten(), dx.mT.flatten()
+
+    rng = torch.Generator().manual_seed(39)
+    inputs = tuple(
+        torch.randn(shape, generator=rng).mT.requires_grad_()
+        for shape in ((4, 7), (7, 4, 4), (7, 8, 4))
+    )
+    traced = make_fx(flattened, tracing_mode="fake")(*inputs)
+    torch.testing.assert_close(traced(*inputs), flattened(*inputs))
+
+
 class TestWignerPacked:
     """Packed Wigner run layout, bridges, and value-path / CUDA operator parity."""
 
@@ -187,19 +237,25 @@ class TestWignerPacked:
         )
 
     @requires_runs
-    def test_cuda_wigner_runs_matches_dense_structural_entries(self) -> None:
+    @pytest.mark.parametrize("autocast", [False, True])
+    def test_cuda_wigner_runs_matches_dense_structural_entries(
+        self, autocast: bool
+    ) -> None:
 
         gen = torch.Generator(device="cuda").manual_seed(17)
         for lmax in range(1, 7):
             raw = torch.randn(64, 4, device="cuda", generator=gen, requires_grad=True)
             quat = raw / raw.norm(dim=-1, keepdim=True)
             cache = SimpleNamespace(edge_quat=quat, wigner_runs={})
-            observed = wigner_runs.WignerRuns(lmax).edge_runs(cache)
+            with torch.autocast("cuda", enabled=autocast):
+                observed = wigner_runs.WignerRuns(lmax).edge_runs(cache)
+            assert observed.dtype == quat.dtype
             expected = _pack_wigner_rows(self._dense_blocks(lmax, quat.double()), lmax)
             torch.testing.assert_close(
                 observed.double(), expected, atol=2e-6, rtol=8e-6
             )
             seed = torch.randn(observed.shape, device=raw.device, generator=gen)
-            (actual,) = torch.autograd.grad(observed, raw, seed, retain_graph=True)
+            with torch.autocast("cuda", enabled=autocast):
+                (actual,) = torch.autograd.grad(observed, raw, seed, retain_graph=True)
             (reference,) = torch.autograd.grad(expected, raw, seed.double())
             torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)

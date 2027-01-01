@@ -24,6 +24,7 @@ from deepmd.dpmodel.neighbor.exclusions import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     build_bounded_graph,
+    edge_force_virial,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
     mixed_slots,
@@ -215,17 +216,21 @@ def test_exclusion_keeps_the_rank_of_an_equidistant_image() -> None:
 @pytest.mark.parametrize(
     ("sort_neighbors", "mixed_types"), [(False, True), (True, True), (False, False)]
 )
-def test_selected_image_slots(sort_neighbors: bool, mixed_types: bool) -> None:
+@pytest.mark.parametrize("with_csr", [False, True])
+def test_selected_image_slots(
+    sort_neighbors: bool, mixed_types: bool, with_csr: bool
+) -> None:
     """An external gap preserves a mixed slot without consuming a type quota."""
-    points = torch.tensor([[[0.1, 0.0, 0.0], [1.9, 0.0, 0.0]]], dtype=torch.float64)
-    types = torch.zeros((1, 2), dtype=torch.int64)
+    points = torch.zeros((1, 3, 3), dtype=torch.float64)
+    points[0, :, 0] = points.new_tensor([torch.nan, 0.1, 1.9])
+    types = torch.tensor([[-1, 0, 0]])
     cell = torch.eye(3, dtype=points.dtype)[None] * 2
-    owners = np.array([[0, 1, 1]])
-    image = points[:, 1:2] - cell[:, :1]
+    owners = np.array([[0, 1, 2, 2]])
+    image = points[:, 2:3] - cell[:, :1]
     provider = FixedNeighbors(
         torch.cat((points, image), dim=1).numpy(),
         types.numpy()[:, owners[0]],
-        np.array([[[-1, 2], [-1, -1]]]),
+        np.array([[[-1, -1], [-1, 3], [-1, -1]]]),
         owners,
     )
     graph = build_ranked_graph(
@@ -240,17 +245,31 @@ def test_selected_image_slots(sort_neighbors: bool, mixed_types: bool) -> None:
         edge_dtype=torch.float32,
         coord_dtype=points.dtype,
         pair_excl=None,
+        with_csr=with_csr,
     )
     if mixed_types:
-        slots = mixed_slots(graph, 2, preserve_holes=True)
+        slots = mixed_slots(graph, 3, preserve_holes=True)
         assert slots.slot.tolist() == [0 if sort_neighbors else 1]
     else:
         slots = next(type_slots(graph, types.flatten(), [1, 1]))
         assert slots.slot.tolist() == [0]
-    assert graph.edge_index[:, slots.edges].tolist() == [[1], [0]]
-    torch.testing.assert_close(
-        graph.selection.displacements[slots.edges], points.new_tensor([[-0.2, 0, 0]])
+    assert graph.edge_index[:, slots.edges].tolist() == [[2], [1]]
+    if with_csr:
+        assert graph.destination_row_ptr.tolist() == [0, 0, 1, 1]
+        torch.testing.assert_close(graph.destination_order[:1], slots.edges)
+    physical = graph.selection.displacements
+    torch.testing.assert_close(physical[slots.edges], points.new_tensor([[-0.2, 0, 0]]))
+    for vector in (graph.edge_vec, physical):
+        assert (vector[~graph.edge_mask] == 0).all()
+    force, _, virial = edge_force_virial(
+        torch.ones_like(physical),
+        physical,
+        graph.edge_index,
+        graph.edge_mask,
+        graph.n_node,
     )
+    torch.testing.assert_close(force[:, 0], points.new_tensor([0.0, 1.0, -1.0]))
+    torch.testing.assert_close(virial[0, :, 0], points.new_full((3,), 0.2))
 
 
 @pytest.mark.parametrize(
@@ -508,9 +527,16 @@ def test_wide_shift_tie_at_the_last_slot() -> None:
         ),
     ],
 )
-def test_canonical_tie_break_by_shift_shell_and_owner(backend: str) -> None:
+def test_canonical_tie_break_by_shift_shell_and_owner(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Equal distances select the same images for every bounded provider."""
     if backend == "native":
+        # Exercise cell bins on the same small geometries as the dense reference.
+        monkeypatch.setattr(
+            "deepmd.dpmodel.neighbor.graph.search.supports_cell_list",
+            lambda *args, **kwargs: True,
+        )
         provider = DefaultNeighborList()
     elif backend == "nv":
         provider = NvNeighborList()
@@ -543,6 +569,18 @@ def test_canonical_tie_break_by_shift_shell_and_owner(backend: str) -> None:
         # Self images exactly at the cutoff survive the strict search.
         (np.zeros((1, 1, 3)), skew_type[:, :1], np.eye(3)[None], 1.0, [6], True, False),
         (skew_coord, skew_type, skew, 2.25, [3], True, False),
+        # The last slot separates shifts (0, 2, 0) and (1, -3, 0).
+        # Rounding the three translated lattice components separately
+        # can reverse their distance order.
+        (
+            np.array([[[5.7125, 0.75, -2.0], [2.8375, 0.25, -2.0]]]),
+            skew_type,
+            np.array([[[7.15, 1, 0], [1.4, 0, 0], [0, 0, -4]]]),
+            0.55,
+            [1],
+            True,
+            False,
+        ),
         (thin_coord, thin_type, thin, 5.1, [31], True, True),
         (
             np.array([[[0, 0, 0], [0.25, 1.25, 0]]]),

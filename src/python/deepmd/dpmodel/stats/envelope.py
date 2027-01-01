@@ -18,6 +18,7 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
+    xp_asarray_nodetach,
 )
 from deepmd.dpmodel.neighbor.cutoff import (
     C3CutoffEnvelope,
@@ -364,8 +365,8 @@ def store_envelope_mass(descriptor: Any, mass: np.ndarray, count: float) -> None
         mass, descriptor.density_floor, dtype=numpy_dtype(buffer), size=buffer.shape[0]
     )
     xp = array_api_compat.array_namespace(buffer)
-    buffer[...] = xp.asarray(
-        mass, dtype=buffer.dtype, device=array_api_compat.device(buffer)
+    buffer[...] = xp_asarray_nodetach(
+        xp, mass, dtype=buffer.dtype, device=array_api_compat.device(buffer)
     )
     descriptor.envelope_count = float(count)
 

@@ -335,6 +335,21 @@ def _finite_difference(
     return ((plus - minus) / (2.0 * delta)).reshape(x.shape)
 
 
+def assert_derivative(
+    key: str,
+    actual: np.ndarray,
+    reference: np.ndarray,
+    *,
+    atol: float,
+    rtol: float = 0.0,
+) -> None:
+    """Require a finite difference that distinguishes a disconnected derivative."""
+    assert np.isfinite(actual).all() and np.isfinite(reference).all(), key
+    signal = np.abs(reference).max()
+    assert signal > atol + rtol * signal, key
+    np.testing.assert_allclose(actual, reference, rtol=rtol, atol=atol, err_msg=key)
+
+
 class AutodiffTest:
     """Test forces and virial against energy derivatives."""
 
@@ -355,17 +370,8 @@ class AutodiffTest:
                 "energy"
             ]
 
-        def check_derivative(key: str, reference: np.ndarray) -> None:
-            # The signal must exceed the absolute finite-difference tolerance
-            # so a disconnected branch cannot pass with an all-zero derivative.
-            atol = 1e-6
-            self.assertGreater(np.max(np.abs(reference)), atol, key)
-            np.testing.assert_allclose(
-                reference, result[key], rtol=0, atol=atol, equal_nan=False, err_msg=key
-            )
-
         force = -_finite_difference(lambda x: energy(coord=x), inputs["coord"], 1e-5)
-        check_derivative("force", force)
+        assert_derivative("force", result["force"], force, atol=1e-6)
         if "spin" in inputs:
 
             def magnetic_force(step: float) -> np.ndarray:
@@ -378,7 +384,7 @@ class AutodiffTest:
             # quadratic truncation error in the central difference.
             step = 1e-5
             magnetic = (4 * magnetic_force(step / 2) - magnetic_force(step)) / 3
-            check_derivative("force_mag", magnetic)
+            assert_derivative("force_mag", result["force_mag"], magnetic, atol=1e-6)
 
         # V = -(dE/dh)^T h for row cell vectors. Perturb every entry of h
         # independently, including shear, at fixed fractional positions and spins.
@@ -388,4 +394,4 @@ class AutodiffTest:
             lambda h: energy(box=h, coord=fractional @ h), cell, 1e-4
         )
         virial = -gradient.swapaxes(-1, -2) @ cell
-        check_derivative("virial", virial.reshape(1, 9))
+        assert_derivative("virial", result["virial"], virial.reshape(1, 9), atol=1e-6)

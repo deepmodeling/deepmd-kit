@@ -119,6 +119,27 @@ def test_pair_table_must_be_representable_in_compute_precision() -> None:
     np.testing.assert_array_equal(energy, 0.0)
 
 
+def test_single_precision_pairs_keep_the_double_precision_sum() -> None:
+    """The energy at a center is the FP64 sum of its incident half-pairs."""
+    model = InnerPotentialAtomicModel(["O", "H"], rcut=3.0, precision="float32")
+    types = np.array([0, 1, 0])
+    coords = np.array([[0, 0, 0], [0.2, 0, 0], [0, 0.5, 0]], dtype=np.float32)
+    edges = np.array([[1, 2, 0, 0], [0, 0, 1, 2]])
+    vectors = coords[edges[0]] - coords[edges[1]]
+
+    def energy(mask: list[bool]) -> np.ndarray:
+        graph = NeighborGraph(
+            n_node=np.array([3]),
+            edge_index=edges,
+            edge_vec=vectors,
+            edge_mask=np.array(mask * 2),
+        )
+        return model.forward_common_atomic_graph(graph, types)["energy"]
+
+    expected = energy([True, False]) + energy([False, True])
+    np.testing.assert_array_equal(energy([True, True]), expected)
+
+
 def test_edge_mask_zeroes_edges():
     pot = InnerPotential(type_map=["O"])
     edge_vec, edge_index, _ = _two_atom_inputs(0.8)
@@ -473,7 +494,7 @@ def test_contact_curvature_in_single_precision(distance: float) -> None:
     assert curvature.item() == pytest.approx(expected, rel=3e-6)
 
 
-@pytest.mark.parametrize("truncation", [0.0, -1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize("truncation", [True, 0.0, -1.0, float("nan"), float("inf")])
 def test_truncation_must_be_finite_and_positive(truncation):
     with pytest.raises(ValueError, match="finite and positive"):
         InnerPotential(type_map=["O"], truncation=truncation)

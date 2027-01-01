@@ -28,9 +28,6 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
 )
-from deepmd.execution.contract import (
-    CanonicalInputs,
-)
 from deepmd.execution.geometry.batch import (
     BatchGraph,
 )
@@ -38,6 +35,7 @@ from deepmd.execution.programs.graph import (
     GraphInputs,
 )
 from deepmd.execution.programs.layout import (
+    CanonicalInputs,
     graph_tail,
 )
 from deepmd.execution.runtime import (
@@ -106,6 +104,14 @@ class InputBuilder:
         self._model = model
         self._default_values: list[float] | None = None
         self._default_row: torch.Tensor | None = None
+
+    @property
+    def requires_native_exchange(self) -> bool:
+        """Whether a partitioned frame requires a native halo program."""
+        # Only a live ordinary graph accepts a caller's row-exchange callback.
+        if self.eager and not self.canonical:
+            return False
+        return self.metadata["has_message_passing"]
 
     def _topology_params(self, boxes: np.ndarray | None) -> dict[str, dict[str, Any]]:
         """Resolve the grid from the current model or the frozen program."""
@@ -272,7 +278,7 @@ class InputBuilder:
                 positions=device_coords,
             )
             owners = None
-            if self.metadata.get("graph_reads_owner"):
+            if not self.eager and self.metadata.get("graph_reads_owner"):
                 # The owner map indexes physical rows. A virtual pair shares
                 # one owner, while every query center has its own row.
                 owners = batch.node_index
@@ -312,12 +318,20 @@ class InputBuilder:
         return bind(graph), None
 
     def _global_count(
-        self, counts: torch.Tensor, atom_types: np.ndarray | None, domain: Domain | None
+        self,
+        counts: torch.Tensor,
+        atom_types: np.ndarray | None,
+        domain: Domain | None,
+        session: GraphSession | None,
     ) -> torch.Tensor | None:
         """Reuse full frame counts unless the host supplied padded atom types."""
         if not self.metadata.get("graph_reads_n_global"):
             return None
         if domain is not None:
+            if session is not None:
+                return session.frame_counts("n_global", counts.numel()).fill_(
+                    domain.n_global
+                )
             return counts.new_full(counts.shape, domain.n_global)
         if atom_types is None or not (atom_types < 0).any():
             return counts
@@ -407,7 +421,7 @@ class InputBuilder:
                 else None,
                 halo_send=self._border.send_nodes if halo else None,
                 halo_swaps=self._border.swaps if halo else None,
-                n_global=self._global_count(counts, atom_types, domain),
+                n_global=self._global_count(counts, atom_types, domain, session),
             )
 
         if session is not None:
@@ -480,7 +494,7 @@ class InputBuilder:
         domain: Domain | None = None,
     ) -> tuple:
         """Preserve named topologies until the ordinary program needs flat inputs."""
-        n_global = self._global_count(counts, atom_types, domain)
+        n_global = self._global_count(counts, atom_types, domain, session)
         topologies = {}
         if self._topologies:
             assert positions is not None
@@ -489,8 +503,7 @@ class InputBuilder:
                 positions.reshape(-1, 3), boxes, atype, counts, session
             )
         if self.eager:
-            tail = (topologies, n_global, domain)
-            return tail if owner_index is None else (owner_index, *tail)
+            return topologies, n_global, domain
         halo = self._border if self.metadata.get("graph_main_halo") else None
         return graph_tail(
             owner_index=owner_index,

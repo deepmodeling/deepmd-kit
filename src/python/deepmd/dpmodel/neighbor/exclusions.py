@@ -13,6 +13,7 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_take_along_axis,
     xp_take_first_n,
+    xp_type_indices,
 )
 from deepmd.dpmodel.binding import (
     set_buffer,
@@ -102,6 +103,7 @@ class AtomExclusions(NativeOP):
             An int32 mask with the shape of ``atype``, zero for excluded
             types and one for all other types.
         """
+        atype = xp_type_indices(atype)
         xp = array_api_compat.array_namespace(atype)
         table = xp_asarray_nodetach(
             xp, self.type_mask, device=array_api_compat.device(atype)
@@ -166,9 +168,20 @@ class PairExclusions(NativeOP):
         xp = array_api_compat.array_namespace(self.type_mask)
         return xp.reshape(self.type_mask, (self.ntypes + 1, self.ntypes + 1))
 
+    @property
+    def excluded_pair_count(self) -> int:
+        """Count distinct ordered pairs, including both directions."""
+        return len(self._exclude_types)
+
     def get_exclude_types(self) -> set[tuple[int, int]]:
         """Return both directions of each excluded pair."""
         return set(self._exclude_types)
+
+    def _type_indices(self, atype: Array) -> Array:
+        """All negative type sentinels share the padding row of the pair table."""
+        xp = array_api_compat.array_namespace(atype)
+        indices = xp_type_indices(atype)
+        return xp.where(indices < 0, self.ntypes, indices)
 
     def _lookup(self, center: Array, neighbor: Array) -> Array:
         xp = array_api_compat.array_namespace(center)
@@ -201,8 +214,7 @@ class PairExclusions(NativeOP):
             return xp.ones_like(nlist, dtype=xp.int32)
         nf, nloc, nnei = nlist.shape
         nall = atype_ext.shape[1]
-        # Vacancies and all negative type sentinels share the padding row.
-        atype_ext = xp.where(atype_ext < 0, self.ntypes, atype_ext)
+        atype_ext = self._type_indices(atype_ext)
         ae = xp.concat(
             [
                 atype_ext,
@@ -232,8 +244,8 @@ class PairExclusions(NativeOP):
         edge_index
             Neighbor and center indices with shape (2, E).
         atype
-            Flat node types with shape (N,). Each endpoint must index a
-            nonnegative atom type.
+            Flat node types with shape (N,). Negative types denote padding
+            and cannot form an excluded pair.
 
         Returns
         -------
@@ -248,6 +260,7 @@ class PairExclusions(NativeOP):
                 dtype=xp.int32,
                 device=array_api_compat.device(atype),
             )
+        atype = self._type_indices(atype)
         src_t = xp.take(atype, edge_index[0, :], axis=0)
         dst_t = xp.take(atype, edge_index[1, :], axis=0)
         return self._lookup(dst_t, src_t)

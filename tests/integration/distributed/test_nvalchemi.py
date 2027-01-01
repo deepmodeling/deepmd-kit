@@ -11,6 +11,16 @@ from pathlib import (
 import pytest
 import torch
 
+from deepmd.execution.neighbor.nvalchemi.runtime import (
+    is_nv_available,
+)
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
+from deepmd.execution.runtime.env import (
+    DEVICE,
+)
+
 from .ddp_launcher import (
     spawn_two_ranks,
 )
@@ -85,8 +95,13 @@ def _halo_prediction(rank: int) -> None:
 
 
 @pytest.mark.cuda_ci
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA devices")
+@pytest.mark.skipif(
+    not is_nvidia(DEVICE) or torch.cuda.device_count() < 2,
+    reason="Requires two NVIDIA GPUs and a CUDA target",
+)
 def test_repartitioned_frames_match_single_domain(tmp_path: Path) -> None:
     """Repartitioned frames preserve forces, energy and stress across a domain boundary."""
     pytest.importorskip("nvalchemi")
+    if not all(is_nv_available(torch.device("cuda", i)) for i in range(2)):
+        pytest.skip("Requires NVALCHEMI and Warp support on both GPUs")
     spawn_two_ranks(_halo_prediction, tmp_path, device="cuda")

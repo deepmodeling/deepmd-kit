@@ -254,7 +254,7 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
         precision="float64",
         seed=24,
     )
-    child.disable_graph_lower()
+    child.select_ranked_neighbors()
     mean, stddev = child.get_stat_mean_and_stddev()
     mean[..., 0] = 0.25
     child.set_stat_mean_and_stddev(mean, stddev)
@@ -289,37 +289,66 @@ def test_hybrid_child_cutoff_matches_isolated_dpa1(
         explicit_out = descriptor.call(coord, atype, nlist)[0][
             0, 0, : child.get_dim_out()
         ]
-        np.testing.assert_allclose(graph_out, explicit_out, atol=2e-14)
+        np.testing.assert_allclose(
+            graph_out, explicit_out, atol=2e-14, rtol=0, equal_nan=False
+        )
         return graph_out
 
     for dist in (2.0, 4.0, 3.0 - 1e-6, 3.0 + 1e-6):
         np.testing.assert_allclose(
-            evaluate(hybrid, dist), evaluate(child, dist), atol=2e-14
+            evaluate(hybrid, dist),
+            evaluate(child, dist),
+            atol=2e-14,
+            rtol=0,
+            equal_nan=False,
         )
     # Crossing the wider sibling's cutoff cannot affect the shorter child.
     np.testing.assert_allclose(
-        evaluate(hybrid, 5.0 - 1e-6), evaluate(hybrid, 5.0 + 1e-6), atol=2e-14
+        evaluate(hybrid, 5.0 - 1e-6),
+        evaluate(hybrid, 5.0 + 1e-6),
+        atol=2e-14,
+        rtol=0,
+        equal_nan=False,
     )
     if mode == "strip" and smooth:
         np.testing.assert_allclose(
-            evaluate(hybrid, 3.0 - 1e-6), evaluate(hybrid, 3.0 + 1e-6), atol=1e-12
+            evaluate(hybrid, 3.0 - 1e-6),
+            evaluate(hybrid, 3.0 + 1e-6),
+            atol=1e-12,
+            rtol=0,
+            equal_nan=False,
         )
 
 
 def test_hybrid_slot_policy_round_trip() -> None:
     """A type-bearing slot beyond a child cutoff differs from a vacant slot."""
     child = DescrptDPA1(
-        3.0, 1.0, 1, 2, neuron=[4], axis_neuron=2, attn_layer=0, seed=24
+        3.0,
+        1.0,
+        1,
+        2,
+        neuron=[4],
+        axis_neuron=2,
+        attn_layer=0,
+        precision="float32",
+        seed=24,
     )
     child.se_atten.mean[..., 0].fill_(0.25)
-    wider = DescrptSeR(5.0, 2.0, [1, 1], neuron=[4], seed=68)
+    wider = DescrptSeR(5.0, 2.0, [1, 1], neuron=[4], precision="float64", seed=68)
     model = DescrptHybrid(list=[child, wider]).to(env.DEVICE)
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]]], dtype=torch.float64, device=env.DEVICE
+        [[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]]],
+        dtype=env.GLOBAL_PT_FLOAT_PRECISION,
+        device=env.DEVICE,
     )
     atype = torch.tensor([[0, 1]], device=env.DEVICE)
     graph = build_bounded_graph(
-        coord, atype, None, model.get_rcut(), model.get_nsel(), edge_dtype=coord.dtype
+        coord,
+        atype,
+        None,
+        model.get_rcut(),
+        model.get_nsel(),
+        edge_dtype=PRECISION_DICT.get(model.ranked_edge_precision()),
     )
     occupied = atype.new_tensor([[[1], [0]]])
     retained = child(coord, atype, occupied)[0]
@@ -334,9 +363,17 @@ def test_hybrid_slot_policy_round_trip() -> None:
         actual = model.call_graph(graph, atype.flatten()).invariant
         torch.testing.assert_close(actual[:, : child.get_dim_out()], expected[0])
 
+    reference = DPDescrptHybrid.deserialize(record)
+    dense = reference.call(
+        coord.cpu().numpy(), atype.cpu().numpy(), np.array([[[1, -1], [0, -1]]])
+    )[0][0]
+    np.testing.assert_allclose(
+        actual.detach().cpu().numpy(), dense, rtol=1e-7, atol=1e-6, equal_nan=False
+    )
+
 
 def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
-    """Child cutoffs apply uniformly across SE-A, SE-T-Tebd, holes and Torch graphs."""
+    """Child cutoffs apply uniformly across SE-A, SE-T-Tebd and holes."""
     # Species-specific SE-A with exclusions treats beyond-cutoff atoms as vacant.
     sea = DPDescrptSeA(
         3.0,
@@ -396,7 +433,9 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
     )
     inv_graph = hybrid.call_graph(graph_h, atype.ravel()).invariant
     inv_explicit = hybrid.call(coord, atype, nlist_h)[0][0]
-    np.testing.assert_allclose(inv_graph, inv_explicit, atol=2e-14)
+    np.testing.assert_allclose(
+        inv_graph, inv_explicit, atol=2e-14, rtol=0, equal_nan=False
+    )
 
     offset = 0
     for child in (sea, three_body):
@@ -413,53 +452,84 @@ def test_hybrid_child_cutoff_exclusions_and_three_body() -> None:
         )
         expected = child.call_graph(graph_c, atype.ravel()).invariant
         np.testing.assert_allclose(
-            inv_graph[:, offset : offset + width], expected, atol=2e-14
+            inv_graph[:, offset : offset + width],
+            expected,
+            atol=2e-14,
+            rtol=0,
+            equal_nan=False,
         )
         offset += width
 
-    # PyTorch hybrid with mixed precisions and different cutoffs matches dpmodel.
-    d32 = DescrptDPA1(
-        3.0,
-        1.0,
-        2,
-        1,
-        neuron=[4, 8],
-        axis_neuron=2,
-        attn=4,
-        attn_layer=0,
-        tebd_input_mode="concat",
-        precision="float32",
-        seed=21,
+
+def test_hybrid_input_stats_uses_parent_budget_and_cache_key(tmp_path) -> None:
+    """Species-specific hybrid children calibrate on the parent row budget."""
+    from deepmd.dpmodel.neighbor.env_mat import (
+        EnvMat,
     )
-    d32.disable_graph_lower()
-    d_mean, d_std = d32.get_stat_mean_and_stddev()
-    d_mean[..., 0] = 0.25
-    d32.set_stat_mean_and_stddev(d_mean, d_std)
-    pt_hybrid = DescrptHybrid(
+    from deepmd.dpmodel.stats.env_mat import (
+        ParentNeighborhood,
+        compute_group_env_stats,
+    )
+    from deepmd.files.paths import (
+        DPPath,
+    )
+
+    rcut, rcut_smth = 4.0, 0.5
+    coord = np.array(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.5, 0.0, 0.0], [2.0, 0.0, 0.0]]]
+    )
+    atype = np.array([[0, 0, 0, 1]], dtype=np.int64)
+    sample = {"coord": coord, "atype": atype}
+
+    cache = DPPath(str(tmp_path), "a")
+    standalone = DPDescrptSeA(rcut, rcut_smth, [1, 1], precision="float64", seed=1)
+    standalone.compute_input_stats([sample], cache)
+
+    first = DPDescrptSeA(rcut, rcut_smth, [1, 1], precision="float64", seed=1)
+    second = DPDescrptSeA(rcut, rcut_smth, [2, 1], precision="float64", seed=2)
+    hybrid = DPDescrptHybrid(list=[first, second])
+    hybrid.compute_input_stats([sample], cache)
+
+    # Atom 0 sees A at 1.0, A at 1.5, B at 2.0. Standalone [1, 1] truncates to
+    # two neighbors (A, A) and misses B; the hybrid parent budget [2, 1] retains
+    # B for the first child's species-1 slot.
+    nlist = np.array([[[1, 3], [2, 3], [1, 3], [2, -1]]], dtype=np.int64)
+    env, _, _ = EnvMat(rcut, rcut_smth).call(coord, atype, nlist)
+    radial_0 = env[atype == 0][..., 0]
+    angular_0 = env[atype == 0][..., 1:]
+    np.testing.assert_allclose(
+        [first.stats["r_0"].sum, first.stats["r_0"].squared_sum],
+        [radial_0.sum(), np.square(radial_0).sum()],
+        rtol=1e-14,
+        atol=1e-14,
+    )
+    np.testing.assert_allclose(
+        [first.stats["a_0"].sum, first.stats["a_0"].squared_sum],
+        [angular_0.sum(), np.square(angular_0).sum()],
+        rtol=1e-14,
+        atol=1e-14,
+    )
+    assert not np.allclose(
+        first.get_stat_mean_and_stddev()[0][0, :, 0],
+        standalone.get_stat_mean_and_stddev()[0][0, :, 0],
+    )
+
+    reloaded = DPDescrptHybrid(
         list=[
-            d32,
-            DescrptSeR(5.0, 2.0, [2], neuron=[4, 8], precision="float64", seed=22),
+            DPDescrptSeA(rcut, rcut_smth, [1, 1], precision="float64", seed=1),
+            DPDescrptSeA(rcut, rcut_smth, [2, 1], precision="float64", seed=2),
         ]
-    ).to(env.DEVICE)
-    pt_coord = torch.tensor(
-        [[[10000.0, 0.0, 0.0], [10004.0, 0.0, 0.0]]],
-        dtype=torch.float64,
-        device=env.DEVICE,
     )
-    pt_atype = torch.zeros((1, 2), dtype=torch.int64, device=env.DEVICE)
-    pt_graph = build_bounded_graph(
-        pt_coord,
-        pt_atype,
-        None,
-        pt_hybrid.get_rcut(),
-        pt_hybrid.get_nsel(),
-        edge_dtype=PRECISION_DICT.get(pt_hybrid.ranked_edge_precision()),
+    reloaded.compute_input_stats([], DPPath(str(tmp_path), "r"))
+    np.testing.assert_array_equal(
+        reloaded.descrpt_list[0].get_stat_mean_and_stddev()[0],
+        first.get_stat_mean_and_stddev()[0],
     )
-    actual = pt_hybrid.call_graph(pt_graph, pt_atype.ravel()).invariant[
-        0, : d32.get_dim_out()
-    ]
-    ref_dp = DPDescrptHybrid.deserialize(pt_hybrid.serialize())
-    expected = ref_dp.call(
-        pt_coord.cpu().numpy(), pt_atype.cpu().numpy(), np.array([[[1, -1], [0, -1]]])
-    )[0][0, 0, : d32.get_dim_out()]
-    np.testing.assert_allclose(actual.detach().cpu().numpy(), expected, atol=1e-6)
+
+    # The root inherits the sample's exclusions. An additional exclusion in
+    # a child view changes its statistics even at the same parent capacity.
+    selection = ParentNeighborhood(rcut, 3).child_view(
+        2, prefix=False, pair_exclude_types=[(0, 1)]
+    )
+    compute_group_env_stats([(first, selection)], [sample], cache)
+    assert first.stats["r_1"].sum == 0.0

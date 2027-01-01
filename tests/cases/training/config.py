@@ -23,6 +23,9 @@ from deepmd.config.presets import (
 from ..data.columns import (
     write_system,
 )
+from ..models.dpa4c import (
+    water_model,
+)
 from ..paths import (
     NIO_SINGLE,
     WATER_TRAIN,
@@ -48,7 +51,7 @@ def normalize_model(model: dict) -> dict:
     return normalize(config)["model"]
 
 
-def water_model() -> dict:
+def se_a_water_model() -> dict:
     """Return the two-species SE-A definition used for water training."""
     return {
         "type_map": ["O", "H"],
@@ -79,7 +82,7 @@ def _make_config(
     numb_steps: int = 5,
     model: dict | None = None,
 ) -> dict:
-    """Train the given model or a small SE-A network with one frame per batch."""
+    """Train the supplied model or DPA4C Nano with one frame per batch."""
     return {
         "model": water_model() if model is None else deepcopy(model),
         "learning_rate": {

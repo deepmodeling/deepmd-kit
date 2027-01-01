@@ -20,18 +20,19 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.execution.kernels.dispatch import (
+    triton_available,
+)
 from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
     SO2ValueTrainCuda,
     float64_available,
     op_available,
 )
-from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
-    TRITON_AVAILABLE,
-)
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
 from deepmd.execution.runtime.target import (
+    backend_device,
     backend_device_type,
 )
 
@@ -70,6 +71,7 @@ class _EdgeRuns(torch.nn.Module):
         )
 
 
+@pytest.mark.usefixtures("native_bf16")
 def test_edge_runs_match_the_quaternion_dtype() -> None:
     """Autocast preserves the quaternion precision of packed rotations."""
     model = _EdgeRuns(lmax=3)
@@ -134,14 +136,15 @@ def test_value_path_matches_eager_conditioning(
     amp: bool,
     parity: bool,
     two_source: bool,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Compare values, endpoint gradients and force-loss curvature to eager autograd."""
-    if backend == "triton" and not TRITON_AVAILABLE:
+    if backend == "triton" and not triton_available(backend_device()):
         pytest.skip("Requires Triton")
     if backend == "cuda" and not op_available():
         pytest.skip("the DPA4 CUDA training operators are unavailable")
-    if amp and not torch.cuda.is_bf16_supported(including_emulation=False):
-        pytest.skip("Native CUDA bfloat16 is required")
+    if amp:
+        request.getfixturevalue("native_bf16")
     working = torch.bfloat16 if amp else torch.float32
     # Dense endpoint reductions and shared-weight reductions use different
     # collision rates. All three evaluations see identical indices.
@@ -257,10 +260,9 @@ def test_zero_edge_matches_eager_through_second_order(
         torch.testing.assert_close(got, truth, atol=0.0, rtol=0.0)
 
 
+@pytest.mark.usefixtures("native_bf16")
 def test_parity_preserves_small_batch_bfloat16_curvature() -> None:
     """Zero-block skipping matches the dense evaluation under small-batch AMP rounding."""
-    if not torch.cuda.is_bf16_supported(including_emulation=False):
-        pytest.skip("Native CUDA bfloat16 is required")
     if not op_available():
         pytest.skip("the DPA4 CUDA training operators are unavailable")
     for seed in DRAW_SEEDS:
@@ -282,7 +284,7 @@ def test_parity_preserves_small_batch_bfloat16_curvature() -> None:
             assert difference / scale <= torch.finfo(torch.bfloat16).eps, name
 
 
-@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Requires Triton")
+@pytest.mark.usefixtures("triton_device")
 def test_parity_stack_compiles_force_loss() -> None:
     """Compact weight-gradient layouts survive a compiled second derivative."""
     from deepmd.execution.kernels.dpa4.gpu.nv.triton.so2_stack import (
@@ -330,6 +332,97 @@ def test_parity_stack_compiles_force_loss() -> None:
         torch.testing.assert_close(observed, reference, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.usefixtures("native_bf16")
+@pytest.mark.parametrize("channels", [32, 64])
+def test_bfloat16_projection_and_reduction_boundaries(channels: int) -> None:
+    """A projection rounds before reuse, a shared derivative after reduction."""
+    if not op_available():
+        pytest.skip("Requires the CUDA value path")
+    from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
+        _value_train_op,
+    )
+    from deepmd.execution.kernels.dpa4.topology import (
+        edge_csr,
+    )
+
+    c = channels
+    delta = 2**-9
+    with torch.device("cuda"):
+        src = torch.arange(3)
+        x = torch.zeros(3, 4, c, dtype=torch.bfloat16)
+        runs = x.new_zeros(3, 10)
+        runs[:, [0, 2, 4, 9]] = 1
+        kc = x.new_zeros(3, 5)
+        kc[:, [0, 3, 4]] = 1
+        basis = x.new_ones(1, c)
+        w0 = x.new_zeros(2, 1, 2 * c, 2 * c)
+        w1 = x.new_zeros(2, 1, c, c)
+        gate = x.new_zeros(1, 1, c, c)
+        g = x.new_zeros(3, 1, 4 * c)
+
+        # The two order signs and the two edge contributions to the basis
+        # each give 512 * (1 + delta) - 512 = 1.
+        x[:2, 1, 0] = x.new_tensor([1, delta])
+        x[0, 3, 0] = -1
+        g[:2, 0, [2 * c, 3 * c]] = 512
+        x[:2, 0, 1] = 1
+        kc[0, 1] = delta
+        kc[1, 0] = -1
+        g[:2, 0, [1, c + 1]] = 512
+
+        # The gate sees (1 + delta, 1) rounded to (1, 1). Its logit is
+        # zero, so the identity projection with a residual has slope 1.5.
+        x[2, 0, 2:4] = x.new_tensor([1, delta])
+        x[2, 2, 2] = 1
+        w0[0, 0, 2, 2:4] = 1
+        w0[0, 0, 3, 2] = w0[0, 0, c + 2, c + 2] = 1
+        gate[0, 0, 2:4, 2] = x.new_tensor([512, -512])
+        g[2, 0, c + 2] = 1
+
+        # The two terms of the mixed gate derivative give the same
+        # cancellation, with sigmoid'(0) = 1/4.
+        x[:2, 0, 4] = x.new_tensor([1, -delta])
+        x[0, 2, 4] = -1
+        w0[0, 0, 4, 4] = w0[0, 0, c + 4, c + 4] = 1
+        g[:2, 0, c + 4] = 2048
+        direction = x.clone()
+        direction[:2, 0, 4] = x.new_tensor([1, -1])
+        direction[:2, 2, 4] = 1
+
+        out, *_ = _value_train_op(
+            x.requires_grad_(),
+            src,
+            *edge_csr(src, 3),
+            runs,
+            kc,
+            basis.requires_grad_(),
+            None,
+            None,
+            None,
+            w0.requires_grad_(),
+            w1.requires_grad_(),
+            gate.requires_grad_(),
+            1,
+            1,
+            1,
+            False,
+            1.0,
+            0.0,
+            0.0,
+        )
+        # Force training first differentiates geometry alone. The basis
+        # and mixing weights must remain independently differentiable.
+        (dx,) = torch.autograd.grad(out, x, g, create_graph=True)
+        (db,) = torch.autograd.grad(out, basis, g, retain_graph=True)
+        dw0, dw1 = torch.autograd.grad(out, (w0, w1), g, retain_graph=True)
+        hw1, hb, hg = torch.autograd.grad(dx, (w1, basis, gate), direction)
+    assert out[2, 0, c + 2] == dx[2, 2, 2] == 1.5
+    assert dw0[0, 0, c + 2, c + 2] == 0.5
+    assert dw1[1, 0, 0, 0] == hw1[1, 0, 0, 0] == 1
+    assert db[0, 1] == hb[0, 1] == hg[0, 0, 4, 4] == 1
+
+
+@pytest.mark.usefixtures("native_bf16")
 @pytest.mark.parametrize("channels", [32, 64])
 @pytest.mark.parametrize(
     ("temperature", "smoothing"), [(1.0, 0.02), (0.01, 0.0), (0.01, 0.02)]
@@ -338,10 +431,8 @@ def test_bfloat16_residual_and_competition_gradients(
     channels: int, temperature: float, smoothing: float
 ) -> None:
     """Subtraction and division of rounded outputs lose distinct derivatives."""
-    if not op_available() or not torch.cuda.is_bf16_supported(
-        including_emulation=False
-    ):
-        pytest.skip("Requires the CUDA value path with native bfloat16")
+    if not op_available():
+        pytest.skip("the DPA4 CUDA training operators are unavailable")
     from deepmd.execution.kernels.dpa4.gpu.nv.cuda.so2_conv_train import (
         _value_train_op,
     )
@@ -403,3 +494,28 @@ def test_bfloat16_residual_and_competition_gradients(
     expected = torch.stack((-derivative, derivative)).bfloat16().float()
     torch.testing.assert_close(db, expected)
     torch.testing.assert_close(mixed, -256 * expected)
+
+
+@pytest.mark.usefixtures("native_bf16")
+@pytest.mark.parametrize("channels", [32, 64])
+def test_bfloat16_competition_cancellation(channels: int) -> None:
+    """Accumulate the scalar residual and head derivatives before rounding."""
+    if not op_available():
+        pytest.skip("the DPA4 CUDA training operators are unavailable")
+    case = _ValuePathCase(1, 2, channels, 2, 0, True, False, seed=1, n_node=1, n_edge=1)
+    for operand in case.operands:
+        operand.zero_()
+    x, wigner, radial, _, weight, bias, *_ = case.operands
+    x[0, 0, 0] = wigner[0, 0, 0] = radial[0, 0, 0] = 1
+    # Both logits vanish. The two terms of the input gradient are
+    # 1/2 and -(1 - smoothing) * (131/64) / 4, which cancel in BF16.
+    weight[0, 0] = -131 / 64
+    bias[0] = 131 / 64
+    case.cotangent.zero_()[0, 0, 0] = 1
+    case.second_cotangents = ((0, x),)
+    reference = case.evaluate(fused=False, dtype=torch.float64, amp=False, second=True)
+    actual = case.evaluate(fused=True, dtype=torch.float32, amp=True, second=True)
+    names = case.quantity_names(second=True)
+    for name in ("d/d x", "d2/d compete_w"):
+        i = names.index(name)
+        torch.testing.assert_close(actual[i], reference[i].bfloat16().double())

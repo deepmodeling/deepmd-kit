@@ -33,6 +33,9 @@ from deepmd.dpmodel.output_def import (
 from deepmd.dpmodel.pair_tab import (
     PairTab,
 )
+from deepmd.dpmodel.precision import (
+    coordinate_dtype,
+)
 
 from .base_atomic_model import (
     BaseAtomicModel,
@@ -86,7 +89,6 @@ class PairTabAtomicModel(BaseAtomicModel):
         Element names in table order.
     """
 
-    uses_neighbor_slots = True
     tab_info: Array
     tab_data: Array
 
@@ -138,7 +140,7 @@ class PairTabAtomicModel(BaseAtomicModel):
         """All neighbor types share one capacity."""
         return True
 
-    def supports_ranked_graph(self) -> bool:
+    def supports_ranked_neighbors(self) -> bool:
         """Evaluate the selected mixed neighborhood of each center."""
         return True
 
@@ -256,7 +258,12 @@ class PairTabAtomicModel(BaseAtomicModel):
         xp = array_api_compat.array_namespace(rr)
         rmin, step = self.tab_info[0], self.tab_info[1]
         nspline = self.tab_data.shape[2]
-        valid = valid & (rr < self.rcut) & (rr < rmin + nspline * step)
+        # A reconstructed terminal knot can round below the cutoff. Only
+        # a shorter grid limits the domain of the last polynomial.
+        end = rmin + nspline * step
+        eps = xp.finfo(coordinate_dtype(xp, step.dtype)).eps
+        covers_cutoff = end >= self.rcut * (1 - 4 * eps)
+        valid = valid & (rr < self.rcut) & (covers_cutoff | (rr < end))
         grid = (rr - rmin) * (1.0 / step)
         # The last interior distance can round to the terminal grid index.
         # Evaluate its local coordinate in the last available interval.

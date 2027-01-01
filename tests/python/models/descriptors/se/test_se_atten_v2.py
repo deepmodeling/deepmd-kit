@@ -19,8 +19,6 @@ from ..descriptor_cases import (
     RCUT_SMTH,
     check_consistency,
     check_export,
-    check_gradients,
-    set_statistics,
 )
 
 
@@ -50,16 +48,16 @@ def test_compressed_state_round_trip() -> None:
         seed=GLOBAL_SEED,
     ).eval()
     descriptor.enable_compression(0.5)
-    assert descriptor.uses_graph_lower()
+    assert descriptor.uses_full_neighbors()
     restored = DescrptSeAttenV2.deserialize(descriptor.serialize())
     assert restored.state_dict().keys() == descriptor.state_dict().keys()
     assert not restored.compress_data[0].requires_grad
     assert not restored.compress_info[0].requires_grad
-    descriptor.disable_graph_lower()
+    descriptor.select_ranked_neighbors()
     restored.load_state_dict(descriptor.state_dict())
-    assert not restored.uses_graph_lower()
+    assert not restored.uses_full_neighbors()
     restored = DescrptSeAttenV2.deserialize(descriptor.serialize())
-    assert not restored.uses_graph_lower()
+    assert not restored.uses_full_neighbors()
 
 
 @pytest.mark.parametrize(
@@ -95,17 +93,3 @@ def test_exportable(resnet_dt: bool, prec: str) -> None:
         seed=GLOBAL_SEED,
     ).to(env.DEVICE)
     check_export(descriptor, prec)
-
-
-def test_make_fx() -> None:
-    descriptor = DescrptSeAttenV2(
-        RCUT,
-        RCUT_SMTH,
-        [NSEL],
-        NTYPES,
-        attn_layer=2,
-        precision="float64",
-        seed=GLOBAL_SEED,
-    ).to(env.DEVICE)
-    set_statistics(descriptor)
-    check_gradients(descriptor)

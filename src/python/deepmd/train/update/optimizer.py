@@ -30,6 +30,8 @@ from .hybrid_muon import (
     validate_muon_group,
 )
 from .optimizer_state import (
+    checkpoint_scalar,
+    isolate_shared_state,
     load_local_state,
     validate_moments,
 )
@@ -120,6 +122,11 @@ class OptimizerPlan:
                 raise ValueError(
                     f"Missing {kind} state for slot {slot}: {sorted(missing)}"
                 )
+            step = checkpoint_scalar(values["step"], f"{kind} step for slot {slot!r}")
+            if step < 0 or not step.is_integer():
+                raise ValueError(
+                    f"Expected a nonnegative integer {kind} step for slot {slot!r}, got {step}"
+                )
             validate_moments(parameter, slot, values)
 
     def bind(
@@ -180,12 +187,23 @@ class OptimizerPlan:
             local = optimizer.optim
         else:
             optimizer = local = optimizer_class(params, **options)
+        checkpoint = self.checkpoint
         if isinstance(local, HybridMuonOptimizer):
             # ZeRO stores constructor keywords in the checkpoint's parameter
             # groups. The binding belongs only to the live local optimizer.
             local.bind_parameters(params, self.roles, multiple_tasks=multiple_tasks)
-        if self.checkpoint is not None:
-            _restore_optimizer(wrapper, optimizer, sharding, self.checkpoint)
+        elif checkpoint is not None:
+            # Adam's implementation and step-counter placement depend on
+            # the live device and partition. Restore the mathematical
+            # options without replacing the backend chosen at construction.
+            (group,) = checkpoint["param_groups"]
+            execution = {
+                key: local.param_groups[0][key]
+                for key in ("fused", "foreach", "capturable")
+            }
+            checkpoint = {**checkpoint, "param_groups": [group | execution]}
+        if checkpoint is not None:
+            _restore_optimizer(wrapper, optimizer, sharding, checkpoint)
         for group in optimizer.param_groups:
             group["initial_lr"] = initial_lr
         if (
@@ -219,6 +237,14 @@ def _restore_optimizer(
     # Distributed checkpoint loading associates each moment with a named
     # DTensor. Replicated and ZeRO-1 checkpoints store ordered integer IDs.
     groups = checkpoint["param_groups"]
+    if isinstance(optimizer, HybridMuonOptimizer):
+        # FSDP initializes both groups and slots with a dummy update.
+        # The saved clock must replace the corresponding correction in place.
+        groups = [optimizer.checkpoint_record(group) for group in groups]
+        saved = {
+            slot: optimizer.checkpoint_record(state, slot=slot)
+            for slot, state in saved.items()
+        }
     if isinstance(next(iter(saved)), int):
         names = [name for name, _ in wrapper.named_parameters()]
         saved = {names[slot]: state for slot, state in saved.items()}
@@ -241,6 +267,7 @@ def _restore_optimizer(
             full_state_dict=True, broadcast_from_rank0=True, strict=not inactive
         ),
     )
+    isolate_shared_state(optimizer, checkpoint)
     for live, keys in zip(optimizer.param_groups, group_keys, strict=True):
         for key in live.keys() - keys:
             del live[key]

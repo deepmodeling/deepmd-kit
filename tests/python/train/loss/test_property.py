@@ -59,10 +59,12 @@ def test_extensive_property_at_exact_fit() -> None:
     assert value.item() == metrics["mae"].item() == gradient.item() == 0.0
 
 
-def test_property_mape_denominator() -> None:
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_property_mape_denominator(dtype: type[np.floating]) -> None:
     """The offset applies to observed targets after per-atom normalization."""
+    adjacent = np.nextafter(dtype(-0.001), dtype(0))
     batch = {
-        "gap": np.array([[-0.002], [-0.001], [-0.000999]]),
+        "gap": np.array([[-0.002], [-0.001], [adjacent]], dtype=dtype),
         "atype": np.array([[0, 1], [0, -1], [1, -1]]),
         "frame_mask": np.array([True, True, True]),
     }
@@ -74,6 +76,33 @@ def test_property_mape_denominator() -> None:
         batch["frame_mask"][index] = False
     extensive.validate_batch(batch)
     intensive.validate_batch(batch)
+
+    # A wider prediction must not change the denominator of the adjacent label.
+    label = torch.as_tensor(batch["gap"], device=DEVICE)
+    mask = torch.as_tensor(batch["atype"] >= 0, device=DEVICE)
+    value, _ = extensive(
+        1.0,
+        2,
+        {"gap": torch.zeros_like(label, dtype=torch.float64), "mask": mask},
+        {
+            "gap": label,
+            "frame_mask": torch.as_tensor(batch["frame_mask"], device=DEVICE),
+        },
+    )
+    assert value.item() == pytest.approx(abs(adjacent / (adjacent + dtype(0.001))))
+
+
+def test_property_mape_half_precision() -> None:
+    """The nearest half-precision label has a nonzero denominator in float32."""
+    loss = PropertyLoss(1, "gap", loss_func="mape", intensive=True)
+    label = np.array([[-0.001]], dtype=np.float16)
+    loss.validate_batch({"gap": label})
+    prediction = torch.zeros((1, 1), device=DEVICE, requires_grad=True)
+    value, _ = loss(
+        1.0, 1, {"gap": prediction}, {"gap": torch.as_tensor(label, device=DEVICE)}
+    )
+    value.backward()
+    assert torch.isfinite(value) and torch.isfinite(prediction.grad).all()
 
 
 @pytest.mark.parametrize(

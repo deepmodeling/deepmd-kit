@@ -14,6 +14,9 @@ import torch
 from deepmd.execution.runtime import (
     threads,
 )
+from deepmd.execution.runtime.batch_size import (
+    AutoBatchSize,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
     resolve_device,
@@ -131,10 +134,71 @@ def test_growth_tracks_the_inference_device(monkeypatch: pytest.MonkeyPatch) -> 
     from deepmd.execution.runtime import (
         env,
     )
-    from deepmd.execution.runtime.batch_size import AutoBatchSize as TorchBatchSize
 
-    assert TorchBatchSize().is_gpu_available() == (env.DEVICE.type == "cuda")
+    assert AutoBatchSize().is_gpu_available() == (env.DEVICE.type == "cuda")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
-    assert not TorchBatchSize().is_gpu_available()
-    assert TorchBatchSize(device=torch.device("cuda")).is_gpu_available()
+    assert not AutoBatchSize().is_gpu_available()
+    assert AutoBatchSize(device=torch.device("cuda")).is_gpu_available()
+
+
+def test_inference_settings(
+    monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
+) -> None:
+    """Validate only the effective kernel switches and allow an untiled run."""
+    from deepmd.execution.kernels.dispatch import (
+        use_cute_infer,
+        use_cutile_infer,
+    )
+    from deepmd.execution.kernels.fitting.graph import (
+        node_tile,
+    )
+    from deepmd.execution.runtime.target import (
+        kernel_target,
+    )
+
+    for name, enabled in (
+        ("DP_CUTE_INFER", use_cute_infer),
+        ("DP_CUTILE_INFER", use_cutile_infer),
+    ):
+        monkeypatch.setenv(name, "nooo")
+        with pytest.raises(ValueError, match=f"{name}.*nooo"):
+            enabled()
+        with kernel_target(nvidia_target, trace_levels={name: " OFF "}):
+            assert not enabled()
+        with kernel_target(torch.device("cpu")):
+            assert not enabled()
+    for value in ("-1", "small"):
+        monkeypatch.setenv("DP_NODE_TILE", value)
+        with pytest.raises(ValueError, match=f"DP_NODE_TILE.*{value}"):
+            node_tile()
+    monkeypatch.setenv("DP_NODE_TILE", "0")
+    assert node_tile() == 0
+
+
+def test_batch_backoff_stops_at_the_callers_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only an allocation failure in the current batch warrants a retry."""
+    monkeypatch.setenv("DP_INFER_BATCH_SIZE", "8")
+    batches = AutoBatchSize(device=torch.device("cpu"))
+
+    def evaluate(frames: int, start: int) -> tuple[int, int]:
+        if frames > 2:
+            raise RuntimeError("forward failed") from torch.OutOfMemoryError()
+        return frames, start
+
+    assert batches.execute(evaluate, 5, 2) == (0, None)
+    assert batches.execute(evaluate, 5, 2) == (2, 5)
+    failure = RuntimeError("forward failed")
+
+    def unrelated(frames: int, start: int) -> tuple[int, int]:
+        raise failure
+
+    try:
+        raise torch.OutOfMemoryError
+    except torch.OutOfMemoryError:
+        with pytest.raises(RuntimeError) as caught:
+            batches.execute(unrelated, 7, 2)
+    assert caught.value is failure
+    assert batches.current_batch_size == 4

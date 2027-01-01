@@ -5,7 +5,6 @@ from __future__ import (
     annotations,
 )
 
-import os
 from collections import (
     OrderedDict,
 )
@@ -70,6 +69,7 @@ from .matrix_graph import (
 )
 
 if TYPE_CHECKING:
+    import os
     from collections.abc import (
         Callable,
         Sequence,
@@ -199,9 +199,10 @@ def _type_table(
 class DeePMDModelWrapper(nn.Module, BaseModelMixin):
     """Evaluate a potential with full neighborhoods on packed nvalchemi batches.
 
-    On a GPU, update atomic numbers, charges and spin multiplicities with
-    PyTorch operations or replace the tensor after an external write. The
-    wrapper reuses the mapping while the tensor and its version are unchanged.
+    On a GPU, update atomic numbers, charges, spin multiplicities, cells and
+    periodicity flags with PyTorch operations or replace the tensor after
+    an external write. The wrapper reuses input validation while the tensor
+    and its version are unchanged. Stress always uses the current volume.
 
     Parameters
     ----------
@@ -221,12 +222,14 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         Export an eligible model for repeated single-domain inference.
         For checkpoints and portable model files, ``freeze=True`` writes
         ``<stem>-nvalchemi_single.pt2`` next to the source and replaces any
-        previous copy. The wrapper keeps a private copy until it is closed.
+        previous independent copy. A symbolic link supplies the output
+        directory and stem. The wrapper keeps a private copy until it is closed.
         A live model produces only the private copy. Supported DPA4C
         models are compressed automatically. The default, False, skips
         export and logs a warning for eligible ``.pt`` checkpoints.
     compute_stress
-        Include tensile-positive Cauchy stress in the active outputs.
+        Include tensile-positive Cauchy stress in the active outputs. Frames
+        with periodic axes require a finite, nonzero cell volume for stress.
     neighbor_skin
         Additional candidate distance in ångströms.
     atomic_number_to_type
@@ -260,7 +263,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             raise ValueError("neighbor_skin must be finite and non-negative")
         with ExitStack() as startup:
             self.adapter = GraphAdapter(
-                os.fspath(model) if isinstance(model, os.PathLike) else model,
+                model,
                 device=resolve_device(device) if device is not None else None,
                 startup=startup,
                 compute_stress=compute_stress,
@@ -287,7 +290,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                     else _parameter_rows(value, name, width, self.device)
                 )
                 self.register_buffer(name, tensor, persistent=False)
-            self._default_state = self.adapter.charge_default
+            self._default_state = None
             if default_charge_spin is not None:
                 if not self.adapter.condition_width:
                     raise ValueError("This model has no charge/spin conditioning.")
@@ -380,21 +383,23 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         return {"forces", "stress", "magnetic_forces"} & self.model_config.outputs
 
     def _clear_metadata(self) -> None:
-        self._species_stamp: _TensorStamp | None = None
-        self._condition_stamp: _TensorStamp | None = None
-        self._state: np.ndarray | None = None
-        self._types: torch.Tensor | None = None
+        self._stress_cells: tuple[_TensorStamp, bool] | None = None
+        self._species: tuple[_TensorStamp, torch.Tensor] | None = None
+        self._condition: (
+            tuple[_TensorStamp, tuple[float, ...] | None, np.ndarray] | None
+        ) = None
 
     def _apply(
         self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
     ) -> Self:
         # The wrapper owns only buffers. Retain their original storage until
         # the target device has accepted both the inputs and the program.
-        with ExitStack() as rollback:
+        # Cleanup errors must leave the new session and buffers on the same device.
+        with ExitStack() as retire, ExitStack() as rollback:
             rollback.callback(self._buffers.update, self._buffers.copy())
             super()._apply(fn, recurse=recurse)
             if self.device != self.adapter.device:
-                self.adapter.to(self.device)
+                self.adapter.to(self.device, retire=retire)
                 self._clear_metadata()
             rollback.pop_all()
         return self
@@ -411,8 +416,8 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         self.close()
 
     def _atom_types(self, numbers: torch.Tensor, n: int) -> torch.Tensor:
-        if self._species_stamp is not None and self._species_stamp.matches(n, numbers):
-            return self._types
+        if self._species is not None and self._species[0].matches(n, numbers):
+            return self._species[1]
         if numbers.dtype not in (torch.int32, torch.int64):
             raise TypeError("atomic_numbers must contain integer atomic numbers")
         z = _prefix(numbers, n).reshape(-1).long()
@@ -429,8 +434,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                 f"No model types for atomic numbers {unknown}. "
                 "Specify atomic_number_to_type."
             )
-        self._types = mapped
-        self._species_stamp = _TensorStamp(n, numbers)
+        self._species = _TensorStamp(n, numbers), mapped
         return mapped
 
     def _charge_spin(self, batch: Batch, n: int) -> np.ndarray | None:
@@ -442,32 +446,39 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             if charge is not None or spin is not None:
                 raise ValueError("This model has no charge/spin conditioning.")
             return None
-        if self._condition_stamp is not None and self._condition_stamp.matches(
-            n, charge, spin
-        ):
-            return self._state
+        for column in (charge, spin):
+            if column is not None and (
+                column.dtype == torch.bool or column.is_complex()
+            ):
+                raise ValueError("Charge and multiplicity must be real integers.")
+        default = None
+        if charge is None or spin is None:
+            default = self._default_state or self.adapter.charge_default
+            if default is None:
+                raise ValueError(
+                    "Both charge and spin are required without a default electronic state."
+                )
+        if self._condition is not None:
+            stamp, previous, states = self._condition
+            if default == previous and stamp.matches(n, charge, spin):
+                return states
         columns = []
         for column in (charge, spin):
             if column is None:
-                if self._default_state is None:
-                    raise ValueError(
-                        "Both charge and spin are required without a default electronic state."
-                    )
                 continue
             if column.ndim and column.shape[0] == batch.system_capacity:
                 column = _prefix(column, n)
-            if column.numel() != n:
+            if not column.ndim or column.numel() != n:
                 raise ValueError("charge and spin require one value per graph")
             columns.append(column.detach().reshape(n).double())
         if len(columns) == 2:
             states = torch.stack(columns, dim=1).cpu().numpy()
         else:
-            states = np.tile(self._default_state, (n, 1))
+            states = np.tile(default, (n, 1))
             if columns:
                 states[:, int(charge is None)] = columns[0].cpu().numpy()
         validate_charge_states(states)
-        self._state = states
-        self._condition_stamp = _TensorStamp(n, charge, spin)
+        self._condition = _TensorStamp(n, charge, spin), default, states
         return states
 
     def _parameters_for(
@@ -602,6 +613,9 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             shifts=shifts,
             cell=cell,
             pbc=pbc,
+            lattice_storage=(batch.cell, getattr(batch, "pbc", None))
+            if "stress" in active and nf < batch.system_capacity
+            else None,
             charge_spin=self._charge_spin(batch, nf),
             fparam=fparam,
             aparam=aparam,
@@ -611,6 +625,38 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                 field for name, field in _OUTPUT_FIELDS.items() if name in active
             ),
         )
+
+    def _stress(self, virial: torch.Tensor, data: GraphBatch) -> torch.Tensor:
+        """Normalize the symmetric virial with the current three-dimensional volume."""
+        # Integrators can evolve a valid cell without a version bump. Reuse
+        # only the input checks, never the physical normalization.
+        volume = cell_volume(data.cell.double()).reshape(-1)
+        checked = self._stress_cells
+        cell, pbc = data.lattice_storage or (data.cell, data.pbc)
+        if checked is not None and checked[0].matches(data.frames, cell, pbc):
+            all_periodic = checked[1]
+        else:
+            valid = torch.isfinite(volume) & (volume > 0)
+            if data.pbc is None:
+                accepted, all_periodic = valid.all().item(), True
+            else:
+                periodic = data.pbc.reshape(-1, 3).any(1).bool()
+                accepted, all_periodic = torch.stack(
+                    ((valid | ~periodic).all(), periodic.all())
+                ).tolist()
+            if not accepted:
+                raise ValueError(
+                    "Stress requires a finite, nonzero cell volume for "
+                    "every frame with a periodic axis."
+                )
+            if volume.is_cuda:
+                stamp = _TensorStamp(data.frames, cell, pbc)
+                self._stress_cells = stamp, all_periodic
+        if not all_periodic:
+            periodic = data.pbc.reshape(-1, 3).any(1).bool()
+            volume = torch.where(periodic, volume, 1.0)
+            virial = torch.where(periodic.view(-1, 1, 1), virial, 0.0)
+        return -0.5 * (virial + virial.transpose(-1, -2)) / volume.view(-1, 1, 1)
 
     @torch.no_grad()
     def adapt_output(
@@ -629,12 +675,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             if field == "energy":
                 value = value.reshape(data.frames, 1)
             elif field == "virial":
-                virial = value.reshape(-1, 3, 3)
-                volume = cell_volume(data.cell.double()).view(-1, 1, 1)
-                value = -0.5 * (virial + virial.transpose(-1, -2)) / volume
-                if data.pbc is not None:
-                    periodic = data.pbc.reshape(-1, 3).any(1)
-                    value = torch.where(periodic[:, None, None], value, 0.0)
+                value = self._stress(value.reshape(-1, 3, 3), data)
             else:
                 value = value.reshape(-1, 3)
             result[name] = value.to(dtype)
@@ -657,7 +698,7 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
             for key in ("force", "force_mag"):
                 if key in values:
                     values[key] = halo_reverse_exchange(
-                        values[key][: ctx.n_padded], ctx.halo_meta, ctx.halo_config
+                        values[key], ctx.halo_meta, ctx.halo_config
                     )
         return self.adapt_output(values, batch)
 

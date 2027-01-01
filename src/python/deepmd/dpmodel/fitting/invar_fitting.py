@@ -122,7 +122,7 @@ class InvarFitting(GeneralFitting):
             spin=spin,
             mixed_types=mixed_types,
             exclude_types=exclude_types,
-            remove_vaccum_contribution=references,
+            zero_reference_mask=references,
             vacuum_ref=vacuum_ref,
             type_map=type_map,
             seed=seed,
@@ -139,11 +139,11 @@ class InvarFitting(GeneralFitting):
         data["atom_ener"] = self.atom_ener
         # A subset can omit every prescribed element while the shared
         # network still subtracts its output at the zero descriptor.
-        if self.remove_vaccum_contribution is not None and not any(
+        if self.zero_reference_mask and not any(
             value is not None for value in self.atom_ener or ()
         ):
             data["@version"] = 6
-            data["remove_vaccum_contribution"] = self.remove_vaccum_contribution
+            data["remove_vaccum_contribution"] = list(self.zero_reference_mask)
         return data
 
     @staticmethod
@@ -171,7 +171,7 @@ class InvarFitting(GeneralFitting):
                     "A shared zero descriptor reference requires a mixed-type "
                     "fitting with vacuum_ref disabled and reference mask [True]."
                 )
-            obj.remove_vaccum_contribution = references
+            obj.zero_reference_mask = (True,)
         return obj
 
     def _net_out_dim(self) -> int:

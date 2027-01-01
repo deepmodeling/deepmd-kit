@@ -66,7 +66,8 @@ def infer_matmul_precision(*, default: bool = False) -> str:
     return _TF32_INFER_PRECISIONS[value]
 
 
-def _boolean(name: str, raw: str) -> bool:
+def parse_boolean(name: str, raw: str) -> bool:
+    """Parse a runtime or deployment setting with explicit Boolean aliases."""
     value = raw.strip().lower()
     if value not in BOOL_ENV_VALUES:
         choices = "/".join(BOOL_ENV_VALUES)
@@ -76,7 +77,7 @@ def _boolean(name: str, raw: str) -> bool:
 
 def infer_activation_checkpointing() -> bool:
     """Allow evaluation-time recomputation only for eager descriptor calls."""
-    enabled = _boolean("DP_ACT_INFER", os.environ.get("DP_ACT_INFER", "0"))
+    enabled = parse_boolean("DP_ACT_INFER", os.environ.get("DP_ACT_INFER", "0"))
     policy = _validation.get()
     return enabled and (policy is None or not policy.compiled_infer)
 
@@ -88,7 +89,7 @@ def infer_amp_enabled(value: str | None = None) -> bool:
         if policy is not None:
             return policy.amp_infer
         value = os.environ.get("DP_AMP_INFER", "0")
-    return _boolean("DP_AMP_INFER", value)
+    return parse_boolean("DP_AMP_INFER", value)
 
 
 @contextmanager

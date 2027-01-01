@@ -118,6 +118,59 @@ def test_calibration_rejects_a_corpus_without_moments() -> None:
         calibrated_descriptor([sample])
 
 
+def test_sparse_moments_keep_half_precision_spin_features_finite() -> None:
+    """A single active moment gives a quartic response outside the FP16 range."""
+    grid = np.indices((4, 2, 2)).reshape(3, -1).T * 1.15
+    coord = grid + np.random.default_rng(71).uniform(-0.06, 0.06, (64, 16, 3))
+    atype = np.zeros(coord.shape[:2], dtype=np.int64)
+    spin = np.zeros_like(coord)
+    spin[0, 0, 2] = 1.0
+    descriptor = DescrptDPA4C(
+        rcut=3.0,
+        ntypes=1,
+        channels=8,
+        n_radial=4,
+        n_blocks=2,
+        use_spin=[True],
+        precision="float16",
+        seed=1,
+    )
+    descriptor.compute_input_stats([{"coord": coord, "atype": atype, "spin": spin}])
+    np.testing.assert_array_equal(descriptor.spin.spin_reference, [1 / 32, 1.0])
+    block = descriptor.spin_output_slice()
+    np.testing.assert_array_equal(descriptor.stddev[block], 1.0)
+    graph = build_neighbor_graph(coord[:1], atype[:1], None, descriptor.get_rcut())
+    closed = descriptor.call_graph(graph, atype[0], spin=spin[0]).invariant
+    np.testing.assert_array_equal(closed[:, block], 0.0)
+    descriptor.spin.spin_gate[...] = 1 / 1024
+    opened = descriptor.call_graph(graph, atype[0], spin=spin[0]).invariant
+    assert np.isfinite(opened).all()
+    # One nonzero neighbor makes the quadrupole self-contraction the
+    # square of the first weighted sum of squared spin norms.
+    width = descriptor.spin.vector_width
+    gram = opened[:, block][:, width * (width + 1) // 2 + 1]
+    magnitude = opened[:, block][:, -2 * descriptor.spin.spin_channels]
+    assert gram.max() * 1024 > np.finfo(np.float16).max
+    np.testing.assert_allclose(gram, magnitude**2 * 1024, rtol=1e-6)
+
+
+def test_narrow_types_select_the_same_pairs_in_calibration_and_inference() -> None:
+    types = ATYPE + 16
+    graph = build_neighbor_graph(COORD, types, None, CONFIG["rcut"])
+    for excluded in ([], [(16, 17)]):
+        descriptor = DescrptDPA4C(**{**CONFIG, "ntypes": 18}, exclude_types=excluded)
+        descriptor.compute_input_stats([{"coord": COORD, "atype": types}])
+        reference = descriptor.call_graph(graph, types[0]).invariant
+        expected_scale = descriptor.stddev.copy()
+        for dtype in (np.int8, np.uint8):
+            narrow = types.astype(dtype)
+            descriptor.compute_input_stats([{"coord": COORD, "atype": narrow}])
+            np.testing.assert_array_equal(descriptor.stddev, expected_scale)
+            np.testing.assert_array_equal(
+                descriptor.call_graph(graph, narrow[0]).invariant, reference
+            )
+
+
 def test_charge_calibration_broadcasts_single_pairs() -> None:
     """An explicit row per frame and either single-pair shape are equivalent."""
     sample = periodic_sample(np.random.default_rng(3), [0, 1] * 4, 6, 9.0)
@@ -149,6 +202,10 @@ def test_calibration_samples_each_frame_charge_state() -> None:
     features = descriptor.call_graph(
         graph, sample["atype"].reshape(-1), charge_spin=states
     ).invariant
+    with pytest.raises(ValueError, match="charge_spin"):
+        descriptor.call_graph(graph, sample["atype"].reshape(-1), charge_spin=states.T)
+    with pytest.raises(ValueError, match="charge_spin"):
+        descriptor.compute_input_stats([{**sample, "charge_spin": states.T}])
     geometry = features[:, : -descriptor.channels]
     table = descriptor.type_embedding.call()[: descriptor.ntypes]
     target = np.sqrt(np.mean(table**2))
@@ -259,3 +316,202 @@ def test_shared_replicas_merge_their_measured_masses() -> None:
     assert base.envelope_mass[0] == pytest.approx(3.0)
     assert survivor.envelope_mass is base.envelope_mass
     assert base.envelope_count == 4.0
+
+
+def test_calibration_ignores_condition_placeholders_and_padding() -> None:
+    """Unavailable condition placeholders and padding atoms do not enter calibration."""
+    sample = periodic_sample(np.random.default_rng(11), [0, 1] * 4, 4, 9.0)
+    default_desc = make_charge_descriptor()
+    default_desc.compute_input_stats([sample])
+
+    # A placeholder charge_spin with find_charge_spin=False falls back to default_chg_spin.
+    placeholder_desc = make_charge_descriptor()
+    placeholder_desc.compute_input_stats(
+        [
+            {
+                **sample,
+                "charge_spin": np.full((4, 2), 0.5),
+                "find_charge_spin": False,
+            }
+        ]
+    )
+    np.testing.assert_array_equal(placeholder_desc.mean, default_desc.mean)
+    np.testing.assert_array_equal(placeholder_desc.stddev, default_desc.stddev)
+
+    # A placeholder spin with find_spin=False is rejected instead of calibrating on it.
+    mag = magnetic_sample()
+    mag["find_spin"] = False
+    with pytest.raises(ValueError, match="requires a per-node magnetic"):
+        calibrated_descriptor([mag])
+
+    # Padding columns (-1) and an all-padding frame are excluded from calibration.
+    nf, nloc = sample["atype"].shape
+    padded_coord = np.full((nf + 1, nloc + 1, 3), np.nan)
+    padded_coord[:nf, :nloc] = sample["coord"]
+    padded_atype = np.full((nf + 1, nloc + 1), -1, dtype=np.int64)
+    padded_atype[:nf, :nloc] = sample["atype"]
+    padded_box = np.vstack([sample["box"], sample["box"][:1]])
+    padded_desc = make_charge_descriptor()
+    padded_desc.compute_input_stats(
+        [{"coord": padded_coord, "atype": padded_atype, "box": padded_box}]
+    )
+    np.testing.assert_array_equal(padded_desc.mean, default_desc.mean)
+    np.testing.assert_array_equal(padded_desc.stddev, default_desc.stddev)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_high_symmetry_and_constant_mass_calibration(precision: str) -> None:
+    """High-symmetry crystals and constant-mass samples avoid noise-scale blowup."""
+    rng = np.random.default_rng(42)
+    rot, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    if np.linalg.det(rot) < 0:
+        rot[:, 0] = -rot[:, 0]
+
+    fcc_frac = np.array(
+        [[0.0, 0.0, 0.0], [0.5, 0.5, 0.0], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5]]
+    )
+    diamond_frac = np.vstack([fcc_frac, fcc_frac + 0.25])
+
+    def crystal_eos(
+        frac: np.ndarray,
+        lengths: np.ndarray,
+        rotation: np.ndarray | None,
+        shift: np.ndarray | None = None,
+    ) -> dict[str, np.ndarray]:
+        coords, boxes = [], []
+        for a in lengths:
+            box = np.eye(3) * a
+            coord = frac @ box
+            if rotation is not None:
+                box = box @ rotation.T
+                coord = coord @ rotation.T
+            if shift is not None:
+                coord = coord + shift
+            coords.append(coord)
+            boxes.append(box.reshape(9))
+        return {
+            "coord": np.stack(coords),
+            "box": np.stack(boxes),
+            "atype": np.zeros((len(lengths), len(frac)), dtype=np.int64),
+        }
+
+    spec = {
+        "rcut": 6.0,
+        "ntypes": 1,
+        "channels": 16,
+        "lmax": 3,
+        "basis_type": "gaussian/fix",
+        "density_floor": 8.0,
+        "precision": precision,
+        "seed": 7,
+    }
+    shift = np.array([100.3, -237.7, 512.1])
+    fcc_aligned = crystal_eos(fcc_frac, np.linspace(3.4, 3.8, 4), None)
+    fcc_rotated = crystal_eos(fcc_frac, np.linspace(3.4, 3.8, 4), rot, shift)
+    fcc_single = crystal_eos(fcc_frac, np.array([3.6]), rot, shift)
+    diamond_rot = crystal_eos(diamond_frac, np.linspace(5.2, 5.6, 4), rot, shift)
+
+    d_aligned = DescrptDPA4C(**spec)
+    d_aligned.compute_input_stats([fcc_aligned])
+    d_rotated = DescrptDPA4C(**spec)
+    d_rotated.compute_input_stats([fcc_rotated])
+    # Symmetry-cancelled degrees fall back to rotation- and translation-invariant scales.
+    np.testing.assert_allclose(d_aligned.stddev, d_rotated.stddev, rtol=1e-5, atol=0)
+
+    # High-frequency Bessel basis in a single-shell crystal also cancels cleanly.
+    bessel_spec = {**spec, "rcut": 3.0, "basis_type": "bessel/fix"}
+    d_bessel_a = DescrptDPA4C(**bessel_spec)
+    d_bessel_a.compute_input_stats([fcc_aligned])
+    d_bessel_r = DescrptDPA4C(**bessel_spec)
+    d_bessel_r.compute_input_stats([fcc_rotated])
+    np.testing.assert_allclose(d_bessel_a.stddev, d_bessel_r.stddev, rtol=1e-5, atol=0)
+
+    # Displacing one atom by 1e-3 A keeps calibrated features O(1), not 1e13..1e47.
+    disp = fcc_rotated["coord"][:1].copy()
+    disp[0, 0, 0] += 1e-3
+    g_disp = build_neighbor_graph(
+        disp, fcc_rotated["atype"][:1], fcc_rotated["box"][:1], d_rotated.get_rcut()
+    )
+    out = d_rotated.call_graph(g_disp, fcc_rotated["atype"][0]).invariant
+    assert np.isfinite(out).all()
+    assert float(np.max(np.abs(out))) < 50.0
+
+    # Single-frame crystal has constant neighborhood masses and calibrates cleanly.
+    d_single = DescrptDPA4C(**spec)
+    d_single.compute_input_stats([fcc_single])
+    assert np.isfinite(d_single.stddev).all() and np.all(d_single.stddev > 0.0)
+
+    # Diamond Si cancels l=1,2 but keeps active l=3 at the exact target RMS.
+    d_diamond = DescrptDPA4C(**spec)
+    d_diamond.compute_input_stats([diamond_rot])
+    table = d_diamond.type_embedding.call()[:1]
+    target = float(np.sqrt(np.mean(table.astype(np.float64) ** 2)))
+    g_dia = build_neighbor_graph(
+        diamond_rot["coord"],
+        diamond_rot["atype"],
+        diamond_rot["box"],
+        d_diamond.get_rcut(),
+    )
+    dia_feat = d_diamond.call_graph(g_dia, diamond_rot["atype"].reshape(-1)).invariant
+    l3_gram_start = d_diamond.channels + d_diamond.readout.gram_offsets[2]
+    l3_gram_end = d_diamond.channels + d_diamond.readout.gram_offsets[3]
+    l3_rms = np.sqrt(
+        np.mean(dia_feat[:, l3_gram_start:l3_gram_end].astype(np.float64) ** 2, axis=0)
+    )
+    np.testing.assert_allclose(l3_rms, target, rtol=1e-5)
+
+    # Isolated atoms with an absolute floor calibrate to finite positive scales.
+    d_iso = DescrptDPA4C(**{**spec, "density_floor": 0.0})
+    d_iso.compute_input_stats(
+        [{"coord": np.zeros((1, 1, 3)), "atype": np.zeros((1, 1), dtype=np.int64)}]
+    )
+    assert np.isfinite(d_iso.stddev).all() and np.all(d_iso.stddev > 0.0)
+
+
+def test_half_precision_calibration_preserves_signal_and_rejects_overflow() -> None:
+    """Half-precision calibration matches float32 scales and rejects active overflow."""
+    from deepmd.dpmodel.descriptor.dpa4c_nn.calibration import (
+        output_calibration,
+    )
+
+    sample = periodic_sample(np.random.default_rng(19), [0] * 16, 6, 8.0)
+    spec = {
+        "rcut": 5.0,
+        "ntypes": 1,
+        "channels": 16,
+        "lmax": 3,
+        "basis_type": "gaussian/fix",
+        "density_floor": 8.0,
+        "seed": 7,
+    }
+    d_f32 = DescrptDPA4C(**spec, precision="float32")
+    d_f32.compute_input_stats([sample])
+    d_bf16 = DescrptDPA4C(**spec, precision="bfloat16")
+    d_bf16.compute_input_stats([sample])
+    # Geometry-precision evaluation preserves active mass and harmonic scales in bfloat16.
+    np.testing.assert_allclose(
+        d_bf16.stddev.astype(np.float64),
+        d_f32.stddev.astype(np.float64),
+        rtol=5e-2,
+        atol=0,
+    )
+
+    # Active scales that overflow float16 must still fail storage validation.
+    overflow_frames = [np.full((4, 6), 1.0e6, dtype=np.float64)]
+    overflow_frames[0][:, 2:4] = np.array(
+        [[10.0, 5.0], [11.0, 5.5], [12.0, 6.0], [13.0, 6.5]]
+    )
+    mean, stddev = output_calibration(
+        overflow_frames,
+        slice(2, 2),
+        np.ones((1, 2), dtype=np.float64),
+        1.0e-12,
+        geometric_bounds=lambda: (np.array([1.0e-12, 1.0e-12]), np.array([1.0, 1.0])),
+        storage_dtype=np.dtype(np.float16),
+    )
+    assert np.all(stddev[:2] > np.finfo(np.float16).max)
+    d_f16 = DescrptDPA4C(**{**spec, "channels": 8, "lmax": 2, "precision": "float16"})
+    bad_std = np.ones(d_f16.get_dim_out(), dtype=np.float64)
+    bad_std[0] = float(stddev[0])
+    with pytest.raises(ValueError, match="scales"):
+        d_f16.set_stat_mean_and_stddev(np.zeros_like(bad_std), bad_std)

@@ -22,6 +22,7 @@ from deepmd.dpmodel.neighbor.graph.builder import (
 )
 from deepmd.dpmodel.neighbor.region import (
     cell_indices,
+    inverse_cell,
 )
 from deepmd.dpmodel.neighbor.spin import (
     SiteIndex,
@@ -35,6 +36,9 @@ from deepmd.execution.geometry.batch import (
 )
 from deepmd.execution.geometry.derivatives import (
     bind_edge_geometry,
+)
+from deepmd.execution.runtime.fx import (
+    stop_gradient,
 )
 
 if TYPE_CHECKING:
@@ -55,7 +59,7 @@ def wrap_site_centers(graph: NeighborGraph, box: torch.Tensor) -> None:
     centers = selection.centers
     cells = box.reshape(-1, 3, 3).to(centers)
     virtual = centers.reshape(cells.shape[0], 2, -1, 3)[:, 1]
-    image = cell_indices(virtual, torch.linalg.inv_ex(cells).inverse)
+    image = cell_indices(virtual, inverse_cell(cells))
     delta = torch.cat((torch.zeros_like(virtual), image @ cells), dim=1).reshape(-1, 3)
     sources = selection.sources
     if sources is not None:
@@ -85,20 +89,20 @@ def project_site_geometry(
     src, dst = sites.edge_index
     leaf = sites.edge_vec
     if cartesian and not leaf.requires_grad:
-        leaf = leaf.detach().requires_grad_(True)
+        leaf = stop_gradient(leaf).requires_grad_(True)
     vectors = leaf
     delta = torch.where(index.is_virtual[:, None], offset[index.owner], 0.0)
     if magnetic:
         # Add only the variation so the selected vectors keep their rounded
         # endpoint values even when positions and spins differ in precision.
-        change = delta - delta.detach()
+        change = delta - stop_gradient(delta)
         vectors = leaf + (change[src] - change[dst]).to(leaf.dtype)
     physical = index.physical_graph(sites)
     physical.edge_vec = leaf
     sites.selection = site_selection(sites)
     bind_edge_geometry(sites, vectors)
 
-    shift = delta.detach().to(selection.centers.dtype)
+    shift = stop_gradient(delta).to(selection.centers.dtype)
     # Independent periodic wrapping can place a virtual center in a
     # different cell from the real site carrying its owner's energy.
     edge_centers = selection.centers[dst] - shift[dst] if multihop_virial else None

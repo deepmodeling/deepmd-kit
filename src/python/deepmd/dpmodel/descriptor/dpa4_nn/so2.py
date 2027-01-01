@@ -22,9 +22,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.components import (
-    check_version_compatibility,
-)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     statically_compatible_shape,
@@ -80,6 +77,9 @@ from .grid_net import (
 from .indexing import (
     build_rotate_inv_rescale,
     coefficient_layout,
+    compact_degree_kernel_blocks,
+    compact_degree_kernel_entries,
+    compact_degree_kernel_size,
     expand_degree_axis,
     get_so3_dim_of_lmax,
     map_degree_idx,
@@ -106,7 +106,9 @@ from .utils import (
 from .variables import (
     check_layout,
     collect_module_variables,
+    read_layer_record,
     restore_module_variables,
+    restore_parameter_list,
     restore_weights,
 )
 
@@ -502,14 +504,7 @@ class SO2Linear(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> SO2Linear:
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "SO2Linear":
-            raise ValueError(f"Invalid class for SO2Linear: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, "SO2Linear")
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
@@ -518,11 +513,7 @@ class SO2Linear(NativeOP):
         check_layout(self, variables, "m0_idx", "pos_indices", "neg_indices")
         names = ("weight_m0", "bias0") if self.mlp_bias else ("weight_m0",)
         restore_weights(self, variables, *names)
-        prec = PRECISION_DICT[self.precision.lower()]
-        weights = [
-            np.asarray(variables[f"weight_m.{i}"], dtype=prec) for i in range(self.mmax)
-        ]
-        self.weight_m = parameter_list(self, weights, trainable=self.trainable)
+        restore_parameter_list(self, variables, "weight_m")
 
 
 def radial_mixing(mode: str, rank: int) -> tuple[str, int]:
@@ -532,55 +523,6 @@ def radial_mixing(mode: str, rank: int) -> tuple[str, int]:
     if rank < 0:
         raise ValueError("`radial_so2_rank` must be non-negative")
     return mode, rank
-
-
-def compact_degree_kernel_blocks(lmax: int, mmax: int) -> list[tuple[int, int, int]]:
-    """Return (first row, first slot, degree count) for each signed order.
-
-    The two signs of each nonzero order share the same square kernel.
-    Coefficients follow the m-major order 0, -1, +1, -2, +2, ...
-    """
-    row = slot = 0
-    blocks = []
-    for m in range(mmax + 1):
-        count = lmax - m + 1
-        blocks.append((row, slot, count))
-        row += count
-        if m:
-            blocks.append((row, slot, count))
-            row += count
-        slot += count * count
-    return blocks
-
-
-def compact_degree_kernel_entries(
-    lmax: int, mmax: int
-) -> list[tuple[int, int, int, int, int]]:
-    """Enumerate dense entries of the compact per-order degree kernel.
-
-    The ``m = 0`` block comes first, followed by each ``|m| > 0`` block whose
-    negative- and positive-order rows share the same compact slots.
-
-    Returns
-    -------
-    list[tuple[int, int, int, int, int]]
-        Entries ``(slot, l_in, l_out, row_in, row_out)`` indexing the m-major
-        reduced layout.
-    """
-    entries: list[tuple[int, int, int, int, int]] = []
-    for row, slot, count in compact_degree_kernel_blocks(lmax, mmax):
-        first_degree = lmax + 1 - count
-        entries.extend(
-            (slot + i * count + o, first_degree + i, first_degree + o, row + i, row + o)
-            for i in range(count)
-            for o in range(count)
-        )
-    return entries
-
-
-def compact_degree_kernel_size(lmax: int, mmax: int) -> int:
-    """Count independent degree pairs, sharing the two signs of each order."""
-    return sum((lmax - m + 1) ** 2 for m in range(mmax + 1))
 
 
 class DynamicRadialDegreeMixer(NativeOP):
@@ -808,14 +750,7 @@ class DynamicRadialDegreeMixer(NativeOP):
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> DynamicRadialDegreeMixer:
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "DynamicRadialDegreeMixer":
-            raise ValueError(f"Invalid class for DynamicRadialDegreeMixer: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, "DynamicRadialDegreeMixer")
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
@@ -1021,9 +956,9 @@ class SO2Convolution(NativeOP):
         If True, apply an explicit degree-aware output projection after the
         output-side attention gate.
     s2_activation
-        If True, replace each intermediate reduced-layout gate with S2-grid
-        SwiGLU. Intermediate ``SO2Linear`` layers then output ``2 * focus_dim``
-        channels before the activation folds them back to ``focus_dim``.
+        Split the ``2 * focus_dim`` intermediate channels into two fields
+        and multiply them on the S² grid. The scalar channels drive a sigmoid
+        gate on all coefficients and a SwiGLU addition to degree zero.
     node_wise_grid_mlp
         If True, select the polynomial grid MLP operation for the node-wise
         source-destination grid product.
@@ -1687,24 +1622,31 @@ class SO2Convolution(NativeOP):
         # (E, D, C_wide)
 
         # === Step 2. Envelope weighting ===
-        x_message = x_message * edge_cache.edge_env[..., None]  # (E, D, C_wide)
+        # At a sparse cutoff the envelope can underflow in block precision
+        # even when its ratio to the square root of the mass is of order one.
+        compute_dtype = get_xp_precision(xp, self.compute_precision)
+        weighted = xp.astype(x_message, compute_dtype, copy=False) * xp.astype(
+            edge_cache.edge_env[..., None], compute_dtype, copy=False
+        )
 
         # === Step 3. Destination reduction and degree normalization ===
-        compute_dtype = get_xp_precision(xp, self.compute_precision)
         out = xp.zeros(
             x.shape,
             dtype=compute_dtype,
             device=array_api_compat.device(x),
         )
-        out = xp_add_at(out, edge_cache.dst, xp.astype(x_message, compute_dtype))
-        out = out * xp.astype(edge_cache.inv_sqrt_deg, compute_dtype)
-        return xp.astype(out, get_xp_precision(xp, self.precision))
+        out = xp_add_at(out, edge_cache.dst, weighted)
+        out = out * xp.astype(edge_cache.inv_sqrt_deg, compute_dtype, copy=False)
+        return xp.astype(out, get_xp_precision(xp, self.precision), copy=False)
 
-    def _attention_scalars(self, x: Array) -> Array:
-        """Group the scalar channels by attention focus, with shape (N, Fa, Ca)."""
-        xp = array_api_compat.array_namespace(x)
-        return xp.reshape(
-            x[:, 0, :], (x.shape[0], self.attn_n_focus, self.attn_focus_dim)
+    def _attention_focus(self, scalars: Array) -> Array:
+        """Group node or edge scalars by focus in attention compute precision."""
+        xp = array_api_compat.array_namespace(scalars)
+        grouped = xp.reshape(
+            scalars, (scalars.shape[0], self.attn_n_focus, self.attn_focus_dim)
+        )
+        return xp.astype(
+            grouped, get_xp_precision(xp, self.compute_precision), copy=False
         )
 
     def _forward_attention(
@@ -1714,7 +1656,7 @@ class SO2Convolution(NativeOP):
         radial_feat: Array,
     ) -> Array:
         """Aggregate global edge messages with head-wise attention."""
-        x_l0_node = self._attention_scalars(x)
+        x_l0_node = x[:, 0, :]
         xp = array_api_compat.array_namespace(x)
         device = array_api_compat.device(x)
         dst = edge_cache.dst
@@ -1740,6 +1682,7 @@ class SO2Convolution(NativeOP):
                 (n_edge, self.ebed_dim_full, self.attn_n_focus, self.attn_focus_dim),
             ),
             compute_dtype,
+            copy=False,
         )  # (E, D, Fa, Ca)
         if self.attn_v_proj is not None:
             value_focus = self.attn_v_proj(value_focus)
@@ -1785,7 +1728,7 @@ class SO2Convolution(NativeOP):
         if self.attn_o_proj is not None:
             out_focus = self.attn_o_proj(out_focus)
         out = xp.reshape(out_focus, (n_node, self.ebed_dim_full, self.hidden_channels))
-        return xp.astype(out, get_xp_precision(xp, self.precision))
+        return xp.astype(out, get_xp_precision(xp, self.precision), copy=False)
 
     def attention_qk(self, x_l0_node: Array) -> tuple[Array, Array]:
         """
@@ -1794,17 +1737,14 @@ class SO2Convolution(NativeOP):
         Parameters
         ----------
         x_l0_node : Array
-            Node scalar channels with shape (N, Fa, Ca).
+            Node scalars with shape (N, C_wide) or (N, Fa, Ca).
 
         Returns
         -------
         tuple[Array, Array]
             ``(q_node, k_node)``, each with shape (N, Fa, Ca).
         """
-        xp = array_api_compat.array_namespace(x_l0_node)
-        qk_input = self.attn_qk_norm(
-            xp.astype(x_l0_node, get_xp_precision(xp, self.compute_precision))
-        )
+        qk_input = self.attn_qk_norm(self._attention_focus(x_l0_node))
         return self.attn_q_proj(qk_input), self.attn_k_proj(qk_input)
 
     def _attention_weights(
@@ -1823,7 +1763,7 @@ class SO2Convolution(NativeOP):
         Parameters
         ----------
         x_l0_node : Array
-            Node scalar channels with shape (N, Fa, Ca).
+            Node scalars with shape (N, C_wide) or (N, Fa, Ca).
         edge_cache : EdgeCache
             Precomputed edge cache.
         radial_bias : Array
@@ -1863,18 +1803,11 @@ class SO2Convolution(NativeOP):
     def _radial_bias(self, radial: Array) -> Array:
         """Project the common (E, C_wide) scalar row onto the attention heads."""
         xp = array_api_compat.array_namespace(radial)
-        radial_l0 = radial[:, 0, :]
-        scalars = xp.reshape(
-            radial_l0, (radial_l0.shape[0], self.attn_n_focus, self.attn_focus_dim)
-        )
+        scalars = self._attention_focus(radial[:, 0, :])
         weight = xp_asarray_nodetach(
-            xp, self.adamw_attn_logit_w[...], device=array_api_compat.device(radial_l0)
+            xp, self.adamw_attn_logit_w[...], device=array_api_compat.device(radial)
         )
-        return xp_einsum(
-            "efi,ifo->efo",
-            xp.astype(scalars, get_xp_precision(xp, self.compute_precision)),
-            weight,
-        )
+        return xp_einsum("efi,ifo->efo", scalars, weight)
 
     def _attention_softmax(
         self,
@@ -1919,7 +1852,7 @@ class SO2Convolution(NativeOP):
         Parameters
         ----------
         x_l0_node : Array
-            Node scalar channels with shape (N, Fa, Ca).
+            Node scalars with shape (N, C_wide) or (N, Fa, Ca).
 
         Returns
         -------
@@ -1928,8 +1861,7 @@ class SO2Convolution(NativeOP):
         """
         xp = array_api_compat.array_namespace(x_l0_node)
         device = array_api_compat.device(x_l0_node)
-        compute_dtype = get_xp_precision(xp, self.compute_precision)
-        normalized = self.attn_output_gate_norm(xp.astype(x_l0_node, compute_dtype))
+        normalized = self.attn_output_gate_norm(self._attention_focus(x_l0_node))
         return xp_sigmoid(
             xp_einsum(
                 "nfi,ifo->nfo",
@@ -2019,7 +1951,9 @@ class SO2Convolution(NativeOP):
         if self.radial_hidden_proj is not None:
             rad_feat = self.radial_hidden_proj(radial_feat)
         if self.edge_cartesian_tp is not None:
-            x_message = self.edge_cartesian_tp(x_src, edge_cache.edge_vec, rad_feat)
+            x_message = self.edge_cartesian_tp(
+                x_src, edge_cache.edge_vec, rad_feat, edge_cache.edge_len
+            )
         else:
             # Scaling all orders of a degree equally commutes with rotation.
             degrees = xp_asarray_nodetach(
@@ -2556,17 +2490,7 @@ class SO2Convolution(NativeOP):
             self, variables, self._VARIABLE_MODULES, self._MIXING_STACK
         )
         if self.adam_so2_layer_scales is not None:
-            scales = [
-                np.asarray(
-                    variables[f"adam_so2_layer_scales.{i}"],
-                    dtype=PRECISION_DICT[self.precision.lower()],
-                )
-                for i in range(len(self.adam_so2_layer_scales))
-            ]
-            self.adam_so2_layer_scales = parameter_list(
-                self, scales, trainable=self.trainable
-            )
-        compute_prec = PRECISION_DICT[self.compute_precision]
+            restore_parameter_list(self, variables, "adam_so2_layer_scales")
         for name in self._ATTENTION_VARIABLES:
             value = variables.get(name)
             if (value is None) != (getattr(self, name) is None):
@@ -2574,12 +2498,7 @@ class SO2Convolution(NativeOP):
                     f"SO2Convolution weight {name!r} does not match the configuration"
                 )
             if value is not None:
-                set_parameter(
-                    self,
-                    name,
-                    np.asarray(value, dtype=compute_prec),
-                    trainable=self.trainable,
-                )
+                restore_weights(self, variables, name)
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the SO2Convolution to a dict."""
@@ -2633,15 +2552,8 @@ class SO2Convolution(NativeOP):
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> SO2Convolution:
         """Deserialize an SO2Convolution from a dict."""
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "SO2Convolution":
-            raise ValueError(f"Invalid class for SO2Convolution: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = dict(data.pop("config"))
-        variables = data.pop("@variables")
-        config["precision"] = str(config.pop("precision"))
+        config, variables = read_layer_record(data, "SO2Convolution")
+        config = {**config, "precision": str(config["precision"])}
         obj = cls(**config)
         obj._load_variables(variables)
         return obj

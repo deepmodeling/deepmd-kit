@@ -27,6 +27,9 @@ from deepmd.execution.kernels.dispatch import (
 from deepmd.execution.layers.module import (
     Module,
 )
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
 from deepmd.execution.runtime.precision import (
     active_triton_level,
 )
@@ -39,10 +42,6 @@ if TYPE_CHECKING:
     import torch
 
 
-class SwiGLU(Module, activation.SwiGLU):
-    """Point-wise SwiGLU on the last feature axis."""
-
-
 class GatedActivation(Module, activation.GatedActivation):
     """Gated SO(2) activation with an opt-in fused Triton kernel."""
 
@@ -52,6 +51,7 @@ class GatedActivation(Module, activation.GatedActivation):
         super().__init__(*args, **kwargs)
         # Wider layouts exceed the measured register budget for a focus
         # stream. Leave those expressions available to compiler fusion.
+        self._export_cuda: bool | None = None
         self.triton_infer_level = triton_infer_level()
         self.triton_train_level = triton_train_level()
         self._fused_gated_act = None
@@ -74,16 +74,21 @@ class GatedActivation(Module, activation.GatedActivation):
 
             self._fused_gated_act = fused_gated_activation
 
+    def set_export_device(self, device: torch.device) -> None:
+        """Select the deployment device when tracing with CPU tensors."""
+        self._export_cuda = is_nvidia(device)
+
     def call(
         self,
         x: torch.Tensor,
         gate: torch.Tensor | None = None,
         route: Any = None,
     ) -> torch.Tensor:
+        target_cuda = x.is_cuda if self._export_cuda is None else self._export_cuda
         if (
             self._fused_gated_act is not None
             and gate is None
-            and x.is_cuda
+            and target_cuda
             and active_triton_level(self) >= 1
         ):
             n_focus, n_edge = x.shape[0], x.shape[1]

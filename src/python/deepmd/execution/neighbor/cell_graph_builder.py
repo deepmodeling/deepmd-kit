@@ -222,7 +222,14 @@ def build_neighbor_graph_cell(
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return cell_search_ijs(positions, cell, rcut)
 
-    return build_neighbor_graph_from_frames(
+    # The native search uses double-precision Cartesian endpoints and
+    # int64 images. Reconstruct from those same endpoints before rounding
+    # the displacement, even for a pair separated by many lattice periods.
+    edge_dtype = coord.dtype
+    if box is not None:
+        edge_dtype = torch.promote_types(coord.dtype, box.dtype)
+        coord, box = coord.double(), box.double()
+    graph = build_neighbor_graph_from_frames(
         coord,
         atype,
         box,
@@ -234,3 +241,5 @@ def build_neighbor_graph_cell(
         with_csr=with_csr,
         canonicalize=canonicalize,
     )
+    graph.edge_vec = graph.edge_vec.to(edge_dtype)
+    return graph

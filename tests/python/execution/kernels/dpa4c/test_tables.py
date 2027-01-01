@@ -250,6 +250,78 @@ def test_output_calibration_matches_uncompressed_descriptor(
     torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
 
 
+def test_compression_rejects_invalid_stride_before_freezing() -> None:
+    descriptor = _build_descriptor(8, device="cpu")
+    for stride in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="finite positive table stride"):
+            descriptor.enable_compression(0.0, table_stride_1=stride)
+        assert not descriptor.compress
+
+
+@pytest.mark.parametrize("spin_mode", [None, "exchange"])
+def test_block_records_match_the_snapshot(spin_mode: str | None) -> None:
+    """The block count, profile and FP32 cutoffs determine the attention records."""
+    descriptor = _build_descriptor(
+        8, device="cpu", n_blocks=2, rcut=[3.0, 2.3], spin_mode=spin_mode
+    )
+    descriptor.enable_compression(0.5)
+    snapshot = descriptor.serialize()
+    restored = DescrptDPA4C.deserialize(snapshot).cpu()
+    restored.load_state_dict({"compress_info": descriptor.compress_info}, strict=False)
+    torch.testing.assert_close(restored.compress_blocks, descriptor.compress_blocks)
+
+    variables = snapshot["compress"]["@variables"]
+    blocks = variables.pop("blocks")
+    with pytest.raises(ValueError, match="blocks"):
+        DescrptDPA4C.deserialize(snapshot)
+    for invalid in (blocks[:0], blocks[:, :-1]):
+        variables["blocks"] = invalid
+        with pytest.raises(ValueError, match="blocks"):
+            DescrptDPA4C.deserialize(snapshot)
+    wrong = descriptor.compress_blocks.clone()
+    wrong[0, 0] = 1.0
+    with pytest.raises(ValueError, match="block cutoffs"):
+        restored.load_state_dict({"compress_blocks": wrong}, strict=False)
+    torch.testing.assert_close(restored.compress_blocks, descriptor.compress_blocks)
+
+
+def test_compression_info_matches_descriptor_cutoff() -> None:
+    """Single-block deserialization and prefixed partial loads validate compress_info."""
+    descriptor = _build_descriptor(8, device="cpu", n_blocks=1, rcut=3.0)
+    descriptor.enable_compression(0.5, table_stride_1=0.25)
+    snapshot = descriptor.serialize()
+    restored = DescrptDPA4C.deserialize(snapshot).cpu()
+    original_info = restored.compress_info.clone()
+    original_scalars = restored._compression_scalars
+
+    # Keep the descriptor and radial table covering 3.0 Å while lowering info[2].
+    variables = snapshot["compress"]["@variables"]
+    bad_cutoff = variables["info"].copy()
+    bad_cutoff[2] = 2.0
+    variables["info"] = bad_cutoff
+    with pytest.raises(ValueError, match="compression cutoff"):
+        DescrptDPA4C.deserialize(snapshot)
+
+    # Reject truncated metadata and a table_max below the descriptor cutoff.
+    variables["info"] = original_info[:4].numpy()
+    with pytest.raises(ValueError, match="compression info must have shape"):
+        DescrptDPA4C.deserialize(snapshot)
+    short_extent = original_info.numpy().copy()
+    short_extent[1] = 2.0
+    variables["info"] = short_extent
+    with pytest.raises(ValueError, match="table_max must cover rcut"):
+        DescrptDPA4C.deserialize(snapshot)
+
+    # A prefixed partial state load must fail before replacing existing buffers.
+    parent = torch.nn.ModuleList([restored])
+    bad_tensor = original_info.clone()
+    bad_tensor[2] = 2.0
+    with pytest.raises(ValueError, match="compression cutoff"):
+        parent.load_state_dict({"0.compress_info": bad_tensor}, strict=False)
+    torch.testing.assert_close(restored.compress_info, original_info, atol=0, rtol=0)
+    assert restored._compression_scalars == original_scalars
+
+
 def test_coupling_layout_is_fixed_by_the_descriptor() -> None:
     """Equal table lengths do not guarantee valid component indices."""
     descriptor = _build_descriptor(32, 3, device="cpu")
@@ -303,7 +375,7 @@ def test_a_snapshot_without_the_low_rank_table_reads_the_direct_table(
     data = descriptor.serialize()
     variables = data["compress"]["@variables"]
     assert variables["basis_table"].size > 0
-    del variables["basis_table"], variables["basis_matrix"]
+    del variables["basis_table"], variables["basis_matrix"], variables["blocks"]
     restored_dpmodel = DPDescrptDPA4C.deserialize(copy.deepcopy(data))
     assert restored_dpmodel.compress_basis_table.size == 0
     assert restored_dpmodel.compress_basis_matrix.size == 0
@@ -320,7 +392,9 @@ def test_a_snapshot_without_the_low_rank_table_reads_the_direct_table(
     assert written["basis_matrix"].size == 0
 
 
-def _build_charge_descriptor(channels: int, radial_modes: int) -> DescrptDPA4C:
+def _build_charge_descriptor(
+    channels: int, lmax: int, radial_modes: int
+) -> DescrptDPA4C:
     """Return a charge-conditioned descriptor with an active condition head.
 
     The condition output projection is zero initialized, so it is replaced by
@@ -330,6 +404,7 @@ def _build_charge_descriptor(channels: int, radial_modes: int) -> DescrptDPA4C:
     """
     descriptor = _build_descriptor(
         channels,
+        lmax,
         radial_modes=radial_modes,
         add_chg_spin_ebd=True,
         default_chg_spin=[2.0, 3.0],
@@ -350,10 +425,11 @@ def _build_charge_descriptor(channels: int, radial_modes: int) -> DescrptDPA4C:
 
 
 @_GPU
-@pytest.mark.parametrize(("channels", "radial_modes"), [(8, 0), (128, 4)])
+@pytest.mark.parametrize(("channels", "lmax", "radial_modes"), [(8, 2, 0), (128, 3, 4)])
 def test_charge_condition_folds_into_the_frozen_tables(
     monkeypatch: pytest.MonkeyPatch,
     channels: int,
+    lmax: int,
     radial_modes: int,
 ) -> None:
     """Compression must reproduce the conditioned portable descriptor.
@@ -363,26 +439,29 @@ def test_charge_condition_folds_into_the_frozen_tables(
     untouched. Parity against the portable path is what establishes that the
     fold is the same function the edge axis evaluates.
     """
-    descriptor = _build_charge_descriptor(channels, radial_modes)
+    descriptor = _build_charge_descriptor(channels, lmax, radial_modes)
     assert descriptor.get_dim_chg_spin() == 2
     graph, atype = _build_graph(descriptor, canonical=False)
-    reference = descriptor.call_graph(
-        graph, atype, charge_spin=torch.tensor([[2.0, 3.0]], device="cuda")
-    ).invariant
+    charged, neutral = [
+        descriptor.call_graph(
+            graph, atype, charge_spin=torch.tensor([state], device="cuda")
+        ).invariant
+        for state in ([2.0, 3.0], [0.0, 1.0])
+    ]
+    assert not torch.allclose(charged, neutral)
     descriptor.enable_compression(min_nbor_dist=0.5)
     assert descriptor.get_dim_chg_spin() == 0
     assert descriptor.supports_charge_spin()
     monkeypatch.setenv("DP_CUDA_INFER", "1")
     with _compressed_call():
         actual = descriptor.call_graph(graph, atype).invariant
-    torch.testing.assert_close(actual, reference, atol=3e-5, rtol=3e-5)
+    torch.testing.assert_close(actual, charged, atol=3e-5, rtol=3e-5)
 
-    # An inactive condition head could also agree with the portable path.
-    # Keep the same weights and radial table and replace only the baked state.
     descriptor.apply_charge_state([0.0, 1.0])
     with _compressed_call():
-        neutral = descriptor.call_graph(graph, atype).invariant
-    assert not torch.allclose(actual, neutral)
+        updated = descriptor.call_graph(graph, atype).invariant
+    torch.testing.assert_close(updated, neutral, atol=3e-5, rtol=3e-5)
+    assert not torch.allclose(actual, updated)
 
 
 def test_compression_requires_a_baked_charge_state() -> None:

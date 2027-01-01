@@ -33,6 +33,7 @@ from ...muon import (
     MAGMA_SIGMOID_MIN,
     MAGMA_TAU,
     NS_EPS,
+    NS_SCALE,
 )
 from .multi_tensor import (
     TRITON_DTYPES,
@@ -64,7 +65,7 @@ def _gradient(
 ) -> tl.tensor:
     g = tl.load(ptr + index, valid, 0.0)
     if scale is not None:
-        g = (g.to(tl.float32) * tl.load(scale).to(g.dtype).to(tl.float32)).to(g.dtype)
+        g = (g.to(tl.float32) * tl.load(scale).to(tl.float32)).to(g.dtype)
     return g.to(tl.float32)
 
 
@@ -76,8 +77,6 @@ def _adam_step(
     grads: tl.tensor,
     clip: tl.tensor,
     lr: tl.tensor,
-    beta1_pow: tl.tensor,
-    beta2_pow: tl.tensor,
     beta1: tl.constexpr,
     beta2: tl.constexpr,
     eps: tl.constexpr,
@@ -98,15 +97,11 @@ def _adam_step(
     i = (tile - tl.load(row + 4)) * BLOCK + tl.arange(0, BLOCK)
     valid = i < tl.load(row + 5)
     rate = tl.load(lr) * factor
-    if beta1_pow is None:
-        c1 = tl.load(_load_pointer(row + 6, tl.float32))
-        c2 = tl.load(_load_pointer(row + 7, tl.float32))
-    else:
-        c1 = 1.0 - tl.load(beta1_pow)
-        c2 = 1.0 - tl.load(beta2_pow)
+    c1 = tl.load(_load_pointer(row + 6, tl.float32))
+    c2 = tl.load(_load_pointer(row + 7, tl.float32))
     grad = _gradient(g, i, valid, clip)
     first = lerp(tl.load(m + i, valid, 0.0), grad, 1.0 - beta1)
-    second = lerp(tl.load(v + i, valid, 0.0), grad * grad, 1.0 - beta2)
+    second = tl.load(v + i, valid, 0.0) * beta2 + (grad * (1.0 - beta2)) * grad
     tl.store(m + i, first, valid)
     tl.store(v + i, second, valid)
     value = tl.load(p + i, valid, 0.0).to(tl.float32)
@@ -116,7 +111,7 @@ def _adam_step(
             .to(dtype)
             .to(tl.float32)
         )
-    denom = tl.sqrt_rn(tl.div_rn(second, c2)) + eps
+    denom = tl.div_rn(tl.sqrt_rn(second), tl.sqrt_rn(c2)) + eps
     delta = tl.div_rn(first, denom) * tl.div_rn(rate, c1)
     tl.store(p + i, value - delta.to(dtype).to(tl.float32), valid)
 
@@ -143,6 +138,16 @@ def _matrix_tile(row: tl.tensor, tile: tl.tensor, TILE: tl.constexpr) -> tuple:
 
 
 @triton.jit
+def _scaled_tile(x: tl.tensor) -> tuple:
+    # A tile has 1024 elements. Powers of two keep its largest nonzero
+    # magnitude between 2**-53 and 2**52, so its FP32 sum of squares
+    # stays in range for all finite inputs, including subnormals.
+    peak = tl.max(tl.abs(x))
+    scale = tl.where(peak > 2.0**52, 2.0**-76, tl.where(peak < 2.0**-52, 2.0**96, 1.0))
+    return x * scale, (1.0 / scale).to(tl.float64)
+
+
+@triton.jit
 def _muon_prepare(
     rows: tl.tensor,
     skip: tl.tensor,
@@ -152,6 +157,7 @@ def _muon_prepare(
     updates: tl.tensor,
     partial: tl.tensor,
     momentum: tl.constexpr,
+    ns_scale: tl.constexpr,
     gram: tl.constexpr,
     magma: tl.constexpr,
     dtype: tl.constexpr,
@@ -163,14 +169,17 @@ def _muon_prepare(
     buf = _load_pointer(row + 1, dtype)
     index, valid, wide, mask, transpose = _matrix_tile(row, tile, TILE)
     g = _gradient(grad + tl.load(row + 3), index, valid, clip)
-    m = lerp(tl.load(buf + index, valid, 0.0).to(tl.float32), g, 1.0 - momentum)
+    # Halving the endpoints keeps their difference finite even for
+    # opposite gradients near the upper limit of FP32.
+    previous = tl.load(buf + index, valid, 0.0).to(tl.float32)
+    m = 2.0 * lerp(0.5 * previous, 0.5 * g, 1.0 - momentum)
     m = m.to(dtype).to(tl.float32)
     if skip is not None:
         enabled = ~tl.load(skip)
         m = tl.where(enabled, m, 0.0)
         g = tl.where(enabled, g, 0.0)
     tl.store(buf + index, m, valid if skip is None else valid & enabled)
-    u = lerp(g, m, momentum).to(dtype).to(tl.float32)
+    u = (2.0 * lerp(0.5 * g, 0.5 * m, momentum)).to(dtype).to(tl.float32) * ns_scale
     if not gram:
         u = u.to(tl.bfloat16).to(tl.float32)
     out = updates + tl.load(row + 8)
@@ -181,18 +190,21 @@ def _muon_prepare(
     tl.store(out + wide, u_wide, mask)
     # One disjoint set of partials per tile keeps the reduction deterministic.
     stride = tl.num_programs(0)
-    tl.store(partial + tile, tl.sum(u * u))
+    u, su = _scaled_tile(u)
+    tl.store(partial + tile, tl.sum(u * u) * su * su)
     if magma:
-        tl.store(partial + stride + tile, tl.sum(g * g))
-        tl.store(partial + 2 * stride + tile, tl.sum(m * m))
-        tl.store(partial + 3 * stride + tile, tl.sum(g * m))
+        g, sg = _scaled_tile(g)
+        m, sm = _scaled_tile(m)
+        tl.store(partial + stride + tile, tl.sum(g * g) * sg * sg)
+        tl.store(partial + 2 * stride + tile, tl.sum(m * m) * sm * sm)
+        tl.store(partial + 3 * stride + tile, tl.sum(g * m) * sg * sm)
 
 
 @triton.jit
 def _segment_sum(
     values: tl.tensor, first: tl.tensor, end: tl.tensor, BLOCK: tl.constexpr
 ) -> tl.tensor:
-    acc = tl.full((BLOCK,), 0.0, tl.float32)
+    acc = tl.full((BLOCK,), 0.0, tl.float64)
     for start in range(first, end, BLOCK):
         k = start + tl.arange(0, BLOCK)
         acc += tl.load(values + k, k < end, 0.0)
@@ -222,7 +234,7 @@ def _muon_scales(
     mat = tl.program_id(0)
     row = rows + 10 * mat
     first, end = tl.load(row + 6), tl.load(row + 7)
-    norm = tl.sqrt_rn(_segment_sum(partial, first, end, BLOCK))
+    norm = tl.sqrt(_segment_sum(partial, first, end, BLOCK)).to(tl.float32)
     if gram:
         norm += eps
     else:
@@ -232,7 +244,7 @@ def _muon_scales(
         gg = _segment_sum(partial + stride, first, end, BLOCK)
         mm = _segment_sum(partial + 2 * stride, first, end, BLOCK)
         gm = _segment_sum(partial + 3 * stride, first, end, BLOCK)
-        cosine = tl.div_rn(gm, tl.maximum(tl.sqrt_rn(gg) * tl.sqrt_rn(mm), mag_eps))
+        cosine = (gm / tl.maximum(tl.sqrt(gg) * tl.sqrt(mm), mag_eps)).to(tl.float32)
         raw = (tl.sigmoid(tl.clamp(cosine, -1.0, 1.0) / tau) - low) / (high - low)
         score = _load_pointer(row + 9, tl.float32)
         value = tl.load(score) * ema + tl.clamp(raw, 0.0, 1.0) * (1.0 - ema)
@@ -315,7 +327,7 @@ class AdamBatch:
     """Static address and tile tables for the active Adam and AdamW parameters.
 
     Each row holds the parameter address, gradient index, two moment addresses,
-    tile start, element count, optional clock addresses and decay membership.
+    tile start, element count, clock addresses and decay membership.
     """
 
     BLOCK = 1024
@@ -329,7 +341,7 @@ class AdamBatch:
         owners = []
         decay = {id(p) for p in active.decay}
         for index, p in enumerate(active.adam):
-            clocks = [c[index].data_ptr() if c else 0 for c in active.corrections]
+            clocks = [c[index].data_ptr() for c in active.corrections]
             rows.extend(
                 (
                     p.data_ptr(),
@@ -355,7 +367,6 @@ class AdamBatch:
         skip: torch.Tensor | None,
     ) -> None:
         group = active.group
-        individual = bool(active.corrections[0])
         _adam_step[(self.owners.numel(),)](
             self.rows,
             skip,
@@ -363,8 +374,6 @@ class AdamBatch:
             grads,
             clip,
             group["lr_device"],
-            None if individual else group["beta1_pow_device"],
-            None if individual else group["beta2_pow_device"],
             *group["adam_betas"],
             ADAM_EPS,
             active.adam_factor,
@@ -422,7 +431,7 @@ class MuonBatch:
         self.base = torch.tensor(scales, dtype=torch.float32, device=device)
         self.updates = workspace[:offset]
         self.partial = torch.empty(
-            (4 if self.magma else 1, len(owners)), device=device, dtype=torch.float32
+            (4 if self.magma else 1, len(owners)), device=device, dtype=torch.float64
         )
 
     def addresses(
@@ -467,6 +476,7 @@ class MuonBatch:
             self.updates,
             self.partial,
             momentum,
+            NS_SCALE,
             self.gram,
             self.magma,
             self.dtype,
@@ -493,14 +503,15 @@ class MuonBatch:
             self.gram,
             self.magma,
             self.dtype,
-            NS_EPS,
+            NS_EPS * NS_SCALE,
             MAGMA_TAU,
             MAGMA_EPS,
             MAGMA_EMA_DECAY,
             MAGMA_MIN_SCALE,
             MAGMA_SIGMOID_MIN,
             MAGMA_SIGMOID_MAX,
-            256,
+            32,
+            num_warps=1,
         )
         inputs = torch.empty_like(
             self.updates, dtype=torch.float16 if self.gram else torch.bfloat16

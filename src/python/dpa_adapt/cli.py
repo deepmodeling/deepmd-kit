@@ -141,9 +141,9 @@ def _prepare_command(args: argparse.Namespace, resources: ExitStack) -> None:
             check_training_log(
                 args.log_path, args.output_dir, joint=args.strategy == "mft"
             )
-            args.pretrained = resolve_pretrained(args.pretrained)
+            args.pretrained = Path(resolve_pretrained(args.pretrained))
         else:
-            args.pretrained = resolve_model_path(args.pretrained)
+            args.pretrained = Path(resolve_model_path(args.pretrained))
         sources.append(args.pretrained)
     if args.command == "data" and args.data_command == "attach-labels":
         sources.extend([args.values, *args.targets])

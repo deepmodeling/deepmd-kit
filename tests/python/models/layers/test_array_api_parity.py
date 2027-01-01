@@ -22,6 +22,9 @@ from deepmd.dpmodel.array_api import (
     xp_sigmoid,
     xp_uniform,
 )
+from deepmd.dpmodel.math.safe_gradient import (
+    safe_for_vector_norm,
+)
 
 from ...support.serialization import (
     INSTALLED_ARRAY_API_STRICT,
@@ -103,6 +106,11 @@ if INSTALLED_ARRAY_API_STRICT:
 def asarray(request: pytest.FixtureRequest) -> Callable:
     """Convert NumPy test inputs to the array namespace under test."""
     return request.param
+
+
+def test_vector_norm_default_axis(asarray: Callable) -> None:
+    x = asarray(np.array([[3.0, 4.0]]))
+    np.testing.assert_array_equal(to_numpy_array(safe_for_vector_norm(x)), 5.0)
 
 
 def test_maximum_at(asarray: Callable) -> None:

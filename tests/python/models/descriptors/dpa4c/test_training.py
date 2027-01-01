@@ -98,6 +98,27 @@ def test_float16_padding_preserves_edge_geometry_and_gradients() -> None:
     torch.testing.assert_close(force, expected)
 
 
+def test_bfloat16_density_floor_calibration() -> None:
+    """Storing measured envelope mass works when the descriptor uses bfloat16."""
+    descriptor = DescrptDPA4C(
+        rcut=4.0,
+        ntypes=2,
+        channels=8,
+        lmax=2,
+        basis_type="gaussian/fix",
+        density_floor=8.0,
+        precision="bfloat16",
+        seed=7,
+    ).cpu()
+    coord, atype = tensor_cluster()
+    descriptor.compute_input_stats(
+        [{"coord": coord.cpu().numpy(), "atype": atype.cpu().numpy()}]
+    )
+    assert descriptor.envelope_mass.dtype == torch.bfloat16
+    assert torch.isfinite(descriptor.envelope_mass).all()
+    assert torch.isfinite(descriptor.stddev).all() and (descriptor.stddev > 0).all()
+
+
 def test_soft_saturation_preserves_float16_values_and_derivatives() -> None:
     from deepmd.dpmodel.descriptor.dpa4c_nn.utils import (
         soft_saturate,

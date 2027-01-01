@@ -29,8 +29,8 @@ def validate_update_coefficients(
             )
     if not is_finite_number(lr_adjust):
         raise ValueError(f"HybridMuon lr_adjust must be finite, got {lr_adjust}")
-    # Adam's group powers use FP32. A coefficient rounded to one gives
-    # a zero denominator in the first bias correction.
+    # HybridMuon stores moments and bias corrections in FP32. Both Adam
+    # coefficients must remain strictly below one in that precision.
     if len(adam_betas) != 2 or any(
         not is_finite_number(b) or not 0 <= b < 1 or np.float32(b) == 1
         for b in adam_betas

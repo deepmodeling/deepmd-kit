@@ -46,7 +46,7 @@ from ....cases.reference.zbl import (
 from ....cases.seed import (
     GLOBAL_SEED,
 )
-from ...support.torch_module import (
+from ...support.dpa4_parity import (
     message_sensitive_descriptor,
 )
 

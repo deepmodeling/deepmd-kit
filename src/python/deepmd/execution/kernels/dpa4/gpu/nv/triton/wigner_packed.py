@@ -44,13 +44,29 @@ from deepmd.execution.kernels.dpa4.wigner_tables import (
 )
 
 
+def wigner_gradient(wigner: Tensor, lmax: int) -> Tensor:
+    """Allocate a gradient for kernels that write every retained Wigner entry.
+
+    Packed runs cover exactly the three bands. Dense gradients also include
+    omitted orders and off-diagonal blocks, whose entries must stay zero.
+    """
+    if wigner.ndim == 2:
+        width = 3 * (lmax + 1) ** 2 - 2
+        if wigner.shape[1] != width:
+            raise ValueError(
+                f"Expected {width} packed Wigner entries per edge for lmax={lmax}, "
+                f"got {wigner.shape[1]}"
+            )
+        return wigner.new_empty(wigner.shape)
+    return wigner.new_zeros(wigner.shape)
+
+
 def wigner_strides(wigner: Tensor) -> tuple[bool, int, int, int]:
     """Storage mode and addressing strides of a Wigner operand.
 
     A dense block-diagonal matrix has rank three and is addressed by its edge,
-    row and column strides. A packed run has rank two and one contiguous slot
-    per structural entry, so its row stride is zero and the kernels reach every
-    entry through the packed index alone.
+    row and column strides. A packed run uses its edge and slot strides.
+    Its row stride is zero.
 
     Parameters
     ----------

@@ -22,9 +22,6 @@ from deepmd.execution.runtime import (
 from ....cases.data.long_range import (
     _periodic_case,
 )
-from ....cases.models.long_range import (
-    CHANNELS,
-)
 from ...support.long_range import (
     _batch,
     _interaction_gradients,
@@ -34,6 +31,7 @@ from ...support.long_range import (
     _tensor,
 )
 from .reference import (
+    CHARGES,
     _kspace_reference,
 )
 
@@ -55,22 +53,25 @@ def test_periodic_energy_matches_kspace_reference(
     model = _periodic_model(
         kernel, mode, constraint=None, descriptor=descriptor, **options
     )
-    charges = [1.0, -0.5]
-    _set_constant_charges(model.atomic_model, charges)
+    _set_constant_charges(model.atomic_model, CHARGES[kernel])
     coord, atype, box = _periodic_case()
     out = model(_tensor(coord), _tensor(atype, torch.int64), box=_tensor(box))
-    charge = np.zeros((atype.shape[1], CHANNELS[kernel]))
-    charge[:, 0] = np.asarray(charges)[atype[0]]
+    charge = CHARGES[kernel][atype[0]]
     expected = _kspace_reference(coord[0], charge, box[0], kernel, tolerance or 1e-8)
     if tolerance is not None:
         # The configured truncation differs measurably from the default one.
         default = _kspace_reference(coord[0], charge, box[0], kernel)
-        assert abs(expected - default) > 1e-6, (expected, default)
+        assert abs(expected.sum() - default.sum()) > 1e-6, (expected, default)
     # The default mesh approximates the explicit sum to a few parts per million.
     rtol, atol = (1e-5, 0.0) if mode == "pme" else (1e-9, 1e-9)
-    np.testing.assert_allclose(out["energy"].item(), expected, rtol=rtol, atol=atol)
     np.testing.assert_allclose(
-        out["atom_energy"].sum().item(), expected, rtol=rtol, atol=atol
+        out["energy"].item(), expected.sum(), rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        out["atom_energy"][0, :, 0].detach().cpu().numpy(),
+        expected,
+        rtol=rtol,
+        atol=atol,
     )
 
 
@@ -99,6 +100,7 @@ def test_periodic_frames_are_independent(
 ) -> None:
     """A larger cell may refine a shared mesh within PME accuracy."""
     positions, atype, cells = _mixed_cells(scale)
+    atype[1, 0] = 1  # The two frames must induce different latent charges.
     model = _periodic_model(kernel, mode, boxes=cells, **options)
     coord, types, box = _tensor(positions), _tensor(atype, torch.int64), _tensor(cells)
     batched = model(coord, types, box=box)
@@ -234,15 +236,16 @@ def test_periodic_fixed_grid_truncates_oversized_cells() -> None:
     """An oversized cell retains only the modes inside the integer grid bounds."""
     coord, atype, box = _periodic_case()
     model = _periodic_model("les", "fixed", boxes=box, constraint=None)
-    charges = [1.0, -0.5]
-    _set_constant_charges(model.atomic_model, charges)
+    _set_constant_charges(model.atomic_model, CHARGES["les"])
     big_box = box * 3.0
     with pytest.warns(UserWarning, match="truncated"):
         out = model(_tensor(coord), _tensor(atype, torch.int64), box=_tensor(big_box))
     bounds = model.atomic_model.long_range.k_grid_bounds.detach().cpu().numpy()
-    charge = np.asarray(charges)[atype[0], None]
+    charge = CHARGES["les"][atype[0]]
     expected = _kspace_reference(coord[0], charge, big_box[0], "les", bounds=bounds)
-    np.testing.assert_allclose(out["energy"].item(), expected, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(
+        out["energy"].item(), expected.sum(), rtol=1e-9, atol=1e-9
+    )
 
 
 @pytest.mark.parametrize("kernel", ["les", "sog"])

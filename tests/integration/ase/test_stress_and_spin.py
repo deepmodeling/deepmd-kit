@@ -59,9 +59,16 @@ def test_stress_symmetrizes_flat_virial() -> None:
         atoms.get_stress(voigt=True),
         -np.array([1.0, 5.0, 9.0, 7.0, 5.0, 3.0]) / atoms.get_volume(),
     )
+    properties = atoms.get_properties(["energy", "forces", "stress"])
+    np.testing.assert_array_equal(properties["stress"], atoms.get_stress())
+    np.testing.assert_array_equal(properties["forces"], atoms.get_forces())
+    assert properties["energy"] == atoms.get_potential_energy()
     # Symmetrizing stress must not discard diagnostic information from the
     # model: callers requesting the virial still receive the original tensor.
     np.testing.assert_array_equal(calculator.results["virial"], virial.reshape(3, 3))
+    atoms.set_cell([[2, 2, 0], [2, 2, 0], [0, 0, 3]])
+    with pytest.raises(ValueError, match="finite, nonzero cell volume"):
+        atoms.get_stress()
 
 
 @pytest.mark.parametrize(
@@ -109,6 +116,9 @@ def test_relax_magnetic_atoms(relax_positions: bool, fix_fe: bool) -> None:
     model.predict.side_effect = evaluate
     model.get_ntypes.return_value = 2
     atoms.calc = DP(model, type_dict={"Fe": 0, "O": 1})
+    properties = atoms.get_properties(["energy", "forces"])
+    np.testing.assert_array_equal(properties["forces"], atoms.calc.results["forces"])
+    assert "magnetic_forces" in atoms.calc.results
     system = SpinFilter(atoms, relax_positions=relax_positions)
     assert BFGS(system, logfile=None).run(fmax=1e-6, steps=100)
 

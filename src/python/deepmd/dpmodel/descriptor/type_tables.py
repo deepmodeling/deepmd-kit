@@ -41,6 +41,9 @@ from deepmd.dpmodel.elements.type_map import (
     remap_type_rows,
     source_rows_for_target_types,
 )
+from deepmd.dpmodel.nn.parameters import (
+    variables_with_prefix,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -51,10 +54,6 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     precision_name,
-)
-
-from .dpa4_nn.variables import (
-    variables_with_prefix,
 )
 
 if TYPE_CHECKING:
@@ -397,7 +396,10 @@ class SeZMTypeEmbedding(NativeOP):
             index = remap_atype_to_padding(index, self.ntypes + 1)
         out = xp.take(weight, index, axis=0)
         if not use_folded and self.element_prior is not None:
-            out = out + xp.take(self.element_prior(), index, axis=0)
+            prior = xp_asarray_nodetach(
+                xp, self.element_prior(), device=array_api_compat.device(atype)
+            )
+            out = out + xp.take(prior, index, axis=0)
         return xp.reshape(out, (*atype.shape, self.embed_dim))
 
     def fold_element_prior(self) -> None:

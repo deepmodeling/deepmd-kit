@@ -13,6 +13,12 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.dpmodel.array_api import (
+    xp_type_indices,
+)
+from deepmd.dpmodel.conditions import (
+    matches_atom_layout,
+)
 from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
     build_neighbor_graph,
@@ -140,20 +146,38 @@ def pad_frames(
 
     Empty frames retain their rows. Padding has type -1 and zero vectors.
     """
-    nf = n_node.shape[0]
-    width = int(n_node.max()) if nf else 0
-    # The coordinate extent supplies the output size without reading a
-    # second scalar from the device for the sum of the frame counts.
+    if n_node.ndim != 1 or n_node.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Expected a vector of integer frame counts in n_node.")
+    if atype.ndim != 1 or not matches_atom_layout(coord.shape, atype.shape, 3):
+        raise ValueError(
+            "Ragged inputs require one type and three coordinates per atom."
+        )
+    atype = xp_type_indices(atype)
+    counts = n_node.to(device=atype.device, dtype=torch.int64)
+    nf, natoms = counts.numel(), atype.numel()
+    width = 0
+    if nf:
+        # Read the bounds and validity with the width needed for allocation.
+        minimum, maximum = torch.aminmax(counts)
+        width, smallest, total, real = torch.stack(
+            (maximum, minimum, counts.sum(), (atype >= 0).all())
+        ).tolist()
+        if smallest < 0:
+            raise ValueError("Ragged batches require nonnegative frame counts.")
+        if not real:
+            raise ValueError("Ragged batches accept real atoms only (atype >= 0).")
+    else:
+        total = 0
+    if width > natoms or total != natoms:
+        raise ValueError(f"Ragged batch counts do not sum to {natoms} atoms.")
+    positions = coord.reshape(natoms, 3)
     frame = torch.repeat_interleave(
-        torch.arange(nf, dtype=n_node.dtype, device=n_node.device),
-        n_node,
-        output_size=coord.shape[0],
+        torch.arange(nf, dtype=torch.int64, device=counts.device),
+        counts,
+        output_size=natoms,
     )
-    offset = torch.cumsum(n_node, 0) - n_node
-    slot = (
-        torch.arange(coord.shape[0], dtype=n_node.dtype, device=n_node.device)
-        - offset[frame]
-    )
+    offset = torch.cumsum(counts, 0) - counts
+    slot = torch.arange(natoms, dtype=torch.int64, device=counts.device) - offset[frame]
     index = frame * width + slot
 
     def pad_vectors(values: torch.Tensor) -> torch.Tensor:
@@ -164,9 +188,9 @@ def pad_frames(
     types = atype.new_full((nf * width,), -1)
     types[index] = atype
     return (
-        pad_vectors(coord),
+        pad_vectors(positions),
         types.reshape(nf, width),
-        None if spin is None else pad_vectors(spin),
+        None if spin is None else pad_vectors(spin.reshape(natoms, 3)),
     )
 
 
@@ -255,9 +279,9 @@ def build_ragged_neighbor_graph(
     coord : torch.Tensor
         Local coordinates with shape ``(N, 3)``, frame-major over ``n_node``.
     atype : torch.Tensor
-        Local atom types with shape ``(N,)``.
+        Local real atom types with shape ``(N,)`` and nonnegative entries.
     n_node : torch.Tensor
-        Atoms per frame with shape ``(nf,)``.
+        Nonnegative atom counts per frame with shape ``(nf,)`` summing to ``N``.
     box : torch.Tensor or None
         Simulation cell with shape ``(nf, 3, 3)``, or ``None`` for non-periodic.
     rcut : float

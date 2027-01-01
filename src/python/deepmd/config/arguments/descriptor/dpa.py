@@ -119,7 +119,14 @@ def dpa2_repinit_args() -> list[Argument]:
         field("axis_neuron", int, doc=fields.AXIS_NEURON),
         field("tebd_dim", int, doc=fields.TEBD_DIM),
         field("tebd_input_mode", str, doc=fields.TEBD_INPUT_MODE),
-        field("set_davg_zero", bool, doc=fields.SET_DAVG_ZERO),
+        field(
+            "set_davg_zero",
+            bool,
+            doc=fields.SET_DAVG_ZERO
+            + " Keep this enabled with ``concat`` or an unsmoothed type gate. "
+            "Otherwise vacant slots can depend on the first atom's type, and "
+            "reordering atoms or crossing the cutoff can change the energy abruptly.",
+        ),
         field("activation_function", str, doc=_ACTIVATION),
         field("type_one_side", bool, doc=fields.TYPE_ONE_SIDE),
         field(
@@ -171,7 +178,9 @@ def dpa2_repformer_args() -> list[Argument]:
             doc=(
                 fields.MIXED_SEL
                 + " This limits bounded neighborhoods. Full neighborhoods retain "
-                "all eligible neighbors and still use this count for normalization."
+                "all eligible neighbors. With ``smooth`` enabled, Repformer uses "
+                "``nsel`` to normalize neighbor sums. Otherwise it uses the valid "
+                "neighbor count, and the energy can jump at the cutoff."
             ),
         ),
         field("nlayers", int, doc="Number of Repformer layers."),
@@ -285,11 +294,18 @@ def descrpt_dpa3_args() -> list[Argument]:
             bool,
             doc="Add the frame condition to the type embedding. " + fields.CHARGE_SPIN,
         ),
-        field("default_chg_spin", list[float], doc=fields.DEFAULT_CHG_SPIN),
+        fields.default_chg_spin(field),
         field("activation_function", str, doc=_ACTIVATION),
         fields.precision(),
         *fields.environment(field),
-        *fields.initialization(field),
+        *fields.initialization(
+            field,
+            trainable_doc=(
+                "Train type and electronic state embeddings and RepFlow projections. "
+                "Residual scales in ``res_residual`` mode remain trainable. When "
+                "these projections are frozen, the scales are initialized to zero."
+            ),
+        ),
         field("use_econf_tebd", bool, doc=fields.USE_ECONF),
         field("use_tebd_bias", bool, doc=fields.TEBD_BIAS),
         field(
@@ -390,8 +406,11 @@ def dpa3_repflow_args() -> list[Argument]:
             "smooth_edge_update",
             bool,
             doc=(
-                "For edges outside the angular neighborhood, project a zero vector "
-                "in the angular update. Otherwise project the edge features."
+                "Project a zero vector outside the angular neighborhood. Enable this "
+                "for a continuous angular contribution at ``a_rcut`` with a polynomial "
+                "switch. The exponential switch only approaches zero. When disabled, "
+                "the projection uses the edge features outside the neighborhood and "
+                "the energy can jump at the cutoff."
             ),
         ),
         field(

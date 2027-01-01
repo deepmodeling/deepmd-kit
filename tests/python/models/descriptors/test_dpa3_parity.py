@@ -28,7 +28,7 @@ else:
 
 
 @parameterized_cases(
-    ({}, {}),
+    ({}, {"trainable": False}),
     ({"a_compress_rate": 1, "optim_update": False}, {"exclude_types": [[0, 1]]}),
     ({"a_compress_e_rate": 2, "edge_init_use_dist": False}, {"add_chg_spin_ebd": True}),
     (
@@ -91,7 +91,7 @@ class TestDPA3(DescriptorTest, unittest.TestCase):
             "activation_function": "relu",
             "precision": "float64",
             "use_loc_mapping": True,
-            "trainable": False,
+            "trainable": True,
             "seed": 20240217,
             **conditions,
         }

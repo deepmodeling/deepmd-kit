@@ -27,10 +27,6 @@ from deepmd.config.branches import (
 from deepmd.execution.bindings.records import (
     restore_feature_model,
 )
-from deepmd.execution.checkpoint import (
-    load_model_state,
-    select_checkpoint_head,
-)
 from deepmd.execution.contract import (
     CanonicalStatus,
     resolve_canonical_lower,
@@ -67,6 +63,7 @@ from deepmd.execution.runtime.target import (
 )
 from deepmd.infer.graph.program import (
     BoxedGraph,
+    GraphProgram,
     LiveGraph,
 )
 from deepmd.infer.session.charge_state import (
@@ -83,7 +80,7 @@ if TYPE_CHECKING:
 class ModelBinding:
     """A selected program and the records needed independently of its execution."""
 
-    runner: LiveGraph | BoxedGraph | torch.nn.Module
+    runner: GraphProgram
     device: torch.device
     metadata: dict[str, Any]
     output_def: ModelOutputDef
@@ -93,58 +90,75 @@ class ModelBinding:
     charge_state_fold: ChargeStateFold | None = None
 
 
-def load_model(
+@dataclass(frozen=True)
+class LiveWeights:
+    """A private copy of a selected head, ready to bind or export."""
+
+    model: torch.nn.Module
+    device: torch.device
+    script: dict[str, Any]
+    params: dict[str, Any]
+    supports_embedding: bool | None = None
+
+
+@torch.inference_mode(False)
+def restore_live_model(
     source: str | torch.nn.Module | dict[str, Any],
     head: CheckpointHead,
     device: str | torch.device | None,
-) -> ModelBinding:
-    """Load a checkpoint, a caller's model, a portable record or a frozen program."""
-    target = None if device is None else resolve_device(device)
+) -> LiveWeights:
+    """Resolve one independent set of weights for the target device."""
     if isinstance(source, str):
-        if source.endswith((".pt2", ".pte")):
-            resolve_checkpoint_head(None, head)
-            return _load_archive(source, target)
         if not source.endswith(".pt"):
             raise ValueError(
                 f"Unsupported model file '{source}'. Expected a .pt training "
                 "checkpoint or a .pt2 or .pte deployment archive."
             )
+        from deepmd.files import (
+            check_output_paths,
+        )
+        from deepmd.loggers import (
+            log_destinations,
+        )
+
+        if logs := log_destinations():
+            check_output_paths(logs, [source])
     elif head is not None:
         raise ValueError("A head can only be selected on a checkpoint")
 
-    if target is None:
-        target = backend_device()
+    target = backend_device() if device is None else resolve_device(device)
     with kernel_target(target), validation_policy(None):
-        support = None
         if isinstance(source, str):
             from deepmd.execution.bindings.factory import (
-                restore_model_state,
+                restore_checkpoint_head,
             )
 
-            selected = select_checkpoint_head(load_model_state(source), head)
-            # Inspection retains the training script. A snapshot for export
-            # includes only the selected head and its canonical task name.
-            script, params = selected.script, selected.params
-            model = restore_model_state(selected.state)
-        elif isinstance(source, dict):
-            script = params = deepcopy(source.get("model_def_script") or {})
+            model, script, params = restore_checkpoint_head(source, head)
+            return LiveWeights(model, target, script, params)
+        if isinstance(source, dict):
+            script = deepcopy(source.get("model_def_script") or {})
             model, support = restore_feature_model(source)
-        else:
-            raw = source.get_model_def_script()
-            script = params = json.loads(raw) if raw else {}
-            # The caller can resume training or move the original module
-            # independently of the prediction and feature weights.
-            model = deepcopy(source)
-            # Recompute activations according to this session, independently
-            # of the trainer's validation schedule.
-            checkpoint = infer_activation_checkpointing()
-            for module in model.modules():
-                bind = getattr(module, "set_activation_checkpointing", None)
-                if bind is not None:
-                    bind(checkpoint)
+            return LiveWeights(model.eval(), target, script, deepcopy(script), support)
+        raw = source.get_model_def_script()
+        script = json.loads(raw) if raw else {}
+        # A caller can resume training or move its original module
+        # independently of this session and its activation policy.
+        model = deepcopy(source)
+        checkpoint = infer_activation_checkpointing()
+        for module in model.modules():
+            bind = getattr(module, "set_activation_checkpointing", None)
+            if bind is not None:
+                bind(checkpoint)
+        return LiveWeights(model.to(target).eval(), target, script, deepcopy(script))
 
-        model = model.to(target).eval()
-        candidate = resolve_canonical_lower(model, device=target, live=True)
+
+@torch.inference_mode(False)
+def bind_live_model(weights: LiveWeights) -> ModelBinding:
+    """Select a live prediction program for this head and device."""
+    device = weights.device
+    with kernel_target(device), validation_policy(None):
+        model = weights.model.to(device).eval()
+        candidate = resolve_canonical_lower(model, device=device, live=True)
         if candidate.status is CanonicalStatus.REJECTED:
             raise ValueError(candidate.reason)
         route = (
@@ -157,16 +171,28 @@ def load_model(
             if route is None
             else program_metadata(model, canonical_route=route)
         )
-        if support is not None:
-            metadata["supports_embedding"] = support
+        if weights.supports_embedding is not None:
+            metadata["supports_embedding"] = weights.supports_embedding
         return ModelBinding(
             runner=LiveGraph(model, route),
-            device=target,
+            device=device,
             metadata=metadata,
             output_def=model.model_output_def(),
-            script=script,
-            params=params,
+            script=weights.script,
+            params=weights.params,
         )
+
+
+def load_model(
+    source: str | torch.nn.Module | dict[str, Any],
+    head: CheckpointHead,
+    device: str | torch.device | None,
+) -> ModelBinding:
+    """Load a checkpoint, a caller's model, a portable record or a frozen program."""
+    if isinstance(source, str) and source.endswith((".pt2", ".pte")):
+        resolve_checkpoint_head(None, head)
+        return _load_archive(source, None if device is None else resolve_device(device))
+    return bind_live_model(restore_live_model(source, head, device))
 
 
 def _package_device(
@@ -202,7 +228,7 @@ def _load_archive(path: str, device: torch.device | None) -> ModelBinding:
             )
         runner = program.module()
     else:
-        records = read_archive(path, for_inference=True)
+        records = read_archive(path, mode="inference")
         assert records.package is not None
         device = _package_device(
             path, records.metadata["program_layout"]["device"], device
@@ -222,16 +248,16 @@ def _load_archive(path: str, device: torch.device | None) -> ModelBinding:
                 None,
             )
             fold = ChargeStateFold(records.metadata, package, rebuild, device)
-        checkpoint = None
+        load_recompute_program = None
         if records.checkpoint is not None:
-            checkpoint = partial(
+            load_recompute_program = partial(
                 load_package,
                 records.checkpoint,
                 device,
                 records.metadata["checkpoint_layout"],
                 keys,
             )
-        runner = BoxedGraph(package, device, keys, checkpoint)
+        runner = BoxedGraph(package, device, keys, load_recompute_program)
 
     script = records.model_def_script or {}
     return ModelBinding(
@@ -240,7 +266,7 @@ def _load_archive(path: str, device: torch.device | None) -> ModelBinding:
         metadata=records.metadata,
         output_def=records.output_def,
         script=script,
-        params=script,
+        params=deepcopy(script),
         model_json=records.model_json,
         charge_state_fold=fold,
     )

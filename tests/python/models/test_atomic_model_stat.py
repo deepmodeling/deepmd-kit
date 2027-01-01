@@ -14,6 +14,9 @@ import pytest
 from deepmd.config.factory import (
     get_model,
 )
+from deepmd.config.input import (
+    normalize,
+)
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
@@ -47,6 +50,7 @@ from ...cases.models.dpa4 import (
 from ...cases.models.energy import (
     energy_model_params,
 )
+from ...cases.models.long_range import _config as long_range_config
 from ..support.stat_file import (
     energy_stat_sample,
 )
@@ -215,6 +219,10 @@ def test_property_calibration_follows_remapped_atoms(distinguish_types: bool) ->
             },
         }
     )
+    record = model.serialize()
+    del record["@variables"]["out_std"]
+    with pytest.raises(ValueError, match="out_std"):
+        BaseModel.deserialize(record)
     model.atomic_model.out_bias[0, :, 0] = [2, 7]
     model.atomic_model.out_std[0, :, 0] = [3, 4]
     coord = np.array([[[0.0, 0, 0], [2.0, 0, 0]]])
@@ -326,6 +334,87 @@ def test_bias_prediction_preserves_atomic_parameter_rows() -> None:
     expected = np.stack(graph_energies)
     assert not np.allclose(expected[0, 0], expected[0, 1], atol=1e-12, rtol=1e-12)
     np.testing.assert_allclose(actual["energy"], expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("field", ["data_stat_protect", "env_protection"])
+def test_invalid_protection(field: str) -> None:
+    model = energy_model_params()
+    target = model if field == "data_stat_protect" else model["descriptor"]
+    training = {"numb_steps": 1, "training_data": {"systems": "dataset"}}
+    for value in (False, -1.5, float("inf"), float("nan")):
+        target[field] = value
+        with pytest.raises(ValueError, match=field):
+            normalize({"model": model, "training": training})
+        with pytest.raises(ValueError, match=field):
+            get_model(model)
+
+
+@pytest.mark.parametrize(
+    "name,floor,value",
+    [
+        ("fparam", 0.0, 1.0),
+        ("fparam", 1e-45, 1.0),
+        ("fparam", 1e50, 1.0),
+        ("aparam", 0.01, 1e50),
+    ],
+)
+def test_fitting_statistics_require_representable_buffers(
+    name: str, floor: float, value: float
+) -> None:
+    config = energy_model_params()
+    config["data_stat_protect"] = floor
+    config["fitting_net"]["precision"] = "float32"
+    model = get_model(config)
+    samples = energy_stat_sample()
+    if floor == 0.0:
+        model.atomic_model.compute_fitting_input_stats(samples)
+        np.testing.assert_equal(model.get_fitting_net().fparam_inv_std, [1.0])
+    samples[0][name].fill(value)
+    with pytest.raises(ValueError, match=rf"{name}.*0"):
+        model.atomic_model.compute_fitting_input_stats(samples)
+
+
+@pytest.mark.parametrize("source", ["fparam", "charge_spin"])
+def test_bias_fit_respects_missing_conditions(source: str) -> None:
+    """The model's own labels give zero residual for default and explicit inputs."""
+    config = long_range_config(constraint={"source": source})
+    if source == "charge_spin":
+        default = [1.0, 2.0]
+        config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=default)
+    else:
+        default = [1.0]
+        config["fitting_net"].update(numb_fparam=1, default_fparam=default)
+    model = get_model(config)
+    samples = _labels()
+    values = np.array([default, default])
+    neutral = values.copy()
+    neutral[:, 0] = 0.0
+    implicit = model(COORD, TYPES)["energy"]
+    explicit = model(COORD, TYPES, **{source: neutral})["energy"]
+    assert not np.allclose(implicit, explicit)
+    for found, inputs, energy in (
+        (False, np.zeros_like(values), implicit),
+        (True, neutral, explicit),
+        (True, values, implicit),
+    ):
+        samples.update(energy=energy, find_energy=True)
+        samples[source] = inputs
+        samples[f"find_{source}"] = found
+        model.change_out_bias([samples])
+        np.testing.assert_allclose(model.get_out_bias(), 0.0, atol=1e-12)
+
+
+def test_calibration_requires_complete_tables() -> None:
+    model = get_model(energy_model_params())
+    record = model.serialize()
+    tables = record["@variables"]
+    del tables["out_bias"]
+    with pytest.raises(ValueError, match="out_bias"):
+        BaseModel.deserialize(record)
+    record = model.serialize()
+    record["@variables"]["out_std"] = np.ones(1)
+    with pytest.raises(ValueError, match="out_std"):
+        BaseModel.deserialize(record)
 
 
 def test_calibrated_energy_roundtrip() -> None:

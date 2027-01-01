@@ -17,6 +17,7 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_asarray_nodetach,
     xp_take_rows,
+    xp_type_indices,
 )
 from deepmd.dpmodel.atomic_model.geometry import (
     restore_model_output,
@@ -24,6 +25,9 @@ from deepmd.dpmodel.atomic_model.geometry import (
 from deepmd.dpmodel.binding import (
     set_buffer,
     set_module,
+)
+from deepmd.dpmodel.conditions import (
+    bind_model_conditions,
 )
 from deepmd.dpmodel.elements.output_bias import (
     project_preset_out_bias,
@@ -119,7 +123,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         backbone_model: BaseModel,
         spin: Spin,
     ) -> None:
-        if backbone_model.atomic_model.requires_full_neighbor_list():
+        if backbone_model.atomic_model.requires_full_neighbors():
             raise ValueError(
                 "Full-neighborhood descriptors require a native spin model. "
                 "Set spin.scheme to 'native' instead of 'deepspin'."
@@ -136,7 +140,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         # Its statistics and vacuum reference use the same convention.
         learned = backbone_model.get_dp_atomic_model()
         if learned is not None:
-            learned.descriptor.disable_graph_lower()
+            learned.descriptor.select_ranked_neighbors()
         self._set_spin(spin)
 
     def _set_spin(self, spin: Spin) -> None:
@@ -161,6 +165,7 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         values = xp_asarray_nodetach(
             xp, virtual_scale, device=array_api_compat.device(spin)
         )
+        atype = xp_type_indices(atype)
         real = atype >= 0
         indices = xp.reshape(xp.where(real, atype, 0), (-1,))
         scale = xp.reshape(xp_take_rows(values, indices), atype.shape)
@@ -382,14 +387,19 @@ class SpinModelBase(MagneticEnergyOutput, EnergyOutput, DPModelBase):
         source = self.get_type_map()
         indices = source_rows_for_target_types(source, type_map)
         extended = any(index < 0 for index in indices)
-        if not extended:
-            spin = self.spin.remap(source, type_map)
-        elif model_with_new_type_stat is not None:
-            spin = model_with_new_type_stat.spin.remap(
-                model_with_new_type_stat.get_type_map(), type_map
-            )
-        else:
-            raise ValueError("New elements require a target spin model.")
+        rows = [(self.spin, index) for index in indices]
+        if extended:
+            if model_with_new_type_stat is None:
+                raise ValueError("New elements require a target spin model.")
+            donor = model_with_new_type_stat
+            names = donor.get_type_map()
+            for i, old in enumerate(indices):
+                if old < 0:
+                    rows[i] = (donor.spin, names.index(type_map[i]))
+        spin = Spin(
+            [bool(owner.use_spin[i]) for owner, i in rows],
+            [float(owner.get_virtual_scale()[i]) for owner, i in rows],
+        )
         site_types = virtual_type_map(type_map)
         self.backbone_model.change_type_map(site_types, model_with_new_type_stat)
         if extended:
@@ -492,6 +502,15 @@ class SpinModel(SpinModelBase, ArrayModel):
         """Evaluate physical frames with a bounded search over paired sites."""
         xp = array_api_compat.array_namespace(coord)
         nf, nloc = atype.shape
+        fparam, charge_spin = bind_model_conditions(
+            self.atomic_model,
+            atype,
+            nf,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            spin=spin,
+        )
         spin = xp.reshape(spin, (nf, nloc, 3))
         offset = self.virtual_displacement(spin, atype, self.virtual_scale_mask)
         # Rounding an owner before adding its displacement can change ties.

@@ -81,6 +81,11 @@ _INV_SQRT_FIVE = 1.0 / math.sqrt(5.0)
 _BIS222_SCALE = math.sqrt(12.0 / 35.0)
 
 
+def pullback_operand(tensor: torch.Tensor) -> torch.Tensor:
+    """Detach a reference input, copying inference tensors so autograd can save them."""
+    return tensor.clone() if tensor.is_inference() else tensor.detach()
+
+
 def _table_lookup(
     table: torch.Tensor,
     radius: torch.Tensor,
@@ -208,14 +213,9 @@ class ReferenceInputs:
         edges as independent leaves reproduces this split. The caller reduces
         the edge gradients onto their source nodes.
         """
-
-        def operand(tensor: torch.Tensor) -> torch.Tensor:
-            # A reference pullback may be invoked from a frozen program.
-            return tensor.clone() if tensor.is_inference() else tensor.detach()
-
         has_spin = self.profile.has_spin
-        value = operand(self.edge_vec).requires_grad_(True)
-        tables = OperatorTables(*map(operand, self.tables))
+        value = pullback_operand(self.edge_vec).requires_grad_(True)
+        tables = OperatorTables(*map(pullback_operand, self.tables))
         moment = tables.spin.requires_grad_(has_spin)
         edge_moment = (
             moment.detach()[self.edge_index[0].to(torch.long)].requires_grad_(True)
@@ -227,16 +227,16 @@ class ReferenceInputs:
             inputs = replace(
                 self,
                 edge_vec=value,
-                edge_index=operand(self.edge_index),
-                edge_mask=operand(self.edge_mask),
-                atype=operand(self.atype),
+                edge_index=pullback_operand(self.edge_index),
+                edge_mask=pullback_operand(self.edge_mask),
+                atype=pullback_operand(self.atype),
                 tables=tables,
-                blocks_record=operand(self.blocks_record)
+                blocks_record=pullback_operand(self.blocks_record)
                 if self.blocks_record is not None
                 else None,
             )
             descriptor = inputs.descriptor(edge_moment)
-            seed = operand(descriptor_gradient).to(descriptor.dtype)
+            seed = pullback_operand(descriptor_gradient).to(descriptor.dtype)
             objective = (descriptor * seed).sum()
             if pair_table is not None and pair_table.numel():
                 assert pair_seed is not None
@@ -245,12 +245,14 @@ class ReferenceInputs:
                     inputs.edge_index,
                     inputs.atype,
                     inputs.edge_mask,
-                    operand(pair_table),
+                    pullback_operand(pair_table),
                     inputs.atype.shape[0],
                 )
                 objective = (
                     objective
-                    + (pair_energy[:, 0] * operand(pair_seed).reshape(-1)).sum()
+                    + (
+                        pair_energy[:, 0] * pullback_operand(pair_seed).reshape(-1)
+                    ).sum()
                 )
             gradients = torch.autograd.grad(
                 objective,

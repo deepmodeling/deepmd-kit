@@ -206,26 +206,43 @@ def _graph_template(
     atype = pattern[torch.arange(node_count, device=device) % len(types)].repeat(
         frames, 1
     )
-    # Direct enumeration keeps small samples independent of native search.
-    # Large scan schedules use spatial bins with the same physical cutoff.
-    method = "dense" if node_count <= 256 else "cell"
-    edges = build_neighbor_graph_for_method(
-        method, coordinate.cpu(), atype.cpu(), None, rcut, None
+    graph = _cluster_graph(
+        coordinate.cpu(), atype.cpu(), rcut, device=device, canonical=canonical
     )
+    return graph, atype.flatten()
+
+
+def _cluster_graph(
+    coordinate: torch.Tensor,
+    atype: torch.Tensor,
+    rcut: float,
+    *,
+    device: torch.device,
+    canonical: bool,
+    box: torch.Tensor | None = None,
+) -> NeighborGraph:
+    """Enumerate small samples directly and bin large clusters on the host."""
+    method = "dense" if atype.shape[1] <= 256 else "cell"
+    edges = build_neighbor_graph_for_method(method, coordinate, atype, box, rcut, None)
     graph = NeighborGraph(
         n_node=edges.n_node.to(device),
         edge_index=edges.edge_index.to(device),
         edge_vec=edges.edge_vec.to(device),
         edge_mask=edges.edge_mask.to(device),
     )
-    if not canonical:
-        # A permuted payload must exercise actual indirection on both ends.
-        graph.edge_index = graph.edge_index.flip(1)
-        graph.edge_vec = graph.edge_vec.flip(0)
-        graph.edge_mask = graph.edge_mask.flip(0)
-    return attach_edge_csr(
-        graph, atype.numel(), canonicalize=canonical
-    ), atype.flatten()
+    if not canonical or method == "cell":
+        # Reverse the payload to exercise indirection. For a canonical cluster,
+        # sort by source before the stable destination sort to recover the
+        # within-row order of dense enumeration.
+        order = (
+            graph.edge_index[0].argsort(stable=True)
+            if canonical
+            else torch.arange(len(graph.edge_vec) - 1, -1, -1, device=device)
+        )
+        graph.edge_index = graph.edge_index[:, order]
+        graph.edge_vec = graph.edge_vec[order]
+        graph.edge_mask = graph.edge_mask[order]
+    return attach_edge_csr(graph, atype.numel(), canonicalize=canonical)
 
 
 def _energy_fitting(
@@ -252,7 +269,7 @@ def _energy_fitting(
             mixed_types=True,
             seed=seed,
         )
-        .cuda()
+        .to(descriptor.stddev.device)
         .eval()
     )
 

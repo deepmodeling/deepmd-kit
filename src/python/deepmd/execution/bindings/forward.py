@@ -12,6 +12,15 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.array_api import (
+    xp_type_indices,
+)
+from deepmd.dpmodel.atomic_model.geometry import (
+    mask_graph_spin,
+)
+from deepmd.dpmodel.conditions import (
+    bind_model_charge_spin,
+)
 from deepmd.dpmodel.model.atomic_binding import (
     AtomicModelBinding,
 )
@@ -46,9 +55,16 @@ from deepmd.execution.kernels.dispatch import (
 from deepmd.execution.layers.module import (
     Module,
 )
+from deepmd.execution.programs.compiler import (
+    has_differentiable_input,
+    has_module_hooks,
+)
 from deepmd.execution.programs.graph import (
     GraphInputs,
     internal_graph_output,
+)
+from deepmd.execution.runtime.fx import (
+    stop_gradient,
 )
 from deepmd.execution.runtime.precision import (
     MatmulPrecisionPolicy,
@@ -80,28 +96,35 @@ def _fused_energy_force_graph(
         # The descriptor pipelines evaluate no long-range module.
         return None
     learned, pair_potential = parts
+    if (
+        type(model) not in getattr(model, "_implementations", {}).values()
+        or type(am) not in getattr(am, "_implementations", {}).values()
+        or type(learned) not in getattr(learned, "_implementations", {}).values()
+        or has_module_hooks(*model.modules())
+    ):
+        return None
     desc, fit = learned.descriptor, learned.fitting_net
-    fused = getattr(desc, "fused_energy_force_graph", None)
-    if fused is None:
+    resolve = getattr(desc, "resolve_fused_energy_force", None)
+    if resolve is None:
         return None
     if fit.vacuum_ref and not fit.uniform_conditioning():
         # A site-dependent vacuum reference requires autograd because
         # the fused operator accepts only per-type biases.
         return None
-    graph, atype, output_mask = am._prepare_graph_inputs(graph, atype)
-    # A rejected kernel needs no isolated-site evaluation or weight packing.
+    fused = resolve(fit, graph, pair_potential)
+    if fused is None:
+        return None
+    graph, atype, real, output_mask = am._prepare_graph_inputs(graph, atype)
     out = fused(
-        fit,
         graph,
         atype,
         output_mask,
-        lambda: fused_atom_bias(am, learned),
+        fused_atom_bias(am, learned),
+        atype.shape[0],
         fields.atom_virial,
-        spin,
+        spin=mask_graph_spin(spin, real) if spin is not None else None,
         pair_table=pair_potential.pair_table if pair_potential is not None else None,
     )
-    if out is None:
-        return None
     # Every implementation returns the same six outputs; a descriptor without
     # native spin leaves the magnetic force empty.
     energy, atom_energy, force, virial, atom_virial, force_mag = out
@@ -170,8 +193,8 @@ class GraphModel(Module):
         """Evaluate the atomic model on its own Cartesian or displacement leaves."""
         graph, atype, spin, fparam, aparam, charge_spin = inputs
         selection = graph.selection
-        if spin is not None:
-            spin = spin.detach().requires_grad_(fields.magnetic)
+        if spin is not None and fields.magnetic and not spin.requires_grad:
+            spin = stop_gradient(spin).requires_grad_(True)
         if fields.spatial:
             graph = differentiable_geometry(graph)
         values = self.atomic_model(
@@ -185,10 +208,12 @@ class GraphModel(Module):
             topologies=topologies,
         )
         projection = None
-        if selection is not None and fields.atom_virial:
-            projection = CoordinateVirial(
-                selection.centers, self.atomic_model.uses_multihop_geometry()
-            )
+        if (
+            selection is not None
+            and fields.atom_virial
+            and self.atomic_model.uses_multihop_geometry()
+        ):
+            projection = CoordinateVirial(selection.centers, True)
         return AtomicPrediction(values, graph, atype.shape[0], spin, projection)
 
     def forward_common_lower_graph(
@@ -222,6 +247,11 @@ class GraphModel(Module):
             nodes per physical atom.
         do_atomic_virial
             Whether to also return the per-atom virial ``<var>_derv_c``.
+            Single-hop relative graphs require no redistribution and keep
+            exact, translation-invariant derivatives. Multihop and Cartesian
+            site-centered atomic virials hold the first energy moment fixed
+            during differentiation and can depend on the coordinate origin;
+            use the frame virial for training.
         comm_dict
             Border plan or communication tensors for cross-rank exchange.
             Virtual sites require a tensor dictionary indexed by physical atoms.
@@ -256,7 +286,17 @@ class GraphModel(Module):
             (nf, *shape, 9), and -- when ``do_atomic_virial`` --
             ``<var>_derv_c`` (N, *shape, 9).
         """
-        graph, atype, spin = inputs.graph, inputs.atype, inputs.spin
+        graph, spin = inputs.graph, inputs.spin
+        atype = xp_type_indices(inputs.atype)
+        if atype is not inputs.atype:
+            inputs = inputs._replace(atype=atype)
+        if inputs.charge_spin is not None and not self.get_dim_chg_spin():
+            # A fused evaluator reads the tables without calling the descriptor.
+            inputs = inputs._replace(
+                charge_spin=bind_model_charge_spin(
+                    self.atomic_model, graph.n_node.shape[0], inputs.charge_spin
+                )
+            )
         if topologies and comm_dict is not None:
             raise NotImplementedError(
                 "Long-range topologies require complete systems on a single domain."
@@ -277,8 +317,19 @@ class GraphModel(Module):
                 compute_virial=compute_virial,
                 magnetic=spin is not None,
             )
+        has_grad_input = (
+            not self.training
+            and torch.is_grad_enabled()
+            and has_differentiable_input(
+                inputs.tensor_args(),
+                topologies,
+                hvp_probes,
+                detach_topology_leaves=fields.spatial,
+            )
+        )
         if (
             not self.training
+            and not has_grad_input
             and graph.selection is None
             and graph.coord is None
             and definition.is_energy()
@@ -296,12 +347,13 @@ class GraphModel(Module):
         # caller only consumes values. The tape must include the binding of
         # image endpoints and the displacement of virtual spin sites.
         local_grad = not torch.is_grad_enabled() and fields.needs_derivatives
+        higher_order = fields.second or (has_grad_input and fields.needs_derivatives)
         with (
             torch.enable_grad() if local_grad else nullcontext(),
             MatmulPrecisionPolicy(
                 enable_tf32=False, device=graph.edge_vec.device
             ).projected("exact")
-            if fields.second
+            if higher_order
             else nullcontext(),
         ):
             prediction = self._predict_atoms(
@@ -315,7 +367,7 @@ class GraphModel(Module):
                     prediction.graph,
                     coordinate_virial=prediction.coordinate_virial,
                     do_atomic_virial=fields.atom_virial,
-                    create_graph=self.training and not local_grad,
+                    create_graph=(self.training or has_grad_input) and not local_grad,
                     hvp_probes=hvp_probes,
                     hessian_layout=hessian_layout,
                     compute_virial=fields.virial,

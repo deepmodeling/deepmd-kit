@@ -54,6 +54,7 @@ from deepmd.dpmodel.compression.tables import (
 )
 
 from .attention import (
+    block_layout,
     build_block_artifacts,
 )
 from .profile import (
@@ -271,18 +272,47 @@ def _coupling_tables(
     return metadata, entries, values
 
 
-def validate_coupling_layout(
+def _check_radial_grid(
+    info: torch.Tensor | np.ndarray,
+    table: torch.Tensor | np.ndarray | None,
+    rcut: float,
+) -> None:
+    """Validate the physical interval covered by a quintic radial table."""
+    if info.shape != (5,):
+        raise ValueError(
+            f"DPA4C compression info must have shape (5,), got {info.shape}."
+        )
+    stride, upper, cutoff, eps, floor = info.tolist()
+    if not math.isfinite(cutoff) or cutoff != rcut:
+        raise ValueError(f"DPA4C compression cutoff must match {rcut}, got {cutoff}.")
+    if not all(math.isfinite(value) and value > 0 for value in (stride, eps, floor)):
+        raise ValueError(
+            "DPA4C compression stride, epsilon and degree floor must be finite and positive."
+        )
+    if not math.isfinite(upper) or upper < math.nextafter(rcut, 0.0):
+        raise ValueError(f"DPA4C table_max must cover rcut {rcut}, got {upper}.")
+    if table is not None and (
+        table.ndim != 2 or upper > table.shape[0] * stride * (1.0 + 1e-12)
+    ):
+        raise ValueError(f"DPA4C table_max {upper} exceeds the radial table extent.")
+
+
+def validate_compression_layout(
     descriptor: Any,
     tensors: Mapping[str, torch.Tensor | np.ndarray],
     prefix: str = "",
 ) -> None:
-    """Check saved angular indices before a native scan can dereference them.
+    """Check the radial grid, angular indices and attention records of a snapshot.
 
-    The descriptor profile fixes all sparse offsets and component indices.
-    Only the floating-point weights are supplied by the snapshot. Partial
-    state loads may leave individual buffers unchanged.
+    A partial state load leaves omitted buffers unchanged. A complete snapshot
+    supplies an empty block table for a missing optional record.
     """
-    profile = descriptor_profile(descriptor.channels, descriptor.lmax)
+    profile = descriptor_profile(
+        descriptor.channels,
+        descriptor.lmax,
+        descriptor.spin is not None,
+        descriptor.spin_mode,
+    )
     metadata, entries, values = _coupling_tables(profile)
     for field, expected in (("coupling_meta", metadata), ("coupling_entry", entries)):
         actual = tensors.get(prefix + field)
@@ -300,6 +330,27 @@ def validate_coupling_layout(
         raise ValueError(
             f"DPA4C coupling_value must have shape {values.shape}, got {weights.shape}."
         )
+
+    info = tensors.get(prefix + "info")
+    if info is not None:
+        _check_radial_grid(info, tensors.get(prefix + "data"), descriptor.rcut)
+
+    blocks = tensors.get(prefix + "blocks")
+    if blocks is None:
+        return
+    if descriptor.n_blocks == 1 and blocks.shape in ((0,), (0, 0)):
+        return
+    shape = (descriptor.n_blocks - 1, block_layout(profile).width)
+    if blocks.shape != shape:
+        raise ValueError(f"DPA4C blocks must have shape {shape}, got {blocks.shape}.")
+    # The first FP32 word of each record sets the block envelope. The CUDA
+    # prefilter uses the descriptor cutoffs and must select the same edges.
+    cutoffs = blocks[:, 0]
+    if isinstance(cutoffs, torch.Tensor):
+        cutoffs = cutoffs.detach().float().cpu().numpy()
+    expected = np.asarray(descriptor.block_rcut[1:], dtype=np.float32)
+    if not np.array_equal(np.asarray(cutoffs, dtype=np.float32), expected):
+        raise ValueError(f"DPA4C block cutoffs must match {expected}, got {cutoffs}.")
 
 
 def _pack_quintic(coefficients: torch.Tensor) -> torch.Tensor:
@@ -339,10 +390,10 @@ def _radial_knots(
     Raises
     ------
     ValueError
-        If ``stride`` is not positive.
+        If ``stride`` is not finite and positive.
     """
-    if stride <= 0.0:
-        raise ValueError(f"`stride` must be positive, got {stride}")
+    if not math.isfinite(stride) or stride <= 0.0:
+        raise ValueError(f"Expected a finite positive table stride, got {stride!r}.")
     device = descriptor.stddev.device
     radial_basis = copy.deepcopy(descriptor.radial_basis).to(
         device=device,
@@ -638,13 +689,7 @@ def charge_state_artifacts(
         If a charge-conditioned descriptor is given no condition.
     """
     device = descriptor.stddev.device
-    # Without a charge shift this tensor becomes the snapshot table
-    # directly and must own its storage independently of the live weights.
-    type_embedding = descriptor.type_embedding().to(
-        device=device,
-        dtype=torch.float32,
-        copy=descriptor.charge_spin_embedding is None,
-    )
+    type_embedding = descriptor.type_embedding().to(device=device, dtype=torch.float32)
     pair_hidden_bias, type_shift = None, None
     if descriptor.charge_spin_embedding is not None:
         if charge_spin is None:
@@ -657,10 +702,9 @@ def charge_state_artifacts(
             charge_spin.to(dtype=torch.float32).reshape(1, 2)
         )
 
-    # The ordered pair encoder reads the unconditioned type table and receives
-    # the condition as a pre-activation bias, while the centre type tail
-    # carries it as an additive shift on its real rows. Both mirror the
-    # portable path exactly.
+    # The pair encoder reads the original type table. The centre readout
+    # tabulates its own features for every type, including the padding row,
+    # even when the descriptor has no frame-dependent shift.
     (
         pair_scale,
         pair_shift,
@@ -671,11 +715,8 @@ def charge_state_artifacts(
         type_embedding,
         hidden_bias=None if pair_hidden_bias is None else pair_hidden_bias[0],
     )
-    if type_shift is not None:
-        rows = torch.arange(type_embedding.shape[0], dtype=torch.int64, device=device)
-        type_embedding = descriptor.build_center_type_features(
-            type_embedding, rows, type_shift
-        )
+    rows = torch.arange(type_embedding.shape[0], dtype=torch.int64, device=device)
+    centers = descriptor.build_center_type_features(type_embedding, rows, type_shift)
 
     empty = torch.zeros(0, dtype=torch.float32, device=device)
     return {
@@ -692,7 +733,7 @@ def charge_state_artifacts(
             .to(device=device, dtype=torch.float32)
             .contiguous()
         ),
-        "type_embedding": type_embedding.contiguous(),
+        "type_embedding": centers.contiguous(),
     }
 
 

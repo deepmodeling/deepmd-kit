@@ -57,10 +57,10 @@ class TestDescrptDPA1(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 )
                 data = descriptor.serialize()
                 self.assertNotIn("graph_lower_disabled", data["@variables"])
-                self.assertTrue(cls.deserialize(data).uses_graph_lower())
-                descriptor.disable_graph_lower()
+                self.assertTrue(cls.deserialize(data).uses_full_neighbors())
+                descriptor.select_ranked_neighbors()
                 restored = cls.deserialize(descriptor.serialize())
-                self.assertFalse(restored.uses_graph_lower())
+                self.assertFalse(restored.uses_full_neighbors())
 
     def test_lmax_two_serialization(self) -> None:
         descriptor = DescrptDPA1(

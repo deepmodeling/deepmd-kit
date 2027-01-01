@@ -104,6 +104,34 @@ def _check_fitting_layout(
 
 
 @REQUIRES_CANONICAL
+def test_composed_readouts_in_inference_mode() -> None:
+    """Both the local residual network and the charge head need feature gradients."""
+    config = _fused_config("les", periodic=False)
+    config["fitting_net"]["resnet_dt"] = True
+    config["long_range"]["channels"] = 2
+    model = _perturbed_model(config)
+    model.atomic_model.enable_compression(0.5)
+    route = resolve_canonical_lower(model)
+    assert route.fitting is route.readout is ReadoutMode.COMPOSED
+
+    def evaluate() -> dict[str, torch.Tensor]:
+        atype, graph, coord, box = _canonical_inputs(
+            model,
+            np.array([[[0.0, 0.0, 0.0], [1.0, 0.2, 0.3]]]),
+            np.array([[0, 1]]),
+            None,
+        )
+        return _evaluate(model, graph, atype, coord, box)
+
+    expected = evaluate()
+    assert expected["force"].abs().max() > 0
+    with torch.no_grad():
+        _assert_outputs(evaluate(), expected)
+    with torch.inference_mode():
+        _assert_outputs(evaluate(), expected)
+
+
+@REQUIRES_CANONICAL
 @pytest.mark.parametrize(
     ("kernel", "tile", "layout"),
     [

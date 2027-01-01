@@ -5,9 +5,7 @@ import json
 import logging
 from collections.abc import (
     Mapping,
-)
-from copy import (
-    deepcopy,
+    Sequence,
 )
 from typing import (
     Any,
@@ -19,10 +17,15 @@ from deepmd.config.branches import (
     DEFAULT_TASK_KEY,
 )
 from deepmd.config.multi_task import (
-    parse_shared_type,
+    SHARED_COMPONENTS,
+    SharedGroup,
+    SharedReference,
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     DPZBLLinearEnergyAtomicModel,
+)
+from deepmd.dpmodel.model.native_spin_model import (
+    NativeSpinModelBase,
 )
 from deepmd.dpmodel.sharing import (
     get_atomic_model_attr,
@@ -34,34 +37,74 @@ from deepmd.execution.neighbor.contact_clamp import (
 log = logging.getLogger(__name__)
 
 
-def _shared_component(model: torch.nn.Module, name: str) -> tuple[str, Any]:
-    """Resolve the component whose parameters participate in one link."""
-    kind, index = parse_shared_type(name)
-    if kind != "descriptor":
-        return kind, get_atomic_model_attr(model, kind)
+def _shared_component(
+    models: Mapping[str, torch.nn.Module],
+    ref: SharedReference,
+    *,
+    expected: str | None = None,
+) -> tuple[str, Any]:
+    """Resolve a sharing reference against the task's effective model definition."""
+    if ref.field not in SHARED_COMPONENTS:
+        raise ValueError(f"Unknown shared component {ref.field!r}.")
+    if expected is not None and ref.field != expected:
+        raise ValueError(
+            f"Task {ref.task!r} shares {ref.field!r}, expected {expected!r}."
+        )
+    model = models[ref.task]
+    if ref.field != "descriptor":
+        if ref.index is not None:
+            raise ValueError(
+                f"Task {ref.task!r} cannot index non-descriptor component {ref.field!r}."
+            )
+        return ref.field, get_atomic_model_attr(model, ref.field)
     descriptor = model.get_descriptor()
-    return kind, descriptor if index is None else descriptor.descrpt_list[index]
+    if ref.index is None:
+        return ref.field, descriptor
+    children = getattr(descriptor, "descrpt_list", ())
+    if ref.index < 0 or ref.index >= len(children):
+        raise ValueError(
+            f"Task {ref.task!r} has no hybrid descriptor at index {ref.index}."
+        )
+    return ref.field, children[ref.index]
+
+
+def eligible_owners(
+    models: Mapping[str, torch.nn.Module], links: Sequence[SharedReference]
+) -> list[SharedReference]:
+    """Find the references that can supply all shared weights in recorded order.
+
+    Only a lowest-level reference covers every requested parameter. Spin-free
+    replicas can receive a native-spin backbone but cannot supply its
+    magnetic layers.
+    """
+    level = min(ref.level for ref in links)
+    eligible = [ref for ref in links if ref.level == level]
+    magnetic = [
+        ref
+        for ref in eligible
+        if level == 0
+        and ref.field == "descriptor"
+        and ref.index is None
+        and isinstance(models[ref.task], NativeSpinModelBase)
+    ]
+    return magnetic or eligible
 
 
 def _select_owner(
-    links: list[dict[str, Any]],
+    models: Mapping[str, torch.nn.Module],
+    links: Sequence[SharedReference],
     owner_key: str | None = None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Select the link supplying shared weights without reordering the group."""
-    if owner_key is None:
-        return links[0], links[1:]
-    matches = [
-        (index, link)
-        for index, link in enumerate(links)
-        if link["model_key"] == owner_key
-    ]
-    if not matches:
-        raise ValueError(
-            f"Owner task {owner_key!r} is not a member of the shared group "
-            f"{[link['model_key'] for link in links]}."
-        )
-    index, owner = min(matches, key=lambda item: int(item[1]["shared_level"]))
-    return owner, [*links[:index], *links[index + 1 :]]
+) -> tuple[SharedReference, list[SharedReference]]:
+    """Select the reference supplying shared weights without reordering the group."""
+    candidates = eligible_owners(models, links)
+    for owner in candidates:
+        if owner_key is None or owner.task == owner_key:
+            return owner, [ref for ref in links if ref is not owner]
+    raise ValueError(
+        f"Owner task {owner_key!r} must be a member of the shared group at "
+        f"level {candidates[0].level}. Eligible tasks are "
+        f"{[ref.task for ref in candidates]}."
+    )
 
 
 def _stat_ratio(
@@ -112,7 +155,7 @@ def _merge_environment_blocks(
 
 def _merge_descriptor_group_statistics(
     models: torch.nn.ModuleDict,
-    links: list[dict[str, Any]],
+    links: Sequence[SharedReference],
     probabilities: Mapping[str, float],
 ) -> None:
     """Pool moments independently for each fully shared environment block."""
@@ -121,13 +164,12 @@ def _merge_descriptor_group_statistics(
     )
 
     members = []
-    for link in links:
-        if int(link["shared_level"]) != 0:
+    for ref in links:
+        if ref.level != 0:
             continue
-        key = link["model_key"]
-        kind, component = _shared_component(models[key], link["shared_type"])
+        kind, component = _shared_component(models, ref)
         if kind == "descriptor" and component is not None:
-            members.append((key, list(component.iter_leaf_descriptors())))
+            members.append((ref.task, list(component.iter_leaf_descriptors())))
     if len(members) < 2:
         return
     keys, descriptors = zip(*members, strict=True)
@@ -143,46 +185,34 @@ def _merge_descriptor_group_statistics(
 
 def _bind_group(
     models: torch.nn.ModuleDict,
-    links: list[dict[str, Any]],
-    probabilities: dict[str, float],
+    links: Sequence[SharedReference],
+    probabilities: Mapping[str, float],
     resume: bool,
     owner_key: str | None = None,
 ) -> str | None:
     """Bind a group to its selected owner and return its component type on disk."""
-    owner, peers = _select_owner(links, owner_key)
-    key = owner["model_key"]
-    owner_level = int(owner["shared_level"])
-    kind, base = _shared_component(models[key], owner["shared_type"])
+    owner, peers = _select_owner(models, links, owner_key)
+    kind, base = _shared_component(models, owner)
     if base is None:
         return None
-    scale = float(probabilities[key])
-    for link in peers:
-        target = link["model_key"]
-        level = int(link["shared_level"])
-        target_kind, component = _shared_component(models[target], link["shared_type"])
-        if target_kind != kind:
-            raise ValueError(
-                f"Task {target!r} shares {target_kind!r}, but owner {key!r} "
-                f"shares {kind!r}."
-            )
-        if level < owner_level:
-            raise ValueError(
-                f"Task {target!r} has sharing level {level}, below owner "
-                f"{key!r} at level {owner_level}."
-            )
+    scale = float(probabilities[owner.task])
+    for ref in peers:
+        _, component = _shared_component(models, ref, expected=kind)
         if component is None:
             continue
         # Parameters belong to the selected owner even when it is unsampled.
         # Only full sharing contributes statistics. A group with no sampled
         # tasks averages its observations with equal weights.
-        ratio, scale = _stat_ratio(scale, float(probabilities[target]), level=level)
-        component.share_params(base, level, model_prob=ratio, resume=resume)
+        ratio, scale = _stat_ratio(
+            scale, float(probabilities[ref.task]), level=ref.level
+        )
+        component.share_params(base, ref.level, model_prob=ratio, resume=resume)
         log.info(
             "Shared parameters of %s.%s and %s.%s.",
-            key,
-            owner["shared_type"],
-            target,
-            link["shared_type"],
+            owner.task,
+            owner.shared_type,
+            ref.task,
+            ref.shared_type,
         )
     if kind == "descriptor" and not resume:
         _merge_descriptor_group_statistics(models, [owner, *peers], probabilities)
@@ -217,7 +247,7 @@ class ModelState(torch.nn.Module):
     ) -> None:
         super().__init__()
         self.register_load_state_dict_pre_hook(require_checkpoint_contact_records)
-        self.shared_links: dict[str, Any] | None = None
+        self._shared_records: dict[str, dict[str, Any]] = {}
         self.model_params = model_params if model_params is not None else {}
         self.train_infos: dict[str, Any] = {"lr": 0, "step": 0}
         self.multi_task = isinstance(model, dict)
@@ -236,39 +266,34 @@ class ModelState(torch.nn.Module):
             return dict(self.model.items())
         return self.model[DEFAULT_TASK_KEY]
 
-    def bind_calibration_parameters(self, shared_links: dict[str, Any]) -> None:
-        """Bind learned feature maps before measuring task-local output scales.
+    def prepare_shared_parameters(
+        self, shared_links: Mapping[str, SharedGroup], *, calibrate: bool
+    ) -> None:
+        """Check shared weights before sampling and bind fresh feature maps.
 
         Each task samples its own systems. Descriptors that calibrate their
         outputs from the initialized network must evaluate those systems
         with the weights that will participate in training.
         """
         for group in shared_links.values():
-            links = group["links"]
-            if len(links) < 2:
+            links = group.links
+            owner, targets = _select_owner(self.model, links)
+            kind, base = _shared_component(self.model, owner)
+            if base is None:
                 continue
-            owner, *targets = links
-            kind, base = _shared_component(
-                self.model[owner["model_key"]], owner["shared_type"]
-            )
-            if kind != "descriptor":
-                continue
-            for link in targets:
-                if link["shared_level"] != 0:
+            for ref in targets:
+                _, component = _shared_component(self.model, ref, expected=kind)
+                if component is None:
                     continue
-                _, descriptor = _shared_component(
-                    self.model[link["model_key"]], link["shared_type"]
-                )
-                for replica, source in zip(
-                    descriptor.iter_leaf_descriptors(),
-                    base.iter_leaf_descriptors(),
-                    strict=True,
-                ):
-                    replica.bind_calibration_parameters(source)
+                validate = getattr(component, "validate_sharing", None)
+                if validate is not None:
+                    validate(base, ref.level)
+                if kind == "descriptor" and calibrate and ref.level == 0:
+                    component.bind_calibration_parameters(base)
 
     def merge_descriptor_statistics(
         self,
-        shared_links: dict[str, Any],
+        shared_links: Mapping[str, SharedGroup],
         model_key_prob_map: Mapping[str, float],
     ) -> None:
         """Pool environment moments across shared descriptors without aliasing weights.
@@ -279,16 +304,14 @@ class ModelState(torch.nn.Module):
         independent until final owner binding.
         """
         for group in shared_links.values():
-            links = group["links"]
-            if len(links) >= 2:
-                _merge_descriptor_group_statistics(
-                    self.model, links, model_key_prob_map
-                )
+            _merge_descriptor_group_statistics(
+                self.model, group.links, model_key_prob_map
+            )
 
     def share_params(
         self,
-        shared_links: dict[str, Any],
-        model_key_prob_map: dict[str, float],
+        shared_links: Mapping[str, SharedGroup],
+        model_key_prob_map: Mapping[str, float],
         resume: bool = False,
         *,
         owners: Mapping[str, str] | None = None,
@@ -297,24 +320,22 @@ class ModelState(torch.nn.Module):
 
         Parameters
         ----------
-        shared_links : dict
-            Sharing rules from ``preprocess_shared_params``.
-        model_key_prob_map : dict
+        shared_links : Mapping[str, SharedGroup]
+            Sharing groups from ``preprocess_shared_params`` or a decoded checkpoint.
+        model_key_prob_map : Mapping[str, float]
             Probability map for each model key (for fitting_net stat weighting).
         resume : bool
             Whether resuming from checkpoint.
         owners : Mapping[str, str] or None, optional
             Optional mapping from group name to the task key supplying the
-            group's initial weights. Unlisted groups bind to their first link,
-            preserving legacy checkpoint semantics and stored link order.
+            group's initial weights. Unlisted groups bind to their first
+            eligible reference without changing the stored link order.
         """
         # The expanded script retains the branch configurations but loses
         # the references that determine parameter identity and optimizer order.
-        groups = {}
+        records = {}
         for name, group in shared_links.items():
-            links = group["links"]
-            if len(links) < 2:
-                continue
+            links = group.links
             component = _bind_group(
                 self.model,
                 links,
@@ -322,16 +343,9 @@ class ModelState(torch.nn.Module):
                 resume,
                 owner_key=None if owners is None else owners.get(name),
             )
-            if component is None:
-                continue
-            # The configuration only resolves references. The bound owner
-            # supplies the type unless a checkpoint already records its name.
-            recorded = group.get("type")
-            groups[name] = {
-                "type": recorded if isinstance(recorded, str) else component,
-                "links": deepcopy(links),
-            }
-        self.shared_links = groups
+            if component is not None:
+                records[name] = group.to_checkpoint(component)
+        self._shared_records = records
 
     def set_extra_state(self, state: dict) -> None:
         self.model_params = state.get("model_params", {})
@@ -390,5 +404,5 @@ class ModelState(torch.nn.Module):
         if references:
             state["srtab_vacuum_ref"] = references
         if self.multi_task:
-            state["shared_links"] = self.shared_links or {}
+            state["shared_links"] = self._shared_records
         return state

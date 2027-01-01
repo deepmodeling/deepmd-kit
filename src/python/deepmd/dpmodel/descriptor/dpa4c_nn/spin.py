@@ -549,12 +549,15 @@ class SpinChannels(SpinLayout, NativeOP):
         Array
             Conditioned spin :math:`\hat{\mathbf s}` with shape
             ``(N, 3)``, exactly zero for non-magnetic and padding types.
+            Half-precision models retain float32 through the spin contractions
+            and the branch gate.
         """
         xp = array_api_compat.array_namespace(spin)
         device = array_api_compat.device(spin)
         dtype = get_xp_precision(xp, self.precision)
-        # The reciprocal of a representable reference moment can overflow
-        # float16 even when the normalized spin is close to one.
+        # The reciprocal can overflow float16 for small references. A rare
+        # nonzero moment can also push the quartic Gram beyond float16 range
+        # before normalization and the learned gate reduce it.
         compute_dtype = xp.float32 if is_half_precision(dtype) else dtype
         gate = xp_asarray_nodetach(
             xp, self.spin_mask, dtype=compute_dtype, device=device
@@ -564,8 +567,7 @@ class SpinChannels(SpinLayout, NativeOP):
         )
         index = xp.astype(atype, xp.int64, copy=False)
         weight = xp.take(gate / reference, index, axis=0)
-        scaled = xp.astype(spin, compute_dtype, copy=False) * weight[:, None]
-        return xp.astype(scaled, dtype, copy=False)
+        return xp.astype(spin, compute_dtype, copy=False) * weight[:, None]
 
     def onsite_payload(self, conditioned_spin: Array, atype: Array) -> Array:
         r"""Build the node-local on-site spin moments.

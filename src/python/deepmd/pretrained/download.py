@@ -6,10 +6,10 @@ from __future__ import (
 )
 
 import hashlib
+import http.client
 import logging
 import shutil
 import tempfile
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import (
@@ -109,7 +109,7 @@ def download_model(
             candidate = Path(stage) / output_path.name
             try:
                 _download_file(url, candidate)
-            except (urllib.error.URLError, OSError, ValueError) as exc:
+            except (http.client.HTTPException, OSError, ValueError) as exc:
                 log.warning("Download attempt failed from %s: %s", url, exc)
                 continue
 

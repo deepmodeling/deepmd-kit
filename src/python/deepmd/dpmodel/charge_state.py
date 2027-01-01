@@ -17,6 +17,7 @@ import numpy as np
 from deepmd.dpmodel.array_api import (
     Array,
     xp_asarray_nodetach,
+    xp_check_all,
 )
 from deepmd.numeric import (
     is_real_dtype,
@@ -154,6 +155,109 @@ def validate_charge_states(
     return states.astype(np.float64, copy=False)
 
 
+def check_charge_state_rows(
+    shape: tuple[int, ...],
+    nframes: int,
+    *,
+    real: bool,
+    width: int = CHARGE_STATE_WIDTH,
+) -> int:
+    """Validate frame-compatible charge-state dimensions, including empty batches."""
+    if width != CHARGE_STATE_WIDTH:
+        raise ValueError(
+            f"Expected charge states of width {CHARGE_STATE_WIDTH}, got {width}"
+        )
+    if nframes == 0 and shape in ((0, width), (0,)):
+        if not real:
+            raise ValueError("Charge and multiplicity must be real integers.")
+        return 0
+    rows = check_charge_state_layout(shape, real=real)
+    if rows not in (1, nframes):
+        raise ValueError(
+            f"Expected one shared charge_spin pair or {nframes} pairs, got {rows}."
+        )
+    return rows
+
+
+def _charge_rows(
+    charge_spin: Array, nframes: int, width: int = CHARGE_STATE_WIDTH
+) -> Array:
+    """Keep the caller's precision until validating the embedding indices."""
+    if not array_api_compat.is_array_api_obj(
+        charge_spin
+    ) or array_api_compat.is_numpy_array(charge_spin):
+        raw = np.asarray(
+            charge_spin, dtype=None if isinstance(charge_spin, np.ndarray) else object
+        )
+        if nframes == 0 and raw.shape in ((0, width), (0,)):
+            check_charge_state_rows(
+                raw.shape, nframes, real=is_real_dtype(raw.dtype), width=width
+            )
+            return np.empty((0, width), dtype=np.float64)
+        states = validate_charge_states(charge_spin, width=width)
+        if states.shape[0] not in (1, nframes):
+            raise ValueError(
+                f"Expected one shared charge_spin pair or {nframes} pairs, "
+                f"got {states.shape[0]}."
+            )
+        return states
+    xp = array_api_compat.array_namespace(charge_spin)
+    real = xp.isdtype(charge_spin.dtype, ("integral", "real floating"))
+    rows = check_charge_state_rows(charge_spin.shape, nframes, real=real, width=width)
+    return xp.reshape(charge_spin, (rows, width))
+
+
+def check_folded_charge_spin(
+    charge_spin: Array, nframes: int, folded: list[float] | tuple[float, ...]
+) -> None:
+    """Require every supplied pair to match the state held by the tables."""
+    states = _charge_rows(charge_spin, nframes)
+    # Floating scalars prevent a negative charge from wrapping to an unsigned
+    # index. All valid embedding indices are exactly representable.
+    xp_check_all(
+        (states[:, 0] == float(folded[0])) & (states[:, 1] == float(folded[1])),
+        f"A compressed component has its charge state folded to "
+        f"{list(folded)}; `charge_spin` must match that state.",
+    )
+
+
+def bind_charge_spin(
+    charge_spin: Array | None, nframes: int, width: int
+) -> Array | None:
+    """Check explicit table indices before casting and align them with frames.
+
+    Direct device calls reduce validity once. Prepared batches and replay
+    already carry validated indices and bypass this boundary.
+    """
+    if charge_spin is None or not width:
+        return None
+    states = _charge_rows(charge_spin, nframes, width)
+    if not array_api_compat.is_numpy_array(states):
+        xp = array_api_compat.array_namespace(states)
+        # A signed comparison must preserve fractional input values and
+        # represent the negative lower bound for unsigned indices.
+        values = states
+        if xp.isdtype(values.dtype, "integral"):
+            values = xp.astype(values, xp.float64)
+        charge, multiplicity = values[:, 0], values[:, 1]
+        low, high = CHARGE_RANGE
+        first, stop = MULTIPLICITY_RANGE
+        xp_check_all(
+            (charge == xp.trunc(charge))
+            & (charge >= low)
+            & (charge < high)
+            & (multiplicity == xp.trunc(multiplicity))
+            & (multiplicity >= first)
+            & (multiplicity < stop),
+            f"The charge must be an integer in [{low}, {high}) and the "
+            f"multiplicity must be an integer in [{first}, {stop}).",
+        )
+    if states.shape[0] == nframes:
+        return states
+    xp = array_api_compat.array_namespace(states)
+    return xp.broadcast_to(states, (nframes, width))
+
+
 def check_charge_state_cast(values: np.ndarray, dtype: np.dtype) -> None:
     """Check indices before a narrowing reader cast can hide fractions.
 
@@ -209,15 +313,13 @@ def canonicalize_charge_spin(
     elif cast:
         charge_spin = xp.astype(charge_spin, ref.dtype, copy=False)
 
-    if (
-        charge_spin.ndim not in (1, 2)
-        or charge_spin.shape[-1] != CHARGE_STATE_WIDTH
-        or (charge_spin.ndim == 2 and charge_spin.shape[0] not in (1, nf))
-    ):
-        raise ValueError(
-            "Provide one [charge, multiplicity] pair or one pair per frame "
-            f"for `charge_spin`. Got shape {charge_spin.shape} for {nf} frames."
-        )
-    if charge_spin.ndim == 1 or charge_spin.shape[0] != nf:
+    if charge_spin.ndim == 2 and charge_spin.shape == (nf, CHARGE_STATE_WIDTH):
+        return charge_spin
+    if charge_spin.shape in ((1, CHARGE_STATE_WIDTH), (CHARGE_STATE_WIDTH,)):
         return xp.broadcast_to(charge_spin, (nf, CHARGE_STATE_WIDTH))
-    return charge_spin
+    if charge_spin.ndim == 1 and charge_spin.shape == (nf * CHARGE_STATE_WIDTH,):
+        return xp.reshape(charge_spin, (nf, CHARGE_STATE_WIDTH))
+    raise ValueError(
+        "Provide one [charge, multiplicity] pair or one pair per frame "
+        f"for `charge_spin`. Got shape {charge_spin.shape} for {nf} frames."
+    )

@@ -296,7 +296,7 @@ class SetRows:
     ) -> np.ndarray:
         ndof = requirement.ndof
         selected = requirement.type_sel
-        full = selected is None or requirement.output_natoms_for_type_sel
+        full = not requirement.compact
         natoms = len(order)
         stored = natoms
         if selected is not None and column is not None and self.source.nframes:
@@ -389,7 +389,7 @@ def _merged_column(
             return np.full((nframes, pad_atoms), -1, dtype=value.dtype)
         if field is not None and field.special_shape == "hessian":
             return np.zeros((nframes, (3 * pad_atoms) ** 2), dtype=value.dtype)
-        if field is not None and field.atomic:
+        if field is not None and field.atomic and not field.compact:
             width = pad_atoms * field.ndof * field.repeat
             return np.zeros((nframes, width), dtype=value.dtype)
     return np.empty((nframes, *value.shape[1:]), dtype=value.dtype)
@@ -419,8 +419,10 @@ def assemble_rows(
             dest = batch[key]
             if special == "frame_major" and not value.size:
                 continue
+            # Compact labels follow the selected subsequence, independent of
+            # the number of unselected atoms or padding slots in each frame.
             fixed_width = special == "frame_major" or (
-                pad_atoms is None and field is not None and field.type_sel is not None
+                field is not None and field.compact
             )
             if fixed_width and dest.shape[1:] != value.shape[1:]:
                 raise ValueError(

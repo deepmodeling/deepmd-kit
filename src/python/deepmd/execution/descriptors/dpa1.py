@@ -2,6 +2,7 @@
 """Trainable attention blocks and tabulation for DPA1, DPA2 and SE-Attention V2."""
 
 from collections.abc import (
+    Callable,
     Iterator,
 )
 from typing import (
@@ -10,17 +11,20 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.binding import (
-    set_buffer,
-)
 from deepmd.dpmodel.descriptor import (
     attention,
 )
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    CompressionSettings,
+)
 from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
+from deepmd.dpmodel.descriptor.se import (
+    prepare_embedding_tables,
+)
 from deepmd.dpmodel.descriptor.se_atten_v2 import DescrptSeAttenV2 as DescrptSeAttenV2DP
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
-    GraphLowerState,
+    NeighborSelectionState,
 )
 from deepmd.execution.descriptors.se import (
     TabulatedSE,
@@ -65,7 +69,7 @@ class DescrptBlockSeAtten(DescriptorModule, attention.DescrptBlockSeAtten):
             yield self.adam_degree_gain_raw, "adam"
 
 
-class AttentionDescriptor(GraphLowerState, TabulatedSE):
+class AttentionDescriptor(NeighborSelectionState, TabulatedSE):
     """Bind the type table and optional radial splines of a stripped embedding."""
 
     _type_embedding_cls = TypeEmbedNet
@@ -77,33 +81,13 @@ class AttentionDescriptor(GraphLowerState, TabulatedSE):
         block = self._compression_block()
         block.validate_compression(check_exclusions=self._check_compression_exclusions)
 
-    def enable_compression(
-        self,
-        min_nbor_dist: float,
-        table_extrapolate: float = 5,
-        table_stride_1: float = 0.01,
-        table_stride_2: float = 0.1,
-        check_frequency: int = -1,
-    ) -> None:
+    @torch.no_grad()
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
         """Precompute type gates and tabulate radial embeddings without attention."""
-        self.validate_compression()
         block = self._compression_block()
-        radial = block.tabulates_radial_embedding()
-        with torch.no_grad():
-            gates = block.strip_type_table(self.type_embedding())
-        if radial:
-            self._tabulate(
-                block,
-                min_nbor_dist,
-                table_extrapolate,
-                table_stride_1,
-                table_stride_2,
-                check_frequency,
-            )
-
-        set_buffer(self, "type_embd_data", gates)
-        self.geo_compress = radial
-        self.compress = True
+        return prepare_embedding_tables(
+            self, block, settings, tabulate=block.tabulates_radial_embedding()
+        )
 
 
 class DPA1Common(AttentionDescriptor):

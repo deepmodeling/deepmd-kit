@@ -22,6 +22,7 @@ from deepmd.data.batch import (
 )
 from deepmd.data.fields import (
     DataBatch,
+    DataRequirementItem,
     min_pair_dist_requirement,
 )
 from deepmd.data.group import (
@@ -73,6 +74,42 @@ def test_filter_reaches_last_copy_weighted_draw(
     np.testing.assert_array_equal(batch["coord"][:, 3], expected)
     assert data.get_batch_pass_length() == pass_length
     np.testing.assert_array_equal(data.get_epoch_batch_counts(1), [epoch])
+
+
+def test_mixed_batches_preserve_compact_labels(tmp_path: Path) -> None:
+    def system(name: str, types: list[int]) -> str:
+        fields = {
+            "coord": np.zeros((1, len(types) * 3)),
+            "box": np.eye(3).reshape(1, 9),
+            "label": np.array([[42.0] * types.count(1)]),
+        }
+        return write_system(tmp_path / name, np.array(types), [fields])
+
+    first = system("first", [0, 1, 0])
+    label = DataRequirementItem("label", 1, atomic=True, type_sel=[1])
+    second = system("second", [1, 0])
+    full = DataRequirementItem(
+        "full",
+        1,
+        atomic=True,
+        type_sel=[1],
+        source="label",
+        output_natoms_for_type_sel=True,
+    )
+    data = DeepmdDataSystem([first, second], batch_size="mixed:4")
+    data.add_data_requirements([label, full])
+    sampling_rng.seed(1)
+    batch = data.get_batch()
+    assert -1 in batch["type"]
+    np.testing.assert_array_equal(batch["label"], np.full((4, 1), 42.0))
+    np.testing.assert_array_equal(batch["full"], 42.0 * (batch["type"] == 1))
+
+    third = system("third", [1, 1])
+    data = DeepmdDataSystem([first, third], batch_size="mixed:4")
+    data.add_data_requirements([label])
+    sampling_rng.seed(1)
+    with pytest.raises(ValueError, match="label has inconsistent extents"):
+        data.get_batch()
 
 
 def test_epoch_length_excludes_empty_systems(tmp_path: Path) -> None:

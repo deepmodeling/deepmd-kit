@@ -35,6 +35,7 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
     NativeOP,
+    xp_matmul,
     xp_softmax,
 )
 from deepmd.dpmodel.binding import (
@@ -70,7 +71,7 @@ def norm_loss(x: Array, eps: float = 1e-10, tolerance: float = 1.0) -> Array:
 def masked_mean(
     mask: Array, value: Array, axis: int | tuple[int, ...] = -1, eps: float = 1e-10
 ) -> Array:
-    """Average within each frame and then over the batch.
+    """Average over the selected token or pair axes within each frame.
 
     An all-padding frame contributes zero through the denominator offset.
     """
@@ -78,7 +79,7 @@ def masked_mean(
     mask = xp.astype(mask, value.dtype)
     num = xp.sum(mask * value, axis=axis)
     den = eps + xp.sum(mask, axis=axis)
-    return xp.mean(num / den)
+    return num / den
 
 
 class _LayerGroup(NativeOP):
@@ -320,16 +321,16 @@ class SelfMultiheadAttention(_LayerGroup):
             t = xp.permute_dims(t, (0, 2, 1, 3))
             return xp.reshape(t, (nf * self.num_heads, nt, self.head_dim))
 
-        q = split_heads(q) * self.scaling
+        q = xp.astype(split_heads(q) * self.scaling, q.dtype, copy=False)
         k = split_heads(k)
         v = split_heads(v)
 
-        attn_weights = q @ xp.permute_dims(k, (0, 2, 1))
+        attn_weights = xp_matmul(q, xp.permute_dims(k, (0, 2, 1)))
         # The biased logits become the next layer's pair bias. BOS remains
         # visible to every query, so no softmax row is fully masked.
         attn_weights = attn_weights + attn_bias
         attn = self._apply_dropout(xp_softmax(attn_weights), self.dropout, training)
-        o = attn @ v
+        o = xp_matmul(attn, v)
         o = xp.reshape(o, (nf, self.num_heads, nt, self.head_dim))
         o = xp.permute_dims(o, (0, 2, 1, 3))
         o = xp.reshape(o, (nf, nt, self.embed_dim))
@@ -392,6 +393,16 @@ class TransformerEncoderLayer(_LayerGroup):
                 self_attn_layer_norm=layers(self).LayerNorm,
                 final_layer_norm=layers(self).LayerNorm,
             )
+            if (
+                self.self_attn.embed_dim != embed_dim
+                or self.self_attn.num_heads != attention_heads
+                or self.self_attn_layer_norm.dim_in() != embed_dim
+                or self.final_layer_norm.dim_in() != embed_dim
+            ):
+                raise ValueError(
+                    f"Expected attention and layer norms with width {embed_dim} "
+                    f"and {attention_heads} attention heads."
+                )
             return
         self.self_attn = self._attention_cls(
             embed_dim,
@@ -502,6 +513,24 @@ class TransformerEncoderWithPair(NativeOP):
             self.final_head_layer_norm = (
                 None if head_norm is None else norm.deserialize(head_norm)
             )
+            if (
+                self.emb_layer_norm.dim_in() != embed_dim
+                or self.final_layer_norm.dim_in() != embed_dim
+            ):
+                raise ValueError(
+                    f"Expected encoder layer norms with width {embed_dim}."
+                )
+            if (head_norm is None) != no_final_head_layer_norm:
+                raise ValueError(
+                    "The stored head normalization conflicts with no_final_head_layer_norm."
+                )
+            if (
+                self.final_head_layer_norm is not None
+                and self.final_head_layer_norm.dim_in() != attention_heads
+            ):
+                raise ValueError(
+                    f"Expected head normalization with width {attention_heads}."
+                )
             blocks = _layer_records["layers"]
             if len(blocks) != encoder_layers:
                 raise ValueError(
@@ -510,6 +539,15 @@ class TransformerEncoderWithPair(NativeOP):
             self.layers = module_list(
                 self, [self._block_cls.deserialize(block) for block in blocks]
             )
+            for block in self.layers:
+                if (
+                    block.embed_dim != embed_dim
+                    or block.attention_heads != attention_heads
+                ):
+                    raise ValueError(
+                        f"Expected blocks with width {embed_dim} and "
+                        f"{attention_heads} attention heads."
+                    )
             return
         self.emb_layer_norm = layers(self).LayerNorm(
             embed_dim, precision=precision, seed=child_seed(seed, 0)
@@ -557,8 +595,14 @@ class TransformerEncoderWithPair(NativeOP):
         return options
 
     def call(
-        self, emb: Array, attn_mask: Array, padding_mask: Array, training: bool = False
-    ) -> tuple[Array, Array, Array, Array, Array]:
+        self,
+        emb: Array,
+        attn_mask: Array,
+        padding_mask: Array,
+        training: bool = False,
+        *,
+        return_pairs: bool = True,
+    ) -> Array | tuple[Array, Array, Array, Array, Array]:
         """Run the stack.
 
         Parameters
@@ -569,11 +613,15 @@ class TransformerEncoderWithPair(NativeOP):
             (nf * heads) x nt x nt bias from the Gaussian basis.
         padding_mask
             nf x nt, 1 on padded positions.
+        return_pairs
+            Compute the pair updates and norm penalties used in pretraining.
 
         Returns
         -------
-        tuple
+        Array or tuple
+            Normalized tokens ``x`` or, with pretraining outputs,
             ``(x, pair_rep, delta_pair_rep, x_norm, delta_pair_rep_norm)``.
+            Each norm penalty has shape (nf,) until the loss selects frames.
         """
         xp = array_api_compat.array_namespace(emb)
         nf, nt = emb.shape[0], emb.shape[1]
@@ -586,16 +634,19 @@ class TransformerEncoderWithPair(NativeOP):
         key_pad = xp.astype(padding_mask, xp.bool)[:, None, None, :]
         attn_mask = xp.reshape(attn_mask, (nf, -1, nt, nt))
         attn_mask = xp.where(key_pad, neg_inf, attn_mask)
-        input_attn_mask = attn_mask
+        if return_pairs:
+            input_attn_mask = attn_mask
         attn_mask = xp.reshape(attn_mask, (-1, nt, nt))
 
         for layer in self.layers:
             x, attn_mask = layer(x, attn_bias=attn_mask, training=training)
 
+        normalized = self.final_layer_norm(x)
+        if not return_pairs:
+            return normalized
+
         token_mask = 1.0 - pad
         x_norm = masked_mean(token_mask, norm_loss(x))
-
-        x = self.final_layer_norm(x)
 
         # The pair update uses the masked input bias. Zero padded keys in
         # both operands before subtraction to avoid -inf - (-inf).
@@ -615,7 +666,7 @@ class TransformerEncoderWithPair(NativeOP):
         if self.final_head_layer_norm is not None:
             delta_pair_repr = self.final_head_layer_norm(delta_pair_repr)
 
-        return x, pair_rep, delta_pair_repr, x_norm, delta_pair_repr_norm
+        return normalized, pair_rep, delta_pair_repr, x_norm, delta_pair_repr_norm
 
     def serialize(self) -> dict:
         return {

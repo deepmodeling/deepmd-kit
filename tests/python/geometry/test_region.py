@@ -27,6 +27,25 @@ def test_batched_lattices() -> None:
     np.testing.assert_allclose(to_face_distance(cells), heights, rtol=1e-8, atol=1e-8)
 
 
+def test_parallel_shift_preserves_skew_face() -> None:
+    """The lattice vector 4a + c lies on the second cell face."""
+    torch = pytest.importorskip("torch")
+    cell = np.array([[26.0, 2, -3], [1, 23, 0], [1, -8, 12]])
+    points = np.array([[2.0, 23 - 2**-44, 0], [2.0, 0, 0]])
+    shifts = np.arange(-4, 5)[:, None, None] * (4 * cell[0] + cell[2])
+    for scale in (1.0, 1.1):
+        coords = (points + shifts) * scale
+        box = cell * scale
+        for xp in (np, torch):
+            result = normalize_coord(xp.asarray(coords), xp.asarray(box))
+            np.testing.assert_allclose(
+                np.asarray(result),
+                np.broadcast_to(points * scale, coords.shape),
+                rtol=0,
+                atol=1e-13,
+            )
+
+
 def test_image_derivative_ignores_unread_positions() -> None:
     torch = pytest.importorskip("torch")
     coord = torch.tensor([[4.0, 0.0, 0.0], [torch.nan, 0.0, 0.0]])

@@ -63,6 +63,7 @@ CONFIGS = {
         "type_map": ["O", "H"],
         "descriptor": {
             "type": "dpa2",
+            "seed": 1,
             "precision": "default",
             "repinit": {
                 "rcut": 4.0,

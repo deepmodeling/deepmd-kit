@@ -7,6 +7,8 @@ import torch
 
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
+    K_GRID,
+    build_neighbor_graph,
     build_pair_graph,
 )
 from deepmd.execution.bindings.factory import (
@@ -57,6 +59,32 @@ def test_owned_frames_across_domains() -> None:
     for communicator in (None, torch.zeros(1, dtype=torch.int64)):
         with pytest.raises(ValueError, match="n_local == n_node"):
             check_owned_frames(n_node, n_local, communicator)
+
+
+def test_node_capacity_outside_frames() -> None:
+    """Unused rows affect neither the charge constraint nor the embeddings."""
+    model = _model("les")
+    coord = _tensor(np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+    types = coord.new_tensor([0, 1, 1], dtype=torch.long)
+    graph = build_neighbor_graph(coord[None], types[None], None, model.get_rcut())
+    topologies = model.atomic_model.build_topologies(
+        coord, graph.n_node, None, atype=types
+    )
+
+    def predict(atype: torch.Tensor) -> dict[str, torch.Tensor]:
+        values = model.forward_common_lower_graph(
+            GraphInputs(graph, atype), topologies=topologies, do_atomic_virial=True
+        )
+        return values | model.atomic_model.forward_common_embedding_graph(graph, atype)
+
+    reference = predict(types)
+    padded = predict(torch.cat((types, types.new_tensor([1, -1]))))
+    for key, expected in reference.items():
+        actual = padded[key]
+        if key not in ("energy_redu", "energy_derv_c_redu", "structural_feature"):
+            assert not actual[3:].count_nonzero(), key
+            actual = actual[:3]
+        torch.testing.assert_close(actual, expected)
 
 
 def test_direct_sum_ownership_and_periodic_virial() -> None:
@@ -268,18 +296,27 @@ def test_compiled_long_range_partial_derivatives() -> None:
         CompiledRegion,
     )
     from deepmd.execution.programs.long_range import (
+        LongRangeBatch,
         prepare_long_range,
     )
 
+    def evaluate(
+        batch: LongRangeBatch, features: torch.Tensor
+    ) -> tuple[tuple, tuple[torch.Tensor, ...]]:
+        leaves = (
+            features.detach().requires_grad_(),
+            *(p.detach().requires_grad_() for p in batch.parameters),
+        )
+        return batch.evaluate(leaves[0], None, *leaves[1:]), leaves
+
     model = _model("sog").train()
     learned = model.atomic_model
-    parameters = tuple(learned.long_range.parameters())
+    kernel = learned.long_range.kernel
     compiler = CompiledRegion()
     coord, atype = _batch()
     for step, positions in enumerate((coord[:1], coord)):
         if step:
-            with torch.no_grad():
-                parameters[0].add_(0.1)
+            kernel.amplitude = torch.nn.Parameter(kernel.amplitude.detach() + 0.1)
         size = positions.shape[0]
         graph, types, index = build_batch_graph(
             model, "dense", positions, atype[:size], None, None
@@ -297,34 +334,94 @@ def test_compiled_long_range_partial_derivatives() -> None:
             None,
             releaf_topologies(topology),
         )
-        batch = prepare_long_range(*conditions)
+        eager = prepare_long_range(*conditions)
+        compiled = prepare_long_range(*conditions, compiler=compiler)
+        for batch in (eager, compiled):
+            for name, value in zip(batch.active, batch.parameters, strict=True):
+                assert value is learned.long_range.get_parameter(name)
         rng = np.random.default_rng(size)
         descriptor = learned.descriptor
-        invariant = _tensor(
-            rng.normal(size=(types.numel(), descriptor.get_dim_out()))
-        ).requires_grad_()
-        args = (
-            invariant,
-            None,
-            *(p.detach().requires_grad_() for p in batch.parameters),
-        )
-        expected = batch.evaluate(*args)
-        actual = prepare_long_range(*conditions, compiler=compiler).evaluate(*args)
+        features = _tensor(rng.normal(size=(types.numel(), descriptor.get_dim_out())))
+        expected, reference = evaluate(eager, features)
+        actual, leaves = evaluate(compiled, features)
         torch.testing.assert_close(actual, expected)
         assert expected.l1 is None
-        leaves = tuple(x for x in args if x is not None)
         outputs = tuple(x for x in expected if x is not None)
-        compiled = tuple(x for x in actual if x is not None)
+        predictions = tuple(x for x in actual if x is not None)
         seeds = tuple(_tensor(rng.normal(size=x.shape)) for x in outputs)
+        gradients = torch.autograd.grad(outputs, reference, seeds)
+        assert gradients[1 + eager.active.index("kernel.amplitude")].any()
         torch.testing.assert_close(
-            torch.autograd.grad(compiled, leaves, seeds),
-            torch.autograd.grad(outputs, leaves, seeds),
-        )
-        assert all(
-            p is q
-            for p, q in zip(parameters, learned.long_range.parameters(), strict=True)
+            torch.autograd.grad(predictions, leaves, seeds), gradients
         )
     assert len(compiler._graphs) == 1
+
+
+def test_reciprocal_readout_without_pair_inputs() -> None:
+    """A grid-only program keeps its geometry and feature pullbacks independent."""
+    from deepmd.execution.interactions import (
+        BaseLongRange,
+    )
+    from deepmd.execution.programs.compiler import (
+        CompiledRegion,
+    )
+    from deepmd.execution.programs.long_range import (
+        prepare_long_range,
+    )
+
+    class GridEnergy(BaseLongRange):
+        def required_topologies(self) -> tuple[str, ...]:
+            return (K_GRID,)
+
+        def uses_charge_spin(self) -> bool:
+            return False
+
+        def serialize(self) -> dict:
+            return {"type": "grid_energy"}
+
+        def call(
+            self,
+            descriptor: torch.Tensor,
+            atype: torch.Tensor,
+            node_mask: torch.Tensor,
+            n_node: torch.Tensor,
+            topologies: dict,
+            **kwargs: object,
+        ) -> torch.Tensor:
+            radius = topologies[K_GRID].coord.square().sum(dim=1, keepdim=True)
+            return descriptor * (1 + descriptor.detach()) * radius
+
+    model = _model("les").train()
+    learned = model.atomic_model
+    learned.long_range = GridEnergy()
+    coord, atype = _batch()
+    graph, types, _ = build_batch_graph(model, "dense", coord, atype, None, None)
+    topology = build_synthetic_topologies(
+        (K_GRID,),
+        types.numel(),
+        11,
+        dtype=coord.dtype,
+        device=coord.device,
+        nframes=len(coord),
+    )
+    batch = prepare_long_range(
+        learned,
+        graph,
+        types,
+        types >= 0,
+        None,
+        None,
+        None,
+        topology,
+        virial=False,
+        compiler=CompiledRegion(lambda graph, **kwargs: graph),
+    )
+    x = coord.new_ones((types.numel(), 1), requires_grad=True)
+    result = batch.evaluate(x, None)
+    positions = topology[K_GRID].coord
+    torch.testing.assert_close(result.force, -4 * positions)
+    (gradient,) = torch.autograd.grad(result.force.sum(), x)
+    torch.testing.assert_close(gradient, -4 * positions.sum(dim=1, keepdim=True))
 
 
 def _assert_periodic_training(
@@ -412,3 +509,258 @@ def test_compiled_pme_hessian() -> None:
         torch.autograd.grad(actual.square().sum(), parameters),
         torch.autograd.grad(reference.square().sum(), parameters),
     )
+
+
+@pytest.mark.parametrize(
+    ("energy_seed", "force_seed", "frozen"),
+    [
+        (2.0, None, False),
+        (None, 3.0, False),
+        (0.0, 3.0, False),
+        (2.0, 3.0, True),
+        (2.0, 3.0, False),
+    ],
+)
+def test_coupled_step_gradients(
+    monkeypatch: pytest.MonkeyPatch,
+    energy_seed: float | None,
+    force_seed: float | None,
+    frozen: bool,
+) -> None:
+    """Check the mixed feature VJP and the distinction between zero and absent seeds."""
+    from types import (
+        SimpleNamespace,
+    )
+    from typing import (
+        Any,
+    )
+
+    from deepmd.execution.programs.gpu.nv.step import (
+        Batch,
+        CudaModelFunction,
+        Derivative,
+        Head,
+        Layout,
+        Outputs,
+        Terms,
+    )
+
+    # One coordinate x, short energy u + b and long energy c (uv + x²),
+    # with scalar feature u = ax and one vector component v = x².
+    x = torch.tensor(0.7, dtype=torch.float64)
+    a, b, c = (x.new_tensor(t, requires_grad=True) for t in (1.1, 0.3, 0.8))
+    if frozen:
+        a.requires_grad_(False)
+        b.requires_grad_(False)
+    descriptor = SimpleNamespace(ntypes=1, rcut=1.0, add_chg_spin_ebd=False)
+    outputs = Outputs(Head.ENERGY, False, True, Derivative.FORCE, True)
+    layout = Layout(descriptor, None, 0, False, 0.0, outputs)
+    layout.weight(a)
+    layout.weight(b, derivatives=Derivative.NONE)
+    graph = Batch(*([x] * 8))
+    terms = Terms(x, x, None, None, None, False, False)
+
+    def evaluate(u: torch.Tensor, v: torch.Tensor, weight: torch.Tensor) -> tuple:
+        return (
+            weight * (u * v + x.square()),
+            weight * v,
+            weight * u,
+            -2 * weight * x,
+            None,
+        )
+
+    def forward(*args: Any) -> tuple:
+        u, v = a * x, x.square()
+
+        def physical(du: torch.Tensor, dv: torch.Tensor) -> tuple:
+            return u + b, -a * (1 + du) - 2 * x * dv, None, None, du, None
+
+        return u, v, SimpleNamespace(physical=physical)
+
+    def backward(*args: Any) -> tuple:
+        du, _, energy, force, _, _ = args[-6:]
+        f = 0 if force is None else force
+
+        def pullback(gu: torch.Tensor, gv: torch.Tensor) -> list[torch.Tensor]:
+            da = x * gu - f * (1 + du)
+            return [da] if energy is None else [da + x * energy, energy]
+
+        tangents = (None, None) if force is None else (-a * f, -2 * x * f)
+        return *tangents, SimpleNamespace(pullback=pullback)
+
+    def assemble(*args: Any) -> tuple:
+        return None, args[1] + args[-5], None
+
+    def output_seed(*args: Any) -> tuple:
+        return args[2], args[2]
+
+    monkeypatch.setattr(torch.ops.deepmd_train, "assemble", assemble, raising=False)
+    monkeypatch.setattr(
+        torch.ops.deepmd_train, "output_seed", output_seed, raising=False
+    )
+    ops = SimpleNamespace(coupled_fwd=forward, coupled_bwd=backward)
+    _, energy, force, _, _ = CudaModelFunction.apply(
+        ops, graph, terms, layout, SimpleNamespace(evaluate=evaluate), a, b, c
+    )
+    coord = x.clone().requires_grad_()
+    reference = a * coord + b + c * (a * coord**3 + coord**2)
+    (derivative,) = torch.autograd.grad(reference, coord, create_graph=True)
+    torch.testing.assert_close((energy, force), (reference, -derivative))
+
+    def gradients(e: torch.Tensor, f: torch.Tensor) -> tuple:
+        loss = sum(
+            seed * value
+            for seed, value in ((energy_seed, e), (force_seed, f))
+            if seed is not None
+        )
+        weights = (c,) if frozen else (a, b, c)
+        return torch.autograd.grad(loss, weights, allow_unused=True)
+
+    torch.testing.assert_close(
+        gradients(energy, force), gradients(reference, -derivative)
+    )
+
+
+def test_coupled_step_frozen_short_range_magnetic_only_gradient(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A frozen short-range backbone still routes pure magnetic seeds to long range."""
+    from types import (
+        SimpleNamespace,
+    )
+    from typing import (
+        Any,
+    )
+
+    from deepmd.execution.programs.gpu.nv.step import (
+        Batch,
+        CudaModelFunction,
+        Derivative,
+        Head,
+        Layout,
+        Outputs,
+        Terms,
+    )
+
+    x = torch.tensor(0.7, dtype=torch.float64)
+    s = torch.tensor(0.4, dtype=torch.float64)
+    a = x.new_tensor(1.1, requires_grad=False)
+    c = x.new_tensor(0.8, requires_grad=True)
+    descriptor = SimpleNamespace(ntypes=1, rcut=1.0, add_chg_spin_ebd=False)
+    outputs = Outputs(
+        Head.ENERGY, False, True, Derivative.FORCE | Derivative.MAGNETIC, True
+    )
+    layout = Layout(descriptor, None, 0, True, 0.0, outputs)
+    layout.weight(a)
+    graph = Batch(*([x] * 8))
+    terms = Terms(x, x, None, None, None, False, False)
+
+    def evaluate(u: torch.Tensor, v: torch.Tensor, weight: torch.Tensor) -> tuple:
+        return weight * (u * v), weight * v, weight * u, torch.zeros_like(x), None
+
+    def forward(*args: Any) -> tuple:
+        u, v = a * s, x.square()
+
+        def physical(du: torch.Tensor, dv: torch.Tensor) -> tuple:
+            return u, -2 * x * dv, None, -a * (1 + du), du, None
+
+        return u, v, SimpleNamespace(physical=physical)
+
+    def backward(*args: Any) -> tuple:
+        _, _, force_mag = args[-3:]
+        fm = 0 if force_mag is None else force_mag
+        return (
+            -a * fm,
+            torch.zeros_like(x),
+            SimpleNamespace(pullback=lambda gu, gv: []),
+        )
+
+    monkeypatch.setattr(
+        torch.ops.deepmd_train,
+        "assemble",
+        lambda *args: (None, args[1] + args[-5], None),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.deepmd_train,
+        "output_seed",
+        lambda *args: (args[2], args[2]),
+        raising=False,
+    )
+    ops = SimpleNamespace(coupled_fwd=forward, coupled_bwd=backward)
+    _, _, _, _, force_mag = CudaModelFunction.apply(
+        ops, graph, terms, layout, SimpleNamespace(evaluate=evaluate), a, c
+    )
+    (grad_c,) = torch.autograd.grad(3.0 * force_mag, (c,), allow_unused=True)
+    assert grad_c is not None
+    torch.testing.assert_close(grad_c, x.new_tensor(-3.0 * 1.1 * (0.7**2)))
+
+
+def test_supports_invariant_head_rejects_zero_ref_exclude_and_non_fp32() -> None:
+    """Invariant CUDA training head checks zero reference, exclusions and tensor dtype."""
+    import copy
+
+    from deepmd.execution.heads.dpa4_ener import (
+        SeZMEnergyFittingNet,
+    )
+    from deepmd.execution.heads.ener_fitting import (
+        EnergyFittingNet,
+    )
+    from deepmd.execution.programs.gpu.nv.step import (
+        supports_invariant_head,
+    )
+
+    mlp_ok = EnergyFittingNet(
+        ntypes=2,
+        dim_descrpt=8,
+        neuron=[8, 8],
+        precision="float32",
+        mixed_types=True,
+        resnet_dt=False,
+    )
+    assert supports_invariant_head(mlp_ok, gated=False)
+    mlp_atom_ener = EnergyFittingNet(
+        ntypes=2,
+        dim_descrpt=8,
+        neuron=[8, 8],
+        precision="float32",
+        mixed_types=True,
+        resnet_dt=False,
+        atom_ener=[0.0, None],
+    )
+    assert not supports_invariant_head(mlp_atom_ener, gated=False)
+    mlp_case_f64 = EnergyFittingNet(
+        ntypes=2,
+        dim_descrpt=8,
+        neuron=[8, 8],
+        precision="float32",
+        mixed_types=True,
+        resnet_dt=False,
+        dim_case_embd=2,
+    )
+    mlp_case_f64.case_embd.data = mlp_case_f64.case_embd.data.double()
+    assert not supports_invariant_head(mlp_case_f64, gated=False)
+
+    glu_ok = SeZMEnergyFittingNet(
+        ntypes=2, dim_descrpt=8, neuron=[8], precision="float32", mixed_types=True
+    )
+    assert supports_invariant_head(glu_ok, gated=True)
+    glu_atom_ener = SeZMEnergyFittingNet(
+        ntypes=2,
+        dim_descrpt=8,
+        neuron=[8],
+        precision="float32",
+        mixed_types=True,
+        atom_ener=[0.0, None],
+    )
+    assert not supports_invariant_head(glu_atom_ener, gated=True)
+    glu_exclude = SeZMEnergyFittingNet(
+        ntypes=2,
+        dim_descrpt=8,
+        neuron=[8],
+        precision="float32",
+        mixed_types=True,
+        exclude_types=[0],
+    )
+    assert not supports_invariant_head(glu_exclude, gated=True)
+    assert not supports_invariant_head(copy.deepcopy(glu_ok).double(), gated=True)

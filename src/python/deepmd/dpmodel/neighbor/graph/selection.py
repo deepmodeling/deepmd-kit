@@ -335,13 +335,13 @@ def mixed_slots(
 
 def needs_ranked_view(child: Any) -> bool:
     """Whether a child of a selected model consumes local neighbor rows."""
-    return not child.requires_complete_frames() or child.uses_neighbor_slots
+    return not child.requires_complete_frames() or child.uses_ranked_neighbors()
 
 
-def supports_ranked_graph(children: Iterable[Any]) -> bool:
+def supports_ranked_neighbors(children: Iterable[Any]) -> bool:
     """Require at least one local component and ranked support in every such component."""
     local = [child for child in children if needs_ranked_view(child)]
-    return bool(local) and all(child.supports_ranked_graph() for child in local)
+    return bool(local) and all(child.supports_ranked_neighbors() for child in local)
 
 
 def ranked_edge_precision(children: Iterable[Any]) -> str | None:
@@ -410,6 +410,27 @@ def ranked_graph_view(
     precision: str | None,
     rcut: float | None = None,
     prefix: bool = True,
+    views: dict | None = None,
+) -> NeighborGraph:
+    """Share selected physical edges across children of a ranked graph.
+
+    The optional cache belongs to one parent graph evaluation. Precision
+    changes the endpoint subtraction, leaving the selected rows, cutoff
+    and physical displacements unchanged.
+    """
+    if views is None:
+        views = {}
+    key = (limit, prefix, rcut)
+    if key not in views:
+        views[key] = {None: _ranked_selection(graph, limit, prefix, rcut)}
+    selected = views[key]
+    if precision not in selected:
+        selected[precision] = _ranked_endpoints(selected[None], precision)
+    return selected[precision]
+
+
+def _ranked_selection(
+    graph: NeighborGraph, limit: int, prefix: bool, rcut: float | None
 ) -> NeighborGraph:
     """Restrict an ordered parent selection before a child's own exclusions.
 
@@ -438,35 +459,34 @@ def ranked_graph_view(
     elif order is not None:
         graph = ordered_edge_view(graph, order)
     selection = graph.selection
-    vector = graph.edge_vec
-    physical = selection.displacements
     if rcut is not None:
+        physical = selection.displacements
         distance = xp.linalg.vector_norm(
-            vector if physical is None else physical, axis=-1
+            graph.edge_vec if physical is None else physical, axis=-1
         )
         graph = graph.mask_edges(distance <= rcut)
-    sources = selection.sources
-    if precision is not None:
-        dtype = get_xp_precision(xp, precision)
-        if vector.dtype != dtype:
-            if sources is None:
-                raise ValueError(
-                    "Mixed endpoint precision requires the selected images."
-                )
-            centers = xp_take_rows(selection.centers, graph.edge_index[1, :])
-            physical = vector
-            vector = xp.astype(sources, dtype) - xp.astype(centers, dtype)
-        sources = None
+    return replace(
+        graph, selection=replace(selection, limit=limit, preserve_holes=True)
+    )
+
+
+def _ranked_endpoints(graph: NeighborGraph, precision: str) -> NeighborGraph:
+    """Subtract selected endpoint coordinates at one child's precision."""
+    selection = graph.selection
+    vector = graph.edge_vec
+    xp = array_api_compat.array_namespace(vector)
+    dtype = get_xp_precision(xp, precision)
+    if vector.dtype == dtype:
+        if selection.sources is None:
+            return graph
+        return replace(graph, selection=replace(selection, sources=None))
+    if selection.sources is None:
+        raise ValueError("Mixed endpoint precision requires the selected images.")
+    centers = xp_take_rows(selection.centers, graph.edge_index[1, :])
     return replace(
         graph,
-        edge_vec=vector,
-        selection=replace(
-            selection,
-            limit=limit,
-            displacements=physical,
-            preserve_holes=True,
-            sources=sources,
-        ),
+        edge_vec=xp.astype(selection.sources, dtype) - xp.astype(centers, dtype),
+        selection=replace(selection, displacements=vector, sources=None),
     )
 
 

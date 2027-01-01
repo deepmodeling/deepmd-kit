@@ -7,6 +7,7 @@ from pathlib import (
 )
 
 import numpy as np
+import pytest
 
 from deepmd.cli.main import (
     main,
@@ -169,6 +170,7 @@ class TestDPModelCompression(unittest.TestCase):
                     graph_value, expected[0], rtol=0.0, atol=1e-10
                 )
 
+    @pytest.mark.usefixtures("isolated_logging")
     def test_dpmodel_compress_entrypoint(self) -> None:
         model_data = {
             "type": "standard",

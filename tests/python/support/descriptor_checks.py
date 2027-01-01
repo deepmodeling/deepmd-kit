@@ -65,10 +65,15 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
         """Restore the complete prediction and keep statistics keyed by element."""
         rng = np.random.default_rng(GLOBAL_SEED)
         original = self._randomize_statistics(self.module, rng)
-        features = self.assert_round_trip(
+        outputs = self.assert_round_trip(
             self.coord_ext, self.atype_ext, self.nlist, mapping=self.mapping
-        )[0]
-        np.testing.assert_allclose(features[0, self.perm[: self.nloc]], features[1])
+        )
+        # Scalar features and rotation matrices both follow the center atom.
+        for features in outputs[:2]:
+            if features is not None:
+                np.testing.assert_allclose(
+                    features[0, self.perm[: self.nloc]], features[1]
+                )
         if self._can_change_types():
             elements = ["H", "C", "N", "O"]
             donor = self.module_class(

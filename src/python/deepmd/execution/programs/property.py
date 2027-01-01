@@ -10,8 +10,6 @@ from typing import (
     NamedTuple,
 )
 
-import torch
-
 from deepmd.dpmodel.atomic_model.geometry import (
     extend_graph_aparam,
 )
@@ -22,14 +20,18 @@ from deepmd.dpmodel.neighbor.graph import (
     frame_id_from_n_node,
 )
 from deepmd.execution.programs.compiler import (
-    compile_lower,
-    input_dtypes,
+    StateSlot,
+    TensorProgram,
+    bind_state,
+    slot_values,
 )
 from deepmd.execution.programs.samples import (
     next_safe_prime,
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
@@ -91,26 +93,9 @@ def _readout(
             n_node,
             node_capacity=atype.shape[0],
         )
-    if not fields.atomic:
+    if not fields.atomic and name in result:
         result.pop(name)
     return result
-
-
-class _Readout(torch.nn.Module):
-    """Expose only the fitting and statistics to a functional trace."""
-
-    def __init__(
-        self, learned: torch.nn.Module, request: frozenset[str] | None
-    ) -> None:
-        super().__init__()
-        self.learned = learned
-        self.request = request
-
-    def forward(
-        self,
-        inputs: _Inputs,
-    ) -> dict[str, torch.Tensor]:
-        return _readout(self.learned, inputs, self.request)
 
 
 def _compiled_readout(
@@ -120,37 +105,37 @@ def _compiled_readout(
     request: frozenset[str] | None,
 ) -> dict[str, torch.Tensor]:
     """Bind current branch parameters and statistics to the cached computation."""
-    fitting, _ = compiler.readout_state(learned.fitting_net)
-    state = {f"learned.fitting_net.{name}": value for name, value in fitting.items()}
-    state["learned.out_bias"] = learned.out_bias
-    state["learned.out_std"] = learned.out_std
-    key = request, input_dtypes(*inputs)
+    fitting_slots, _ = compiler.readout_slots(learned.fitting_net)
+    slots = (
+        *fitting_slots,
+        StateSlot("out_bias", learned._buffers, "out_bias"),
+        StateSlot("out_std", learned._buffers, "out_std"),
+    )
+    state = slot_values(slots)
 
-    def trace() -> torch.nn.Module:
-        region = _Readout(learned, request)
-        names = tuple(state)
-
+    def trace() -> TensorProgram:
         def head(*args: torch.Tensor | None) -> dict[str, torch.Tensor]:
-            values = _Inputs(*args[: len(inputs)])
-            weights = dict(zip(names, args[len(inputs) :], strict=True))
-            return torch.func.functional_call(
-                region, weights, (values,), tie_weights=False
-            )
+            values = _Inputs(*args[: len(_Inputs._fields)])
+            with bind_state(slots, args[len(_Inputs._fields) :]):
+                return _readout(learned, values, request)
 
-        forbidden = {d for tensor in state.values() for d in tensor.shape}
+        forbidden = {d for tensor in state for d in tensor.shape if d > 1}
+        forbidden.update(
+            d for x in inputs if x is not None for d in x.shape[1:] if d > 1
+        )
+        ntypes = learned.get_ntypes()
+        if ntypes > 1:
+            forbidden.add(ntypes)
         nf = next_safe_prime(5, forbidden)
         n = next_safe_prime(nf + 1, forbidden)
         sample = tuple(
-            x.new_empty((size, *x.shape[1:]), requires_grad=x.requires_grad)
-            if x is not None
-            else None
+            x.new_zeros((size, *x.shape[1:])) if x is not None else None
             for x, size in zip(inputs, (n, n, n, nf, nf, n), strict=True)
         )
-        return compile_lower(
+        return TensorProgram(
             head,
-            (*sample, *state.values()),
-            device=inputs.descriptor.device,
-            training=True,
+            (*sample, *state),
+            joint=True,
         )
 
-    return compiler.run(key, trace, *inputs, *state.values())
+    return compiler.run((request,), trace, *inputs, *state)

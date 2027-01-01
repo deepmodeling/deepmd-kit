@@ -212,6 +212,11 @@ class TestDescrptDPA4:
         ("options", "field"),
         [
             ({"n_blocks": -1}, "n_blocks"),
+            ({"grid_branch": [0, 1.9, -0.3]}, "grid_branch"),
+            ({"readout_layers": 1.8}, "readout_layers"),
+            ({"l_schedule": [1.9]}, "l_schedule"),
+            ({"mlp_bias": "False"}, "mlp_bias"),
+            ({"type_map": ["H", "O"], "contact_clamp": 0.75}, "type_map"),
             ({"eps": 0.0}, "eps"),
             ({"eps": np.inf}, "eps"),
             ({"eps": 1e-30, "precision": "float32"}, "eps"),

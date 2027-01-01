@@ -3,6 +3,7 @@
 
 from typing import (
     Any,
+    Self,
 )
 
 import torch
@@ -50,6 +51,12 @@ class BaseModel(BaseModelDP, registry=BaseModelDP):
 
     _descriptor_base = BaseDescriptor
     _fitting_base = BaseFitting
+
+    @classmethod
+    @torch.inference_mode(False)
+    def deserialize(cls, data: dict) -> Self:
+        """Restore tensors usable by the force and virial autograd graph."""
+        return super().deserialize(data)
 
     @staticmethod
     def _validate_plugin(cls: type) -> None:
@@ -101,7 +108,12 @@ class DPModel(DPModelBase, TorchModel, BaseModel):
         *,
         request: frozenset[str] | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Return flat atomic and per-frame predictions for a frame-major batch."""
+        """Return flat atomic and per-frame predictions for a frame-major batch.
+
+        Ragged inputs accept real atoms only (``atype >= 0``) and nonnegative
+        frame counts in ``n_node`` summing to the flat atom count. Empty frames
+        are allowed.
+        """
         result = internal_graph_output(
             self,
             coord,

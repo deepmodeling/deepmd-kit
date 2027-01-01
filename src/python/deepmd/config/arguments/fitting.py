@@ -26,6 +26,9 @@ from deepmd.dpmodel.fitting import (
     SeZMEnergyFittingNet,
     UniMolPretrainFitting,
 )
+from deepmd.dpmodel.fitting.general_fitting import (
+    valid_hidden_widths,
+)
 from deepmd.dpmodel.fitting.invar_fitting import (
     valid_output_width,
 )
@@ -82,8 +85,10 @@ fitting_args_plugin = ArgsPlugin()
 _ACTIVATION = (
     f"Activation of each hidden layer. Supported values are {ACTIVATION_CHOICES}"
 )
-_PRECISION = f"Parameter precision. Supported values are {PRECISION_CHOICES}"
-_NEURON = "Widths of the hidden layers. Equal widths allow a skip connection."
+_PRECISION = (
+    f"Parameter precision. Supported values are {PRECISION_CHOICES} "
+    "The value ``default`` follows the interface precision."
+)
 _RESNET_DT = "Use a trainable step size for skip connections."
 _TRAINABLE = (
     "A boolean controls the whole network. A list controls the hidden layers "
@@ -97,7 +102,7 @@ _SEED = "Parameter initialization seed."
 
 
 def _conditioning(
-    field: Callable[..., Argument], *, atomic: bool = True, frame_default: bool = True
+    field: Callable[..., Argument], *, atomic: bool = True
 ) -> list[Argument]:
     """Declare the frame, atom and task inputs accepted by a fitting."""
     inputs = [
@@ -109,14 +114,17 @@ def _conditioning(
                 "numb_aparam", int, doc="Number of parameters per atom in `aparam.npy`."
             )
         )
-    if frame_default:
-        inputs.append(
-            field(
-                "default_fparam",
-                list[float],
-                doc="Frame parameters to use when a system has no `fparam.npy`.",
-            )
+    inputs.append(
+        field(
+            "default_fparam",
+            list[float],
+            doc=(
+                "Defaults for systems without ``fparam.npy``. Supply one value per "
+                "frame parameter in file column order. Each value must be finite "
+                "in the precision of every network that uses it."
+            ),
         )
+    )
     inputs.append(
         field(
             "dim_case_embd",
@@ -127,14 +135,22 @@ def _conditioning(
     return inputs
 
 
-def _widths(
-    field: Callable[..., Argument], kind: str, default: list[int] | None = None
+def fitting_widths(
+    kind: str, field: Callable[..., Argument] = Argument, **options: object
 ) -> Argument:
-    aliases = [FITTING_FIELD_ALIASES[kind]["neuron"]]
-    if default is None:
-        return field("neuron", list[int], alias=aliases, doc=_NEURON)
-    return Argument(
-        "neuron", list[int], optional=True, default=default, alias=aliases, doc=_NEURON
+    """Declare ordinary fitting layers, including the latent charge readout."""
+    alias = FITTING_FIELD_ALIASES.get(kind, {}).get("neuron")
+    return field(
+        "neuron",
+        list[int],
+        alias=[alias] if alias else (),
+        extra_check=valid_hidden_widths,
+        extra_check_errmsg="each hidden width must be a positive integer",
+        doc=(
+            "Positive hidden layer widths. Equal widths allow a skip connection. "
+            "Use an empty list for a linear readout."
+        ),
+        **options,
     )
 
 
@@ -185,7 +201,7 @@ def fitting_density() -> list[Argument]:
     field = component_field(InvarFitting)
     return [
         *_conditioning(field, atomic=False),
-        _widths(field, "density", [120, 120, 120]),
+        fitting_widths("density", optional=True, default=[120, 120, 120]),
         field("activation_function", str, doc=_ACTIVATION),
         _precision(),
         field("resnet_dt", bool, doc=_RESNET_DT),
@@ -199,7 +215,7 @@ def fitting_ener() -> list[Argument]:
     field = component_field(EnergyFittingNet)
     return [
         *_conditioning(field),
-        _widths(field, "ener"),
+        fitting_widths("ener", field),
         field("activation_function", str, doc=_ACTIVATION),
         _precision(),
         field("resnet_dt", bool, doc=_RESNET_DT),
@@ -228,10 +244,13 @@ def fitting_sezm_ener() -> list[Argument]:
             optional=True,
             default=[0],
             alias=[FITTING_FIELD_ALIASES["dpa4_ener"]["neuron"]],
+            extra_check=lambda widths: valid_hidden_widths(widths, allow_auto=True),
+            extra_check_errmsg="each hidden width must be a non-negative integer",
             doc=(
-                "A zero entry sets the hidden width to 8/3 of the fitting input "
-                "width, rounded up to a multiple of 32. The input includes "
-                "concatenated frame parameters, atomic parameters and task embeddings."
+                "Supply nonnegative hidden layer widths or an empty list for a linear "
+                "readout. A zero sets that width to 8/3 of the fitting input width, "
+                "rounded up to a multiple of 32. The input includes concatenated "
+                "frame parameters, atomic parameters and task embeddings."
             ),
         ),
         field("activation_function", str, doc=_ACTIVATION),
@@ -267,7 +286,7 @@ def fitting_dos() -> list[Argument]:
     field = component_field(DOSFittingNet)
     return [
         *_conditioning(field),
-        field("neuron", list[int], doc=_NEURON),
+        fitting_widths("dos", field),
         field("activation_function", str, doc=_ACTIVATION),
         field("precision", str, doc=_PRECISION),
         field("resnet_dt", bool, doc=_RESNET_DT),
@@ -290,8 +309,8 @@ def fitting_dos() -> list[Argument]:
 def fitting_population() -> list[Argument]:
     field = component_field(InvarFitting)
     return [
-        *_conditioning(field, frame_default=False),
-        _widths(field, "population", [128, 128, 128]),
+        *_conditioning(field),
+        fitting_widths("population", optional=True, default=[128, 128, 128]),
         field("activation_function", str, doc=_ACTIVATION),
         field("resnet_dt", bool, doc=_RESNET_DT),
         _precision(),
@@ -308,7 +327,7 @@ def fitting_property() -> list[Argument]:
     field = component_field(PropertyFittingNet)
     return [
         *_conditioning(field),
-        _widths(field, "property", [120, 120, 120]),
+        fitting_widths("property", optional=True, default=[120, 120, 120]),
         field("activation_function", str, doc=_ACTIVATION),
         field("resnet_dt", bool, doc=_RESNET_DT),
         _precision(),
@@ -344,10 +363,11 @@ def fitting_polar() -> list[Argument]:
     field = component_field(PolarFitting)
     return [
         *_conditioning(field),
-        _widths(field, "polar"),
+        fitting_widths("polar", field),
         field("activation_function", str, doc=_ACTIVATION),
         field("resnet_dt", bool, doc=_RESNET_DT),
         _precision(),
+        _trainable(),
         field(
             "fit_diag",
             bool,
@@ -370,10 +390,11 @@ def fitting_dipole() -> list[Argument]:
     field = component_field(DipoleFitting)
     return [
         *_conditioning(field),
-        _widths(field, "dipole"),
+        fitting_widths("dipole", field),
         field("activation_function", str, doc=_ACTIVATION),
         field("resnet_dt", bool, doc=_RESNET_DT),
         _precision(),
+        _trainable(),
         _seed(),
     ]
 

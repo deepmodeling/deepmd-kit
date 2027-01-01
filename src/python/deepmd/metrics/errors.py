@@ -16,6 +16,7 @@ import array_api_compat
 import numpy as np
 
 from deepmd.metrics.reduction import (
+    MetricTotal,
     has_labels,
     label_frames,
 )
@@ -25,12 +26,6 @@ if TYPE_CHECKING:
         Callable,
         Mapping,
     )
-
-
-def metric_family_label(family: str, *, symm_virial: bool = False) -> str:
-    """Return the display label of an energy-type metric family."""
-    label = family.upper()
-    return f"SYMM_{label}" if symm_virial and family in {"v", "s"} else label
 
 
 @dataclass(frozen=True)
@@ -49,11 +44,11 @@ class ErrorStat:
     def rmse(self) -> float:
         return (self.squared / self.weight) ** 0.5 if self.weight else float("nan")
 
-    def totals(self, mae_key: str, rmse_key: str) -> dict[str, tuple[float, float]]:
+    def totals(self, mae_key: str, rmse_key: str) -> dict[str, MetricTotal]:
         """Return additive contributions for streaming and distributed reduction."""
         return {
-            mae_key: (self.absolute, self.weight),
-            rmse_key: (self.squared, self.weight),
+            mae_key: MetricTotal(self.absolute, self.weight, "mean"),
+            rmse_key: MetricTotal(self.squared, self.weight, "rms"),
         }
 
 
@@ -133,7 +128,7 @@ def compute_energy_type_metrics(
     detail: Callable[[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None], None]
     | None = None,
     energy_counts: np.ndarray | None = None,
-) -> dict[str, tuple[float, float]]:
+) -> dict[str, MetricTotal]:
     """Compare named energy outputs for validation and dataset testing.
 
     Each quantity contributes an absolute sum, a squared sum and its own
@@ -144,7 +139,7 @@ def compute_energy_type_metrics(
     shape = real.shape
     nframes, natoms = shape
     counts = real.sum(axis=1)
-    errors: dict[str, tuple[float, float]] = {}
+    errors: dict[str, MetricTotal] = {}
 
     def record(
         name: str,
@@ -283,238 +278,6 @@ def compute_energy_type_metrics(
     return errors
 
 
-@dataclass(frozen=True)
-class MetricFamily:
-    """One quantity a full validation profile reports, as MAE and RMSE.
-
-    Families sharing a loss prefactor pair are alternative presentations of the
-    same trained quantity, such as the second-rank response reported either as
-    stress or as per-atom virial. The log table shows exactly one of them.
-
-    Attributes
-    ----------
-    observable : str
-        Field of the shared energy evaluation result.
-    token : str
-        Family identifier used in ``validation_metric``, such as ``"e"``.
-    mae_key : str
-        Internal metric key carrying the mean absolute error.
-    rmse_key : str
-        Internal metric key carrying the root mean square error.
-    unit : tuple[str, float]
-        Display unit and the factor converting an internal value into it.
-    prefactors : tuple[str, str]
-        Both weights must be nonzero to select this family for checkpoint ranking.
-    """
-
-    observable: str
-    token: str
-    mae_key: str
-    rmse_key: str
-    unit: tuple[str, float]
-    prefactors: tuple[str, str]
-
-    def metrics(self) -> tuple[tuple[str, str], ...]:
-        """Return the ``(kind, metric_key)`` pairs this family contributes."""
-        return (("mae", self.mae_key), ("rmse", self.rmse_key))
-
-
-@dataclass(frozen=True)
-class ValidationColumn:
-    """One validation metric and the conversion to its display unit."""
-
-    key: str
-    label: str
-    kind: str
-    unit: str
-    scale: float
-
-
-@dataclass(frozen=True)
-class FullValidationMetricProfile:
-    """Quantities reported for energy or spin-energy validation.
-
-    Families appear in table order. When several families share the same
-    loss prefactors, the selected metric determines which one is shown.
-    Otherwise the first family is displayed.
-    """
-
-    name: str
-    families: tuple[MetricFamily, ...]
-    needs_spin: bool
-
-    def compute_system_metrics(
-        self,
-        prediction: dict[str, np.ndarray],
-        test_data: dict[str, np.ndarray],
-        has_pbc: bool,
-        *,
-        symm_virial: bool = False,
-        energy_counts: np.ndarray | None = None,
-    ) -> dict[str, tuple[float, float]]:
-        """Return the validation sums for a batch with its observed counts."""
-        metric_keys = {
-            family.observable: (family.mae_key, family.rmse_key)
-            for family in self.families
-        }
-        return compute_energy_type_metrics(
-            prediction,
-            test_data,
-            has_pbc,
-            metric_keys=metric_keys,
-            symm_virial=symm_virial,
-            energy_counts=energy_counts,
-        )
-
-    @property
-    def metric_key_map(self) -> dict[str, str]:
-        """Map a normalized metric token to its internal metric key."""
-        return {
-            f"{family.token}:{kind}": key
-            for family in self.families
-            for kind, key in family.metrics()
-        }
-
-    def resolve_metric(self, metric: str) -> str:
-        """Validate a ranking metric and return its normalized token."""
-        token = normalize_full_validation_metric(metric)
-        available = self.metric_key_map
-        if token not in available:
-            choices = ", ".join(item.upper() for item in available)
-            raise ValueError(
-                "validating.validation_metric must be one of "
-                f"{choices} for {self.name} training, got {metric!r}."
-            )
-        return token
-
-    @property
-    def prefactor_by_metric(self) -> dict[str, tuple[str, str]]:
-        """Map a normalized metric token to its loss prefactor keys."""
-        return {
-            f"{family.token}:{kind}": family.prefactors
-            for family in self.families
-            for kind, _ in family.metrics()
-        }
-
-    def columns(
-        self, metric: str, *, symm_virial: bool = False
-    ) -> tuple[ValidationColumn, ...]:
-        """Return the ordered columns for a normalized validation metric."""
-        selected = metric.split(":")[0]
-        shown: dict[tuple[str, str], MetricFamily] = {}
-        for family in self.families:
-            if family.prefactors not in shown or family.token == selected:
-                shown[family.prefactors] = family
-        return tuple(
-            ValidationColumn(
-                key=key,
-                label=metric_family_label(family.token, symm_virial=symm_virial),
-                kind=kind.upper(),
-                unit=family.unit[0],
-                scale=family.unit[1],
-            )
-            for family in shown.values()
-            for kind, key in family.metrics()
-        )
-
-    @staticmethod
-    def log_header_note(columns: tuple[ValidationColumn, ...]) -> str:
-        """Explain each quantity in the table once, in column order."""
-        labels = dict.fromkeys(column.label for column in columns)
-        return "# " + " ".join(_LEGEND[label] for label in labels) + "\n"
-
-
-_LEGEND = {
-    "E": "E is the energy per included atom.",
-    "F": "F uses force components on real atoms.",
-    "FR": "FR uses real-space force components on real atoms.",
-    "FM": "FM uses magnetic force components on magnetic atoms.",
-    "S": "S is the negative virial divided by cell volume.",
-    "V": "V is the virial per real atom.",
-    "SYMM_S": "SYMM_S is the negative symmetric part of the virial divided by cell volume.",
-    "SYMM_V": "SYMM_V is the symmetric part of the virial per real atom.",
-}
-
-#: Per-atom energy, reported by every profile.
-_ENERGY_FAMILY = MetricFamily(
-    observable="energy_per_atom",
-    token="e",
-    mae_key="mae_e_per_atom",
-    rmse_key="rmse_e_per_atom",
-    unit=("meV/atom", 1000.0),
-    prefactors=("start_pref_e", "limit_pref_e"),
-)
-#: The second-rank response as stress, the default presentation. Declared
-#: ahead of the per-atom virial so the table shows stress unless
-#: ``validation_metric`` selects the virial instead.
-_STRESS_FAMILY = MetricFamily(
-    observable="stress",
-    token="s",
-    mae_key="mae_s",
-    rmse_key="rmse_s",
-    unit=("meV/Å³", 1000.0),
-    prefactors=("start_pref_v", "limit_pref_v"),
-)
-#: The second-rank response as virial normalized by the atom count.
-_VIRIAL_FAMILY = MetricFamily(
-    observable="virial_per_atom",
-    token="v",
-    mae_key="mae_v_per_atom",
-    rmse_key="rmse_v_per_atom",
-    unit=("meV/atom", 1000.0),
-    prefactors=("start_pref_v", "limit_pref_v"),
-)
-
-ENERGY_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
-    name="energy",
-    families=(
-        _ENERGY_FAMILY,
-        MetricFamily(
-            observable="force",
-            token="f",
-            mae_key="mae_f",
-            rmse_key="rmse_f",
-            unit=("meV/Å", 1000.0),
-            prefactors=("start_pref_f", "limit_pref_f"),
-        ),
-        _STRESS_FAMILY,
-        _VIRIAL_FAMILY,
-    ),
-    needs_spin=False,
-)
-
-SPIN_FULL_VALIDATION_PROFILE = FullValidationMetricProfile(
-    name="spin",
-    families=(
-        _ENERGY_FAMILY,
-        MetricFamily(
-            observable="force",
-            token="fr",
-            mae_key="mae_fr",
-            rmse_key="rmse_fr",
-            unit=("meV/Å", 1000.0),
-            prefactors=("start_pref_fr", "limit_pref_fr"),
-        ),
-        MetricFamily(
-            observable="force_magnetic",
-            token="fm",
-            mae_key="mae_fm",
-            rmse_key="rmse_fm",
-            unit=("meV/μB", 1000.0),
-            prefactors=("start_pref_fm", "limit_pref_fm"),
-        ),
-        _STRESS_FAMILY,
-        _VIRIAL_FAMILY,
-    ),
-    needs_spin=True,
-)
-
-FULL_VALIDATION_PROFILES: dict[str, FullValidationMetricProfile] = {
-    ENERGY_FULL_VALIDATION_PROFILE.name: ENERGY_FULL_VALIDATION_PROFILE,
-    SPIN_FULL_VALIDATION_PROFILE.name: SPIN_FULL_VALIDATION_PROFILE,
-}
-
-
 def symmetrize_virial(value: Any) -> Any:
     """Return the symmetric virial, preserving its shape, dtype and device.
 
@@ -524,8 +287,3 @@ def symmetrize_virial(value: Any) -> Any:
     xp = array_api_compat.array_namespace(value)
     tensor = xp.reshape(value, (-1, 3, 3))
     return xp.reshape(0.5 * (tensor + xp.matrix_transpose(tensor)), value.shape)
-
-
-def normalize_full_validation_metric(metric: str) -> str:
-    """Normalize the full validation metric string."""
-    return metric.strip().lower()

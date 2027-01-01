@@ -141,6 +141,30 @@ def test_descriptor_requires_configured_weights(key: str, reason: str) -> None:
         DescrptDPA4.deserialize(data)
 
 
+@pytest.mark.parametrize(
+    ("key", "shape"),
+    [
+        ("film_scale_strength_log", (16,)),
+        ("env_seed_embedding.rbf_proj_layer1.matrix", (1, 32)),
+        ("radial_embedding.net.0.matrix", (1, 16)),
+        ("blocks.0.adam_ffn_layer_scales.0", (1,)),
+        ("blocks.0.so2_conv.so2_linears.0.weight_m.0", (64, 32)),
+        ("blocks.0.so2_conv.adamw_attn_logit_w", (1, 1, 1)),
+        ("blocks.0.so2_conv.node_wise_grid_product.frame_expand.weight", (3, 1, 48)),
+    ],
+)
+def test_descriptor_rejects_inconsistent_weight_shapes(
+    key: str, shape: tuple[int, ...]
+) -> None:
+    """Broadcasting and reshaping must not redefine a configured projection."""
+    data = make_descriptor(
+        n_atten_head=1, layer_scale=True, node_wise_so3=True
+    ).serialize()
+    data["@variables"][key] = np.zeros(shape)
+    with pytest.raises(ValueError, match="must have shape"):
+        DescrptDPA4.deserialize(data)
+
+
 def test_model_roundtrip_keeps_the_schedule() -> None:
     """Check the FFN schedule from normalized input through the restored model."""
     model_config = dpa4_model_config()

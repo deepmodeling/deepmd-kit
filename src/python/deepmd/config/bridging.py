@@ -24,6 +24,7 @@ import warnings
 from deepmd.components import (
     DPA4_DESCRIPTOR_TYPES,
     DPA4_TYPES,
+    model_components,
 )
 from deepmd.config.model import (
     TASK_OPTIONS,
@@ -44,6 +45,9 @@ from deepmd.dpmodel.neighbor.short_range import (
     DEFAULT_CLAMP,
     DEFAULT_SUPPORT,
     DEFAULT_TRUNCATION,
+    clamp_fraction,
+    contact_support,
+    truncation_fraction,
 )
 
 # Contact settings are consumed by the expansion itself.
@@ -81,8 +85,17 @@ def route_canonical_learned_options(composition: dict, learned: dict) -> None:
             )
 
 
+def _check_contact_descriptor(data: dict) -> None:
+    _, descriptor = model_components(data)
+    if descriptor is None or descriptor.get("type") not in DPA4_DESCRIPTOR_TYPES:
+        raise NotImplementedError(
+            "Analytical bridging requires a DPA4/SeZM or DPA4C descriptor."
+        )
+
+
 def concise_bridging_options(data: dict) -> dict:
-    """Strip the bridging prefix and apply the analytical term's defaults."""
+    """Check a shorthand bridge and resolve its contact settings."""
+    _check_contact_descriptor(data)
     return resolve_bridging_options(
         {
             key.removeprefix("bridging_"): data[key]
@@ -166,16 +179,12 @@ def expand_bridging_method(
         If ``bridging_method`` is set on a model type that does not
         support it.
     NotImplementedError
-        If a property bridge is requested on a descriptor outside the
+        If a bridge is requested on a descriptor outside the
         DPA4/SeZM or DPA4C family.
     """
     if not has_bridging(data):
         return data
     method = str(data["bridging_method"])
-    if method.upper() not in InnerPotential.SUPPORTED_MODES:
-        raise ValueError(
-            f"Unknown bridging_method {method!r}. Choose from {InnerPotential.SUPPORTED_MODES}."
-        )
     model_type = str(data.get("type", "standard"))
     if model_type.lower() not in ("standard", *DPA4_TYPES):
         raise ValueError(
@@ -189,16 +198,7 @@ def expand_bridging_method(
     data = copy.deepcopy(data)
     options = concise_bridging_options(data)
     if output == "property":
-        descriptor = data.get("descriptor")
-        if descriptor is None and model_type in DPA4_TYPES:
-            descriptor = {}
-        if isinstance(descriptor, dict):
-            default_descriptor = "dpa4" if model_type in DPA4_TYPES else None
-            if descriptor.get("type", default_descriptor) not in DPA4_DESCRIPTOR_TYPES:
-                raise NotImplementedError(
-                    "Analytical bridging requires a DPA4/SeZM or DPA4C descriptor."
-                )
-            data["descriptor"] = contact_descriptor(descriptor, options)
+        data["descriptor"] = contact_descriptor(data.get("descriptor", {}), options)
         return {
             key: value for key, value in data.items() if key not in BRIDGING_OPTIONS
         }
@@ -230,11 +230,19 @@ def expand_bridging_method(
 
 def resolve_bridging_options(inner_cfg: dict) -> dict:
     """Fill omitted contact settings while preserving an explicit null clamp."""
+    method = inner_cfg.get("mode", inner_cfg.get("method"))
+    if method is not None and str(method).upper() not in InnerPotential.SUPPORTED_MODES:
+        field = "inner_potential.mode" if "mode" in inner_cfg else "bridging_method"
+        raise ValueError(
+            f"Unknown {field} {method!r}. Choose from {InnerPotential.SUPPORTED_MODES}."
+        )
     clamp = inner_cfg.get("clamp", DEFAULT_CLAMP)
     return {
-        "truncation": float(inner_cfg.get("truncation", DEFAULT_TRUNCATION)),
-        "clamp": None if clamp is None else float(clamp),
-        "support": int(inner_cfg.get("support", DEFAULT_SUPPORT)),
+        "truncation": truncation_fraction(
+            inner_cfg.get("truncation", DEFAULT_TRUNCATION)
+        ),
+        "clamp": None if clamp is None else clamp_fraction(clamp),
+        "support": contact_support(inner_cfg.get("support", DEFAULT_SUPPORT)),
     }
 
 
@@ -268,12 +276,7 @@ def bridge_index(data: dict) -> int | None:
             "A bridged linear_ener composition requires each child's type_map "
             "to match the composition type_map."
         )
-    descriptor = learned["descriptor"]
-    default_descriptor = "dpa4" if learned.get("type") in DPA4_TYPES else None
-    if descriptor.get("type", default_descriptor) not in DPA4_DESCRIPTOR_TYPES:
-        raise NotImplementedError(
-            "Analytical bridging requires a DPA4/SeZM or DPA4C descriptor."
-        )
+    _check_contact_descriptor(learned)
     return index
 
 

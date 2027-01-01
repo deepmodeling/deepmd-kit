@@ -22,7 +22,6 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.neighbor.graph.builder import (
     ImageEdges,
-    finalize_ranked_graph,
     ranked_image_graph,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
@@ -118,7 +117,7 @@ def make_neighbor_list(
     if method == "auto":
         if is_vesin_torch_available(device) or is_nv_available(device):
             return AdaptiveNeighborList(skin=skin, search=search)
-        return None
+        return DefaultNeighborList()
     if method == "vesin":
         require_vesin_available(device)
         return VesinNeighborList(skin=skin, search=search)
@@ -141,6 +140,7 @@ def build_ranked_graph(
     sort_neighbors: bool,
     mixed_types: bool = True,
     neighbor_list: NeighborList | ImageEdges | None = None,
+    with_csr: bool = False,
 ) -> NeighborGraph:
     """Select the bounded neighborhood and bind its differentiable geometry.
 
@@ -156,7 +156,7 @@ def build_ranked_graph(
     if type(neighbor_list) is AdaptiveNeighborList:
         neighbor_list = neighbor_list.resolve(coords, atype)
     if neighbor_list is None or type(neighbor_list) is DefaultNeighborList:
-        graph = build_bounded_graph(
+        return build_bounded_graph(
             coords,
             atype,
             box,
@@ -165,10 +165,9 @@ def build_ranked_graph(
             method="dense" if neighbor_list is None else "auto",
             edge_dtype=edge_dtype,
             coord_dtype=coord_dtype,
+            pair_excl=pair_excl,
             preserve_holes=not sort_neighbors,
-        )
-        return finalize_ranked_graph(
-            graph, atype, pair_excl, sort_neighbors=sort_neighbors
+            with_csr=with_csr,
         )
     if type(neighbor_list) not in (NvNeighborList, VesinNeighborList):
         return build_external_graph(
@@ -183,6 +182,7 @@ def build_ranked_graph(
             coord_dtype=coord_dtype,
             sort_neighbors=sort_neighbors,
             mixed_types=mixed_types,
+            with_csr=with_csr,
         )
     edges = neighbor_list.ranked_edges(coords, atype, box, rcut, sum(sel))
     return ranked_image_graph(
@@ -195,4 +195,5 @@ def build_ranked_graph(
         coord_dtype=coord_dtype,
         sort_neighbors=sort_neighbors,
         mixed_types=mixed_types,
+        with_csr=with_csr,
     )

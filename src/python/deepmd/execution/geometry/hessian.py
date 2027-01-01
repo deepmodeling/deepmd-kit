@@ -2,11 +2,14 @@
 """Cartesian Hessians and their products through all active geometry leaves."""
 
 from collections.abc import (
-    Iterator,
+    Callable,
     Sequence,
 )
 
 import torch
+from torch._subclasses.fake_tensor import (
+    is_fake,
+)
 from torch.fx.experimental.proxy_tensor import (
     get_proxy_mode,
 )
@@ -23,31 +26,6 @@ from deepmd.execution.geometry.topology import (
     active_topology_leaves,
     topology_force_virial,
 )
-
-
-def hessian_directions(
-    slots: torch.Tensor,
-    nloc: int,
-    dtype: torch.dtype,
-    *,
-    block_size: int | None = 32,
-) -> Iterator[torch.Tensor]:
-    """Yield blocks of local Cartesian basis vectors on a flat force axis.
-
-    Independent frames share a direction for each local Cartesian component.
-    A missing slot seeds no force, while all periodic images of a dense node
-    receive its direction. Each block has shape (K, N, 3) where K is
-    at most block_size. A block size of None yields the entire basis.
-    """
-    xyz = torch.arange(3, dtype=torch.int64, device=slots.device)
-    components = slots.reshape(-1, 1) * 3 + xyz
-    width = 3 * nloc
-    block = max(width, 1) if block_size is None else block_size
-    for start in range(0, width, block):
-        rows = torch.arange(
-            start, min(start + block, width), dtype=torch.int64, device=slots.device
-        )
-        yield (rows[:, None, None] == components).to(dtype)
 
 
 def _force_vjp(
@@ -77,7 +55,11 @@ def _force_vjp(
     # so the compiled lower accepts graphs with different cardinalities.
     if directions.shape[0] == 1:
         return tuple(g.reshape(-1, 3) for g in project(directions[0]))
-    if get_proxy_mode() is not None:
+    if (
+        isinstance(directions.shape[0], torch.SymInt)
+        or get_proxy_mode() is not None
+        or is_fake(directions)
+    ):
         rows = [project(direction) for direction in directions.unbind(0)]
         gradients = tuple(torch.stack(parts) for parts in zip(*rows, strict=True))
     else:
@@ -139,26 +121,66 @@ def graph_hessian_products(
     width = 3 * nloc
     if width == 0:
         return force.reshape(-1)[:0].reshape(nf, 0, 0)
-    blocks = [
-        products(directions)
-        for directions in hessian_directions(node_index % nloc, nloc, force.dtype)
-    ]
-    basis = blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=-1)
-    return assemble_hessian(basis, node_index, nf, nloc)
+    return assemble_hessian(
+        products, node_index, nf, nloc, force.dtype, create_graph=create_graph
+    )
 
 
 def assemble_hessian(
-    products: torch.Tensor,
+    project: Callable[[torch.Tensor], torch.Tensor],
     node_index: torch.Tensor,
     nf: int,
     nloc: int,
+    dtype: torch.dtype,
+    *,
+    create_graph: bool,
+    split: bool = True,
+    pad: bool = False,
 ) -> torch.Tensor:
-    """Restore the two local Cartesian axes of a batch of basis products.
+    """Project Cartesian directions and restore force rows and coordinate columns.
 
-    The last axis of products with shape (N, 3, 3 * nloc) enumerates the
-    force components. The first two axes are compact coordinates, so only
-    the coordinate axis needs a scatter. The output has force rows and
-    coordinate columns with shape (nf, 3 * nloc, 3 * nloc).
+    Independent frames share one direction per local force component. Missing
+    slots seed no force. The pullback maps a basis of shape (K, N, 3) to
+    products of shape (N, 3, K) on the same compact coordinate axis. Compaction
+    preserves the input order, so only a shorter axis requires a scatter.
     """
-    padded = expand_node_values(products, node_index, nf * nloc)
-    return padded.reshape(nf, 3 * nloc, 3 * nloc).transpose(-1, -2)
+    width = 3 * nloc
+    block = min(32, width) if split else width
+    xyz = torch.arange(3, dtype=torch.int64, device=node_index.device)
+    components = (node_index % nloc).reshape(-1, 1) * 3 + xyz
+
+    def products(start: int) -> torch.Tensor:
+        # Inductor specializes the vmap batch size. Extra directions in a
+        # padded final block are identically zero and their products unused.
+        end = start + block if pad else min(start + block, width)
+        rows = torch.arange(start, end, dtype=torch.int64, device=node_index.device)
+        directions = (rows[:, None, None] == components).to(dtype)
+        return project(directions)[..., : width - start]
+
+    count = nf * nloc
+    compact = node_index.numel() != count
+    if create_graph or block == width:
+        # Training retains all pullbacks. Concatenation avoids a backward
+        # through repeated writes to the entire Cartesian matrix.
+        result = (
+            products(0)
+            if block == width
+            else torch.cat([products(i) for i in range(0, width, block)], dim=-1)
+        )
+        if compact:
+            result = expand_node_values(result, node_index, count)
+    else:
+        # Evaluation writes each block directly into the output. Its dtype
+        # is the model's output precision, which can differ from the basis.
+        for start in range(0, width, block):
+            values = products(start)
+            if start == 0:
+                shape = (count, 3, width)
+                result = values.new_zeros(shape) if compact else values.new_empty(shape)
+            columns = result[..., start : start + block]
+            if compact:
+                columns.index_copy_(0, node_index, values)
+            else:
+                columns.copy_(values)
+            del values
+    return result.reshape(nf, width, width).transpose(-1, -2)

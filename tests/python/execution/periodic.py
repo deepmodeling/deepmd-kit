@@ -105,9 +105,9 @@ def neighbor_graph(
     distance = torch.cdist(
         points[:owned], points, compute_mode="donot_use_mm_for_euclid_dist"
     )
-    destination, source = torch.nonzero(
-        (distance < cut) & (distance > 1e-8), as_tuple=True
-    )
+    within = distance < cut
+    within.fill_diagonal_(False)
+    destination, source = torch.nonzero(within, as_tuple=True)
     edge_vec = (points[source] - points[destination]).to(torch.float32)
     node_count = points.shape[0]
     if owner is not None:

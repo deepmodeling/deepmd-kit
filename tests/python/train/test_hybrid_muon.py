@@ -23,6 +23,12 @@ import torch.multiprocessing as mp
 from deepmd.execution.kernels.dispatch import (
     triton_available,
 )
+from deepmd.execution.runtime.env import (
+    DEVICE,
+)
+from deepmd.train.update.gradient import (
+    grad_norm_and_scale,
+)
 from deepmd.train.update.hybrid_muon import (
     HybridMuonOptimizer,
 )
@@ -95,6 +101,71 @@ def test_delayed_adam_activation_matches_restart(multiple_tasks: bool) -> None:
         torch.testing.assert_close(resumed_p, params, rtol=0.0, atol=0.0)
 
 
+@pytest.mark.parametrize("multiple_tasks", [False, True])
+def test_large_finite_updates(multiple_tasks: bool) -> None:
+    """Scaling an aligned gradient preserves direction and the Adam first step."""
+    shapes = ((4, 4), (4, 5), (4,), (4,))
+    params = [torch.nn.Parameter(torch.zeros(shape, device=DEVICE)) for shape in shapes]
+    opt = HybridMuonOptimizer(params, lr=_LR, adam_betas=(0.99999996, 0.95))
+    opt.bind_parameters(
+        params, ("muon", "muon", "adam", "adamw"), multiple_tasks=multiple_tasks
+    )
+    for p in params:
+        magnitude = torch.finfo(p.dtype).max if p.ndim == 2 else 5e19
+        p.grad = torch.full_like(p, magnitude)
+    opt.step()
+    for p in params[:2]:
+        assert torch.isfinite(p).all() and (p < 0).all()
+        assert opt.state[p]["magma_score"].item() == pytest.approx(0.55)
+    for p in params[2:]:
+        torch.testing.assert_close(p, torch.full_like(p, -_LR))
+        torch.testing.assert_close(
+            opt.state[p]["exp_avg_sq"], torch.full_like(p, 1.25e38)
+        )
+
+    # The first reversal changes the momentum sign. The smaller second
+    # reversal leaves momentum and gradient opposed.
+    for p in params[2:]:
+        p.grad = None
+    for magnitude, score in ((-torch.finfo(torch.float32).max, 0.595), (1.0, 0.5355)):
+        for p in params[:2]:
+            p.grad.fill_(magnitude)
+        opt.step()
+        for p in params[:2]:
+            assert torch.isfinite(p).all()
+            assert opt.state[p]["magma_score"].item() == pytest.approx(score)
+
+
+def test_half_gradient_clipping_preserves_small_multiplier() -> None:
+    """The multiplier can underflow in FP16 even when its product is normal."""
+    p = torch.nn.Parameter(torch.zeros(2, dtype=torch.float16, device=DEVICE))
+    matrix = torch.nn.Parameter(p.new_zeros(2, 2))
+    for param in (p, matrix):
+        param.grad = torch.full_like(param, 49984)
+    opt = HybridMuonOptimizer([p, matrix], lr=_LR)
+    _, scale = grad_norm_and_scale([p, matrix], 1e-3)
+    opt.set_next_grad_scale(scale)
+    opt.step()
+    torch.testing.assert_close(p, torch.full_like(p, -_LR))
+    expected = (p.grad.float() * scale).half().float() * 0.1
+    torch.testing.assert_close(opt.state[p]["exp_avg"], expected, rtol=1e-5, atol=0)
+    momentum = (matrix.grad.float() * scale).half().float() * 0.05
+    torch.testing.assert_close(
+        opt.state[matrix]["momentum_buffer"], momentum.half(), rtol=0, atol=0
+    )
+
+
+def test_parameter_groups_are_fixed_after_binding() -> None:
+    """Appending a group cannot leave a partial update or an invalid routing."""
+    p = torch.nn.Parameter(torch.ones(2))
+    opt = HybridMuonOptimizer([p], lr=_LR)
+    _step([p], opt, slice(None))
+    with pytest.raises(RuntimeError, match="parameter group"):
+        opt.add_param_group({"params": [torch.nn.Parameter(torch.ones(2))]})
+    _step([p], opt, slice(None))
+    torch.testing.assert_close(p, torch.full_like(p, 1.0 - 2 * _LR))
+
+
 def test_adam_bias_correction_constraints() -> None:
     """Finite gradients require nonzero bias correction in FP32."""
     param = torch.nn.Parameter(torch.ones(2))
@@ -125,6 +196,15 @@ def test_adam_bias_correction_constraints() -> None:
     torch.testing.assert_close(
         opt.state_dict()["state"], state["state"], rtol=0, atol=0
     )
+    for invalid in (float("nan"), 1.1, -0.01, [0.25]):
+        saved = deepcopy(state)
+        saved["param_groups"][0]["bias_correction1"] = torch.tensor(invalid)
+        with pytest.raises(ValueError, match="bias_correction1"):
+            opt.load_state_dict(saved)
+    saved = deepcopy(state)
+    saved["param_groups"][0].update(beta1_pow_device=0.1, beta2_pow_device=0.9)
+    with pytest.raises(ValueError, match="both corrections and powers"):
+        opt.load_state_dict(saved)
     state["state"][0]["bias_correction1"] = torch.tensor(1.0)
     with pytest.raises(ValueError, match="incomplete per-parameter Adam correction"):
         opt.load_state_dict(state)
@@ -158,10 +238,13 @@ def test_fused_matrix_updates_match_strided_gradients(
         for i, shape in enumerate(shapes)
     ]
     control = deepcopy(params)
-    fused = HybridMuonOptimizer(params, lr=_LR, weight_decay=_DECAY)
+    # Frozen matrices keep their optimizer slots but do not determine
+    # the dtype or workspace of the active CUDA update.
+    frozen = torch.nn.Parameter(params[0].detach().double(), requires_grad=False)
+    fused = HybridMuonOptimizer([frozen, *params], lr=_LR, weight_decay=_DECAY)
     reference = HybridMuonOptimizer(control, lr=_LR, weight_decay=_DECAY)
     roles = ("muon", "muon", "muon", "adam", "adamw")
-    fused.bind_parameters(params, roles)
+    fused.bind_parameters([frozen, *params], ("muon", *roles))
     reference.bind_parameters(control, roles)
     generator = torch.Generator(device="cuda").manual_seed(192)
     for _ in range(4):
@@ -177,6 +260,7 @@ def test_fused_matrix_updates_match_strided_gradients(
         for p, q in zip(params, control, strict=True):
             torch.testing.assert_close(fused.state[p], reference.state[q])
     assert cuda_replays
+    assert fused.param_groups[0]["params"][0] is frozen and frozen not in fused.state
 
 
 def test_cuda_graph_delayed_adam_restart_and_hot_skip(

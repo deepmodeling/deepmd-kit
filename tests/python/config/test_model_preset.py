@@ -13,6 +13,7 @@ from deepmd.config.input import (
     normalize,
 )
 from deepmd.config.multi_task import (
+    SharedReference,
     preprocess_shared_params,
 )
 from deepmd.config.presets import (
@@ -48,7 +49,7 @@ def test_explicit_entries_override_and_supplement(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     model = {
-        "preset": "dpa4-nano-v20260911",
+        "preset": "dpa4.5-nano-v20261111",
         "type_map": ["O", "H"],
         "descriptor": {"rcut": 5.0, "seed": 1, "so2_layers": 5},
         "fitting_net": {"seed": 1},
@@ -59,7 +60,7 @@ def test_explicit_entries_override_and_supplement(
         expanded = expand_model_preset(model)
     assert model == original
     assert expand_model_preset(expanded) is expanded
-    preset = get_model_preset("dpa4-nano-v20260911")
+    preset = get_model_preset("dpa4.5-nano-v20261111")
 
     assert "preset" not in expanded
     assert expanded["type"] == "dpa4"
@@ -159,7 +160,7 @@ def test_restart_resolves_presets_from_recorded_tasks(
 
 def test_unknown_or_malformed_preset_raises() -> None:
     with pytest.raises(ValueError, match="Unknown model preset"):
-        expand_model_preset({"preset": "dpa4-huge-v20260911"})
+        expand_model_preset({"preset": "dpa4.5-huge-v20261111"})
     with pytest.raises(ValueError, match="must be a string"):
         expand_model_preset({"preset": 3})
 
@@ -202,7 +203,7 @@ def test_shared_property_and_energy_presets(preset: str, alias: str) -> None:
 
 def test_multi_task_branches_expand_with_shared_references() -> None:
     model = {
-        "preset": "dpa4-mini-v20260911",
+        "preset": "dpa4.5-mini-v20261111",
         "shared_dict": {
             "type_map": ["O", "H"],
             "descriptor": {"type": "dpa4", "rcut": 6.0},
@@ -214,7 +215,7 @@ def test_multi_task_branches_expand_with_shared_references() -> None:
                 "fitting_net": {"seed": 2},
             },
             "water_2": {
-                "preset": "dpa4-neo-v20260911",
+                "preset": "dpa4.5-neo-v20261111",
                 "type_map": "type_map",
             },
         },
@@ -222,7 +223,7 @@ def test_multi_task_branches_expand_with_shared_references() -> None:
     expanded = expand_model_preset(model)
     assert "preset" not in expanded
     # The shared descriptor is the mini descriptor with the explicit keys on top.
-    mini = get_model_preset("dpa4-mini-v20260911")
+    mini = get_model_preset("dpa4.5-mini-v20261111")
     assert expanded["shared_dict"]["descriptor"] == {**mini["descriptor"], "rcut": 6.0}
     assert expanded["shared_dict"]["type_map"] == ["O", "H"]
 
@@ -237,7 +238,7 @@ def test_multi_task_branches_expand_with_shared_references() -> None:
     water_2 = expanded["model_dict"]["water_2"]
     assert "preset" not in water_2
     assert water_2["type_map"] == "type_map"
-    assert water_2["descriptor"]["lmax"] == 3
+    assert water_2["descriptor"]["l_schedule"] == [2, 2, 3]
     assert water_2["descriptor"]["n_focus"] == 2
 
 
@@ -313,15 +314,19 @@ def test_preset_type_order_and_runtime_settings() -> None:
             assert {"seed", "sel", "trainable"}.isdisjoint(preset[region]), name
 
 
-@pytest.mark.parametrize("family,shared_type_map", [("dpa4", False), ("dpa4c", True)])
+@pytest.mark.parametrize(
+    "preset,shared_type_map",
+    [("dpa4.5-nano-v20261111", False), ("dpa4c-nano-v20261111", True)],
+)
 def test_multi_task_preset_passes_shared_param_preprocessing(
-    family: str, shared_type_map: bool
+    preset: str, shared_type_map: bool
 ) -> None:
     """The expansion runs before multi-task preprocessing and argument check."""
+    nano = get_model_preset(preset)
     model = {
-        "preset": f"{family}-nano-v20260911",
+        "preset": preset,
         "descriptor": "embedding",
-        "shared_dict": {"embedding": {"type": family, "rcut": 6.0}},
+        "shared_dict": {"embedding": {"type": nano["descriptor"]["type"], "rcut": 6.0}},
         "model_dict": {
             "water_1": {"fitting_net": {"seed": 1}},
             "water_2": {"fitting_net": {"seed": 2}},
@@ -332,7 +337,6 @@ def test_multi_task_preset_passes_shared_param_preprocessing(
         model["shared_dict"]["elements"] = ["O", "H"]
     processed, shared_links = resolve_model_input(model)
     assert set(shared_links) == {"embedding"}
-    nano = get_model_preset(model["preset"])
     for branch in processed["model_dict"].values():
         assert branch.get("type", "standard") == nano.get("type", "standard")
         assert branch["type_map"] == (
@@ -377,14 +381,14 @@ def test_multi_task_checks_resolved_type_maps(
 
 def test_multi_task_top_level_regions_are_branch_defaults() -> None:
     model = {
-        "preset": "dpa4-nano-v20260911",
+        "preset": "dpa4.5-nano-v20261111",
         "descriptor": {"rcut": 7.0, "seed": 17},
         "fitting_net": {"seed": 3},
         "shared_dict": {"type_map": ["O", "H"]},
         "model_dict": {
             "water_1": {"type_map": "type_map"},
             "water_2": {
-                "preset": "dpa4-mini-v20260911",
+                "preset": "dpa4.5-mini-v20261111",
                 "type_map": "type_map",
                 "descriptor": {"rcut": 5.0},
             },
@@ -394,14 +398,14 @@ def test_multi_task_top_level_regions_are_branch_defaults() -> None:
     water_1 = expanded["model_dict"]["water_1"]
     assert water_1["descriptor"]["seed"] == 17
     assert water_1["descriptor"]["rcut"] == 7.0
-    assert water_1["descriptor"]["lmax"] == 1
-    nano = get_model_preset("dpa4-nano-v20260911")
+    assert water_1["descriptor"]["l_schedule"] == [1, 2]
+    nano = get_model_preset("dpa4.5-nano-v20261111")
     assert water_1["fitting_net"] == {**nano["fitting_net"], "seed": 3}
     # A branch entry replaces the top-level default as a whole.
     water_2 = expanded["model_dict"]["water_2"]
     assert "seed" not in water_2["descriptor"]
     assert water_2["descriptor"]["rcut"] == 5.0
-    assert water_2["descriptor"]["lmax"] == 2
+    assert water_2["descriptor"]["l_schedule"] == [1, 2, 2]
     assert water_2["fitting_net"]["seed"] == 3
     # Preset expansion consumes model defaults before shared parameters resolve.
     assert "descriptor" not in expanded
@@ -412,7 +416,7 @@ def test_multi_task_top_level_regions_are_branch_defaults() -> None:
 
 def test_shared_dict_entries_take_the_top_level_preset_as_base() -> None:
     model = {
-        "preset": "dpa4-nano-v20260911",
+        "preset": "dpa4.5-nano-v20261111",
         "shared_dict": {
             "type_map": ["O", "H"],
             "descriptor": {"trainable": False, "seed": 42},
@@ -426,14 +430,14 @@ def test_shared_dict_entries_take_the_top_level_preset_as_base() -> None:
                 "fitting_net": "shared_fit",
             },
             "water_2": {
-                "preset": "dpa4-mini-v20260911",
+                "preset": "dpa4.5-mini-v20261111",
                 "type_map": "type_map",
                 "descriptor": "descriptor",
             },
         },
     }
     expanded = expand_model_preset(model)
-    nano = get_model_preset("dpa4-nano-v20260911")
+    nano = get_model_preset("dpa4.5-nano-v20261111")
     shared = expanded["shared_dict"]
     # Referenced entries: preset region plus the run-specific keys; a shared
     # level suffix in the reference does not change the entry it names.
@@ -459,7 +463,7 @@ def test_shared_dict_entries_take_the_top_level_preset_as_base() -> None:
         "shared_dict": {"type_map": ["O"], "descriptor": {"rcut": 5.0}},
         "model_dict": {
             "a": {
-                "preset": "dpa4-nano-v20260911",
+                "preset": "dpa4.5-nano-v20261111",
                 "type_map": "type_map",
                 "descriptor": "descriptor",
             }
@@ -484,11 +488,11 @@ def test_shared_descriptor_has_one_definition_inside_and_outside_hybrids() -> No
     model["model_dict"]["c"] = {"descriptor": "emb"}
     expanded, links = resolve_model_input(model)
     assert expanded["model_dict"]["a"] == task
-    assert [link["shared_type"] for link in links["emb"]["links"]] == [
-        "descriptor_hybrid_1",
-        "descriptor_hybrid_1",
-        "descriptor",
-    ]
+    assert links["emb"].links == (
+        SharedReference("a", "descriptor", 1, 0),
+        SharedReference("b", "descriptor", 1, 0),
+        SharedReference("c", "descriptor", None, 0),
+    )
 
     # Without a saved declaration, every occurrence identifies the same
     # shared component even if the task stores it at a different position.
@@ -503,7 +507,7 @@ def test_shared_descriptor_has_one_definition_inside_and_outside_hybrids() -> No
 
 
 def test_shared_fitting_requires_an_unambiguous_default() -> None:
-    name = "dpa4-nano-v20260911"
+    name = "dpa4.5-nano-v20261111"
     model = {
         "type_map": ["O", "H"],
         "descriptor": "backbone",
@@ -539,7 +543,7 @@ def test_multi_task_shared_settings_match_inline_entries() -> None:
         }
         magnetic = {**plain, "spin": spin_entry}
         model = {
-            "preset": "dpa4-nano-v20260911",
+            "preset": "dpa4.5-nano-v20261111",
             "type_map": ["O", "H"],
             "shared_dict": {"descriptor": {"rcut": 6.0}, "spin": spin, "bias": bias},
             "model_dict": {"a": magnetic, "b": magnetic, "c": plain},

@@ -36,7 +36,7 @@ from ...support.expert_weights import (
 @pytest.mark.parametrize(("static", "chunk"), [(False, 1), (False, 8), (True, 64)])
 def test_row_layout_groups_rows(static: bool, chunk: int) -> None:
     rng = np.random.default_rng(3)
-    for n_rows, n_groups in ((1, 4), (37, 5), (700, 3), (150, 400)):
+    for n_rows, n_groups in ((0, 4), (1, 4), (37, 5), (700, 3), (150, 400)):
         group = rng.integers(0, n_groups, size=n_rows)
         layout = RowLayout.build(group, n_groups, chunk=chunk, static=static)
         assert layout.chunk == chunk
@@ -45,8 +45,11 @@ def test_row_layout_groups_rows(static: bool, chunk: int) -> None:
         n_chunks = layout.chunk_group.shape[0]
         assert rows.shape[0] == n_chunks * chunk
         np.testing.assert_array_equal(layout.from_chunks(rows), x)
-        # The free rows of a chunk repeat rows, so every layout row is a row.
+        # Every padded row also runs through a network of its own group.
         assert set(layout.source.tolist()) <= set(range(n_rows))
+        np.testing.assert_array_equal(
+            group[layout.source], layout.chunk_group.repeat(chunk)
+        )
         # Every row lies in a chunk of its own group.
         np.testing.assert_array_equal(
             layout.chunk_group[layout.position // chunk], group
@@ -56,8 +59,9 @@ def test_row_layout_groups_rows(static: bool, chunk: int) -> None:
             -(-count // chunk) for count in np.bincount(group, minlength=n_groups)
         )
         if static:
-            assert n_chunks == (n_rows + (chunk - 1) * n_groups) // chunk >= in_use
-            assert layout.chunk_group.max() < n_groups
+            capacity = min(n_rows, (n_rows + (chunk - 1) * n_groups) // chunk)
+            assert in_use <= n_chunks == capacity
+            assert np.all(layout.chunk_group < n_groups)
         else:
             assert n_chunks == in_use
 
@@ -189,6 +193,17 @@ class TestExpertMaps:
                 type(layer).deserialize(record)
             del record["@variables"]["element_weight"]
             with pytest.raises(ValueError, match="element_weight"):
+                type(layer).deserialize(record)
+
+    def test_expert_record_counts(self) -> None:
+        for layer, _ in self.maps():
+            record = layer.serialize()
+            config = record.get("config", record)
+            config["n_experts"] = -0.5
+            with pytest.raises(ValueError, match="n_experts"):
+                type(layer).deserialize(record)
+            config["n_experts"] = 0
+            with pytest.raises(ValueError, match="expert_weight"):
                 type(layer).deserialize(record)
 
     def test_fresh_map_is_the_plain_map(self) -> None:

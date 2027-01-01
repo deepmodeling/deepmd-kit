@@ -9,7 +9,6 @@ import math
 import sys
 from os import (
     PathLike,
-    fspath,
 )
 from typing import (
     TYPE_CHECKING,
@@ -60,7 +59,7 @@ def open_session(
 ) -> ModelEvaluator:
     """Resolve a model name or path and load only the required execution engine."""
     if isinstance(model, (str, PathLike)):
-        model = resolve_model_path(fspath(model))
+        model = resolve_model_path(model)
         if logs := log_destinations():
             check_output_paths(logs, [model])
     if _is_numpy_model(model):

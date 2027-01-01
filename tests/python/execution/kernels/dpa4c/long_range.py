@@ -16,11 +16,12 @@ from deepmd.execution.runtime.device import (
     is_nvidia,
 )
 from deepmd.execution.runtime.target import (
+    backend_device,
     backend_device_type,
 )
 
-from ....support.long_range import (
-    _tensor,
+from .support import (
+    _cluster_graph,
 )
 
 REQUIRES_CANONICAL = pytest.mark.skipif(
@@ -36,15 +37,13 @@ def _canonical_inputs(
     box: np.ndarray | None,
 ) -> tuple:
     """Build the compact single-rank graph and keep the cell metadata on the host."""
-    from deepmd.dpmodel.neighbor.graph import (
-        build_neighbor_graph,
-    )
     from deepmd.execution.neighbor.canonical_graph import (
         canonical_graph_from_neighbor_graph,
     )
 
-    positions = _tensor(coord)
-    types = _tensor(atype, torch.int64)
+    device = backend_device()
+    positions = torch.as_tensor(coord, dtype=torch.float64, device="cpu")
+    types = torch.as_tensor(atype, dtype=torch.int64, device="cpu")
     cells = (
         None
         if box is None
@@ -52,12 +51,13 @@ def _canonical_inputs(
             box.reshape(len(atype), 9), dtype=torch.float64, device="cpu"
         )
     )
-    graph = build_neighbor_graph(
-        positions,
-        types,
-        None if cells is None else cells.to(positions.device),
-        model.get_rcut(),
-        canonicalize=True,
+    graph = _cluster_graph(
+        positions, types, model.get_rcut(), device=device, canonical=True, box=cells
     )
     compact = canonical_graph_from_neighbor_graph(replace(graph, n_local=graph.n_node))
-    return types.flatten(), compact, positions.reshape(-1, 3), cells
+    return (
+        types.flatten().to(device),
+        compact,
+        positions.reshape(-1, 3).to(device),
+        cells,
+    )

@@ -22,6 +22,12 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.execution.runtime.target import (
+    kernel_target,
+)
+from deepmd.pretrained.registry import (
+    MODEL_REGISTRY,
+)
 
 from ...cases.training.checkpoints import (
     _save_pt_checkpoint,
@@ -67,7 +73,11 @@ def test_multitask_show_all_attributes(
     models, params = inspection_models
     path = str(tmp_path / "multi.pt")
     _save_pt_checkpoint(models, params, path)
-    with caplog.at_level("INFO", logger="deepmd.cli.show"):
+    # Inspection must restore real CPU weights even inside a tracing context.
+    with (
+        kernel_target(torch.device("meta")),
+        caplog.at_level("INFO", logger="deepmd.cli.show"),
+    ):
         show(INPUT=path, ATTRIBUTES=ATTRIBUTES)
     assert "Multi-task model" in caplog.messages
     assert "Selected tasks: first, second" in caplog.messages
@@ -111,6 +121,26 @@ def test_single_task_show_attributes(
     assert "Model serialization tree:" in caplog.text
     with pytest.raises(RuntimeError, match="requires a multitask model"):
         show(INPUT=path, ATTRIBUTES=["model-branch"])
+
+
+@pytest.mark.usefixtures("isolated_logging")
+def test_show_local_prefix_keeps_the_same_file(
+    tmp_path: Path,
+    inspection_models: tuple[dict, dict],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Selecting an output log cannot turn a local filename into an alias."""
+    monkeypatch.chdir(tmp_path)
+    models, params = inspection_models
+    _save_pt_checkpoint(models["first"], params["model_dict"]["first"], "local.pt")
+    monkeypatch.setitem(
+        MODEL_REGISTRY, "local.pt", {"filename": "other.pt", "sha256": "", "urls": []}
+    )
+    for logging_args in ([], ["--log-path", "inspection.log"]):
+        main(["show", "local", "type-map", "--json", *logging_args])
+        report = json.loads(capsys.readouterr().out)
+        assert report["tasks"]["Default"]["type-map"] == ["H", "O"]
 
 
 @pytest.mark.usefixtures("isolated_logging")

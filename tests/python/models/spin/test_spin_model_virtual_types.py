@@ -16,6 +16,9 @@ from deepmd.dpmodel.model.spin_graph import (
 from deepmd.dpmodel.model.spin_model import (
     SpinModel,
 )
+from deepmd.dpmodel.neighbor.graph.builder import (
+    ImageEdges,
+)
 from deepmd.dpmodel.neighbor.spin import (
     build_site_graph,
 )
@@ -147,11 +150,19 @@ def test_virtual_sites_follow_the_element_order() -> None:
     # have zero isolated energy, just as if the placeholder were absent.
     elements = ["B", "D", "A", "C"]
     donor = get_model(
-        {**config, "type_map": elements, "spin": {**spin, "use_spin": ["A", "C"]}}
+        {
+            **config,
+            "type_map": elements,
+            "spin": {"use_spin": ["A", "B"], "virtual_scale": [0.3, 0.1, 0.4, 0.5]},
+        }
     )
     model.change_type_map(elements, donor)
     isolated = np.zeros((1, 1, 3))
     for target in (model, SpinModel.deserialize(model.serialize())):
+        mapped = target(coord, np.array([[2, 0, 3]]), moments)
+        np.testing.assert_array_equal(mapped["mask_mag"], before["mask_mag"])
+        np.testing.assert_allclose(mapped["energy"], before["energy"], rtol=1e-10)
+        np.testing.assert_allclose(target.spin.virtual_scale, [0.0, 0.1, 0.2, -0.7])
         result = target(isolated, np.array([[1]]), isolated)
         np.testing.assert_allclose(result["energy"], 0.0, atol=1e-12)
         atomic = target.atomic_model
@@ -174,6 +185,49 @@ def test_real_type_sequence_bias_override(model: SpinModel) -> None:
             to_numpy_array(target.get_out_bias()).reshape(-1),
             [1.0, 2.0, 3.0, 0.0, 0.0, 0.0],
         )
+
+
+def test_empty_site_frames(model: SpinModel) -> None:
+    """An empty rectangular batch needs neither image sites nor edges."""
+    coord = np.empty((0, 3, 3))
+    graph, types = build_site_graph(
+        coord,
+        np.empty((0, 3), dtype=np.int64),
+        coord,
+        model.ntypes_real,
+        rcut=model.get_rcut(),
+        limit=model.atomic_model.get_nsel(),
+        pair_excl=model.atomic_model.pair_excl,
+        coord_dtype=coord.dtype,
+        edge_dtype=coord.dtype,
+    )
+    assert types.shape == graph.n_node.shape == (0,)
+    assert graph.edge_vec.shape == (0, 3)
+
+
+def test_packed_site_indices_exceed_one_byte() -> None:
+    """Double the frame size and apply the type offset in the index precision."""
+    coord = np.zeros((100, 3))
+    coord[:, 0] = 3.0 * np.arange(100)
+    empty = np.empty(0, dtype=np.int64)
+    count = np.array([100], dtype=np.int8)
+    graph, sites = build_site_graph(
+        coord,
+        np.full(100, 117, dtype=np.int8),
+        np.full_like(coord, 0.1),
+        118,
+        count,
+        count,
+        rcut=1.0,
+        limit=2,
+        pair_excl=None,
+        coord_dtype=coord.dtype,
+        edge_dtype=coord.dtype,
+        candidates=ImageEdges(coord, empty, empty, coord[:0]),
+    )
+    np.testing.assert_array_equal(graph.n_node, [200])
+    np.testing.assert_array_equal(graph.n_local, [200])
+    np.testing.assert_array_equal(sites, np.repeat([117, 235], 100))
 
 
 def test_external_sites_preserve_ownership_and_padding(model: SpinModel) -> None:

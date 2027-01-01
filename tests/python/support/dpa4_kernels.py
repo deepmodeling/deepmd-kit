@@ -4,9 +4,6 @@
 from typing import (
     Any,
 )
-from unittest.mock import (
-    Mock,
-)
 
 import pytest
 import torch
@@ -16,6 +13,7 @@ from deepmd.execution.descriptors.dpa4 import (
 )
 
 KERNEL_LEVELS = (
+    "DP_AMP_INFER",
     "DP_CUDA_INFER",
     "DP_TRITON_INFER",
     "DP_CUTILE_INFER",
@@ -70,13 +68,21 @@ def trace_so2(
     """Record the blocks in which each SO(2) operator completes a forward pass."""
     calls: dict[str, set[int]] = {}
 
-    def record(index: int, name: str, kernel: Any) -> Mock:
-        def invoke(*args: Any, **kwargs: Any) -> Any:
-            result = kernel(*args, **kwargs)
-            calls.setdefault(name, set()).add(index)
-            return result
+    class TracedKernel:
+        """Delegate kernel attributes without retaining tensor arguments."""
 
-        return Mock(wraps=kernel, side_effect=invoke)
+        def __init__(self, index: int, name: str, kernel: Any) -> None:
+            self.index = index
+            self.name = name
+            self.kernel = kernel
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.kernel, name)
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            result = self.kernel(*args, **kwargs)
+            calls.setdefault(self.name, set()).add(self.index)
+            return result
 
     for index, block in enumerate(descriptor.blocks):
         convolution = block.so2_conv
@@ -91,7 +97,9 @@ def trace_so2(
         ):
             kernel = getattr(convolution, name)
             if kernel is not None:
-                monkeypatch.setattr(convolution, name, record(index, name, kernel))
+                monkeypatch.setattr(
+                    convolution, name, TracedKernel(index, name, kernel)
+                )
     return calls
 
 

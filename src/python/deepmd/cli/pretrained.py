@@ -11,6 +11,7 @@ from deepmd.pretrained.registry import (
 )
 
 from .arguments import (
+    add_log_arguments,
     command,
     configure_logging,
 )
@@ -30,6 +31,7 @@ def add_command(commands: argparse._SubParsersAction) -> None:
         help="Download a model and verify its checksum.",
         description="Print the verified model path, reusing a valid cached file.",
     )
+    add_log_arguments(download, suppress_defaults=True)
     download.add_argument("MODEL", choices=names, help="Registered model name.")
     download.add_argument(
         "--cache-dir", type=Path, help="Directory for downloaded models."

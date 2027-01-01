@@ -12,9 +12,16 @@ from typing import (
 
 import torch
 
+from deepmd.execution.kernels.dispatch import (
+    native_atom_types,
+)
+
 from . import canonical_ops  # noqa: F401
 from . import (
     profile,
+)
+from .reference import (
+    pullback_operand,
 )
 from .tables import (
     compressed_operator_arguments,
@@ -52,7 +59,7 @@ def _fused_arguments(
         graph.source_order,
         graph.n_node,
         graph.n_local,
-        atype,
+        native_atom_types(atype),
         *compressed_operator_arguments(descriptor, spin),
         int(descriptor.lmax),
         *descriptor._compression_scalars,
@@ -111,6 +118,10 @@ def dpa4c_canonical_compress_energy_force(
     zero per-atom virial. The operator also derives the ownership mask, masks
     the node energies and forms the frame totals, so that nothing around it
     runs on the node axis.
+
+    A periodic image with identical endpoint indices contributes to energy,
+    virial and magnetic forces. Its two position derivatives cancel before
+    fixed-point accumulation.
 
     A contribution with magnitude at least 2^30 or a fixed-point total
     outside [-2^31, 2^31) marks the node energy as NaN. These bounds apply
@@ -338,6 +349,8 @@ def dpa4c_canonical_compress_long_range_energy_force(
     )
 
 
+@torch.inference_mode(False)
+@torch.no_grad()
 def composed_energy_force(
     atomic: Any,
     learned: Any,
@@ -367,6 +380,10 @@ def composed_energy_force(
         frame_scalar_sum,
     )
 
+    # Both readouts differentiate the features locally. Autograd may need
+    # to save the node indices and mask even inside a caller's inference scope.
+    atype = pullback_operand(native_atom_types(atype))
+    ownership = pullback_operand(ownership)
     descriptor, fitting = learned.descriptor, learned.fitting_net
     operator_args = (
         graph.source,

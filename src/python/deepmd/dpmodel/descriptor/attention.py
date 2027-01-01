@@ -191,14 +191,11 @@ class _AttentionPairs(NamedTuple):
         vacant_count: Array | None = None,
         phantom_logit: float | None = None,
     ) -> Array:
-        # In a static layout the padding pairs carry the vacant logit
-        # explicitly. Smooth attention includes them in the denominator.
-        mask = self.valid if phantom_logit is None else None
         return segment_softmax(
             logits,
             self.q,
             self.n_edges,
-            mask=mask,
+            mask=self.valid,
             vacant_count=vacant_count,
             phantom_logit=0.0 if phantom_logit is None else phantom_logit,
         )
@@ -233,8 +230,12 @@ def masked_softmax(x: Array, axis: int = -1) -> Array:
 def np_normalize(x: Array, axis: int = -1) -> Array:
     """Normalize nonzero attention projections and preserve zero vectors."""
     xp = array_api_compat.array_namespace(x)
-    norm = safe_for_vector_norm(x, axis=axis, keepdims=True)
-    return x / xp.where(norm == 0, xp.ones_like(norm), norm)
+    # Keep the division in the norm's working precision. Its two gradient
+    # terms may exceed the half-precision range before they cancel.
+    value = moment_input(x)
+    norm = safe_for_vector_norm(value, axis=axis, keepdims=True)
+    unit = value / xp.where(norm == 0, xp.ones_like(norm), norm)
+    return xp.astype(unit, x.dtype, copy=False)
 
 
 def _attention_direction(env: Array) -> Array:
@@ -341,9 +342,9 @@ class GatedAttentionLayer(NativeOP):
         \overline A_{ij}=\operatorname{softmax}_{j}(\overline L_{ij}),
         \qquad A_{ij}=S_{ij}\overline A_{ij},
 
-        O=\operatorname{reshape}((A\odot R)V)W_{\mathrm{out}}.
+        O=\operatorname{reshape}((A\odot R)\widetilde V)W_{\mathrm{out}}.
 
-    Here the tildes denote optional per-vector normalization of :math:`Q`,
+    Biases are omitted. Tildes denote optional per-vector normalization of :math:`Q`,
     :math:`K`, and :math:`V`.  The implementation uses
     :math:`\alpha=(d\,s)^{-1/2}` for ``scaling_factor`` :math:`s`, or the
     configured ``temperature`` value when it is provided.  Cutoff
@@ -634,7 +635,7 @@ class NeighborGatedAttentionLayer(NativeOP):
 
 
 class NeighborGatedAttention(NativeOP):
-    r"""Gated neighbor aggregation :math:`h_i'=h_i+\sum_j a_{ij}v_{ij}`."""
+    """Apply the residual attention layers in order."""
 
     network_type = NeighborGatedAttentionLayer
 
@@ -924,7 +925,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
                 raise RuntimeError(
                     f"Excluded pair {pair} must use type indices in [0, {self.ntypes})."
                 )
-        if len(self.emask.get_exclude_types()) == self.ntypes**2:
+        if self.emask.excluded_pair_count == self.ntypes**2:
             raise RuntimeError(
                 "Model compression requires a nonempty set of type pairs."
             )
@@ -998,16 +999,17 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
     ) -> tuple[Array, Array, Array, Array, Array]:
         xp = array_api_compat.array_namespace(nlist, coord_ext, atype_ext)
         # nf x nloc x nnei x 4
+        keep = xp.astype(self.emask(nlist, atype_ext), xp.bool)
         dmatrix, diff, sw = self.env_mat.call(
             coord_ext,
             atype_ext,
             nlist,
             self.mean[...],
             self.stddev[...],
+            keep=keep if self.emask.excluded_pair_count else None,
         )
         nf, nloc, nnei, _ = dmatrix.shape
         atype = xp_take_first_n(atype_ext, 1, nloc)
-        keep = xp.astype(self.emask(nlist, atype_ext), xp.bool)
         valid = keep & (nlist != -1)
         neighbor = self._slot_type_inputs(nlist, valid, atype_ext, atype_embd_ext)
         nlist_mask = xp.reshape(valid, (nf * nloc, nnei))
@@ -1055,9 +1057,10 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
                 compression,
             )
 
-        gg = self.dpa1_attention(
-            gg, nlist_mask, input_r=_attention_direction(rr), sw=sw
+        direction = (
+            _attention_direction(rr) if self.attn_layer and self.attn_dotr else None
         )
+        gg = self.dpa1_attention(gg, nlist_mask, input_r=direction, sw=sw)
         # Each moment sums over the neighbor slots of one center.
         gr = xp.matmul(
             xp.matrix_transpose(moment_input(gg)), moment_input(moment_basis)
@@ -1140,7 +1143,7 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         """
         xp = array_api_compat.array_namespace(atype)
         edges, slot, count = slots
-        if self.emask.get_exclude_types():
+        if self.emask.excluded_pair_count:
             keep = self.emask.edge_keep_mask(graph.edge_index, safe_atype)
             (retained,) = xp.nonzero(xp_take_rows(keep, edges))
             edges = xp_take_rows(edges, retained)
@@ -1210,7 +1213,6 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        static_nnei: int | None = None,
         *,
         slots: TypeSlots | None = None,
         compression: AttentionTables | None = None,
@@ -1225,8 +1227,6 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
             Node types with shape (N,).
         type_embedding
             Type table including the padding row.
-        static_nnei
-            Width of an explicitly padded, center-major graph when present.
         slots
             Ranked neighbors before descriptor exclusions, required for a
             selected graph. RepInit supplies its own cutoff and prefix selection.
@@ -1272,7 +1272,6 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
                 gg,
                 rows,
                 n_total,
-                static_nnei,
                 bounded=graph.selection is not None,
             )
         moments = rows.moments(gg, n_total, bounded=graph.selection is not None)
@@ -1283,7 +1282,6 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
         gg: Array,
         rows: _AttentionRows,
         n_total: int,
-        static_nnei: int | None,
         *,
         bounded: bool,
     ) -> Array:
@@ -1301,7 +1299,6 @@ class DescrptBlockSeAtten(TypeEmbeddingBlock):
                 n_total,
                 include_self=True,
                 ordered=True,
-                static_nnei=static_nnei,
             )
             pairs = _AttentionPairs(query, key, valid, gg.shape[0])
 

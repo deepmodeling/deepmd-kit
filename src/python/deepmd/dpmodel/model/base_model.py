@@ -36,7 +36,7 @@ def model_uses_bounded_neighbors(model: Any) -> bool:
     tables and device kernels consume this selection without changing it.
     """
     atomic = model.atomic_model
-    if atomic.requires_full_neighbor_list():
+    if atomic.requires_full_neighbors():
         return False
     return not (
         getattr(model, "full_graph_head", False) and model.can_use_full_neighbors()

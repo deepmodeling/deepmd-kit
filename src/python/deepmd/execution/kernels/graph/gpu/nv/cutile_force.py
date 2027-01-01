@@ -34,11 +34,11 @@ _INT32_MAX = torch.iinfo(torch.int32).max
 
 
 def supports_extent(nodes: int, edges: int) -> bool:
-    """Check 32-bit addressing of padded force, virial and edge tiles.
+    """Check 32-bit addressing of force, virial and edge tiles.
 
     A block reads one more row offset than nodes, and an edge tile may
-    start at the last edge of a row. The four-lane edge and 16-lane
-    virial storage bounds also cover these extra lanes.
+    start at the last edge of a row. The four-lane edge tile and
+    16-lane virial storage bounds also cover these extra lanes.
     """
     return nodes <= _INT32_MAX // 16 and edges <= _INT32_MAX // 4
 
@@ -133,12 +133,8 @@ def _launch_forward(
     if n_ext == 0:
         return grad.new_empty((0, 3)), grad.new_empty((0, 9))
     config = tile_config("force_assembly", device=grad.device)
-    # Pad vectors to four lanes and store each virial as a 4 x 4 tile.
-    # Return the first three components and the leading 3 x 3 submatrix.
-    grad_pad = grad.new_zeros((grad.shape[0], 4))
-    grad_pad[:, :3] = grad
-    vec_pad = edge_vec.new_zeros((edge_vec.shape[0], 4))
-    vec_pad[:, :3] = edge_vec
+    # Advanced loads zero-fill the fourth vector lane in the tile. Only the
+    # per-node outputs use padded storage for their four-lane stores.
     force = grad.new_empty((n_ext, 4))
     virial = grad.new_empty((n_ext, 16))
     stream = torch.cuda.current_stream(grad.device)
@@ -151,8 +147,8 @@ def _launch_forward(
             (math.ceil(n_ext / NODES_PER_BLOCK),),
             _force_segment,
             (
-                grad_pad,
-                vec_pad,
+                grad,
+                edge_vec,
                 edge_index[source].contiguous(),
                 order.to(torch.int32),
                 row_ptr.to(torch.int32),

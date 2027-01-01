@@ -4,8 +4,12 @@
 import numpy as np
 import pytest
 
+from deepmd.dpmodel.neighbor.default import (
+    DefaultNeighborList,
+)
 from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
+    build_bounded_graph,
     build_neighbor_graph,
 )
 
@@ -42,15 +46,35 @@ def test_overflow_raises(small_system: tuple[np.ndarray, ...]) -> None:
         build_neighbor_graph(*small_system, 4.0, layout=GraphLayout(edge_capacity=1))
 
 
-def test_empty_frame_has_no_addressable_guard_node() -> None:
-    coord = np.empty((1, 0, 3))
-    types = np.empty((1, 0), dtype=np.int64)
+@pytest.mark.parametrize(
+    ("nf", "width", "periodic"), [(1, 0, False), (0, 4, True), (0, 256, False)]
+)
+def test_empty_frame_has_no_addressable_guard_node(
+    nf: int, width: int, periodic: bool
+) -> None:
+    coord = np.empty((nf, width, 3))
+    types = np.empty((nf, width), dtype=np.int64)
+    box = np.empty((nf, 3, 3)) if periodic else None
     for capacity in (None, 0):
         graph = build_neighbor_graph(
-            coord, types, None, 4.0, layout=GraphLayout(edge_capacity=capacity)
+            coord,
+            types,
+            box,
+            4.0,
+            layout=GraphLayout(edge_capacity=capacity),
+            with_csr=True,
         )
+        assert graph.n_node.tolist() == [width] * nf
         assert graph.edge_index.shape == (2, 0)
+        assert (
+            graph.destination_row_ptr.tolist() == graph.source_row_ptr.tolist() == [0]
+        )
+    bounded = build_bounded_graph(coord, types, box, 4.0, 3, edge_dtype=coord.dtype)
+    assert bounded.edge_index.shape == (2, 0)
+    assert bounded.selection.centers.shape == (0, 3)
+    _, _, rows, _ = DefaultNeighborList().build(coord, types, box, 4.0, [3])
+    assert rows.shape == (nf, width, 3)
     with pytest.raises(ValueError, match="node"):
         build_neighbor_graph(
-            coord, types, None, 4.0, layout=GraphLayout(edge_capacity=2)
+            coord, types, box, 4.0, layout=GraphLayout(edge_capacity=2)
         )

@@ -6,8 +6,13 @@ from collections.abc import (
     Callable,
     Sequence,
 )
+from dataclasses import (
+    dataclass,
+    replace,
+)
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import array_api_compat
@@ -18,6 +23,7 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
     xp_add_at,
     xp_take_rows,
+    xp_type_indices,
 )
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
@@ -30,13 +36,16 @@ from deepmd.dpmodel.neighbor.exclusions import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+    apply_pair_exclusion,
     build_bounded_graph,
 )
 from deepmd.dpmodel.neighbor.graph.selection import (
+    ranked_graph_view,
     type_slots,
 )
 from deepmd.dpmodel.neighbor.spin import (
     build_site_graph,
+    site_selection,
 )
 from deepmd.dpmodel.sharing import (
     merge_statistic,
@@ -65,14 +74,236 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def canonical_pair_exclusions(
+    pairs: Sequence[tuple[int, int]],
+) -> tuple[tuple[int, int], ...]:
+    """Sort and deduplicate unordered type pairs into a hashable tuple."""
+    return tuple(sorted({(min(i, j), max(i, j)) for i, j in pairs}))
+
+
 def pair_exclusion_stat_path(
     path: DPPath | None, pairs: Sequence[tuple[int, int]]
 ) -> DPPath | None:
     """Separate input statistics for children with different visible pairs."""
     if path is None or not pairs:
         return path
-    excluded = sorted({tuple(sorted(pair)) for pair in pairs})
+    excluded = list(canonical_pair_exclusions(pairs))
     return path / get_hash({"pair_exclude_types": excluded})
+
+
+@dataclass(frozen=True)
+class SelectionStep:
+    """One ranked-view restriction applied by an enclosing model or descriptor."""
+
+    limit: int
+    prefix: bool
+    rcut: float | None = None
+    pair_exclude_types: tuple[tuple[int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class ParentNeighborhood:
+    """Bounded parent search and view chain shared across descendant blocks.
+
+    The root search applies model-level pair exclusions before each child
+    step restricts the graph with :func:`ranked_graph_view`, matching the
+    bounded forward selection of composite models and descriptors.
+    """
+
+    rcut: float
+    limit: int
+    preserve_holes: bool = False
+    nonperiodic: bool = False
+    pair_exclude_types: tuple[tuple[int, int], ...] | None = None
+    steps: tuple[SelectionStep, ...] = ()
+
+    def child_view(
+        self,
+        limit: int,
+        *,
+        prefix: bool,
+        rcut: float | None = None,
+        pair_exclude_types: Sequence[tuple[int, int]] = (),
+    ) -> "ParentNeighborhood":
+        """Append one ranked-view step and optional post-view exclusions."""
+        step = SelectionStep(
+            limit,
+            prefix,
+            rcut,
+            canonical_pair_exclusions(pair_exclude_types),
+        )
+        return replace(self, steps=(*self.steps, step))
+
+    def remap_types(self, type_ids: Sequence[int]) -> "ParentNeighborhood":
+        """Translate root and step pair exclusions into a child's type order."""
+
+        def remap(
+            pairs: tuple[tuple[int, int], ...],
+        ) -> tuple[tuple[int, int], ...]:
+            return canonical_pair_exclusions(
+                [(type_ids[i], type_ids[j]) for i, j in pairs]
+            )
+
+        return replace(
+            self,
+            pair_exclude_types=(
+                None
+                if self.pair_exclude_types is None
+                else remap(self.pair_exclude_types)
+            ),
+            steps=tuple(
+                replace(step, pair_exclude_types=remap(step.pair_exclude_types))
+                if step.pair_exclude_types
+                else step
+                for step in self.steps
+            ),
+        )
+
+    def select(
+        self,
+        graph: NeighborGraph,
+        cache: dict[tuple[SelectionStep, ...], NeighborGraph],
+        atype: Array | None = None,
+        ntypes: int = 0,
+    ) -> NeighborGraph:
+        """Apply this selection chain to a built parent graph."""
+        current = graph
+        applied: tuple[SelectionStep, ...] = ()
+        for step in self.steps:
+            applied = (*applied, step)
+            if applied in cache:
+                current = cache[applied]
+                continue
+            current = ranked_graph_view(
+                current,
+                step.limit,
+                precision=None,
+                rcut=step.rcut,
+                prefix=step.prefix,
+            )
+            if step.pair_exclude_types:
+                assert atype is not None
+                current = apply_pair_exclusion(
+                    current, atype, PairExclusions(ntypes, step.pair_exclude_types)
+                )
+            cache[applied] = current
+        return current
+
+    def cache_key(self, descriptor: "DescriptorOp") -> dict[str, Any]:
+        """Return parent selection settings that can alter the sampled edges.
+
+        Returns an empty mapping when the parent selection is equivalent to
+        sampling ``descriptor`` directly, keeping standalone cache keys intact.
+        """
+        nsel = descriptor.get_nsel()
+        rcut = descriptor.get_rcut()
+        view_rcut = min(
+            (step.rcut for step in self.steps if step.rcut is not None),
+            default=self.rcut,
+        )
+        view_rcut = min(self.rcut, view_rcut)
+        prefixes = [step.limit for step in self.steps if step.prefix]
+        cap = min(prefixes) if prefixes else None
+        key: dict[str, Any] = {}
+        if self.nonperiodic:
+            key["nonperiodic"] = True
+        if self.limit != nsel:
+            key["parent_nsel"] = self.limit
+        if (
+            cap is not None
+            and cap < self.limit
+            and (not descriptor.mixed_types() or cap != nsel)
+        ):
+            key["parent_prefix"] = cap
+        if self.preserve_holes and cap is not None and cap < self.limit:
+            key["parent_preserve_holes"] = True
+        if view_rcut != rcut:
+            key["view_rcut"] = view_rcut
+        if self.pair_exclude_types or any(
+            step.pair_exclude_types for step in self.steps
+        ):
+            if self.preserve_holes:
+                key["parent_preserve_holes"] = True
+            if self.pair_exclude_types is not None:
+                key["root_pair_exclude_types"] = [
+                    list(pair) for pair in self.pair_exclude_types
+                ]
+            key["selection_steps"] = [
+                [
+                    step.limit,
+                    step.prefix,
+                    step.rcut,
+                    [list(pair) for pair in step.pair_exclude_types],
+                ]
+                for step in self.steps
+            ]
+        return key
+
+
+def _build_sample_graph(
+    system: dict,
+    ntypes: int,
+    rcut: float,
+    limit: int,
+    *,
+    preserve_holes: bool = False,
+    nonperiodic: bool = False,
+    pair_exclude_types: Sequence[tuple[int, int]] | None = None,
+) -> tuple[NeighborGraph, Array]:
+    """Build the dense bounded neighborhood and flat center types for one system."""
+    coord = system["coord"]
+    atype = xp_type_indices(system["atype"])
+    box = system.get("box")
+    if nonperiodic:
+        if box is not None:
+            xp_box = array_api_compat.array_namespace(box)
+            if bool(xp_box.any(box != 0)):
+                raise ValueError(
+                    "A molecular descriptor cannot evaluate periodic frames."
+                )
+        box = None
+    excluded = (
+        system.get("pair_exclude_types", ())
+        if pair_exclude_types is None
+        else pair_exclude_types
+    )
+    pair_excl = PairExclusions(ntypes, excluded) if len(excluded) else None
+    xp = array_api_compat.array_namespace(coord)
+    # Sample using all-pairs distances. Rounding cell coordinates can
+    # otherwise change the candidate set as the system size grows.
+    if (site_offsets := system.get("site_offsets")) is not None:
+        # An image of a virtual site has its owner's lattice rank.
+        # Wrapping the two sites independently changes cutoff ties.
+        dtype = xp.result_type(coord, site_offsets)
+        graph, types = build_site_graph(
+            coord,
+            atype,
+            site_offsets,
+            system["ntypes_real"],
+            box=box,
+            rcut=rcut,
+            limit=limit,
+            pair_excl=pair_excl,
+            coord_dtype=dtype,
+            edge_dtype=dtype,
+            method="dense",
+        )
+        # Replace fixed-spin strain vectors with site displacements so
+        # shorter child cutoffs test actual site-to-site distances.
+        return replace(graph, selection=site_selection(graph)), types
+    graph = build_bounded_graph(
+        coord,
+        atype,
+        box,
+        rcut,
+        limit,
+        edge_dtype=coord.dtype,
+        method="dense",
+        preserve_holes=preserve_holes,
+        pair_excl=pair_excl,
+        n_sources=system.get("n_sources"),
+    )
+    return graph, xp.reshape(atype, (-1,))
 
 
 def compute_env_stats(
@@ -80,18 +311,81 @@ def compute_env_stats(
     merged: Callable[[], list[dict]] | list[dict],
     path: DPPath | None = None,
 ) -> None:
-    """Load or sample environment moments and set the free normalization terms.
+    """Fit a standalone descriptor or one bound to a parent neighborhood."""
+    selection = (
+        merged.selection
+        if isinstance(merged, StatSampler) and merged.selection is not None
+        else ParentNeighborhood(descriptor.get_rcut(), descriptor.get_nsel())
+    )
+    compute_group_env_stats([(descriptor, selection)], merged, path)
 
-    The descriptor retains the raw moments for pooling across training tasks.
-    A fully prescribed normalization needs neither a cache nor a sample.
-    """
-    if descriptor.set_davg_zero and descriptor.set_stddev_constant:
+
+def compute_group_env_stats(
+    targets: Sequence[tuple["DescriptorOp", ParentNeighborhood]],
+    merged: Callable[[], list[dict]] | list[dict],
+    path: DPPath | None = None,
+) -> None:
+    """Fit every free normalization term using the parent graph of its descriptor."""
+    stats = [
+        EnvMatStat(block, selection=selection)
+        for block, selection in targets
+        if not (block.set_davg_zero and block.set_stddev_constant)
+    ]
+    _collect_moments(
+        [(stat, None if path is None else path / stat.get_hash()) for stat in stats],
+        merged,
+    )
+    for stat in stats:
+        stat.apply(shared=False)
+
+
+def _collect_moments(
+    blocks: Sequence[tuple["EnvMatStat", DPPath | None]],
+    data: Callable[[], list[dict]] | list[dict],
+) -> None:
+    """Build one parent graph per system for all uncached child views."""
+    query_type = data.query_type if isinstance(data, StatSampler) else None
+    pending = []
+    for stat, path in blocks:
+        complete, center_type = stat._load_cached(path, query_type)
+        if not complete:
+            totals = np.zeros(
+                (stat.descriptor.get_ntypes(), 1 + 2 * stat.last_dim), dtype=np.float64
+            )
+            pending.append((stat, path, center_type, totals))
+    if not pending:
         return
-    stat = EnvMatStat(descriptor)
-    if path is not None:
-        path = path / stat.get_hash()
-    stat.load_or_compute_stats(merged, path)
-    stat.apply(shared=False)
+
+    sampled = data() if callable(data) else data
+    if not sampled:
+        raise ValueError("Environment statistics require at least one sample.")
+    root = pending[0][0].selection
+    ntypes = pending[0][0].descriptor.get_ntypes()
+    for system in sampled:
+        graph, atype = _build_sample_graph(
+            system,
+            ntypes,
+            root.rcut,
+            root.limit,
+            preserve_holes=root.preserve_holes,
+            nonperiodic=root.nonperiodic,
+            pair_exclude_types=root.pair_exclude_types,
+        )
+        views: dict[tuple[SelectionStep, ...], NeighborGraph] = {}
+        for stat, _, _, totals in pending:
+            view = stat.selection.select(graph, views, atype, ntypes)
+            types, env = stat._sample_env_mat(view, atype)
+            totals += _slot_moments(atype, types, env, ntypes)
+
+    # Identical environment transformations may occupy several blocks.
+    saved = set()
+    for stat, path, center_type, totals in pending:
+        if path is not None and path.mode != "r":
+            key = (str(path), center_type)
+            if key in saved:
+                path = None
+            saved.add(key)
+        stat._finish_measured(totals, path, center_type)
 
 
 def merge_env_stat(
@@ -171,9 +465,17 @@ class EnvMatStat:
         Descriptor or block that defines the sampling neighborhood.
     """
 
-    def __init__(self, descriptor: "DescriptorOp") -> None:
+    def __init__(
+        self,
+        descriptor: "DescriptorOp",
+        *,
+        selection: ParentNeighborhood | None = None,
+    ) -> None:
         self.stats: dict[str, StatItem] = {}
         self.descriptor = descriptor
+        self.selection = selection or ParentNeighborhood(
+            descriptor.get_rcut(), descriptor.get_nsel()
+        )
         mean, _ = descriptor.get_stat_mean_and_stddev()
         self.last_dim = mean.shape[-1]
         if self.last_dim not in (1, 4):
@@ -182,51 +484,14 @@ class EnvMatStat:
             )
         self.use_exp_switch = bool(getattr(descriptor, "use_exp_switch", False))
 
-    def _sample_graph(
-        self, system: dict, pair_excl: PairExclusions
-    ) -> tuple[NeighborGraph, Array]:
-        """Build the descriptor's bounded neighborhood and flat center types."""
-        coord = system["coord"]
-        atype = system["atype"]
-        box = system.get("box")
-        xp = array_api_compat.array_namespace(coord)
-        # Sample using all-pairs distances. Rounding cell coordinates can
-        # otherwise change the candidate set as the system size grows.
-        if (site_offsets := system.get("site_offsets")) is not None:
-            # An image of a virtual site has its owner's lattice rank.
-            # Wrapping the two sites independently changes cutoff ties.
-            dtype = xp.result_type(coord, site_offsets)
-            return build_site_graph(
-                coord,
-                atype,
-                site_offsets,
-                system["ntypes_real"],
-                box=box,
-                rcut=self.descriptor.get_rcut(),
-                limit=self.descriptor.get_nsel(),
-                pair_excl=pair_excl,
-                coord_dtype=dtype,
-                edge_dtype=dtype,
-                method="dense",
-            )
-        graph = build_bounded_graph(
-            coord,
-            atype,
-            box,
-            self.descriptor.get_rcut(),
-            self.descriptor.get_nsel(),
-            edge_dtype=coord.dtype,
-            method="dense",
-            pair_excl=pair_excl,
-            n_sources=system.get("n_sources"),
-        )
-        return graph, xp.reshape(atype, (-1,))
-
     def _sample_env_mat(
         self, graph: NeighborGraph, types: Array
     ) -> tuple[Array, Array]:
         """Return one center type and one environment row per occupied slot."""
         xp = array_api_compat.array_namespace(types)
+        # Apply descriptor-level exclusions after parent and prefix selection so
+        # excluded pairs cannot be backfilled by more distant parent candidates.
+        graph = apply_pair_exclusion(graph, types, self.descriptor.emask)
         if self.descriptor.mixed_types():
             edges = xp.nonzero(graph.edge_mask)[0]
         else:
@@ -250,32 +515,15 @@ class EnvMatStat:
         )
         return xp_take_rows(types, dst), env
 
-    def _measure(
+    def _moments_from_totals(
         self,
-        data: list[dict],
+        totals: np.ndarray,
         *,
         center_type: int | None = None,
     ) -> dict[str, StatItem]:
-        """Pool sampled moments over all systems by center type."""
-        if not data:
-            raise ValueError("Environment statistics require at least one sample.")
+        """Convert accumulated counts and sums into radial and angular moments."""
         nsel = self.descriptor.get_nsel()
         ntypes = self.descriptor.get_ntypes()
-        totals = np.zeros((ntypes, 1 + 2 * self.last_dim), dtype=np.float64)
-        for system in data:
-            # Both exclusions zero the raw samples after distance selection.
-            # For a given center they exclude an entire neighbor species, so
-            # the per-species quotas cannot refill the excluded slots.
-            pair_excl = self.descriptor.emask
-            excluded = system.get("pair_exclude_types", ())
-            if len(excluded):
-                pair_excl = PairExclusions(
-                    ntypes, [*pair_excl.get_exclude_types(), *excluded]
-                )
-            graph, atype = self._sample_graph(system, pair_excl)
-            types, env = self._sample_env_mat(graph, atype)
-            totals += _slot_moments(atype, types, env, ntypes)
-
         moments = {}
         sums, squares = np.split(totals[:, 1:], 2, axis=1)
         centers = range(ntypes) if center_type is None else (center_type,)
@@ -316,6 +564,54 @@ class EnvMatStat:
                 return None
         return moments
 
+    def _load_cached(
+        self,
+        path: DPPath | None,
+        query_type: int | None,
+    ) -> tuple[bool, int | None]:
+        """Load cached moments and report whether measurement is still required."""
+        if self.stats:
+            raise ValueError("The statistics have already been computed.")
+        moments = self._load_moments(path) if path is not None else None
+        if moments is None:
+            return False, None
+        self.stats = moments
+        log.info("Loaded environment statistics from %s.", path)
+        # Only query centers require observations for every component.
+        if query_type is None or all(
+            0 < self.stats[key].number < np.inf for key in self._keys(query_type)
+        ):
+            return True, None
+        return False, query_type
+
+    def _finish_measured(
+        self,
+        totals: np.ndarray,
+        path: DPPath | None,
+        center_type: int | None,
+    ) -> None:
+        """Record measured moments and persist them when the cache is writable."""
+        measured = self._moments_from_totals(totals, center_type=center_type)
+        self.stats.update(measured)
+        if path is None:
+            return
+        if path.mode == "r":
+            log.warning(
+                "Query statistics for type %d were recomputed in memory because "
+                "the statistics cache %s is read-only.",
+                center_type,
+                path,
+            )
+            return
+        save_items(
+            path,
+            {
+                key: np.array([item.number, item.sum, item.squared_sum])
+                for key, item in measured.items()
+            },
+        )
+        log.info("Saved environment statistics to %s.", path)
+
     def load_or_compute_stats(
         self,
         data: Callable[[], list[dict]] | list[dict],
@@ -342,41 +638,7 @@ class EnvMatStat:
         ValueError
             If a read-only cache contains malformed moments.
         """
-        if self.stats:
-            raise ValueError("The statistics have already been computed.")
-        center_type = None
-        moments = self._load_moments(path) if path is not None else None
-        if moments is not None:
-            self.stats = moments
-            log.info("Loaded environment statistics from %s.", path)
-            # Only query centers require observations for every component.
-            center_type = data.query_type if isinstance(data, StatSampler) else None
-            if center_type is None or all(
-                0 < self.stats[key].number < np.inf for key in self._keys(center_type)
-            ):
-                return
-
-        sampled = data() if callable(data) else data
-        measured = self._measure(sampled, center_type=center_type)
-        self.stats.update(measured)
-        if path is None:
-            return
-        if path.mode == "r":
-            log.warning(
-                "Query statistics for type %d were recomputed in memory because "
-                "the statistics cache %s is read-only.",
-                center_type,
-                path,
-            )
-            return
-        save_items(
-            path,
-            {
-                key: np.array([item.number, item.sum, item.squared_sum])
-                for key, item in measured.items()
-            },
-        )
-        log.info("Saved environment statistics to %s.", path)
+        _collect_moments([(self, path)], data)
 
     def get_hash(self) -> str:
         """Identify the sampled neighborhood and the radial transformation."""
@@ -398,6 +660,7 @@ class EnvMatStat:
         excluded = self.descriptor.emask.get_exclude_types()
         if excluded:
             settings["exclude_types"] = sorted(excluded)
+        settings.update(self.selection.cache_key(self.descriptor))
         return get_hash(settings)
 
     def __call__(self) -> tuple[np.ndarray, np.ndarray]:

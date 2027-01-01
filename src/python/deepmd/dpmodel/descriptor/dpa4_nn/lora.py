@@ -26,15 +26,11 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.components import (
-    check_version_compatibility,
-)
 from deepmd.dpmodel.array_api import (
     NativeOP,
     to_numpy_array,
     xp_asarray_nodetach,
     xp_einsum,
-    xp_matmul,
 )
 from deepmd.dpmodel.binding import (
     parameter_list,
@@ -44,6 +40,7 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
+    is_half_precision,
 )
 
 from .activation import (
@@ -57,6 +54,11 @@ from .so2 import (
 )
 from .so3 import (
     SO3Linear,
+)
+from .variables import (
+    read_layer_record,
+    restore_parameter_list,
+    restore_weights,
 )
 
 if TYPE_CHECKING:
@@ -72,6 +74,18 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 # LoRA adapter modules
 # ---------------------------------------------------------------------------
+
+
+def _adapted_weight(weight: Array, a: Array, b: Array, scale: float) -> Array:
+    """Evaluate W + scale (B A)^T per map, rounding once to the base dtype."""
+    xp = array_api_compat.array_namespace(weight)
+    dtype = xp.float32 if is_half_precision(weight.dtype) else weight.dtype
+    device = array_api_compat.device(weight)
+    a = xp_asarray_nodetach(xp, a, dtype=dtype, device=device)
+    b = xp_asarray_nodetach(xp, b, dtype=dtype, device=device)
+    delta = xp.matrix_transpose(xp.matmul(b, a))
+    result = xp.astype(weight, dtype, copy=False) + scale * delta
+    return xp.astype(result, weight.dtype, copy=False)
 
 
 class LoRASO3(SO3Linear):
@@ -150,20 +164,9 @@ class LoRASO3(SO3Linear):
         set_parameter(self, "A_by_l", a, trainable=trainable)
         set_parameter(self, "B_by_l", b, trainable=trainable)
 
-    def _compute_delta_weight(self, xp: Any, device: Any) -> Array:
-        """Return ``ΔW`` with shape ``(lmax+1, C_in, F*C_out)``."""
-        B_by_l = xp_asarray_nodetach(xp, self.B_by_l[...], device=device)
-        A_by_l = xp_asarray_nodetach(xp, self.A_by_l[...], device=device)
-        # einsum "lor,lri->lio" as a per-l batched matmul (B @ A) then transpose:
-        # (L, F*Cout, R) @ (L, R, Cin) -> (L, F*Cout, Cin) -> (L, Cin, F*Cout)
-        return xp.permute_dims(xp_matmul(B_by_l, A_by_l), (0, 2, 1)) * self.scaling
-
     def degree_weights(self) -> Array:
         """Include the per-degree update for evaluation and grid folding."""
-        xp = array_api_compat.array_namespace(self.weight)
-        return self.weight + self._compute_delta_weight(
-            xp, array_api_compat.device(self.weight)
-        )
+        return _adapted_weight(self.weight, self.A_by_l, self.B_by_l, self.scaling)
 
     def _variables(self) -> dict[str, np.ndarray]:
         """Flat descriptor records store the effective affine map."""
@@ -175,11 +178,11 @@ class LoRASO3(SO3Linear):
         """Project the scalar coefficient with the degree-zero adapter weight."""
         xp = array_api_compat.array_namespace(x)
         device = array_api_compat.device(x)
-        a = xp_asarray_nodetach(xp, self.A_by_l[0, ...], device=device)
-        b = xp_asarray_nodetach(xp, self.B_by_l[0, ...], device=device)
-        delta = xp.permute_dims(xp_matmul(b, a), (1, 0)) * self.scaling
+        scalar = _adapted_weight(
+            self.weight[0], self.A_by_l[0], self.B_by_l[0], self.scaling
+        )
         weight = xp.reshape(
-            xp_asarray_nodetach(xp, self.weight[0, ...], device=device) + delta,
+            xp_asarray_nodetach(xp, scalar, device=device),
             (self.in_channels, self.n_focus, self.out_channels),
         )
         out = xp_einsum("ndfi,ifo->ndfo", x[:, :1], weight)
@@ -220,14 +223,7 @@ class LoRASO3(SO3Linear):
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
         super()._load_variables(variables)
-        prec = PRECISION_DICT[self.precision.lower()]
-        for name in ("A_by_l", "B_by_l"):
-            set_parameter(
-                self,
-                name,
-                np.asarray(variables[name], dtype=prec),
-                trainable=self.trainable,
-            )
+        restore_weights(self, variables, "A_by_l", "B_by_l")
 
 
 class LoRASO2(SO2Linear):
@@ -322,21 +318,6 @@ class LoRASO2(SO2Linear):
         self.A_m = parameter_list(self, a, trainable=trainable)
         self.B_m = parameter_list(self, b, trainable=trainable)
 
-    def _compute_delta_m0(self, xp: Any, device: Any) -> Array:
-        """Return ``ΔW_m0`` with shape ``(num_in_m0, F*num_out_m0)``."""
-        A_m0 = xp_asarray_nodetach(xp, self.A_m0[...], device=device)
-        B_m0 = xp_asarray_nodetach(xp, self.B_m0[...], device=device)
-        # einsum "ri,or->io" as a matmul (B @ A) then transpose:
-        # (F*num_out_m0, R) @ (R, num_in_m0) -> (F*num_out_m0, num_in_m0)
-        #   -> (num_in_m0, F*num_out_m0)
-        return xp.permute_dims(xp_matmul(B_m0, A_m0), (1, 0)) * self.scaling
-
-    def _compute_delta_m(self, m_idx: int, xp: Any, device: Any) -> Array:
-        """Return ``ΔW_m[m_idx]`` with the same shape as ``weight_m[m_idx]``."""
-        A_m = xp_asarray_nodetach(xp, self.A_m[m_idx][...], device=device)
-        B_m = xp_asarray_nodetach(xp, self.B_m[m_idx][...], device=device)
-        return xp.permute_dims(xp_matmul(B_m, A_m), (1, 0)) * self.scaling
-
     def _order_weights(
         self, xp: Any = None, device: Any = None
     ) -> tuple[Array, list[Array]]:
@@ -349,10 +330,12 @@ class LoRASO2(SO2Linear):
         if xp is None:
             xp = array_api_compat.array_namespace(self.weight_m0[...])
             device = array_api_compat.device(self.weight_m0[...])
-        weight_m0, weights_m = super()._order_weights(xp, device)
-        return weight_m0 + self._compute_delta_m0(xp, device), [
-            weight + self._compute_delta_m(m_idx, xp, device)
-            for m_idx, weight in enumerate(weights_m)
+        zero = _adapted_weight(self.weight_m0, self.A_m0, self.B_m0, self.scaling)
+        return xp_asarray_nodetach(xp, zero, device=device), [
+            xp_asarray_nodetach(
+                xp, _adapted_weight(weight, a, b, self.scaling), device=device
+            )
+            for weight, a, b in zip(self.weight_m, self.A_m, self.B_m, strict=True)
         ]
 
     def merge_into_base(self) -> SO2Linear:
@@ -396,34 +379,16 @@ class LoRASO2(SO2Linear):
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> LoRASO2:
-        data = data.copy()
-        data_cls = data.pop("@class")
-        if data_cls != "LoRASO2":
-            raise ValueError(f"Invalid class for LoRASO2: {data_cls}")
-        version = int(data.pop("@version"))
-        check_version_compatibility(version, 1, 1)
-        config = data.pop("config")
-        variables = data.pop("@variables")
+        config, variables = read_layer_record(data, "LoRASO2")
         obj = cls(**config)
         obj._load_variables(variables)
         return obj
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
         super()._load_variables(variables)
-        prec = PRECISION_DICT[self.precision.lower()]
-        for name in ("A_m0", "B_m0"):
-            set_parameter(
-                self,
-                name,
-                np.asarray(variables[name], dtype=prec),
-                trainable=self.trainable,
-            )
+        restore_weights(self, variables, "A_m0", "B_m0")
         for name in ("A_m", "B_m"):
-            factors = [
-                np.asarray(variables[f"{name}.{i}"], dtype=prec)
-                for i in range(len(self.weight_m))
-            ]
-            setattr(self, name, parameter_list(self, factors, trainable=self.trainable))
+            restore_parameter_list(self, variables, name)
 
 
 # The standalone NumPy API marks modules, not individual parameter slots.
@@ -468,14 +433,18 @@ _TRAINABLE_COMPONENTS = frozenset(
 
 
 def _iter_named_modules(
-    root: NativeOP, prefix: str = "", memo: set[int] | None = None
+    root: NativeOP,
+    prefix: str = "",
+    memo: set[int] | None = None,
+    *,
+    aliases: bool = False,
 ) -> Iterator[tuple[str, NativeOP]]:
     """Yield ``(dotted_name, module)`` for *root* and every nested ``NativeOP``.
 
     ``root`` is yielded first under *prefix*, then the walk descends into every
     attribute value that is a ``NativeOP`` and into every ``NativeOP`` element
     of a ``list``/``tuple``, building dotted paths (``attr`` and ``attr.{i}``).
-    A shared-module memo de-duplicates repeated references.
+    The walk visits each object once unless every alias is needed for a flat record.
     """
     if memo is None:
         memo = set()
@@ -486,12 +455,14 @@ def _iter_named_modules(
     for attr, value in vars(root).items():
         if isinstance(value, NativeOP):
             child = f"{prefix}.{attr}" if prefix else attr
-            yield from _iter_named_modules(value, child, memo)
+            yield from _iter_named_modules(value, child, memo, aliases=aliases)
         elif isinstance(value, (list, tuple)):
             for i, item in enumerate(value):
                 if isinstance(item, NativeOP):
                     child = f"{prefix}.{attr}.{i}" if prefix else f"{attr}.{i}"
-                    yield from _iter_named_modules(item, child, memo)
+                    yield from _iter_named_modules(item, child, memo, aliases=aliases)
+    if aliases:
+        memo.remove(id(root))
 
 
 def _replace_projections(
@@ -658,34 +629,35 @@ def build_merged_state_dict(
                 "Expected a flat variable record. Use model.serialize() for a complete model."
             )
         return deepcopy(read())
-    state = state_dict
-    for name, mod in _iter_named_modules(module):
-        key_prefix = prefix + name + "." if name else prefix
+    # A flat record has a key for each alias. Read all paths before
+    # replacing a weight so even shared arrays receive the update only once.
+    updates = {}
+    consumed = set()
+    for name, mod in _iter_named_modules(module, aliases=True):
         if isinstance(mod, LoRASO3):
-            a = state.pop(key_prefix + "A_by_l")
-            b = state.pop(key_prefix + "B_by_l")
-            state.pop(key_prefix + "lora_scaling", None)
-            weight_key = key_prefix + "weight"
-            delta = np.transpose(np.matmul(b, a), (0, 2, 1)) * mod.scaling
-            state[weight_key] = state[weight_key] + delta
+            maps = [("weight", "A_by_l", "B_by_l")]
         elif isinstance(mod, LoRASO2):
-            a_m0 = state.pop(key_prefix + "A_m0")
-            b_m0 = state.pop(key_prefix + "B_m0")
-            state.pop(key_prefix + "lora_scaling", None)
-            w_m0_key = key_prefix + "weight_m0"
-            state[w_m0_key] = (
-                state[w_m0_key]
-                + np.transpose(np.matmul(b_m0, a_m0), (1, 0)) * mod.scaling
+            maps = [("weight_m0", "A_m0", "B_m0")]
+            maps.extend(
+                (f"weight_m.{i}", f"A_m.{i}", f"B_m.{i}")
+                for i in range(len(mod.weight_m))
             )
-            for m_idx in range(len(mod.weight_m)):
-                a_i = state.pop(key_prefix + f"A_m.{m_idx}")
-                b_i = state.pop(key_prefix + f"B_m.{m_idx}")
-                w_i_key = key_prefix + f"weight_m.{m_idx}"
-                state[w_i_key] = (
-                    state[w_i_key]
-                    + np.transpose(np.matmul(b_i, a_i), (1, 0)) * mod.scaling
-                )
-    return state
+        else:
+            continue
+        path = prefix + name + "." if name else prefix
+        consumed.add(path + "lora_scaling")
+        for weight, a, b in maps:
+            updates[path + weight] = _adapted_weight(
+                state_dict[path + weight],
+                state_dict[path + a],
+                state_dict[path + b],
+                mod.scaling,
+            )
+            consumed.update((path + a, path + b))
+    state_dict.update(updates)
+    for key in consumed:
+        state_dict.pop(key, None)
+    return state_dict
 
 
 def merge_lora_into_base(model: NativeOP) -> NativeOP:

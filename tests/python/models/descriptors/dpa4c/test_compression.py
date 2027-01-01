@@ -12,6 +12,9 @@ import torch
 from deepmd.dpmodel.neighbor.graph.csr import (
     attach_edge_csr,
 )
+from deepmd.execution.descriptors import (
+    DescrptHybrid,
+)
 from deepmd.execution.descriptors.dpa4c import (
     DescrptDPA4C,
 )
@@ -39,6 +42,67 @@ from .tensors import (
     tensor_cluster,
     tensor_descriptor,
 )
+
+
+def test_compression_preserves_center_features(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A type-only transformation is tabulated independently of pair features."""
+
+    class BoundedCenter(DescrptDPA4C):
+        def build_center_type_features(
+            self,
+            type_embedding: torch.Tensor,
+            atype: torch.Tensor,
+            type_shift: torch.Tensor | None,
+        ) -> torch.Tensor:
+            centers = super().build_center_type_features(
+                type_embedding, atype, type_shift
+            )
+            return torch.tanh(centers)
+
+    monkeypatch.setenv("DP_CUDA_INFER", "1")
+    descriptor = BoundedCenter(**{**CONFIG, "precision": "float32"}).to(env.DEVICE)
+    descriptor.eval()
+    graph, types = build_graph(descriptor, *tensor_cluster())
+    graph = attach_edge_csr(graph, len(types))
+    expected = descriptor.call_graph(graph, types).invariant
+    descriptor.enable_compression(0.5)
+    actual = descriptor.call_graph(graph, types).invariant
+    torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
+
+
+def test_extension_can_decline_compression() -> None:
+    """One validation hook governs automatic and explicit tabulation."""
+
+    class CustomReadout(DescrptDPA4C):
+        def validate_compression(self) -> None:
+            raise NotImplementedError("This readout requires the original moments.")
+
+    class CustomHybrid(DescrptHybrid):
+        def validate_compression(self) -> None:
+            raise NotImplementedError("This combination requires the original moments.")
+
+    custom = CustomReadout(**{**CONFIG, "precision": "float32"})
+    sibling = tensor_descriptor(precision="float32")
+    hybrid = DescrptHybrid(list=[sibling, custom])
+    assert "original moments" in custom.auto_compression_ineligibility_reason()
+    for descriptor in (custom, hybrid, CustomHybrid(list=[sibling])):
+        with pytest.raises(NotImplementedError, match="original moments"):
+            descriptor.enable_compression(0.5)
+    assert not sibling.compress and not custom.compress
+
+
+def test_compression_rejects_conflicting_states_before_binding() -> None:
+    """Distinct defaults still allow a shared explicit state before compression."""
+    children = [
+        tensor_descriptor(
+            precision="float32", add_chg_spin_ebd=True, default_chg_spin=state
+        )
+        for state in ([0, 1], [2, 3])
+    ]
+    hybrid = DescrptHybrid(list=children)
+    with pytest.raises(ValueError, match="conflicting"):
+        hybrid.enable_compression(0.5)
+    assert not any(child.compress for child in children)
 
 
 def test_compression_rejects_excluded_pairs() -> None:
@@ -127,9 +191,14 @@ def test_compressed_fallback_keeps_the_applied_charge_state() -> None:
             atype,
             nlist,
             mapping=mapping,
-            charge_spin=torch.tensor([[0.0, 1.0]], device=env.DEVICE),
+            charge_spin=torch.tensor([[2.0, 3.0]], device=env.DEVICE),
         )[0]
         torch.testing.assert_close(actual, expected, rtol=1.3e-6, atol=1e-5)
+        other = torch.tensor([[0.0, 1.0]], device=env.DEVICE)
+        with pytest.raises(ValueError, match="folded"):
+            candidate(coord, atype, nlist, mapping=mapping, charge_spin=other)
+        with pytest.raises(ValueError, match="folded"):
+            candidate.call_graph(graph, types, charge_spin=other)
 
 
 def test_explicit_embedding_overrides_frozen_tables() -> None:
@@ -182,6 +251,35 @@ def test_compression_packs_further_blocks() -> None:
         weight.add_(1.0)
     torch.testing.assert_close(descriptor.type_embedding.adam_type_embedding, original)
     torch.testing.assert_close(descriptor.compress_type_embedding, original)
+
+
+def test_compressed_readouts_are_independent_of_shared_training_state() -> None:
+    """Restoring the source task cannot invalidate folded spin or charge tables."""
+    config = {
+        **SPIN_CONFIG,
+        "precision": "float32",
+        "trainable": False,
+        "add_chg_spin_ebd": True,
+        "default_chg_spin": [0.0, 1.0],
+    }
+    source = tensor_descriptor(**config)
+    source.spin.spin_gate.fill_(1)
+    snapshot = tensor_descriptor(**config)
+    snapshot.share_params(source, 0)
+    snapshot.enable_compression(0.5)
+    graph, types = build_graph(snapshot, *tensor_cluster())
+    graph = attach_edge_csr(graph, len(types), canonicalize=True)
+    spin = torch.ones(len(types), 3, device=env.DEVICE)
+    expected = snapshot.call_graph(graph, types, spin=spin).invariant
+    state = deepcopy(source.state_dict())
+    state["spin.spin_reference"][0] = 3
+    state["radial_embedding.layers.0.w"].zero_()
+    state["type_embedding.adam_type_embedding"].zero_()
+    source.load_state_dict(state)
+    snapshot.apply_charge_state([0.0, 1.0])
+    for vectors in (False, True):
+        actual = snapshot.call_graph(graph, types, spin=spin, return_l1=vectors)
+        torch.testing.assert_close(actual.invariant, expected, rtol=2e-5, atol=1e-5)
 
 
 def test_compression_covers_the_spin_families() -> None:

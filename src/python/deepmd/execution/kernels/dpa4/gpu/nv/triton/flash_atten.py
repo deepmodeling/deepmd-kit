@@ -52,6 +52,7 @@ from .tile_configs import (
 from .wigner_packed import (
     dense_to_packed,
     packed_to_dense,
+    wigner_gradient,
     wigner_strides,
 )
 
@@ -1114,13 +1115,6 @@ def _launch_forward(
     return out
 
 
-def _wigner_gradient(wigner: Tensor) -> Tensor:
-    """All packed slots are written. Dense off-band entries contribute zero."""
-    if wigner.ndim == 2:
-        return wigner.new_empty(wigner.shape)
-    return wigner.new_zeros(wigner.shape)
-
-
 def _launch_backward(
     grad_pre_gate: Tensor,
     x_local: Tensor,
@@ -1138,7 +1132,7 @@ def _launch_backward(
     n_edge, n_focus, _reduced_dim, focus_dim = x_local.shape
     c_wide = n_focus * focus_dim
     grad_x_local = torch.empty_like(x_local)
-    grad_wigner = _wigner_gradient(wigner_dt)
+    grad_wigner = wigner_gradient(wigner_dt, lmax)
     grad_alpha = torch.empty_like(alpha)
     packed, dt_se, dt_sr, dt_sk = wigner_strides(wigner_dt)
     _, gdt_se, gdt_sr, gdt_sk = wigner_strides(grad_wigner)
@@ -1318,7 +1312,11 @@ def _backward_impl(
     # gather reads.
     width = int(x_local.shape[1] * x_local.shape[3])
     block = None if wigner_dt.ndim == 2 else flash_bwd_block_config(width, int(lmax))
-    edge = flash_bwd_edge_config(width, int(lmax)) if block is None else None
+    edge = (
+        flash_bwd_edge_config(width, int(lmax), wigner_dt.ndim == 2)
+        if block is None
+        else None
+    )
     return _launch_backward(
         grad_pre_gate.contiguous(),
         x_local,
@@ -1337,9 +1335,9 @@ def _gather_terms(
     x: Tensor,
     wigner: Tensor,
     alpha: Tensor,
-    h_x: Tensor | None,
-    h_wigner: Tensor | None,
-    h_alpha: Tensor | None,
+    h_x: Tensor,
+    h_wigner: Tensor,
+    h_alpha: Tensor,
     rescale: Tensor,
     order: Tensor,
     row_ptr: Tensor,
@@ -1364,29 +1362,22 @@ def _edge_terms(
     x: Tensor,
     wigner: Tensor,
     alpha: Tensor,
-    h_x: Tensor | None,
-    h_wigner: Tensor | None,
-    h_alpha: Tensor | None,
+    h_x: Tensor,
+    h_wigner: Tensor,
+    h_alpha: Tensor,
     rescale: Tensor,
     dst: Tensor,
     lmax: int,
     n_head: int,
-    *,
-    csr: tuple[Tensor, Tensor] | None = None,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     """Differentiate each substitution with respect to the other two inputs."""
     grad_x = grad_wigner = grad_alpha = None
     for replaced, features, matrix, scale in trilinear_substitutions(
         x, wigner, alpha, h_x, h_wigner, h_alpha
     ):
-        if csr is None:
-            terms = _flash_atten_backward_reference(
-                grad_out, features, matrix, rescale, scale, dst, lmax, n_head
-            )
-        else:
-            terms = _flash_bwd_op(
-                grad_out, features, matrix, rescale, scale, *csr, dst, lmax, n_head
-            )
+        terms = _flash_atten_backward_reference(
+            grad_out, features, matrix, rescale, scale, dst, lmax, n_head
+        )
         if replaced != 0:
             grad_x = accumulate(grad_x, terms[0])
         if replaced != 1:
@@ -1516,7 +1507,7 @@ def _second_order_edge_impl(
     n_focus, focus_dim = x_local.shape[1], x_local.shape[3]
     c_wide = n_focus * focus_dim
     d_x = torch.empty_like(x_local)
-    d_dt = _wigner_gradient(wigner_dt)
+    d_dt = wigner_gradient(wigner_dt, lmax)
     d_alpha = alpha.new_empty(alpha.shape)
     packed, dt_se, dt_sr, dt_sk = wigner_strides(wigner_dt)
     h_packed, hdt_se, hdt_sr, hdt_sk = wigner_strides(h_wigner)
@@ -1726,98 +1717,42 @@ def _bwd_setup_context(ctx, inputs, output):
 
 
 def _bwd_backward(ctx, grad_grad_x_local, grad_grad_wigner, grad_grad_alpha):
-    """Second order of the aggregation, trilinear in ``(x_local, Dt, alpha)``.
+    """Sum the three trilinear substitutions in a single edge pass.
 
-    Substituting all three cotangents in one backward call would create cross
-    terms, because each component of the backward still depends on two of the
-    three operands. Each call therefore substitutes exactly one cotangent and
-    contributes the two components that actually see it. On supported
-    Triton inputs with all three cotangents, one edge pass combines the
-    substitutions. A gather pass runs only when the output cotangent
-    requires a gradient.
+    Autograd materializes an unused cotangent as zeros. Only the gradient
+    of the upstream cotangent requires a separate gather.
     """
     grad_out, x_local, wigner, rescale, alpha, order, row_ptr, dst = ctx.saved_tensors
     lmax, n_head = ctx.lmax, ctx.n_head
     h_x, h_wigner, h_alpha = grad_grad_x_local, grad_grad_wigner, grad_grad_alpha
-    if h_x is None and h_wigner is None and h_alpha is None:
-        return (None,) * 10
-
-    if h_x is not None and h_wigner is not None and h_alpha is not None:
-        # The force-loss trace materializes every cotangent, so this is the
-        # production branch: one gather pass and one edge pass replace the
-        # three forward and three backward re-entries of the substitution
-        # form below.
-        grad_grad_out = None
-        if ctx.needs_input_grad[0]:
-            grad_grad_out = _flash_2nd_gather_op(
-                x_local,
-                h_x,
-                wigner,
-                h_wigner,
-                rescale,
-                alpha,
-                h_alpha,
-                order,
-                row_ptr,
-                dst,
-                lmax,
-                n_head,
-            )
-        grad_x, grad_wigner, grad_alpha = _flash_2nd_edge_op(
-            grad_out,
-            x_local,
-            h_x,
-            wigner,
-            h_wigner,
-            rescale,
-            alpha,
-            h_alpha,
-            dst,
-            lmax,
-            n_head,
-        )
-        return (
-            grad_grad_out,
-            grad_x,
-            grad_wigner,
-            None,
-            grad_alpha,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-
     grad_grad_out = None
     if ctx.needs_input_grad[0]:
-        grad_grad_out = _gather_terms(
+        grad_grad_out = _flash_2nd_gather_op(
             x_local,
-            wigner,
-            alpha,
             h_x,
+            wigner,
             h_wigner,
-            h_alpha,
             rescale,
+            alpha,
+            h_alpha,
             order,
             row_ptr,
             dst,
             lmax,
             n_head,
         )
-    grad_x, grad_wigner, grad_alpha = _edge_terms(
+    grad_x, grad_wigner, grad_alpha = _flash_2nd_edge_op(
         grad_out,
         x_local,
-        wigner,
-        alpha,
         h_x,
+        wigner,
         h_wigner,
-        h_alpha,
         rescale,
+        alpha,
+        h_alpha,
         dst,
         lmax,
         n_head,
-        csr=(order, row_ptr),
     )
 
     # inputs: grad_pre_gate, x_local, wigner_dt, rescale, alpha, order, row_ptr,

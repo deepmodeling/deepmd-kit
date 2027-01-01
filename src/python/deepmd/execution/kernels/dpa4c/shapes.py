@@ -47,12 +47,12 @@ def backward_shapes(
     """
     if spin.ndim != 2:
         return (
-            torch.empty_like(edge_vec),
+            edge_vec.new_empty(edge_vec.shape),
             edge_vec.new_empty((0,), dtype=torch.float32),
             edge_vec.new_empty((0,), dtype=torch.float32),
         )
     return (
-        torch.empty_like(edge_vec),
+        edge_vec.new_empty(edge_vec.shape),
         spin.new_empty((spin.shape[0], 3)),
         spin.new_empty(edge_vec.shape),
     )

@@ -69,6 +69,7 @@ __all__ = [
     "FinetuneRuleItem",
     "get_finetune_rules",
     "inherit_task",
+    "match_learned_paths",
     "project_network",
     "warn_configuration_mismatch_during_finetune",
     "warn_descriptor_config_differences",
@@ -385,17 +386,28 @@ def _learned_model_config(
     return next(iter(learned.values())) if len(learned) == 1 else None
 
 
+def match_learned_paths[K](
+    targets: Mapping[K, Any], sources: Mapping[K, Any]
+) -> dict[K, K]:
+    """Match a unique learned term across compositions, otherwise match by path."""
+    if targets.keys() == sources.keys():
+        return {path: path for path in targets}
+    if len(sources) == len(targets) == 1:
+        return {next(iter(targets)): next(iter(sources))}
+    raise ValueError(
+        "Fine-tuning requires matching learned sub-model paths or a single "
+        f"learned part in each model, got {list(sources)} and {list(targets)}."
+    )
+
+
 def _matching_terms(
     target: Mapping[str, Any], pretrained: Mapping[str, Any]
 ) -> Iterator[tuple[str, Mapping[str, Any], Mapping[str, Any]]]:
     """Match a single learned term across compositions or several by path."""
     sources = _learned_models(pretrained)
     targets = _learned_models(target)
-    if len(sources) == len(targets) == 1:
-        sources = {next(iter(targets)): next(iter(sources.values()))}
-    for path, dest in targets.items():
-        if path in sources:
-            yield path, dest, sources[path]
+    for path, original in match_learned_paths(targets, sources).items():
+        yield path, targets[path], sources[original]
 
 
 def _inherit_default_chg_spin(
@@ -635,7 +647,9 @@ def inherit_task(
             if index < 0
         ]
         log.warning(
-            "Task %r initializes parameters for unseen atom types %s.", task, missing
+            "Task %r includes atom types %s absent from the pretrained model.",
+            task,
+            missing,
         )
     if random_fitting:
         log.warning(
@@ -658,7 +672,24 @@ def inherit_task(
 def _inherit_model(
     target: dict[str, Any], source: dict[str, Any], rule: FinetuneRuleItem
 ) -> None:
-    """Copy only the networks that supply the target's architecture."""
+    """Project the source networks into each learned term's own element order."""
+    # A plain target may omit both networks when inheriting the script.
+    if target.get("type") != "linear_ener":
+        target.setdefault("descriptor", {})
+    for _, dest, saved in _matching_terms(target, source):
+        _inherit_networks(dest, saved, rule)
+
+
+def _inherit_networks(
+    target: dict[str, Any], source: Mapping[str, Any], rule: FinetuneRuleItem
+) -> None:
+    source_types = source.get("type_map", rule.source_types)
+    target_types = target.get("type_map", rule.type_map)
+    indices = (
+        source_rows_for_target_types(source_types, target_types)
+        if source_types != target_types
+        else None
+    )
     for region in ("descriptor", "fitting_net"):
         network = source.get(region)
         if network is None and (region == "descriptor" or not rule.random_fitting):
@@ -669,17 +700,17 @@ def _inherit_model(
         overrides = target.get(region, {})
         if region == "fitting_net" and rule.random_fitting:
             # A fresh task can still share the pretrained element banks.
-            if rule.indices is not None and network is not None:
-                _inherit_element_slots(network, overrides, rule.source_types)
+            if indices is not None and network is not None:
+                _inherit_element_slots(network, overrides, source_types)
             target[region] = overrides
             continue
         target[region] = project_network(
             region,
             deepcopy(network),
             overrides,
-            rule.source_types,
-            rule.type_map,
-            rule.indices,
+            source_types,
+            target_types,
+            indices,
             use_pretrain_script=True,
         )
         if region == "descriptor" and overrides:

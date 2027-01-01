@@ -42,6 +42,14 @@ class AngularRows(NamedTuple):
     vacant_owner: Array | None = None
 
 
+def angular_matrix(left: Array, right: Array) -> Array:
+    """Form the rectangular slot-pair dot products without expanding the vector axis."""
+    xp = array_api_compat.array_namespace(left, right)
+    return xp.matmul(moment_input(left), xp.matrix_transpose(moment_input(right)))[
+        ..., None
+    ]
+
+
 def angular_dot(left: Array, right: Array) -> Array:
     """Form a scalar angular input before multiplying by the pair embedding.
 

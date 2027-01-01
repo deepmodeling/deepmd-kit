@@ -16,6 +16,7 @@ from deepmd.dpmodel.array_api import (
 from .region import (
     image_bounds,
     image_shifts,
+    image_translations,
     normalize_coord,
 )
 
@@ -114,7 +115,7 @@ def apply_pair_exclusion_nlist(
     The provider applies model-level exclusions once before conversion to
     graph edges. Descriptor-level exclusions act on the selected slots.
     """
-    if pair_excl is None or len(pair_excl.get_exclude_types()) == 0:
+    if pair_excl is None or pair_excl.excluded_pair_count == 0:
         return nlist
     xp = array_api_compat.array_namespace(nlist, atype_ext)
     pair_mask = pair_excl(nlist, atype_ext)
@@ -232,7 +233,7 @@ def nlist_distinguish_types(
         order = order[..., : min(limit, nnei)]
         selected = xp_take_along_axis(nlist, order, axis=2)
         active = xp_take_along_axis(matches, order, axis=2)
-        ret_nlist.append(xp.where(active, selected, -1))
+        ret_nlist.append(_pad_rows(xp.where(active, selected, -1), limit))
     return xp.concat(ret_nlist, axis=-1)
 
 
@@ -249,6 +250,14 @@ def _pad_rows(rows: Array, limit: int) -> Array:
         device=array_api_compat.device(rows),
     )
     return xp.concat((rows, padding), axis=-1)
+
+
+def _image_positions(coord: Array) -> Array:
+    """Preserve the image width even when the batch contains no frames."""
+    if coord.ndim == 3:
+        return coord
+    xp = array_api_compat.array_namespace(coord)
+    return xp.reshape(coord, (coord.shape[0], coord.shape[1] // 3, 3))
 
 
 def format_nlist(
@@ -290,7 +299,7 @@ def format_nlist(
     """
     xp = array_api_compat.array_namespace(extended_coord, nlist)
     nf, nloc, width = nlist.shape
-    positions = xp.reshape(extended_coord, (nf, -1, 3))
+    positions = _image_positions(extended_coord)
     centers = positions[:, :nloc, :]
     valid = (nlist >= 0) & (nlist < positions.shape[1])
     index = xp.reshape(xp.where(valid, nlist, 0), (nf, nloc * width, 1))
@@ -338,7 +347,7 @@ def build_multiple_neighbor_list(
     xp = array_api_compat.array_namespace(coord, nlist)
     nlist = _pad_rows(nlist, max(width for _, width in requests))
     nf, nloc, width = nlist.shape
-    positions = xp.reshape(coord, (nf, -1, 3))
+    positions = _image_positions(coord)
     centers = xp_take_first_n(positions, 1, nloc)
     indices = xp.reshape(xp.where(nlist == -1, 0, nlist), (nf, nloc * width, 1))
     images = xp_take_along_axis(
@@ -403,12 +412,10 @@ def extend_coord_with_ghosts(
         cell = xp.reshape(cell, (nf, 3, 3))
         if nbuff is None:
             nbuff = image_bounds(cell, rcut)
-        shift_idx = xp.astype(image_shifts(nbuff), coord.dtype)
+        shift_idx = image_shifts(nbuff)
         ns, _ = shift_idx.shape
         nall = ns * nloc
-        # Contract lattice indices with the cell vectors of each frame.
-        shift_vec = xp.tensordot(shift_idx, cell, axes=([1], [1]))
-        shift_vec = xp.permute_dims(shift_vec, (1, 0, 2))
+        shift_vec = image_translations(shift_idx, cell[:, None, :, :])
         extend_coord = coord[:, None, :, :] + shift_vec[:, :, None, :]
         extend_atype = xp.tile(atype[:, :, xp.newaxis], (1, ns, 1))
         extend_aidx = xp.tile(aidx[:, :, xp.newaxis], (1, ns, 1))

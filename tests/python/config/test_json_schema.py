@@ -15,6 +15,9 @@ from jsonschema import (
     Draft202012Validator,
 )
 
+from deepmd.config.factory import (
+    get_model,
+)
 from deepmd.config.input import (
     gen_json_schema,
     normalize,
@@ -53,10 +56,38 @@ def _assert_valid(validator: Draft202012Validator, data: dict[str, Any]) -> None
 
 
 @pytest.mark.parametrize("multi_task", [False, True])
+def test_budget_schema(
+    validators: dict[bool, Draft202012Validator], multi_task: bool
+) -> None:
+    model = {"preset": "dpa4.5-nano-v20261111"}
+    if multi_task:
+        model = {"model_dict": {"a": model}}
+    data = _input(model, multi_task)
+    training = data["training"]
+    training["numb_steps"] = 0
+    for invalid in (-1, 4, True):
+        training["zero_stage"] = invalid
+        assert not validators[multi_task].is_valid(data)
+    training["zero_stage"] = 3
+    _assert_valid(validators[multi_task], data)
+    if multi_task:
+        training["model_prob"] = {"a": False}
+        assert not validators[multi_task].is_valid(data)
+        del training["model_prob"]
+    del training["numb_steps"]
+    key = "num_epoch_dict" if multi_task else "numb_epoch"
+    for value in (0, [1], True):
+        training[key] = {"a": value} if multi_task else value
+        assert not validators[multi_task].is_valid(data)
+    training[key] = {"a": 0.5} if multi_task else 0.5
+    _assert_valid(validators[multi_task], data)
+
+
+@pytest.mark.parametrize("multi_task", [False, True])
 def test_training_group_schema(
     validators: dict[bool, Draft202012Validator], multi_task: bool
 ) -> None:
-    model = {"preset": "dpa4-nano-v20260911"}
+    model = {"preset": "dpa4.5-nano-v20261111"}
     if multi_task:
         model = {"model_dict": {"a": model}}
     data = _input(model, multi_task)
@@ -67,8 +98,22 @@ def test_training_group_schema(
     ]
     _assert_valid(validators[multi_task], data)
 
-    task["training_data"][1]["batch_size"] = False
-    assert not validators[multi_task].is_valid(data)
+    group = task["training_data"][1]
+    task["validation_data"] = {"systems": ["first.lmdb", "second.lmdb"]}
+    for section, index in ((group, 1), (task["validation_data"], 0)):
+        for value in (False, True, [], [1, True]):
+            section["batch_size"] = value
+            assert not validators[multi_task].is_valid(data)
+            with pytest.raises(ValueError, match=rf"Data group {index} batch_size"):
+                resolve_training(copy.deepcopy(data))
+        section["batch_size"] = [1, 2]
+        _assert_valid(validators[multi_task], data)
+    for field in ("min_pair_dist", "prob"):
+        group[field] = True
+        assert not validators[multi_task].is_valid(data)
+        with pytest.raises(ValueError, match=rf"Data group 1 {field}"):
+            resolve_training(copy.deepcopy(data))
+        del group[field]
     task["training_data"] = []
     assert not validators[multi_task].is_valid(data)
 
@@ -76,7 +121,7 @@ def test_training_group_schema(
 def test_preset_user_example(validators: dict[bool, Draft202012Validator]) -> None:
     data = _input(
         {
-            "preset": "dpa4-ultra-v20260911",
+            "preset": "dpa4.5-nano-v20261111",
             "descriptor": {"trainable": True, "seed": 42},
             "fitting_net": {"seed": 42},
             "bridging_method": "ZBL",
@@ -115,8 +160,8 @@ def test_compact_preset_with_overrides(
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"preset": "dpa4-unknown-v20260911"},
-        {"preset": "dpa4-nano-v20260911\n"},
+        {"preset": "dpa4.5-unknown-v20261111"},
+        {"preset": "dpa4.5-nano-v20261111\n"},
         {"preset": 42},
         {"descriptor": {"seed": "forty-two"}},
         {"descriptor": {"type": "unknown"}},
@@ -139,7 +184,7 @@ def test_compact_preset_with_overrides(
 def test_presets_preserve_field_validation(
     validators: dict[bool, Draft202012Validator], overrides: dict[str, Any]
 ) -> None:
-    model = {"preset": "dpa4-nano-v20260911", **overrides}
+    model = {"preset": "dpa4.5-nano-v20261111", **overrides}
     assert not validators[False].is_valid(_input(model))
 
 
@@ -158,7 +203,7 @@ def test_explicit_types_and_aliases(
 ) -> None:
     data = _input(
         {
-            "preset": "dpa4-nano-v20260911",
+            "preset": "dpa4.5-nano-v20261111",
             "type": model_type,
             "descriptor": {"type": "SeZM", "so2_layers": 3},
             "fitting_net": fitting,
@@ -180,6 +225,34 @@ def test_plain_models_keep_required_fields(
     _assert_valid(validators[False], _input(model))
     del model["descriptor"]["type"]
     assert not validators[False].is_valid(_input(model))
+
+
+def test_type_names_are_unique_in_each_model(
+    validators: dict[bool, Draft202012Validator],
+) -> None:
+    child = {
+        "type_map": ["Fe", "Fe", "Co"],
+        "descriptor": {"type": "dpa4c"},
+        "fitting_net": {},
+    }
+    composition = {
+        "type": "linear_ener",
+        "type_map": ["Co", "Fe"],
+        "models": [child],
+        "weights": "sum",
+        "spin": {"scheme": "native:soc", "use_spin": [0]},
+    }
+    for model in (child, composition):
+        data = _input(model)
+        assert not validators[False].is_valid(data)
+        with pytest.raises(ValueError, match="type_map"):
+            resolve_training(copy.deepcopy(data))
+        with pytest.raises(ValueError, match="type_map"):
+            get_model(model)
+    child["type_map"] = ["Fe", "Co"]
+    _assert_valid(validators[False], _input(composition))
+    model = get_model(resolve_training(_input(composition))[0]["model"])
+    assert model.atomic_model.models[0].descriptor.use_spin == [False, True]
 
 
 def test_linear_children_use_the_parent_interaction_settings(
@@ -220,12 +293,12 @@ def test_multi_task_preset_inheritance(
     validators: dict[bool, Draft202012Validator],
 ) -> None:
     model = {
-        "preset": "DPA4-Nano-v20260911",
+        "preset": "DPA4.5-Nano-v20261111",
         "descriptor": {"trainable": True},
         "fitting_net": {"seed": 42},
         "model_dict": {
             "a": {},
-            "b": {"preset": "dpa4c-mini-v20260911", "descriptor": {"seed": 42}},
+            "b": {"preset": "dpa4c-mini-v20261111", "descriptor": {"seed": 42}},
         },
     }
     data = _input(model, multi_task=True)
@@ -234,6 +307,31 @@ def test_multi_task_preset_inheritance(
     assert set(resolved["training"]["data_dict"]) == {"a", "b"}
     model["model_dict"]["b"]["descriptor"]["seed"] = "forty-two"
     assert not validators[True].is_valid(_input(model, multi_task=True))
+
+
+@pytest.mark.parametrize("family", ["dpa4", "SeZM"])
+def test_multi_task_inherited_type(
+    validators: dict[bool, Draft202012Validator], family: str
+) -> None:
+    model = {
+        "type": family,
+        "type_map": ["H"],
+        "model_dict": {
+            "a": {"descriptor": {"seed": 7}, "fitting_net": {}},
+            "b": {
+                "type": "standard",
+                "descriptor": {"type": "se_e2_a", "sel": [4]},
+                "fitting_net": {},
+            },
+        },
+    }
+    data = _input(model, multi_task=True)
+    _assert_valid(validators[True], data)
+    tasks = resolve_training(copy.deepcopy(data))[0]["model"]["model_dict"]
+    assert tasks["a"]["descriptor"]["type"] == "dpa4"
+    assert tasks["b"]["descriptor"]["type"] == "se_e2_a"
+    model["model_dict"]["a"]["descriptor"]["seed"] = "invalid"
+    assert not validators[True].is_valid(data)
 
 
 def test_multi_task_branch_preset_and_shared_references(
@@ -248,7 +346,7 @@ def test_multi_task_branch_preset_and_shared_references(
         },
         "model_dict": {
             "a": {
-                "preset": "dpa4-nano-v20260911",
+                "preset": "dpa4.5-nano-v20261111",
                 "type_map": "type_map",
                 "descriptor": "descriptor:0",
                 "fitting_net": {"seed": 42},
@@ -262,9 +360,21 @@ def test_multi_task_branch_preset_and_shared_references(
     branch = plain["model_dict"]["a"]
     del branch["preset"]
     _assert_valid(validators[True], _input(plain, multi_task=True))
+    for key, reference in (("type_map", "type_map:1"), ("descriptor", "descriptor:-1")):
+        branch[key] = reference
+        data = _input(plain, multi_task=True)
+        assert not validators[True].is_valid(data)
+        with pytest.raises(ValueError, match=key):
+            resolve_training(copy.deepcopy(data))
+        plain[key] = branch.pop(key)
+        assert not validators[True].is_valid(data)
+        del plain[key]
+        branch[key] = model["model_dict"]["a"][key]
+    invalid = _input({**plain, "long_range": 123}, multi_task=True)
+    assert not validators[True].is_valid(invalid)
     branch["type"] = "unknown_model"
     assert not validators[True].is_valid(_input(plain, multi_task=True))
-    model["preset"] = "dpa4-mini-v20260911"
+    model["preset"] = "dpa4.5-mini-v20261111"
     _assert_valid(validators[True], _input(model, multi_task=True))
     model["model_dict"]["a"]["preset"] = "unknown"
     assert not validators[True].is_valid(_input(model, multi_task=True))

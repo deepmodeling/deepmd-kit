@@ -22,6 +22,7 @@ from deepmd.loggers import (
     WorkerLogConfig,
     activate_file_logging,
     is_node_main_process,
+    log_destinations,
     set_log_handles,
 )
 from deepmd.train.reporting.curve import (
@@ -149,6 +150,21 @@ def test_rank_files_retain_records_filtered_from_the_console(
         assert "MainProcess" not in content
     assert "After reinitialization" in rank_path.read_text()
     assert not log_path.exists()
+
+
+@pytest.mark.usefixtures("isolated_logging")
+def test_log_conflict_precedes_statistics(training_config: dict) -> None:
+    from deepmd.train.run import (
+        Trainer,
+    )
+
+    cache = Path("stats.h5")
+    training_config["training"]["stat_file"] = str(cache)
+    with ExitStack() as startup:
+        set_log_handles(logging.INFO, cache, startup=startup)
+        with pytest.raises(ValueError, match="conflicts"):
+            Trainer(training_config)
+    assert not cache.exists()
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -282,6 +298,48 @@ def test_explicit_mpi_logging_keeps_its_console_policy(
     output = capsys.readouterr().err
     assert ("MPI message" in output) == (mpi_log != "master")
     assert "rank=3" not in output
+
+
+@pytest.mark.usefixtures("isolated_logging")
+def test_mpi_training_requires_matching_processes(
+    monkeypatch: pytest.MonkeyPatch, training_config: dict
+) -> None:
+    from deepmd.train.run import (
+        Trainer,
+    )
+
+    mpi = SimpleNamespace(
+        COMM_WORLD=SimpleNamespace(Get_rank=lambda: 0, Get_size=lambda: 2)
+    )
+    monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
+    set_log_handles(logging.INFO, mpi_log="workers")
+    with pytest.raises(RuntimeError, match="torchrun"):
+        Trainer(training_config)
+
+
+@pytest.mark.usefixtures("isolated_logging")
+def test_collective_log_owner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    events = []
+    handle = SimpleNamespace(
+        Set_atomicity=events.append, Close=lambda: events.append("closed")
+    )
+    mpi = SimpleNamespace(
+        COMM_WORLD=SimpleNamespace(Get_rank=lambda: 0, Get_size=lambda: 1),
+        File=SimpleNamespace(Open=lambda *args: handle),
+        MODE_WRONLY=1,
+        MODE_CREATE=2,
+        MODE_APPEND=4,
+    )
+    monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
+    target = tmp_path / "shared.log"
+    with ExitStack() as owner:
+        set_log_handles(logging.INFO, target, mpi_log="collect", startup=owner)
+        assert log_destinations() == [target]
+        activate_file_logging()
+        assert log_destinations() == [target]
+        set_log_handles(logging.INFO)
+        assert events == [True]
+    assert events == [True, "closed"]
 
 
 def test_progress_message_reports_wall_time_alone() -> None:

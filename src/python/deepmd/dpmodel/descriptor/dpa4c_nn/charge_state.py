@@ -49,14 +49,14 @@ from deepmd.dpmodel.precision import (
     DEFAULT_PRECISION,
 )
 
-from ..dpa4_nn.mlp import (
-    SwiGLUMLP,
-)
 from ..type_tables import (
     SeZMTypeEmbedding,
     frame_embedding_features,
     frame_embedding_tables,
     zero_projection,
+)
+from .mlp import (
+    SwiGLUMLP,
 )
 from .utils import (
     deserialize_projection,

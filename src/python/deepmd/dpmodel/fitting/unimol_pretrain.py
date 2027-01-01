@@ -87,6 +87,7 @@ class UniMolPretrainFitting(BaseFitting):
 
     output_kind: ClassVar[str] = "unimol_pretrain"
     shared_levels = ()
+    _norm_fields = ("x_norm", "delta_pair_norm")
     # Token logits and geometry predictions have no per-element offset.
     calibrate_output = None
 
@@ -121,6 +122,9 @@ class UniMolPretrainFitting(BaseFitting):
         self.max_atoms = max_atoms
         self.activation_function = activation_function
         self.precision = precision
+        # Only a bound objective selects molecules before averaging. This
+        # reduction belongs to the task and is not part of the saved weights.
+        self.per_frame_norms = False
         if layer_records is not None:
             logits = layer_records["lm_head"]
             coord = layer_records["pair2coord_proj"]
@@ -192,9 +196,7 @@ class UniMolPretrainFitting(BaseFitting):
             variables.append(OutputVariableDef("coord_update", [3]))
         if self.dist_head is not None:
             variables.append(OutputVariableDef("pair_dist", [self.max_atoms + 2]))
-        # The atomic output interface carries each batch mean on every real
-        # atom row. The loss recovers it by averaging over those rows.
-        for name in ("x_norm", "delta_pair_norm"):
+        for name in self._norm_fields:
             variables.append(OutputVariableDef(name, [1]))
         return FittingOutputDef(variables)
 
@@ -212,42 +214,42 @@ class UniMolPretrainFitting(BaseFitting):
         dict
             Each enabled head returns packed atom rows. ``pair_dist`` retains
             both virtual columns and pads its last axis to ``max_atoms + 2``.
-            Both norm regularizers are broadcast over the atom rows.
+            Inference broadcasts each batch mean over the atom rows. A
+            pretraining objective retains each frame's penalties until it
+            applies the frame mask, including during validation.
         """
         # cast_precision handles direct array arguments. The token features
         # arrive in a dictionary and may use a different precision from the heads.
-        backbone = {
+        features = {
             kk: safe_cast_array(vv, "global", self.precision)
             for kk, vv in backbone.items()
+            if kk not in self._norm_fields
         }
-        xp = array_api_compat.array_namespace(backbone["node_ebd"])
-        node = backbone["node_ebd"]
+        node = features["node_ebd"]
+        xp = array_api_compat.array_namespace(node)
         nf, nt = node.shape[0], node.shape[1]
         nloc = nt - 2
         out = {}
-        for name in ("x_norm", "delta_pair_norm"):
-            value = xp.astype(xp.reshape(backbone[name], (1, 1, 1)), node.dtype)
-            out[name] = (
-                xp.zeros(
-                    (nf, nloc, 1),
-                    dtype=node.dtype,
-                    device=array_api_compat.device(node),
-                )
-                + value
-            )
+        for name in self._norm_fields:
+            # The encoder computes both penalties in single precision.
+            value = xp.astype(backbone[name], xp.float32, copy=False)
+            if not self.per_frame_norms:
+                value = xp.mean(value)
+            rows = xp.broadcast_to(xp.reshape(value, (-1, 1, 1)), (nf, nloc, 1))
+            out[name] = xp.astype(rows, node.dtype)
         if self.lm_head is not None:
             logits = self.lm_head(node)
             out["token_logits"] = logits[:, 1 : nloc + 1, :]
         if self.pair2coord_proj is not None:
             updated = coord_update(
-                backbone["coord"],
-                backbone["delta_pair_rep"],
-                backbone["padding_mask"],
+                features["coord"],
+                features["delta_pair_rep"],
+                features["padding_mask"],
                 self.pair2coord_proj,
             )
             out["coord_update"] = updated[:, 1 : nloc + 1, :]
         if self.dist_head is not None:
-            dist = self.dist_head(backbone["pair_rep"])[:, 1 : nloc + 1, :]
+            dist = self.dist_head(features["pair_rep"])[:, 1 : nloc + 1, :]
             width = self.max_atoms + 2
             if dist.shape[-1] > width:
                 raise ValueError(

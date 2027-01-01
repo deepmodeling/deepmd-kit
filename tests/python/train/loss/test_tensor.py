@@ -217,14 +217,31 @@ def _readout_model(fitting: dict) -> torch.nn.Module:
     )
 
 
-def test_tensor_and_dos_loss_binding_respects_output_kind() -> None:
-    """Tensor and DOS losses bind from ModelOutputDef and reject properties."""
+def test_loss_binding_respects_output_kind() -> None:
+    """Only the property objective may consume an arbitrary named frame vector."""
     from deepmd.train.loss import (
         DOSLoss,
         PropertyLoss,
+        build_loss,
     )
 
+    for kind, field, width in (
+        ("ener", "force", 6),
+        ("ener_spin", "energy", 1),
+        ("population", "population", 4),
+        ("grid_density", "density", 2),
+        ("unimol", "coord_update", 3),
+    ):
+        model = _readout_model(
+            {"type": "property", "property_name": field, "task_dim": width}
+        )
+        with pytest.raises(ValueError, match="property"):
+            build_loss({"type": kind}, model, 1e-3)
+        assert build_loss({"type": "property"}, model, 1e-3).var_name == field
+
     dipole = _readout_model({"type": "dipole"})
+    with pytest.raises(ValueError, match="property"):
+        PropertyLoss.from_config(dipole, 1e-3)
     dipole_loss = TensorLoss.from_config(dipole, 1e-3, pref=1.0, pref_atomic=1.0)
     assert dipole_loss.required_outputs == {"dipole", "global_dipole"}
     assert [(r.key, r.ndof, r.atomic) for r in dipole_loss.label_requirement] == [

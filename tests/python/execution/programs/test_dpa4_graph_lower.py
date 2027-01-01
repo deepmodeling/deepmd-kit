@@ -53,7 +53,7 @@ from ...export.export_helpers import (
     graph_example,
     graph_from_sample,
 )
-from ...support.torch_module import (
+from ...support.dpa4_parity import (
     message_sensitive_descriptor,
 )
 
@@ -67,21 +67,24 @@ def _make_message_sensitive_model(device: torch.device) -> EnergyModel:
 
 def test_dpa4_exchange_border_op_self_communication() -> None:
     """A self exchange updates four-dimensional ghost features from their owners."""
-    from deepmd.execution.descriptors.dpa4_nn.block import (
-        exchange_ghost_features,
-    )
-
+    block = get_model(dpa4_model_config()).get_descriptor().blocks[0]
     nlocal, nghost = 4, 3
     n, d, c = nlocal + nghost, 4, 5
     owners = torch.tensor([1, 0, 2], dtype=torch.int32, device="cpu")
     comm = _self_comm_dict(owners, nlocal)
     x = torch.arange(n * d * c, dtype=torch.float64).reshape(n, d, 1, c)
-    x_in = x.clone()
-    out = exchange_ghost_features(x, comm)
+    x.requires_grad_(True)
+    x_in = x.detach().clone()
+    out = block._exchange_features(x, comm)
     assert out.shape == (n, d, 1, c)
     torch.testing.assert_close(out[:nlocal], x_in[:nlocal])  # owned untouched
     for gi, owner in enumerate(owners):
         torch.testing.assert_close(out[nlocal + gi], x_in[int(owner)])
+    (gradient,) = torch.autograd.grad(out.sum(), x)
+    expected = torch.zeros_like(x)
+    expected[:nlocal] = 1
+    expected.index_add_(0, owners, torch.ones_like(x[nlocal:]))
+    torch.testing.assert_close(gradient, expected)
 
 
 class TestDpa4GraphLower:
@@ -97,7 +100,7 @@ class TestDpa4GraphLower:
         model = get_model(dpa4_model_config()).to(self.device).eval()
         descriptor = model.atomic_model.descriptor
         with pytest.raises(NotImplementedError, match="full neighbor list"):
-            descriptor.disable_graph_lower()
+            descriptor.select_ranked_neighbors()
         assert not model_uses_bounded_neighbors(model)
         with pytest.raises(NotImplementedError, match="neighbor_list"):
             model(self.coord, self.atype, self.box, neighbor_list=DefaultNeighborList())

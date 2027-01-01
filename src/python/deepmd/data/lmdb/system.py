@@ -15,7 +15,6 @@ from typing import (
 import numpy as np
 
 from deepmd.data.fields import (
-    DataBatch,
     DataRequirementItem,
 )
 from deepmd.data.lmdb.batch import (
@@ -226,9 +225,7 @@ class LmdbDataSystem:
         """Return the number of rectangular statistical populations."""
         return len(self._stat_groups)
 
-    def iter_stat_batches(
-        self, sys_idx: int, *, include_undeclared: bool = True
-    ) -> Iterator[dict[str, Any]]:
+    def iter_stat_batches(self, sys_idx: int) -> Iterator[dict[str, Any]]:
         """Read each frame once, retaining a short last batch without padding."""
         nloc, indices = self._stat_groups[sys_idx]
         size = self._reader.get_batch_size_for_nloc(nloc)
@@ -236,12 +233,9 @@ class LmdbDataSystem:
             batch = self._reader.decode_batch(
                 indices[start : start + size],
                 ragged=False,
-                include_undeclared=include_undeclared,
             )
             _prepare_model_box(batch)
-            yield DataBatch(
-                batch, optional_labels=self._reader.decode_config.optional_labels
-            )
+            yield batch
 
     def add_data_requirements(
         self, data_requirement: list[DataRequirementItem]

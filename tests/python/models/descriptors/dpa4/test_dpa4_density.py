@@ -33,12 +33,22 @@ from deepmd.dpmodel.stats.envelope import (
     load_or_measure_envelope_mass,
     mean_envelope_mass,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.execution.descriptors.dpa4 import DescrptDPA4 as ExportDescriptor
 from deepmd.execution.runtime import (
     env,
 )
 from deepmd.files.paths import (
     DPPath,
+)
+
+from .....cases.models.dpa4 import (
+    nio_model_config,
+)
+from ....support.dpa4_parity import (
+    perturb_parameters,
 )
 
 if TYPE_CHECKING:
@@ -98,10 +108,48 @@ def test_half_precision_preserves_sparse_mass() -> None:
         assert np.isfinite(features).all()
 
 
+@pytest.mark.parametrize("heads", [0, 1])
+def test_sparse_force_in_half_precision(heads: int) -> None:
+    """The envelope itself can underflow even when the normalized message is large."""
+    options = nio_model_config()
+    options["descriptor"].update(
+        lmax=1,
+        channels=8,
+        n_blocks=1,
+        n_atten_head=heads,
+        density_floor=1.0,
+        seed=17,
+        precision="float16",
+        rcut=6.0,
+    )
+    options["fitting_net"].update(type="ener", precision="float32", seed=19)
+    model = get_model(options).cpu().train()
+    coord = np.array([[0.0, 0.0, 0.0, 5.98, 0.0, 0.0]])
+    atype = np.array([[0, 1]])
+    model.atomic_model.descriptor.compute_input_stats(
+        [{"coord": coord, "atype": atype, "box": None}]
+    )
+    perturb_parameters(model, 47)
+    options["descriptor"]["precision"] = "float32"
+    reference = get_model(options).cpu().train()
+    reference.load_state_dict(model.state_dict())
+    inputs = torch.from_numpy(coord.reshape(1, 2, 3)), torch.from_numpy(atype)
+    expected = reference(*inputs)
+    actual = model(*inputs)
+    assert expected["force"].abs().max() > 0.01
+    for field in ("energy", "force", "virial"):
+        torch.testing.assert_close(
+            actual[field], expected[field], rtol=0.01, atol=0.001
+        )
+    actual["force"][0, 0, 0].backward()
+    gradients = [p.grad for p in model.parameters() if p.grad is not None]
+    assert gradients and all(torch.isfinite(g).all() for g in gradients)
+
+
 def test_envelope_mass_matches_periodic_sum() -> None:
     """The measured mass is the mean squared-envelope sum over all images."""
     data = sample()
-    radii = [3.5, 5.0]
+    radii = [5.0, 3.5, 5.0]
     measured, count = mean_envelope_mass(
         data, radii, exponent=5, ntypes=2, exclude_types=[]
     )

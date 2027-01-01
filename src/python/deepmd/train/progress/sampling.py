@@ -161,16 +161,17 @@ def restore_task_rng(
             "Training data progress is incompatible: training.seed changed; "
             "set training.reset_data_progress=true to restart data sampling."
         )
-    if per_rank:
-        if any("task_rng" not in state for state in progress["ranks"]):
-            raise ValueError(
-                "Independent task sampling requires every rank's RNG state."
-            )
-        state = progress["ranks"][rank]["task_rng"]
-    else:
-        state = progress["task_rng"]
+    # All ranks validate the same snapshot. Reuse an isolated generator
+    # so a malformed remote stream cannot leave peers entering collectives.
+    records = progress["ranks"] if per_rank else (progress,)
     rng = np.random.default_rng(0)
-    rng.bit_generator.state = state
+    for index, record in enumerate(records):
+        try:
+            rng.bit_generator.state = record["task_rng"]
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"Invalid task RNG state for rank {index}.") from error
+    if per_rank:
+        rng.bit_generator.state = records[rank]["task_rng"]
     return rng
 
 

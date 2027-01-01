@@ -9,21 +9,13 @@ import pytest
 import torch
 
 from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
-    TRITON_AVAILABLE,
     so2_stack,
-)
-from deepmd.execution.runtime.device import (
-    is_nvidia,
 )
 from deepmd.execution.runtime.target import (
     backend_device,
-    backend_device_type,
 )
 
-requires_triton = pytest.mark.skipif(
-    not is_nvidia(backend_device_type()) or not TRITON_AVAILABLE,
-    reason="CUDA and the SO2 Triton value path are required",
-)
+requires_triton = pytest.mark.usefixtures("triton_device")
 
 
 def _operands(
@@ -60,7 +52,6 @@ def _inputs(
         torch.randn(
             output.shape, device=output.device, dtype=output.dtype, generator=generator
         ),
-        output,
         saved,
         final,
         alpha,
@@ -72,6 +63,7 @@ def _inputs(
 
 
 @requires_triton
+@pytest.mark.usefixtures("native_bf16")
 def test_bfloat16_fused_gate_uses_saved_scalars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -94,6 +86,36 @@ def test_bfloat16_fused_gate_uses_saved_scalars(
     # The identity residual adds one to the gate sigmoid(0).
     assert torch.all(out[..., 32] == 1.5)
     assert torch.all(grad[..., 32] == 1.5)
+
+
+@requires_triton
+@pytest.mark.usefixtures("native_bf16")
+def test_bfloat16_wide_gate_matches_forward() -> None:
+    """The value and scalar derivatives use the rounded gate of the forward."""
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton.tile_configs import (
+        _TABLES,
+    )
+
+    u = torch.zeros(1, 17, 512, device="cuda", dtype=torch.bfloat16)
+    u[..., 0], u[..., 1], u[..., 2], u[..., 3] = 2.0, 1 / 128, 1.0, 8.0
+    u.requires_grad_()
+    w0 = u.new_zeros(2, 1, 256, 256)
+    w0[0, 0, 0, 0] = w0[0, 0, 1, 1] = w0[0, 0, 3, 3] = 1
+    w0[0, 0, 2, 128:130] = 1
+    gate = u.new_zeros(1, 1, 128, 128)
+    gate[0, 0, :2, 0] = gate[0, 0, 3, 1] = 1
+    out, *_ = so2_stack._mixing_stack_op(
+        u, u.new_ones(17, 1), w0, torch.zeros_like(w0), gate, 1, 128, False
+    )
+    # The first logit rounds to 2. The second sigmoid rounds to 1.
+    with _TABLES.trial("point_recompute", (128, 1), u.device) as install:
+        install((16, 8, 1))
+        (value,) = torch.autograd.grad(out[..., 128].sum(), u, retain_graph=True)
+        (scalar,) = torch.autograd.grad(out[..., 129].sum(), u)
+    assert torch.all(out[:, 0, 128] == u.new_tensor(2).sigmoid())
+    assert torch.all(value[0, :, 2] == out[:, 0, 128])
+    assert torch.all(out[:, 0, 129] == 1)
+    assert torch.all(scalar[..., 3] == 0)
 
 
 @pytest.mark.parametrize(
@@ -176,9 +198,8 @@ def test_reuse_only_without_weights_or_saved_state(
             3,
             32,
             True,
-            with_weights=with_weights,
             keep=keep,
-            u0=initial,
+            u0=initial if with_weights else None,
         )
     assert len(aliases) == 3
     assert aliases[0] == (False, False)
@@ -193,14 +214,16 @@ def test_reuse_only_without_weights_or_saved_state(
 )
 @requires_triton
 def test_reuse_matches_separate_workspace(
-    dtype: torch.dtype, apply_alpha: bool
+    dtype: torch.dtype, apply_alpha: bool, request: pytest.FixtureRequest
 ) -> None:
     """Reuse must not change arithmetic in any supported working precision."""
-    initial, values = _inputs(129, 3, 3, 2, 32, apply_alpha)
+    if dtype == torch.bfloat16:
+        request.getfixturevalue("native_bf16")
+    _, values = _inputs(129, 3, 3, 2, 32, apply_alpha)
     inputs = tuple(value.to(dtype) for value in values)
     snapshots = [value.clone() for value in inputs]
     actual = so2_stack._stack_backward_traversal(
-        *inputs, None, None, 3, 32, apply_alpha, with_weights=False, keep=False
+        *inputs, None, None, 3, 32, apply_alpha, keep=False
     )
     # Keeping per-layer state uses distinct buffers and identical GEMM arithmetic.
     expected = so2_stack._stack_backward_traversal(
@@ -210,9 +233,7 @@ def test_reuse_matches_separate_workspace(
         3,
         32,
         apply_alpha,
-        with_weights=False,
         keep=True,
-        u0=initial.to(dtype),
     )
     count = 2 if apply_alpha else 1
     for result, reference in zip(actual[:count], expected[:count], strict=True):
@@ -222,20 +243,31 @@ def test_reuse_matches_separate_workspace(
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_focus_gradient_cancellation(dtype: torch.dtype) -> None:
-    """A product or a partial sum can overflow before the focus reduction."""
-    # Zero maps leave only the residual scaled by equal competition weights.
+def test_focus_gradient_cancellation(
+    dtype: torch.dtype, request: pytest.FixtureRequest
+) -> None:
+    """Check overflow and cancellation before the competition reduction."""
+    if backend_device().type == "cuda":
+        request.getfixturevalue("triton_device")
+        if dtype == torch.bfloat16:
+            request.getfixturevalue("native_bf16")
+    # Zero maps leave only the residual scaled by the competition weights.
     generator = torch.Generator(device=backend_device())
     u, alpha, w0, w1, gate = (
-        value.zero_().to(dtype) for value in _operands(2, 1, 2, 2, 64, generator)
+        value.zero_().to(dtype) for value in _operands(3, 1, 2, 2, 64, generator)
     )
-    alpha.fill_(0.5).requires_grad_()
+    alpha.fill_(0.5)
+    alpha[2, 0], alpha[2, 1] = 43 / 64, 21 / 64
+    alpha.requires_grad_()
     u[:, 0, 0], u[:, 0, 64] = 512, 510
     u[:, 1, :64], u[:, 1, 64:128] = 70, 68
+    # The first focus rounds both scaled entries to 130/128 in bfloat16.
+    u[:, 2, 0], u[:, 2, 64] = 193 / 128, 194 / 128
     output = so2_stack._mixing_stack_op(u, alpha, w0, w1, gate, 2, 64, True)[0]
     seed = torch.zeros_like(output)
     seed[0, :, 0], seed[0, :, 64] = 256, -256
     seed[1, :, :64], seed[1, :, 64:128] = 35, -35
+    seed[2, :, 0], seed[2, :, 64] = -256, 256
     (grad,) = torch.autograd.grad(output, alpha, seed)
     reference = (seed.double() * u.transpose(0, 1)).sum(-1)
     torch.testing.assert_close(grad.double(), reference, atol=0, rtol=0)
@@ -288,6 +320,47 @@ def test_backward_dispatch_protects_training(
     assert inference.call_count == int(not expect_training)
     expected = torch.autograd.grad(reference.sum(), leaves)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("parity", [False, True])
+def test_fp16x3_rejects_finite_tail_error(
+    monkeypatch: pytest.MonkeyPatch, parity: bool
+) -> None:
+    """A finite error confined to the last row of a shorter launch must fail."""
+    pytest.importorskip("triton")
+    from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
+        so2_stack_fp16x3,
+        tuning,
+    )
+
+    forward = so2_stack_fp16x3._mixing_stack_fp16x3_op
+    seen = set()
+
+    def corrupt(*args: object) -> tuple[torch.Tensor, ...]:
+        output, *saved = forward(*args)
+        if output.shape[0] == 129:
+            seen.add(args[-1])
+            if args[-1] == parity:
+                output[-1] += 10
+        return output, *saved
+
+    # Use the CPU stack reference and assign a winning time to every
+    # candidate. Only the numerical checks can reject the corrupted launch.
+    configs = ((32, 32, 32, 4, 2),)
+    monkeypatch.setattr(so2_stack_fp16x3, "_split_fp16", lambda w: (w, w))
+    monkeypatch.setattr(so2_stack_fp16x3, "_mixing_stack_fp16x3_op", corrupt)
+    monkeypatch.setattr(tuning, "_FP16X3_GEMM_CANDIDATES", configs)
+    monkeypatch.setattr(tuning, "_FP16X3_PIN_CANDIDATES", configs)
+    monkeypatch.setattr(tuning, "benchmark_launch", lambda *args, **kwargs: 1.0)
+    monkeypatch.setattr(tuning, "_STACK_WIN_SPEEDUP", 1.0)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(31)
+        result = tuning.sweep_fp16x3(
+            32, 1, n_layers=2, n_edge=256, parity=parity, device="cpu"
+        )
+    family = "stack_fp16x3_parity" if parity else "stack_fp16x3"
+    assert parity in seen
+    assert result[family][32, 1] is None
 
 
 def test_fp16x3_fallback_gradients() -> None:

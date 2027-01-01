@@ -14,7 +14,7 @@ from deepmd.execution.bindings.factory import (
 from ...cases.models.bridging import (
     ZBL_CONFIG,
 )
-from .torch_module import (
+from .dpa4_parity import (
     message_sensitive_descriptor,
 )
 

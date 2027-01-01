@@ -175,6 +175,14 @@ def register_gradient_clone_hooks(parameters: Iterable[torch.nn.Parameter]) -> N
         parameter.register_hook(torch.clone)
 
 
+def _local_gradient(param: torch.nn.Parameter) -> torch.Tensor | None:
+    """Select the locally stored gradient without reducing across a mesh."""
+    grad = param.grad
+    if isinstance(grad, DTensor):
+        grad = grad.to_local()
+    return grad if grad is not None and grad.numel() else None
+
+
 class NonFiniteGradGuard:
     """
     Detect non-finite gradient norms without a per-step host synchronization.
@@ -207,15 +215,9 @@ class NonFiniteGradGuard:
     @torch.no_grad()
     def accumulate_local_max(self, parameters: Iterable[torch.nn.Parameter]) -> None:
         """Accumulate the largest local magnitude without clipping or communication."""
-        gradients = []
-        for param in parameters:
-            grad = param.grad
-            if grad is None:
-                continue
-            if hasattr(grad, "to_local"):
-                grad = grad.to_local()
-            if grad.numel():
-                gradients.append(grad)
+        gradients = [
+            grad for param in parameters if (grad := _local_gradient(param)) is not None
+        ]
         if gradients:
             self.update(
                 torch.stack(torch._foreach_norm(gradients, float("inf"))).amax()
@@ -250,8 +252,8 @@ class NonFiniteGradGuard:
             torch.isfinite(self._peak_norm)
         )
         if synchronize:
-            # Agree before diagnostics too: inspecting sharded gradients can
-            # itself require collectives, so all ranks must take that path.
+            # Every rank must stop before any checkpoint collective, including
+            # ranks with empty shards or no local update in this interval.
             gathered = [False] * dist.get_world_size()
             dist.all_gather_object(gathered, diverged)
             diverged = any(gathered)
@@ -263,29 +265,25 @@ class NonFiniteGradGuard:
 def raise_nonfinite_gradient_norm(
     named_parameters: Iterable[tuple[str, torch.nn.Parameter]],
 ) -> None:
-    """
-    Report the current per-parameter gradient norms on this rank.
+    """Report non-finite entries in the gradients currently held on this rank.
 
-    A non-finite norm can arise from finite values during reduction. The
-    guard also covers earlier steps and, when synchronized, other ranks.
+    The maximum magnitude detects invalid elements without squaring finite
+    values. Other ranks can own different shards or have no local gradient.
     """
     bad_params = []
     for name, param in named_parameters:
-        if param.grad is None:
+        grad = _local_gradient(param)
+        if grad is None:
             continue
-        grad_norm = param.grad.detach().norm()
-        if not torch.isfinite(grad_norm):
-            bad_params.append(
-                f"  {name}: grad_norm={grad_norm}, shape={list(param.shape)}"
-            )
+        peak = torch.linalg.vector_norm(grad.detach(), ord=float("inf"))
+        if not torch.isfinite(peak):
+            bad_params.append(f"  {name}: max_abs={peak}, shape={list(param.shape)}")
     if bad_params:
-        detail = (
-            "The following parameters have non-finite gradient norms on this rank.\n"
-        )
+        detail = "The following parameters have non-finite gradients on this rank.\n"
         detail += "\n".join(bad_params)
     else:
         detail = (
-            "No non-finite gradient norm was found for any parameter on this rank. "
+            "No non-finite gradient was found for any parameter on this rank. "
             "Check earlier steps in this checkpoint interval, other ranks and "
             "the norm reduction."
         )

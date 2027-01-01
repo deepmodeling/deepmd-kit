@@ -154,6 +154,26 @@ def test_reshaped_table_views_keep_their_layout(
 
 
 @_CPU
+def test_prepared_tables_release_source_storage() -> None:
+    """The process cache must not keep discarded compression snapshots alive."""
+    from torch.multiprocessing.reductions import (
+        StorageWeakRef,
+    )
+
+    descriptor = _build_descriptor(16, radial_modes=2, device="cpu")
+    graph, atype = _build_graph(descriptor, canonical=True)
+    arguments = _arguments(descriptor, graph, atype)
+    slots = _graph_slots()
+    storage = [
+        StorageWeakRef(arguments[slots[name]].untyped_storage())
+        for name in ("table", "pair_film", "pair_mixing")
+    ]
+    torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+    del arguments
+    assert all(ref.expired() for ref in storage)
+
+
+@_CPU
 @pytest.mark.parametrize("rewrite", ["rebound", "in_place", "rewrapped"])
 @pytest.mark.parametrize("table", ["pair_film", "pair_mixing"])
 def test_new_pair_tables_reach_the_kernel(table: str, rewrite: str) -> None:

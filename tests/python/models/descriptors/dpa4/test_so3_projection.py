@@ -78,6 +78,20 @@ def test_zonal_column() -> None:
     )
 
 
+def test_zonal_projection_starts_with_even_degree() -> None:
+    """Skipping the preceding odd degree preserves the rows of the degree pair."""
+    rotation = WignerDCalculator(4, precision="float64")
+    directions = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 2.0, 3.0]])
+    quaternion = build_edge_quaternion(directions, eps=1e-14)
+    matrix, _ = rotation(quaternion)
+    np.testing.assert_allclose(
+        rotation.forward_zonal(quaternion, lmin=4),
+        matrix[:, 20, 16:25],
+        atol=1e-14,
+        rtol=1e-14,
+    )
+
+
 def test_projection_record() -> None:
     """The stored quadrature and layout reproduce both matrices without saving them."""
     config = {

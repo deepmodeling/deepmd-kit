@@ -47,6 +47,23 @@ def activate_blocks(descriptor: DescrptDPA4C, seed: int = 17) -> None:
                 weight.copy_(weight.new_tensor(rng.normal(size=tuple(weight.shape))))
 
 
+def water_model(*, precision: str = "float32") -> dict:
+    """Return a fresh compact preset with a short cutoff for the water cells."""
+    from deepmd.config.presets import (
+        expand_model_preset,
+    )
+
+    return expand_model_preset(
+        {
+            "preset": "dpa4c-nano-v20261111",
+            "type_map": ["O", "H"],
+            "descriptor": {"rcut": 3.0, "precision": precision, "seed": 1},
+            "fitting_net": {"precision": precision, "seed": 1},
+            "data_stat_nbatch": 1,
+        }
+    )
+
+
 def _config() -> dict:
     return {
         "type_map": ["A", "B"],

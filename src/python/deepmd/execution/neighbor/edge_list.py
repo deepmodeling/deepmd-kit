@@ -24,7 +24,7 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     rank_candidate_rows,
 )
 from deepmd.dpmodel.neighbor.region import (
-    normalize_coord,
+    image_translations,
 )
 
 if TYPE_CHECKING:
@@ -40,6 +40,27 @@ if TYPE_CHECKING:
         GraphLayout,
         NeighborGraph,
     )
+
+
+def order_full_neighbors(graph: NeighborGraph, nodes: int) -> NeighborGraph:
+    """Fix the reduction order of a full graph before constructing its CSR views.
+
+    Parallel searches can emit a center's neighbors in any order. Repeated
+    periodic images share their endpoints, so the relative position completes
+    the key. Guard rows stay outside the active prefix. Ranked slots retain
+    the producer's order and never pass through this operation.
+    """
+    if not torch.are_deterministic_algorithms_enabled():
+        return graph
+    src, dst = graph.edge_index
+    x, y, z = graph.edge_vec.detach().unbind(1)
+    order = torch.argsort(z, stable=True)
+    for key in (y, x, src, torch.where(graph.edge_mask, dst, nodes)):
+        order = order[torch.argsort(key[order], stable=True)]
+    graph.edge_index = graph.edge_index.index_select(1, order)
+    graph.edge_vec = graph.edge_vec.index_select(0, order)
+    graph.edge_mask = graph.edge_mask.index_select(0, order)
+    return graph
 
 
 def bounded_search_radius(
@@ -100,12 +121,7 @@ class ImageCandidates(NamedTuple):
         cells = self.cell
         if len(cells) != 1:
             cells = cells.index_select(0, src // self.coord.shape[1])
-        # A single cell broadcasts across all images. Summing lattice vectors
-        # directly preserves the position dtype and avoids a product of shape
-        # (E, 3, 3) before the reduction.
-        sx, sy, sz = shifts.to(cells.dtype).unsqueeze(-1).unbind(1)
-        a, b, c = cells.unbind(1)
-        return source + (sx * a + sy * b + sz * c)
+        return source + image_translations(shifts, cells)
 
     @torch.no_grad()
     def _rank(
@@ -268,9 +284,6 @@ def build_neighbor_graph_from_frames(
     nf, nloc, _ = coord.shape
     if box is not None:
         box = box.reshape(nf, 3, 3)
-        # Lattice shifts must refer to the same wrapped endpoints during
-        # search and differentiation, even after large translations.
-        coord = normalize_coord(coord, box)
     device = coord.device
     types = torch.as_tensor(atype, device=device).reshape(nf, nloc)
     parts = [

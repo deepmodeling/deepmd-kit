@@ -58,18 +58,19 @@ class DescrptSeA(RadialEmbeddingSE):
     Parameters
     ----------
     rcut
-            The cut-off radius :math:`r_c`
+            Cutoff radius in Å.
     rcut_smth
-            From where the environment matrix should be smoothed :math:`r_s`
+            Distance in Å at which the cutoff switch starts to decrease.
     sel : list[int]
             Neighbor capacity of each species, in type-map order.
     neuron : list[int]
             Widths of the embedding layers.
     axis_neuron
-            Number of the axis neuron :math:`M_2` (number of columns of the sub-matrix of the embedding matrix)
+            Number of leading embedding columns in the invariant projection.
+            Use at least one column to retain geometric invariants.
     resnet_dt
-            Time-step `dt` in the resnet construction:
-            y = x + dt * \phi (Wx + b)
+            Include a per-channel residual scale when the layer width is
+            unchanged or doubled. The scale follows ``trainable``.
     trainable
             Whether to train the embedding network weights.
     type_one_side
@@ -77,6 +78,8 @@ class DescrptSeA(RadialEmbeddingSE):
             center-neighbor species pair when false.
     exclude_types : list[list[int]]
             Excluded pairs retain their slots with zero normalized rows.
+            With a nonzero radial mean, replacing an excluded pair with a vacant
+            slot at the cutoff can cause an energy discontinuity.
     env_protection: float
             Protection parameter to prevent division by zero errors during environment matrix calculations.
     set_davg_zero
@@ -170,17 +173,18 @@ class DescrptSeA(RadialEmbeddingSE):
         del mapping
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         # nf x nloc x nnei x 4
+        keep = self.emask(nlist, atype_ext)
         rr, _, ww = self.env_mat(
             coord_ext,
             atype_ext,
             nlist,
             self.davg[...],
             self.dstd[...],
+            keep=keep if self.emask.excluded_pair_count else None,
         )
         nf, nloc, nnei, _ = rr.shape
         # Each row represents a center, including when the type order differs
         # between frames. Neighbor columns are already grouped by species.
-        keep = self.emask(nlist, atype_ext)
         rr = rr * xp.astype(keep[..., None], rr.dtype)
         rr = xp.reshape(xp.astype(rr, self.dstd.dtype), (nf * nloc, nnei, 4))
         if self.type_one_side:

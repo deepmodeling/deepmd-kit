@@ -132,7 +132,7 @@ class TestLinearModel(unittest.TestCase):
 
     def test_graph_export(self) -> None:
         atomic = self._make_dp_linear_model()
-        atomic.models[0].descriptor.disable_graph_lower()
+        atomic.models[0].descriptor.select_ranked_neighbors()
         model = LinearEnergyModel.deserialize(atomic.serialize()).to(self.device).eval()
         coord, atype, box = periodic_geometry([0, 0, 0, 1, 1], self.device)
         box = box.reshape(1, 9)
@@ -300,7 +300,7 @@ class TestLinearEnerWeights(unittest.TestCase):
                 "pair_exclude_types": [[0, 1]],
             }
         ).to(self.device)
-        short.atomic_model.descriptor.disable_graph_lower()
+        short.atomic_model.descriptor.select_ranked_neighbors()
         wide = get_model(
             {
                 **_child(2, sel=4),
@@ -366,7 +366,7 @@ class TestLinearEnerWeights(unittest.TestCase):
         self.assertTrue(model.atomic_model.requires_complete_frames())
         self.assertFalse(model.atomic_model.supports_edge_parallel())
         self.assertEqual(model.atomic_model.min_frame_size(), 2)
-        self.assertTrue(model.atomic_model.uses_neighbor_slots)
+        self.assertTrue(model.atomic_model.uses_ranked_neighbors())
         self.assertEqual(
             model.atomic_model.ranked_edge_precision(),
             local.atomic_model.ranked_edge_precision(),

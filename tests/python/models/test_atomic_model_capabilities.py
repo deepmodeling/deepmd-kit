@@ -33,9 +33,19 @@ from ...cases.models.bridging import (
 )
 
 
-def _inner_potential() -> InnerPotentialAtomicModel:
+def _inner_potential(
+    *,
+    precision: str = "float64",
+    pair_exclude_types: list[tuple[int, int]] | None = None,
+) -> InnerPotentialAtomicModel:
     """Simplest concrete BaseAtomicModel: no descriptor at all."""
-    return InnerPotentialAtomicModel(type_map=TYPE_MAP, rcut=4.0, sel=[8])
+    return InnerPotentialAtomicModel(
+        type_map=TYPE_MAP,
+        rcut=4.0,
+        sel=[8],
+        precision=precision,
+        pair_exclude_types=pair_exclude_types or [],
+    )
 
 
 def _dp_atomic_model(descriptor) -> DPAtomicModel:
@@ -49,22 +59,44 @@ def _dp_atomic_model(descriptor) -> DPAtomicModel:
     return DPAtomicModel(descriptor, fitting, type_map=TYPE_MAP)
 
 
-def _dpa4_descriptor(bridging: bool) -> DescrptDPA4:
+def _dpa4_descriptor(bridging: bool, *, precision: str | None = None) -> DescrptDPA4:
     kwargs = dict(ZBL_CONFIG["descriptor"], type_map=TYPE_MAP)
     del kwargs["type"]
     kwargs["ntypes"] = len(TYPE_MAP)
+    if precision is not None:
+        kwargs["precision"] = precision
     if bridging:
         kwargs["contact_clamp"] = 0.75
     return DescrptDPA4(**kwargs)
 
 
 def test_analytical_edges() -> None:
-    """A local term accepts single-precision edges and requires no halo exchange."""
-    model = _inner_potential()
-    assert not model.has_message_passing_across_ranks()
-    assert model.supports_edge_parallel()
-    assert model.supports_graph_export()
-    assert model.graph_edge_dtype() == "float32"
+    """Edge precision and compact-graph support follow the pair table precision."""
+    fp64 = _inner_potential()
+    assert not fp64.has_message_passing_across_ranks()
+    assert fp64.supports_edge_parallel()
+    assert fp64.supports_graph_export()
+    assert fp64.graph_edge_dtype() == "float64"
+    assert not fp64.supports_canonical_graph()
+
+    for precision in ("float32", "float16", "bfloat16"):
+        fp32 = _inner_potential(precision=precision)
+        assert fp32.graph_edge_dtype() == "float32"
+        assert fp32.supports_canonical_graph()
+
+    excluded = _inner_potential(precision="float32", pair_exclude_types=[(0, 1)])
+    assert excluded.graph_edge_dtype() == "float32"
+    assert not excluded.supports_canonical_graph()
+
+    # A shared edge tensor uses float32 only when every child accepts it.
+    fp32 = _inner_potential(precision="float32")
+    unanimous = LinearEnergyAtomicModel([fp32, fp32], type_map=TYPE_MAP, weights="sum")
+    assert unanimous.graph_edge_dtype() == "float32"
+    assert unanimous.supports_canonical_graph()
+    for pair in ([fp32, fp64], [fp64, fp32]):
+        mixed = LinearEnergyAtomicModel(pair, type_map=TYPE_MAP, weights="sum")
+        assert mixed.graph_edge_dtype() == "float64"
+        assert not mixed.supports_canonical_graph()
 
 
 def test_dp_atomic_model_delegates_to_descriptor() -> None:
@@ -97,7 +129,7 @@ def test_hybrid_descriptor_aggregates_communication() -> None:
     with pytest.raises(ValueError, match="cannot update the contact clamp"):
         DescrptHybrid(list=[_dpa4_descriptor(bridging=True), sea])
     mixed = DescrptHybrid(list=[dpa4, sea])
-    assert not mixed.uses_graph_lower()
+    assert not mixed.uses_full_neighbors()
     assert mixed.has_message_passing_across_ranks()
     assert mixed.supports_edge_parallel()
     global_attention = DescrptUniMol(
@@ -122,7 +154,25 @@ def test_bridged_graph_capabilities() -> None:
     assert atomic.supports_edge_parallel()
     assert atomic.supports_graph_export()
     assert atomic.graph_edge_dtype() == "float64"
+    assert not atomic.supports_canonical_graph()
     assert not atomic.get_intensive()
+
+    fp32_cfg = copy.deepcopy(ZBL_CONFIG)
+    fp32_cfg["descriptor"]["precision"] = "float32"
+    fp32_cfg["fitting_net"]["precision"] = "float32"
+    bridged_fp32 = get_model(fp32_cfg).atomic_model
+    assert bridged_fp32.graph_edge_dtype() == "float64"
+    assert bridged_fp32.supports_canonical_graph()
+
+    dpa4_fp32 = _dp_atomic_model(_dpa4_descriptor(bridging=False, precision="float32"))
+    inner_fp64 = InnerPotentialAtomicModel(
+        type_map=TYPE_MAP, rcut=dpa4_fp32.get_rcut(), sel=[8], precision="float64"
+    )
+    mixed = LinearEnergyAtomicModel(
+        [dpa4_fp32, inner_fp64], type_map=TYPE_MAP, weights="sum"
+    )
+    assert mixed.graph_edge_dtype() == "float64"
+    assert not mixed.supports_canonical_graph()
 
 
 def test_linear_aggregation_mixed_children(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -52,6 +52,9 @@ from deepmd.execution.neighbor.contact_clamp import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.metrics.reduction import (
+    MetricTotal,
+)
 from deepmd.train.progress import (
     EMA_CHECKPOINT_KEY,
 )
@@ -66,7 +69,6 @@ from deepmd.train.run import (
     TrainStepResult,
 )
 from deepmd.train.tasks import (
-    TrainingTask,
     training_readers,
 )
 from deepmd.train.workflow import (
@@ -80,6 +82,7 @@ from ....cases.training.restart import (
     _assert_records_equal,
     _config,
     _record_training,
+    _snapshot_update,
     _write_directory,
     _write_lmdb,
 )
@@ -216,13 +219,14 @@ def test_restart_frozen_descriptor(
         for name in slots[index][0]
     )
 
-    # Checkpoints without explicit gradient flags still carry Adam moments.
-    # Continuing from them must produce the same next update on active slots.
+    # A missing parameter table is ambiguous even when Adam has moments.
     expected = torch.load("model.ckpt-3.pt", weights_only=True)
     assert any(index in resumed["optimizer"]["state"] for index in residuals)
     resumed.pop("optimizer_parameters")
     torch.save(resumed, "no_flags.pt")
-    _resume(config, "no_flags.pt").run()
+    with pytest.raises(ValueError, match=r"optimizer_parameters.*--init-model"):
+        _resume(config, "no_flags.pt")
+    _resume(config, "model.ckpt-2.pt").run()
     actual = torch.load("model.ckpt-3.pt", weights_only=True)
     assert actual["optimizer_parameters"] == slots
     torch.testing.assert_close(
@@ -243,6 +247,9 @@ def test_restart_preserves_spin_elements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Restart compares the effective spin inputs on every task."""
+    from ....cases.training.config import (
+        se_a_water_model,
+    )
     from ....cases.training.finetune import (
         _native_spin_config,
     )
@@ -252,7 +259,7 @@ def test_restart_preserves_spin_elements(
     _write_directory(path)
     for folder in path.glob("set.*"):
         np.save(folder / "spin.npy", np.ones((2, 9)))
-    config = _config(path, mode="directory")
+    config = _config(path, mode="directory", model=se_a_water_model())
     tasks = config["model"]["model_dict"]
     tasks["first"]["spin"] = {"use_spin": ["O"], "virtual_scale": [0.314]}
     tasks["second"] = _native_spin_config("dpa4c", [False, True])
@@ -335,30 +342,18 @@ def test_best_validation_checkpoint_resumes_training(
     if explicit_best_dir:
         config["validating"]["save_best_dir"] = str(directory)
 
+    def snapshot(trainer: Trainer, result: TrainStepResult) -> dict:
+        if result.step != 3:
+            return {}
+        update = _snapshot_update(trainer, result)
+        # Each run assigns independent publication IDs to its validation ranking.
+        update["ema"] = update["ema"]["model"]
+        return update
+
     def resume_point(trainer: Trainer) -> tuple[list, dict]:
-        # The first step after validation must use the same moments and
-        # live weights even when a separate EMA ranking is also active.
-        update = {}
-        train_step = trainer.train_step
-
-        def capture(task: TrainingTask, step: int) -> TrainStepResult:
-            result = train_step(task, step)
-            if step == 3:
-                assert result.step_applied
-                update["weights"] = deepcopy(trainer._unwrapped.state_dict())
-                update["weights"].pop("_extra_state")
-                update["gradients"] = deepcopy(
-                    [p.grad for p in trainer.wrapper.parameters()]
-                )
-                update["optimizer"] = deepcopy(trainer.optimizer.state_dict()["state"])
-                update["lr"] = result.learning_rate
-                update["ema"] = trainer.model_ema.state_dict()["model"]
-            return result
-
-        trainer.train_step = capture
-        records = _record_training(trainer)
-        assert update
-        return records, update
+        records = _record_training(trainer, snapshot=snapshot)
+        (update,) = (state for _, _, state in records if state)
+        return [(task, batch) for task, batch, _ in records], update
 
     expected, update = resume_point(Trainer(deepcopy(config)))
     if not explicit_best_dir:
@@ -402,9 +397,8 @@ def test_progress_omission_during_restart_init_and_finetune(
     assert DATA_PROGRESS_CHECKPOINT_KEY not in ema_state
     assert "optimizer" not in ema_state
     assert "optimizer_parameters" not in ema_state
-    incomplete = tmp_path / "without_progress_and_slots.pt"
+    incomplete = tmp_path / "without_progress.pt"
     state.pop(DATA_PROGRESS_CHECKPOINT_KEY)
-    state.pop("optimizer_parameters")
     torch.save(state, incomplete)
     restarted = _resume(config, incomplete)
     assert restarted.start_step == 3
@@ -422,6 +416,14 @@ def test_progress_omission_during_restart_init_and_finetune(
     changed["model"]["descriptor"]["exclude_types"] = [[0, 1]]
     with pytest.raises(ValueError, match="exclusions"):
         _resume(changed, checkpoint)
+
+    # Even complete optimizer slots cannot establish the order of two species.
+    missing = tmp_path / "without_model.pt"
+    metadata = state["model"]["_extra_state"].pop("model_params")
+    torch.save(state, missing)
+    state["model"]["_extra_state"]["model_params"] = metadata
+    with pytest.raises(ValueError, match=r"model_params.*--init-model"):
+        _resume(config, missing)
 
     # A deliberately unsupported version proves these paths do not restore it.
     state[DATA_PROGRESS_CHECKPOINT_KEY] = {"version": -1}
@@ -685,10 +687,10 @@ def test_full_validation_collects_training_rng_only_for_selected_live_weights(
     evaluations = []
 
     class Batches:
-        def __iter__(self) -> Iterator[dict[str, tuple[float, float]]]:
+        def __iter__(self) -> Iterator[dict[str, MetricTotal]]:
             sampling_rng.random(30)
             evaluations.append(len(evaluations) + 1)
-            yield {"mae_e_per_atom": (float(evaluations[-1]), 1.0)}
+            yield {"mae_e_per_atom": MetricTotal(float(evaluations[-1]), 1.0)}
 
     for validator in (trainer.full_validator, trainer.ema_full_validator):
         monkeypatch.setattr(validator, "batches", Batches())

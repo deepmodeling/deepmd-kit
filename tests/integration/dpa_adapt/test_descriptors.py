@@ -232,6 +232,12 @@ def test_conditioned_descriptor_cache(
     )
     tuner.fit(system, target_key="energy")
     assert tuner.predictor.n_features_in_ == changed.shape[1] + 1
+    unconditioned_head = DPAFineTuner(
+        pretrained, model_branch="first", predictor="ridge", fparam_dim=0
+    )
+    for condition in ("charge_spin", "fparam", "aparam"):
+        with pytest.raises(ValueError, match="selected model condition"):
+            unconditioned_head.fit(system, target_key=condition)
     states[0] = [1.0, 2.0]
     np.testing.assert_allclose(
         extract_descriptors(system, pretrained, "first"), expected

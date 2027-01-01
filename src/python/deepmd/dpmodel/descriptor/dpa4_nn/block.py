@@ -30,6 +30,9 @@ from deepmd.dpmodel.binding import (
 from deepmd.dpmodel.nn import (
     layers,
 )
+from deepmd.dpmodel.nn.experts import (
+    expert_counts,
+)
 from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
@@ -61,6 +64,7 @@ from .utils import (
 from .variables import (
     collect_module_variables,
     restore_module_variables,
+    restore_parameter_list,
 )
 
 if TYPE_CHECKING:
@@ -166,24 +170,16 @@ class SeZMInteractionBlock(NativeOP):
         trainable: bool,
     ) -> None:
         self.trainable = bool(trainable)
-        self.parity = bool(parity)
-        self.experts = None if experts is None else [int(n) for n in experts]
+        self.experts = None if experts is None else expert_counts(experts)
         self.lmax = int(lmax)
         self.node_lmax = self.lmax if node_lmax is None else int(node_lmax)
         if self.node_lmax < self.lmax:
             raise ValueError("`node_lmax` must be >= `lmax`")
         self.mp_ebed_dim = get_so3_dim_of_lmax(self.lmax)
         self.node_ebed_dim = get_so3_dim_of_lmax(self.node_lmax)
-        self.kmax = int(kmax)
         self.channels = int(channels)
         self.so2_pre_norm = bool(so2_pre_norm)
         self.so2_post_norm = bool(so2_post_norm)
-        self.so2_post_norm_eps = float(so2_post_norm_eps)
-        self.ffn_pre_norm = bool(ffn_pre_norm)
-        self.ffn_post_norm = bool(ffn_post_norm)
-        self.ffn_neurons = int(ffn_neurons)
-        self.ffn_grid_mlp = bool(ffn_grid_mlp)
-        self.ffn_grid_branch = int(ffn_grid_branch)
         self.ffn_blocks = int(ffn_blocks)
         if self.ffn_blocks < 1:
             raise ValueError("`ffn_blocks` must be >= 1")
@@ -193,11 +189,6 @@ class SeZMInteractionBlock(NativeOP):
         )
         self.use_full_attn_res = self.full_attn_res_mode != "none"
         self.use_block_attn_res = self.block_attn_res_mode != "none"
-        self.ffn_s2_activation = bool(ffn_s2_activation)
-        self.ffn_so3_grid = bool(ffn_so3_grid)
-        self.ffn_lebedev_quadrature = bool(ffn_lebedev_quadrature)
-        self.ffn_activation_function = str(ffn_activation_function)
-        self.ffn_glu_activation = bool(ffn_glu_activation)
         self.mlp_bias = bool(mlp_bias)
         self.eps = float(eps)
         self.precision = precision
@@ -214,14 +205,14 @@ class SeZMInteractionBlock(NativeOP):
         # === Step 1. SO(2) convolution branch norms ===
         self.pre_so2_norm = self._residual_norm(self.so2_pre_norm, self.lmax)
         self.post_so2_norm = self._residual_norm(
-            self.so2_post_norm, self.lmax, eps=self.so2_post_norm_eps
+            self.so2_post_norm, self.lmax, eps=so2_post_norm_eps
         )
 
         self.so2_conv = self._convolution_cls(
-            parity=self.parity,
+            parity=parity,
             lmax=self.lmax,
             mmax=mmax,
-            kmax=self.kmax,
+            kmax=kmax,
             channels=self.channels,
             n_focus=n_focus,
             focus_dim=focus_dim,
@@ -264,25 +255,23 @@ class SeZMInteractionBlock(NativeOP):
         ffns: list[EquivariantFFN] = []
 
         for i in range(self.ffn_blocks):
-            pre_ffn_norms.append(self._residual_norm(self.ffn_pre_norm, self.node_lmax))
-            post_ffn_norms.append(
-                self._residual_norm(self.ffn_post_norm, self.node_lmax)
-            )
+            pre_ffn_norms.append(self._residual_norm(ffn_pre_norm, self.node_lmax))
+            post_ffn_norms.append(self._residual_norm(ffn_post_norm, self.node_lmax))
             ffns.append(
                 self._ffn_cls(
-                    parity=self.parity,
+                    parity=parity,
                     lmax=self.node_lmax,
                     channels=self.channels,
                     hidden_channels=ffn_neurons,
-                    kmax=self.kmax,
-                    grid_mlp=self.ffn_grid_mlp,
-                    grid_branch=self.ffn_grid_branch,
+                    kmax=kmax,
+                    grid_mlp=ffn_grid_mlp,
+                    grid_branch=ffn_grid_branch,
                     precision=precision,
-                    s2_activation=self.ffn_s2_activation,
-                    ffn_so3_grid=self.ffn_so3_grid,
-                    lebedev_quadrature=self.ffn_lebedev_quadrature,
-                    activation_function=self.ffn_activation_function,
-                    glu_activation=self.ffn_glu_activation,
+                    s2_activation=ffn_s2_activation,
+                    ffn_so3_grid=ffn_so3_grid,
+                    lebedev_quadrature=ffn_lebedev_quadrature,
+                    activation_function=ffn_activation_function,
+                    glu_activation=ffn_glu_activation,
                     mlp_bias=self.mlp_bias,
                     experts=self.experts,
                     trainable=trainable,
@@ -514,13 +503,4 @@ class SeZMInteractionBlock(NativeOP):
             self._FFN_LISTS + self._ATTENTION_LISTS,
         )
         if self.adam_ffn_layer_scales is not None:
-            scales = [
-                np.asarray(
-                    variables[f"adam_ffn_layer_scales.{i}"],
-                    dtype=PRECISION_DICT[self.precision],
-                )
-                for i in range(self.ffn_blocks)
-            ]
-            self.adam_ffn_layer_scales = parameter_list(
-                self, scales, trainable=self.trainable
-            )
+            restore_parameter_list(self, variables, "adam_ffn_layer_scales")

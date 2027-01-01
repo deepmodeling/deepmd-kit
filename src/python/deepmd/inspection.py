@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from contextlib import (
+    contextmanager,
+)
 from dataclasses import (
     dataclass,
 )
@@ -17,6 +20,9 @@ from itertools import (
 )
 from operator import (
     itemgetter,
+)
+from pathlib import (
+    Path,
 )
 from typing import (
     TYPE_CHECKING,
@@ -37,6 +43,7 @@ from deepmd.pretrained import (
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
+        Iterator,
         Mapping,
         Sequence,
     )
@@ -59,6 +66,7 @@ INSPECTION_FIELDS = (
     "size",
     "observed-type",
     "serialization-tree",
+    "deployment",
 )
 
 
@@ -170,7 +178,7 @@ def observed_types(
 
 
 def inspect_model(
-    input_file: str,
+    input_file: str | Path,
     attributes: Sequence[str] = (),
     *,
     head: str | None = None,
@@ -179,7 +187,7 @@ def inspect_model(
 
     Parameters
     ----------
-    input_file : str
+    input_file : str or Path
         Checkpoint, portable model, deployment archive or model prefix.
     attributes : sequence of str
         Fields to report, using the names accepted by ``dp show``. An empty
@@ -196,7 +204,13 @@ def inspect_model(
     unknown = requested.difference(INSPECTION_FIELDS)
     if unknown:
         raise ValueError(f"Unknown model attributes: {sorted(unknown)}.")
-    source = resolve_model_path(str(input_file))
+    source = resolve_model_path(input_file)
+    if "deployment" in requested and (
+        source.endswith(".pt") or is_portable_model(source)
+    ):
+        raise ValueError(
+            "The 'deployment' attribute requires a .pt2 or .pte deployment archive."
+        )
     if source.endswith(".pt"):
         tasks, branches = _checkpoint_tasks(source, requested, head)
     else:
@@ -213,6 +227,23 @@ def inspect_model(
                 "info": branch.get("info", {}),
             }
     return {"multitask": branches is not None, "tasks": tasks}
+
+
+@contextmanager
+def _inspect_weights() -> Iterator[None]:
+    """Restore tensors on the host independently of prediction and training."""
+    from deepmd.execution.runtime import (
+        torch,
+    )
+    from deepmd.execution.runtime.policy import (
+        validation_policy,
+    )
+    from deepmd.execution.runtime.target import (
+        kernel_target,
+    )
+
+    with kernel_target(torch.device("cpu")), validation_policy(None):
+        yield
 
 
 def _checkpoint_tasks(
@@ -247,7 +278,8 @@ def _checkpoint_tasks(
         weights = checkpoint_head_state(
             state, resolved_script(), name if branches is not None else None
         )
-        return restore_model_state(weights)
+        with _inspect_weights():
+            return restore_model_state(weights)
 
     tasks = {
         name: _fields(params, requested, partial(restore, name))
@@ -259,6 +291,15 @@ def _checkpoint_tasks(
 def _single_task(source: str, requested: set[str], head: str | None) -> dict[str, Any]:
     """Read a portable record or an archive without loading a compiled program."""
     resolve_checkpoint_head(None, head)
+
+    def metadata_only(params: dict[str, Any]) -> bool:
+        if not requested.isdisjoint(("size", "serialization-tree")):
+            return False
+        return (
+            "observed-type" not in requested
+            or params.get("info", {}).get("observed_type") is not None
+        )
+
     if is_portable_model(source):
         from deepmd.dpmodel.serialization import (
             deserialize_model,
@@ -270,40 +311,94 @@ def _single_task(source: str, requested: set[str], head: str | None) -> dict[str
                 "Parameter counts require a .pt checkpoint or a .pte or .pt2 "
                 "archive containing model weights."
             )
-        record = load_dp_model(source)
+
+        def needs_mapping(params: dict[str, Any]) -> bool:
+            return "type-map" in requested or (
+                not requested and "type_map" not in params
+            )
+
+        def declaration_only(record: dict[str, Any]) -> bool:
+            params = record.get("model_def_script") or {}
+            return metadata_only(params) and (
+                not needs_mapping(params) or record["model"].get("type_map") is not None
+            )
+
+        record = load_dp_model(source, metadata_only=declaration_only)
         params = dict(record.get("model_def_script") or {})
         restore = cache(partial(deserialize_model, record))
-        if "type-map" in requested or (not requested and "type_map" not in params):
+        if needs_mapping(params):
             mapping = record["model"].get("type_map")
             params["type_map"] = (
                 mapping if mapping is not None else restore().get_type_map()
             )
         return _fields(params, requested, restore, lambda: record)
 
-    from deepmd.execution.bindings.records import (
-        deserialize_export_model,
-    )
     from deepmd.execution.programs.archive import (
         read_archive,
     )
 
-    def metadata_only(params: dict[str, Any]) -> bool:
-        if not requested.isdisjoint(("size", "serialization-tree")):
-            return False
-        return (
-            "observed-type" not in requested
-            or params.get("info", {}).get("observed_type") is not None
-        )
-
-    archive = read_archive(source, metadata_only=metadata_only)
+    archive = read_archive(
+        source,
+        metadata_only=metadata_only,
+        mode="inspect" if "deployment" in requested else "weights",
+    )
     params = dict(archive.model_def_script or {})
-    if "type-map" in requested or "type_map" not in params:
+    if "type_map" in archive.metadata and (
+        "type-map" in requested or not requested or "type_map" not in params
+    ):
         params["type_map"] = archive.metadata["type_map"]
     # The serialized tree and parameter counts can share the decoded record.
     load_record = cache(archive.model_record)
-    return _fields(
-        params, requested, lambda: deserialize_export_model(load_record()), load_record
+
+    def restore_archive() -> BaseModel:
+        from deepmd.execution.bindings.records import (
+            deserialize_export_model,
+        )
+
+        with _inspect_weights():
+            return deserialize_export_model(load_record())
+
+    fields = _fields(params, requested, restore_archive, load_record)
+    if "deployment" in requested:
+        fields["deployment"] = _deployment_summary(source, archive.metadata)
+    return fields
+
+
+def _deployment_summary(source: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Return validated archive declarations for target, graph, outputs and conditions."""
+    fields = (
+        "lower_input_kind",
+        "canonical_evaluator",
+        "bounded_neighbors",
+        "graph_selection_limit",
+        "graph_edge_dtype",
+        "graph_coord_dtype",
+        "rcut",
+        "auxiliary_tables",
+        "topologies",
+        "canonical_has_long_range",
+        "output_kind",
+        "output_keys",
+        "do_atomic_virial",
+        "supports_embedding",
+        "dim_fparam",
+        "dim_aparam",
+        "dim_chg_spin",
+        "is_spin",
+        "spin_scheme",
+        "has_message_passing",
+        "graph_main_halo",
+        "has_comm_artifact",
+        "graph_replicated_domain",
+        "graph_reads_n_global",
     )
+    return {
+        "format": Path(source).suffix.lstrip("."),
+        "device": metadata["program_layout"]["device"],
+        **{key: metadata.get(key) for key in fields},
+        "charge_state_rebuild": "charge_state_constants" in metadata,
+        "has_checkpoint_program": bool(metadata.get("canonical_checkpoint")),
+    }
 
 
 def _fields(

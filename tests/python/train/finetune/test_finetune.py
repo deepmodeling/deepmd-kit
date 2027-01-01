@@ -27,6 +27,9 @@ import torch
 from deepmd.config.bridging import (
     expand_bridging_method,
 )
+from deepmd.dpmodel.elements.prior import (
+    element_prior,
+)
 from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
@@ -40,6 +43,7 @@ from deepmd.execution.runtime.env import (
     DEVICE,
 )
 from deepmd.train.prepare.finetune import (
+    finetune_definition,
     transfer_finetune_weights,
 )
 from deepmd.train.prepare.inheritance import (
@@ -65,17 +69,22 @@ from ....cases.models.bounded_descriptors import (
 from ....cases.models.bridging import (
     ZBL_CONFIG,
 )
+from ....cases.models.dpa4 import (
+    dpa4_model_config,
+)
+from ....cases.models.dpa4c import _config as dpa4c_model_config
 from ....cases.paths import (
     SYNTHETIC_THREE_TYPE_TABLE,
     WATER_TRAIN,
 )
 from ....cases.training.config import (
-    water_model,
+    se_a_water_model,
 )
 from ....cases.training.finetune import (
     _make_config,
 )
 from ....cases.training.multitask import (
+    _generate_random_data_dir,
     _make_multitask_config,
 )
 
@@ -140,7 +149,7 @@ class TestEnergyModelDPA1(unittest.TestCase):
     def setUpClass(cls) -> None:
         data = cls.enterClassContext(tempfile.TemporaryDirectory())
         _subsample_data(WATER_TRAIN, data)
-        cls.config = _make_config(data)
+        cls.config = _make_config(data, se_a_water_model())
         cls.config["model"]["descriptor"] = {
             "type": "dpa1",
             "sel": 18,
@@ -309,7 +318,7 @@ class TestFinetuneCLI(unittest.TestCase):
 
         config = _make_config(self.data_dir)
         if use_pretrain_script:
-            config["model"]["descriptor"]["neuron"] = [4, 8]
+            config["model"]["descriptor"]["channels"] = 16
         with open("finetune_input.json", "w") as handle:
             json.dump(config, handle)
         if not use_pretrain_script and artifact.endswith((".pte", ".pt2")):
@@ -345,8 +354,8 @@ class TestFinetuneCLI(unittest.TestCase):
             with open("out.json") as handle:
                 output_config = json.load(handle)
             self.assertEqual(
-                output_config["model"]["descriptor"]["neuron"],
-                pretrained["_extra_state"]["model_params"]["descriptor"]["neuron"],
+                output_config["model"]["descriptor"]["channels"],
+                pretrained["_extra_state"]["model_params"]["descriptor"]["channels"],
             )
 
     def test_finetune_cli(self) -> None:
@@ -363,7 +372,7 @@ class TestFinetuneCLI(unittest.TestCase):
 
     def test_finetune_shared_random_fitting(self) -> None:
         """Fresh tasks share trained weights and receive unoccupied case codes."""
-        descriptor = water_model()["descriptor"]
+        descriptor = se_a_water_model()["descriptor"]
         config = _make_multitask_config(descriptor, share_fitting=True)
         config["model"]["shared_dict"]["my_fitting"]["dim_case_embd"] = 3
         config["model"]["model_dict"]["model_1"]["finetune_head"] = "RANDOM"
@@ -426,9 +435,27 @@ class TestFinetuneCLI(unittest.TestCase):
         )
 
 
+def test_inherited_shared_descriptor_layout() -> None:
+    """Inheritance can replace a shared descriptor with a single-child hybrid."""
+    _generate_random_data_dir("data", [0, 1, 2], nframes=2, seed=1)
+    first = {**se_a_water_model(), "descriptor": descriptor_dpa3}
+    second = {**first, "descriptor": {"type": "hybrid", "list": [descriptor_dpa3]}}
+    branches = {"model_1": first, "model_2": second}
+    saved = ModelState(
+        {name: get_model(params) for name, params in branches.items()},
+        {"model_dict": branches},
+    )
+    source = TrainingSource("", "finetune", saved.model_params, saved.state_dict())
+    config = _make_multitask_config(descriptor_dpa3, "data")
+    config["model"]["shared_dict"]["my_type_map"] = ["O", "H", "C"]
+    with pytest.raises(TypeError, match="descriptors of the same type"):
+        Trainer(*resolve_training(config, source, use_pretrain_script=True))
+    assert not Path("stat_files").exists()
+
+
 def test_finetune_new_element_statistics() -> None:
     """An inherited head keeps its known offsets and takes new rows from its target."""
-    params = water_model()
+    params = se_a_water_model()
     params["descriptor"] = {**descriptor_dpa3, "precision": "float64", "seed": 1}
     original = get_model(params)
     bias = original.get_out_bias()
@@ -451,7 +478,7 @@ def test_finetune_new_element_statistics() -> None:
 
 def test_explicit_bridge_case_codes() -> None:
     """An analytical term before the network cannot hide its task code."""
-    config = _make_multitask_config(water_model()["descriptor"])
+    config = _make_multitask_config(se_a_water_model()["descriptor"])
     branch = deepcopy(ZBL_CONFIG)
     branch["type_map"] = ["O", "H"]
     branch["fitting_net"]["dim_case_embd"] = 2
@@ -470,6 +497,79 @@ def test_explicit_bridge_case_codes() -> None:
         ValueError, match=r"fitting_net\.dim_case_embd.*model_1.*2.*model_2.*3"
     ):
         Trainer(*resolve_training(config))
+
+
+@pytest.mark.parametrize("family", ["dpa4", "dpa4c"])
+def test_compound_transfer_retains_child_element_rows(family: str) -> None:
+    """A child can retain an element omitted by the parent and use its own order."""
+    params = dpa4_model_config() if family == "dpa4" else dpa4c_model_config()
+    params["type_map"] = ["Fe", "C", "U"]
+    state = {}
+    if family == "dpa4":
+        params["descriptor"]["use_element_prior"] = True
+    else:
+        table = element_prior(params["type_map"], padding=True)[0]
+        table[:-1] += 0.5
+        state["atomic_model.descriptor.pair_film.periodic_prior"] = torch.as_tensor(
+            table
+        )
+    model = get_model(deepcopy(params), reference_state=state, prefix="").to(DEVICE)
+    prior = (
+        "type_embedding.element_prior.prior_features"
+        if family == "dpa4"
+        else "pair_film.periodic_prior"
+    )
+    values = model.get_descriptor().get_buffer(prior)
+    values[:-1].add_(0.25)
+    coords = values.new_tensor([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]])
+    types = torch.tensor([[0, 1, 1]], device=DEVICE)
+    reference = model.eval()(coords.clone().requires_grad_(), types)
+    composed = {
+        "type": "linear_ener",
+        "type_map": ["C", "Fe"],
+        "weights": "sum",
+        "models": [{"type_map": ["U", "Fe", "C"], "descriptor": {}}],
+    }
+    for target, rows, indices in (
+        (composed, [2, 0, 1], 1 - types),
+        ({"type_map": ["Fe", "C"]}, [0, 1], types),
+    ):
+        source = TrainingSource(
+            "", "finetune", params, ModelState(model, params).state_dict()
+        )
+        params, rules = get_finetune_rules(source, target, change_model_params=True)
+        rule = rules["Default"]
+        model = get_model(finetune_definition(source, params, rule)).to(DEVICE)
+        transfer_finetune_weights(source, model, params, rule)
+        if family == "dpa4c":
+            rows.append(3)
+        actual = model.get_descriptor().get_buffer(prior)
+        torch.testing.assert_close(actual, values[rows], rtol=0, atol=0)
+        prediction = model.eval()(coords.clone().requires_grad_(), indices)
+        for key in ("energy", "force", "virial"):
+            torch.testing.assert_close(prediction[key], reference[key])
+
+
+@pytest.mark.parametrize("component", ["descriptor", "fitting_net"])
+def test_finetune_retains_existing_expert_layout(component: str) -> None:
+    """A target with fewer slots must not silently drop a trained expert."""
+    params = dpa4_model_config()
+    params[component]["moe"] = {"n_experts": 2}
+    model = get_model(deepcopy(params))
+    source = TrainingSource(
+        "", "finetune", params, ModelState(model, params).state_dict()
+    )
+    for experts in (None, 0):
+        target = deepcopy(params)
+        if experts is None:
+            del target[component]["moe"]
+        else:
+            target[component]["moe"]["n_experts"] = experts
+        target, rules = get_finetune_rules(source, target, change_model_params=False)
+        with pytest.raises(ValueError, match=rf"{component}.*moe"):
+            transfer_finetune_weights(
+                source, get_model(target), target, rules["Default"]
+            )
 
 
 class TestFinetuneComposition(unittest.TestCase):
@@ -727,10 +827,18 @@ class TestFinetuneComposition(unittest.TestCase):
 
         # The first task adds a long-range module to an inherited local head.
         # A trained module from the second task must take priority over it.
-        for mode in ("fixed", "ragged", None):
-            with self.subTest(pretrained_grid=mode):
+        for mode, replace_kernel in (
+            ("fixed", False),
+            ("ragged", False),
+            (None, False),
+            ("fixed", True),
+        ):
+            with self.subTest(pretrained_grid=mode, replace_kernel=replace_kernel):
                 params = deepcopy(normalized["model"]["model_dict"])
-                del params["model_1"]["long_range"]
+                if replace_kernel:
+                    params["model_1"]["long_range"]["kernel"] = {"type": "sog"}
+                else:
+                    del params["model_1"]["long_range"]
                 if mode is None:
                     del params["model_2"]["long_range"]
                 else:
@@ -791,6 +899,52 @@ class TestFinetuneComposition(unittest.TestCase):
                         readout.charge_net.nets.state_dict(),
                     )
 
+    @pytest.mark.usefixtures("deterministic_reductions")
+    def test_new_parent_element_defers_grid_until_kernel_transfer(self) -> None:
+        """Recover the full reciprocal sum when the transferred cutoff is larger."""
+        from deepmd.dpmodel.neighbor.graph import (
+            k_grid_bounds_of_cells,
+        )
+
+        _generate_random_data_dir("data", [0, 1, 1, 0, 1, 1, 0, 2], nframes=2, seed=1)
+        child = self._long_range_model()
+        child["type_map"] = ["O", "H", "C"]
+        child["long_range"]["k_grid_mode"] = "ragged"
+        params = {
+            "type": "linear_ener",
+            "type_map": ["O", "H"],
+            "weights": "sum",
+            "models": [child],
+        }
+        state = ModelState(get_model(deepcopy(params)), params)
+        source = TrainingSource("", "finetune", params, state.state_dict())
+        target = deepcopy(params)
+        target["type_map"] = child["type_map"]
+        interaction = target["models"][0]["long_range"]
+        interaction["kernel"]["alpha"] = 0.25
+        sample = Path("data/set.000")
+        coords = torch.as_tensor(np.load(sample / "coord.npy"), device=DEVICE)
+        types = torch.as_tensor(np.loadtxt("data/type.raw", dtype=int), device=DEVICE)
+        box = torch.as_tensor(np.load(sample / "box.npy"), device=DEVICE)
+        results = []
+        for mode in ("ragged", "fixed"):
+            interaction["k_grid_mode"] = mode
+            config = _make_config("data", target)
+            with closing(Trainer(*resolve_training(config, source))) as trainer:
+                model = trainer.tasks["Default"].model.eval()
+                if mode == "fixed":
+                    readout = model.atomic_model.models[0].long_range
+                    cutoff = readout.kernel.kspace_cutoff(readout.kspace_tolerance)
+                    expected = k_grid_bounds_of_cells(box.cpu().numpy(), cutoff)
+                    np.testing.assert_array_equal(
+                        readout.k_grid_bounds.cpu().numpy(), expected.max(axis=0)
+                    )
+                results.append(
+                    model(coords.reshape(2, -1, 3), types.expand(2, -1), box)
+                )
+        for key in ("energy", "force", "virial"):
+            torch.testing.assert_close(results[0][key], results[1][key])
+
     def test_finetune_short_range_into_long_range(self) -> None:
         """A checkpoint without a long-range module fine-tunes into one with it.
 
@@ -806,6 +960,40 @@ class TestFinetuneComposition(unittest.TestCase):
         long_range = trainer.tasks["Default"].model.atomic_model.long_range
         self.assertTrue(torch.all(long_range.k_grid_bounds > 0))
         trainer.run()
+
+    def test_finetune_replaces_kernel_without_recalibrating_charges(self) -> None:
+        """A kernel change sizes its own grid while retaining the charge mapping."""
+        from deepmd.dpmodel.neighbor.graph import (
+            k_grid_bounds_of_cells,
+        )
+
+        params = self._long_range_model()
+        params["fitting_net"].update(
+            dim_case_embd=2, numb_fparam=1, default_fparam=[5.0]
+        )
+        model = get_model(deepcopy(params))
+        model.set_case_embd(1)
+        original = model.atomic_model.long_range
+        original.charge_net.set_case_embd(0)
+        original.charge_net.fparam_avg.fill_(17.0)
+        with torch.no_grad():
+            next(original.charge_net.nets.parameters()).add_(0.25)
+        original.k_grid_bounds.fill_(23)
+        source = TrainingSource(
+            "", "finetune", params, ModelState(model, params).state_dict()
+        )
+        target = deepcopy(params)
+        target["long_range"]["kernel"] = {"type": "sog", "n_gaussian": 3}
+        config = _make_config(self.data_dir, target)
+        with closing(Trainer(*resolve_training(config, source))) as trainer:
+            readout = trainer.tasks["Default"].model.atomic_model.long_range
+            torch.testing.assert_close(
+                readout.charge_net.state_dict(), original.charge_net.state_dict()
+            )
+            cells = np.load(os.path.join(self.data_dir, "set.000", "box.npy"))
+            cutoff = readout.kernel.kspace_cutoff(readout.kspace_tolerance)
+            bounds = k_grid_bounds_of_cells(cells, cutoff).max(axis=0)
+            np.testing.assert_array_equal(readout.k_grid_bounds.cpu().numpy(), bounds)
 
     def test_finetune_shared_charge_inputs(self) -> None:
         """Shared charges retain the target conditions and distinct task inputs."""
@@ -846,7 +1034,7 @@ class TestFinetuneComposition(unittest.TestCase):
             self.assertEqual(right.long_range.charge_net.case_embd.tolist(), [1, 0])
 
     def test_frozen_descriptor_contact_clamp_policy(self) -> None:
-        """A frozen descriptor freezes branch-local contact clamps unless a legacy restart omits the policy."""
+        """Restart preserves the recorded policy of branch-local contact clamps."""
         descriptor = {
             "type": "dpa4c",
             "rcut": 4.0,
@@ -914,9 +1102,16 @@ class TestFinetuneComposition(unittest.TestCase):
             self.assertTrue(recorded.train_step(task, 2).step_applied)
             self.assertTrue(torch.isinf(clamp.contacts).all())
 
-        # A legacy checkpoint lacking freeze_descriptor_contacts keeps observing batches.
         saved = torch.load("model.ckpt-2.pt", map_location="cpu", weights_only=True)
-        saved["model"]["_extra_state"]["train_infos"].pop("freeze_descriptor_contacts")
+        info = saved["model"]["_extra_state"]["train_infos"]
+        info.pop("freeze_descriptor_contacts")
+        torch.save(saved, "missing_policy.pt")
+        source = TrainingSource.load(restart_model="missing_policy.pt")
+        with self.assertRaisesRegex(ValueError, "freeze_descriptor_contacts"):
+            Trainer(*resolve_training(deepcopy(config), source))
+
+        # An explicit observation policy remains independent of parameter updates.
+        info["freeze_descriptor_contacts"] = False
         torch.save(saved, "legacy_contacts.pt")
         legacy = Trainer(
             *resolve_training(

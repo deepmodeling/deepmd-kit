@@ -47,6 +47,7 @@ class DensityModelBase:
     output_kind = "density"
     fitting_type = DensityFittingNet
     embedding_enabled = False
+    allows_full_neighbors = False
 
     @staticmethod
     def _validate_grid_type(type_map: list[str]) -> None:
@@ -64,16 +65,15 @@ class DensityModelBase:
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._validate_grid_type(self.get_type_map())
-        if (
-            self.atomic_model.requires_complete_frames()
-            or self.atomic_model.requires_full_neighbor_list()
-        ):
+        if self.atomic_model.requires_complete_frames():
             raise ValueError("Grid density requires a bounded local descriptor.")
         if self.get_descriptor().get_env_protection() <= 0.0:
             raise ValueError(
                 "Grid density requires a positive env_protection for query points "
                 "that coincide with atoms."
             )
+        # Only the ranked graph distinguishes source atoms from query centers.
+        self.get_descriptor().select_ranked_neighbors()
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None

@@ -88,7 +88,7 @@ class TestAtomExclusions(unittest.TestCase):
         )
         des = AtomExclusions(nt, exclude_types=exclude_types)
         assert "type_mask" in des.state_dict()
-        mask = des(torch.as_tensor(atype, device=env.DEVICE))
+        mask = des(torch.as_tensor(atype, device=env.DEVICE, dtype=torch.int8))
         np.testing.assert_equal(mask.detach().cpu().numpy(), expected_mask)
         with _no_tensor_numpy():
             numpy_mask = des(atype)
@@ -128,11 +128,22 @@ class TestPairExclusions(unittest.TestCase, TestCaseSingleFrameWithNlist):
         )
 
 
+@pytest.mark.parametrize("dtype", [np.int8, np.uint8])
+def test_pair_lookup_uses_wide_indices(dtype: type) -> None:
+    """Type IDs fit in one byte, but their flattened pair index does not."""
+    types = np.array([116, 117], dtype=dtype)
+    edges = np.array([[1, 0], [0, 1]])
+    mask = exclusions.PairExclusions(118, [(116, 117), (117, 116)])
+    assert mask.excluded_pair_count == 2
+    np.testing.assert_array_equal(mask.edge_keep_mask(edges, types), [0, 0])
+    np.testing.assert_array_equal(mask(edges[:1, :, None], types[None]), [[[0], [0]]])
+
+
 def test_edge_keep_mask_with_numpy_inputs() -> None:
     des = PairExclusions(2)
     des.load_state_dict(PairExclusions(2, [[1, 0]]).state_dict())
-    edge_index = np.array([[0, 1, 2, 3], [1, 0, 3, 2]], dtype=np.int64)
-    atype = np.array([0, 1, 0, 0], dtype=np.int32)
+    edge_index = np.array([[0, 1, 2, 3], [1, 0, 2, 1]], dtype=np.int64)
+    atype = np.array([0, 1, 0, -4], dtype=np.int32)
 
     with _no_tensor_numpy():
         numpy_mask = des.edge_keep_mask(edge_index, atype)

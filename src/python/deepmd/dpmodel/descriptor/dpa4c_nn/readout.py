@@ -25,6 +25,7 @@ from deepmd.components import (
 )
 from deepmd.dpmodel.array_api import (
     NativeOP,
+    to_numpy_array,
     xp_asarray_nodetach,
 )
 from deepmd.dpmodel.binding import (
@@ -307,6 +308,7 @@ class InvariantReadout(NativeOP):
         coupling = xp_asarray_nodetach(
             xp,
             self.bispectrum_coupling,
+            dtype=projected[0].dtype,
             device=device,
         )
         probe_index = xp_asarray_nodetach(
@@ -410,6 +412,10 @@ class InvariantReadout(NativeOP):
         )
         return full, quartic
 
+    def calibration_accumulator(self) -> GeometricCalibrationAccumulator:
+        """Create a streaming accumulator for symmetry-aware calibration bounds."""
+        return GeometricCalibrationAccumulator(self)
+
     def get_dim_out(self) -> int:
         """Return the geometric output width.
 
@@ -493,3 +499,216 @@ class InvariantReadout(NativeOP):
             ]
             setattr(obj, name, module_list(obj, loaded))
         return obj
+
+
+class GeometricCalibrationAccumulator:
+    """Track per-degree moment norms and incoherent scales during calibration.
+
+    For unit-normalized Cartesian harmonics ``||B_l(u)||_2 == 1``, the
+    isotropic expectation of ``||X^(l)_c||_2^2`` equals the normalized sum of
+    squared edge weights, while the normalized L1 edge sum bounds floating-point
+    cancellation residuals when point-group symmetry annihilates a degree.
+    """
+
+    def __init__(self, readout: InvariantReadout) -> None:
+        self._readout = readout
+        self._count = 0
+        align_map = dict(
+            zip(readout._aligned_degrees, readout.channel_alignment, strict=True)
+        )
+        self._align_matrices: list[np.ndarray | None] = [None]
+        for degree in range(1, readout.lmax + 1):
+            layer = align_map.get(degree)
+            if layer is None:
+                self._align_matrices.append(None)
+            else:
+                width = readout.degree_channels[degree]
+                weight = to_numpy_array(layer.w).astype(np.float64, copy=False)
+                self._align_matrices.append(np.eye(width, dtype=np.float64) + weight)
+        self._probe_matrices: list[np.ndarray | None] = [
+            None
+            if projection is None
+            else to_numpy_array(projection.w).astype(np.float64, copy=False)
+            for projection in readout.probe_projections
+        ]
+        self._aligned_sq = [
+            np.zeros(width, dtype=np.float64) for width in readout.degree_channels
+        ]
+        self._projected_sq = [
+            np.zeros(rank, dtype=np.float64) for rank in readout.bispectrum_ranks
+        ]
+        self._s0_sq = np.zeros(readout.degree_channels[0], dtype=np.float64)
+        self._l0_sq = np.zeros(readout.degree_channels[0], dtype=np.float64)
+        self._sp_sq = np.zeros(readout.degree_channels[1], dtype=np.float64)
+        self._lp_sq = np.zeros(readout.degree_channels[1], dtype=np.float64)
+
+    def observe(
+        self,
+        moments: Any,
+        dst: Any,
+        amplitude: Any,
+        envelope: Any,
+        divisors: Any,
+    ) -> None:
+        """Accumulate one calibration frame's moments and incoherent edge norms."""
+        moments = np.asarray(to_numpy_array(moments), dtype=np.float64)
+        n_nodes = moments.shape[0]
+        if n_nodes == 0:
+            return
+        dst_idx = to_numpy_array(dst).astype(np.int64, copy=False)
+        amp = to_numpy_array(amplitude).astype(np.float64, copy=False)
+        env = to_numpy_array(envelope).astype(np.float64, copy=False)
+        div = to_numpy_array(divisors).astype(np.float64, copy=False)
+
+        readout = self._readout
+        c0, c1 = readout.degree_channels[0], readout.degree_channels[1]
+        s0_sq = np.zeros((n_nodes, c0), dtype=np.float64)
+        l0 = np.zeros((n_nodes, c0), dtype=np.float64)
+        sp_sq = np.zeros((n_nodes, c1), dtype=np.float64)
+        lp = np.zeros((n_nodes, c1), dtype=np.float64)
+        np.add.at(s0_sq, dst_idx, amp * amp)
+        np.add.at(l0, dst_idx, np.abs(amp))
+        ang = amp[:, :c1] * env[:, None]
+        np.add.at(sp_sq, dst_idx, ang * ang)
+        np.add.at(lp, dst_idx, np.abs(ang))
+        s0_sq /= div[:, :1] ** 2
+        l0_sq = (l0 / div[:, :1]) ** 2
+        sp_sq /= div[:, 1:] ** 2
+        lp_sq = (lp / div[:, 1:]) ** 2
+
+        self._count += n_nodes
+        self._s0_sq += s0_sq.sum(axis=0)
+        self._l0_sq += l0_sq.sum(axis=0)
+        self._sp_sq += sp_sq.sum(axis=0)
+        self._lp_sq += lp_sq.sum(axis=0)
+
+        scalar = moments[:, :c0]
+        self._aligned_sq[0] += np.sum(scalar * scalar, axis=0)
+        for degree in range(1, readout.lmax + 1):
+            start, end = readout.degree_offsets[degree : degree + 2]
+            width = readout.degree_channels[degree]
+            block = moments[:, start:end].reshape(n_nodes, 2 * degree + 1, width)
+            align = self._align_matrices[degree]
+            aligned = block if align is None else block @ align
+            self._aligned_sq[degree] += np.sum(aligned * aligned, axis=(0, 1))
+            probe = self._probe_matrices[degree - 1]
+            projected = aligned if probe is None else aligned @ probe
+            self._projected_sq[degree - 1] += np.sum(projected * projected, axis=(0, 1))
+
+    def bounds(self, eps: float, rel_tol: float) -> tuple[np.ndarray, np.ndarray]:
+        """Return per-coordinate noise floors and physical incoherent scales."""
+        readout = self._readout
+        count = max(self._count, 1)
+        s0 = np.sqrt(self._s0_sq / count)
+        l0 = np.sqrt(self._l0_sq / count)
+        sp = np.sqrt(self._sp_sq / count)
+        lp = np.sqrt(self._lp_sq / count)
+
+        aligned_rms = [np.sqrt(sq / count) for sq in self._aligned_sq]
+        proj_rms = [np.sqrt(sq / count) for sq in self._projected_sq]
+
+        aligned_s: list[np.ndarray] = [s0]
+        aligned_l: list[np.ndarray] = [l0]
+        proj_s: list[np.ndarray] = []
+        proj_l: list[np.ndarray] = []
+        for degree in range(1, readout.lmax + 1):
+            width = readout.degree_channels[degree]
+            s_in, l_in = sp[:width], lp[:width]
+            align = self._align_matrices[degree]
+            if align is None:
+                s_cur, l_cur = s_in, l_in
+            else:
+                s_cur = np.sqrt(((s_in[:, None] ** 2) * (align**2)).sum(axis=0))
+                l_cur = l_in @ np.abs(align)
+            aligned_s.append(s_cur)
+            aligned_l.append(l_cur)
+            probe = self._probe_matrices[degree - 1]
+            if probe is None:
+                proj_s.append(s_cur)
+                proj_l.append(l_cur)
+            else:
+                proj_s.append(np.sqrt(((s_cur[:, None] ** 2) * (probe**2)).sum(axis=0)))
+                proj_l.append(l_cur @ np.abs(probe))
+
+        deg_aligned = [
+            rms <= np.maximum(eps, rel_tol * bound)
+            for rms, bound in zip(aligned_rms, aligned_l, strict=True)
+        ]
+        deg_proj = [
+            rms <= np.maximum(eps, rel_tol * bound)
+            for rms, bound in zip(proj_rms, proj_l, strict=True)
+        ]
+
+        gram_index = to_numpy_array(readout.gram_index)
+        gram_scale = to_numpy_array(readout.gram_scale).astype(np.float64, copy=False)
+        probe_index = to_numpy_array(readout.probe_index)
+        probe_scale = to_numpy_array(readout.probe_scale).astype(np.float64, copy=False)
+
+        floor_parts = [
+            np.where(deg_aligned[0], np.inf, np.maximum(eps, rel_tol * aligned_l[0]))
+        ]
+        fallback_parts = [aligned_s[0]]
+
+        for degree in range(1, readout.lmax + 1):
+            width = readout.degree_channels[degree]
+            start, end = readout.gram_offsets[degree - 1 : degree + 1]
+            idx = gram_index[start:end]
+            scale = gram_scale[start:end]
+            row, col = np.divmod(idx, width)
+            degenerate = deg_aligned[degree][row] | deg_aligned[degree][col]
+            noise = np.maximum(
+                eps,
+                rel_tol * scale * aligned_rms[degree][row] * aligned_rms[degree][col],
+            )
+            floor_parts.append(np.where(degenerate, np.inf, noise))
+            factor = np.where(row == col, 1.0, scale / math.sqrt(2 * degree + 1))
+            fallback_parts.append(
+                factor * aligned_s[degree][row] * aligned_s[degree][col]
+            )
+
+        for triple_index, (d1, d2, d3) in enumerate(readout.degree_triples):
+            start, end = readout.probe_offsets[triple_index : triple_index + 2]
+            idx = probe_index[start:end]
+            scale = probe_scale[start:end]
+            ranks = (
+                readout.bispectrum_ranks[d1 - 1],
+                readout.bispectrum_ranks[d2 - 1],
+                readout.bispectrum_ranks[d3 - 1],
+            )
+            i1, i2, i3 = np.unravel_index(idx, ranks)
+            degenerate = (
+                deg_proj[d1 - 1][i1] | deg_proj[d2 - 1][i2] | deg_proj[d3 - 1][i3]
+            )
+            noise = np.maximum(
+                eps,
+                rel_tol
+                * scale
+                * proj_rms[d1 - 1][i1]
+                * proj_rms[d2 - 1][i2]
+                * proj_rms[d3 - 1][i3],
+            )
+            floor_parts.append(np.where(degenerate, np.inf, noise))
+            denom = math.sqrt((2 * d1 + 1) * (2 * d2 + 1) * (2 * d3 + 1))
+            fallback_parts.append(
+                scale
+                * proj_s[d1 - 1][i1]
+                * proj_s[d2 - 1][i2]
+                * proj_s[d3 - 1][i3]
+                / denom
+            )
+
+        q_deg = (deg_proj[1][:, None] | deg_proj[0][None, :]).reshape(-1)
+        q_noise = np.maximum(
+            eps,
+            rel_tol
+            * ((proj_rms[1][:, None] ** 2) * (proj_rms[0][None, :] ** 2)).reshape(-1),
+        )
+        floor_parts.append(np.where(q_deg, np.inf, q_noise))
+        # For independent isotropic vectors v_a and STF matrices Q_b,
+        # E[||Q_b v_a||_2^2] = (1/3) * E[||Q_b||_F^2] * E[||v_a||_2^2].
+        fallback_parts.append(
+            (
+                (1.0 / 3.0) * (proj_s[1][:, None] ** 2) * (proj_s[0][None, :] ** 2)
+            ).reshape(-1)
+        )
+        return np.concatenate(floor_parts), np.concatenate(fallback_parts)

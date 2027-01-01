@@ -8,9 +8,6 @@ from __future__ import (
 import logging
 import math
 import weakref
-from functools import (
-    partial,
-)
 from pathlib import (
     Path,
 )
@@ -28,6 +25,10 @@ from ase.calculators.calculator import (
     all_changes,
     equal,
 )
+from ase.outputs import (
+    Properties,
+    all_outputs,
+)
 
 try:
     from ase.filters import (
@@ -38,17 +39,20 @@ except ModuleNotFoundError as exc:
         raise
     from ase.constraints import Filter
 
+from deepmd.dpmodel.charge_state import (
+    charge_state_values,
+)
 from deepmd.infer import (
     DeepPot,
-)
-from deepmd.infer.frames import (
-    InputVersions,
 )
 from deepmd.integrations import (
     check_type_index,
 )
 from deepmd.integrations.single_domain import (
     open_single_model,
+)
+from deepmd.pretrained import (
+    resolve_model_path,
 )
 
 if TYPE_CHECKING:
@@ -124,7 +128,8 @@ class DP(Calculator):
 
         Each evaluator keeps a private copy for its selected head. The
         export replaces ``<checkpoint-stem>-ase_single.pt2`` beside the
-        checkpoint without affecting any private copies. The package omits
+        checkpoint without affecting any private copies. For a symbolic
+        link, the link supplies the output directory and stem. The package omits
         the separate communication program and uses DPA4C compression when
         supported.
 
@@ -180,20 +185,16 @@ class DP(Calculator):
             )
         if isinstance(model, (str, Path)):
             with open_single_model(
-                str(model),
-                partial(
-                    DeepPot,
-                    auto_batch_size=False,
-                    neighbor_list=neighbor_list,
-                    nlist_backend=nlist_backend,
-                    neighbor_graph_method=neighbor_graph_method,
-                    neighbor_skin=neighbor_skin,
-                ),
+                Path(resolve_model_path(model)),
                 head=head,
                 freeze=freeze,
                 interface="ASE",
                 hint="DP(..., freeze=True)",
                 logger=log,
+                neighbor_list=neighbor_list,
+                nlist_backend=nlist_backend,
+                neighbor_graph_method=neighbor_graph_method,
+                neighbor_skin=neighbor_skin,
             ) as (potential, archive):
                 self._bind(potential, type_dict)
                 if archive is not None:
@@ -269,6 +270,12 @@ class DP(Calculator):
             atoms = self.atoms
         return super().get_property(name, atoms, allow_calculation)
 
+    def export_properties(self) -> Properties:
+        """Export ASE fields while retaining DeePMD extensions in results."""
+        return Properties(
+            {key: value for key, value in self.results.items() if key in all_outputs}
+        )
+
     def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
         """Compare the physical inputs, including frame and atomic parameters."""
         previous = self.atoms
@@ -304,6 +311,8 @@ class DP(Calculator):
             return changes
         for name in _INFO_INPUTS:
             old, new = previous.info.get(name), atoms.info.get(name)
+            if name == "charge_spin" and old is not None and new is not None:
+                new = charge_state_values(new)
             if old is not new and not np.array_equal(old, new):
                 changes.append(name)
         return changes
@@ -416,7 +425,7 @@ class DP(Calculator):
             cell = self._cell
             inverse_volume = self._inverse_volume
         else:
-            inverse_volume = 1.0 / target.get_volume()
+            inverse_volume = 0.0
             cell = target.cell.array.copy()
 
         numbers = target.numbers
@@ -448,6 +457,11 @@ class DP(Calculator):
             )
         elif "stress" in requested or "virial" in requested:
             output = (*self._force_outputs, "virial")
+            if cell is not None and not inverse_volume:
+                volume = target.get_volume()
+                if not math.isfinite(volume) or volume <= 0:
+                    raise ValueError("Stress requires a finite, nonzero cell volume.")
+                inverse_volume = 1.0 / volume
         else:
             output = self._force_outputs
         outputs = self.dp.predict(
@@ -459,8 +473,6 @@ class DP(Calculator):
             fparam=target.info.get("fparam"),
             aparam=target.info.get("aparam"),
             spin=spin,
-            # Replacing either snapshot establishes a new input version.
-            _input_versions=InputVersions(atype, cell),
         )
 
         energy = outputs["energy"][0, 0]

@@ -19,11 +19,12 @@ from deepmd.execution.bindings.factory import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
-from deepmd.metrics.errors import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-)
 from deepmd.metrics.reduction import (
+    MetricTotal,
     merge_weighted_errors,
+)
+from deepmd.metrics.validation import (
+    ENERGY_FULL_VALIDATION_PROFILE,
 )
 from deepmd.train.loss.ener import (
     EnergyLoss,
@@ -43,6 +44,7 @@ from deepmd.train.reporting.validation import (
 )
 from deepmd.train.tasks import (
     TrainingTask,
+    get_additional_data_requirement,
 )
 from deepmd.train.update.ema import (
     ModelEMA,
@@ -54,6 +56,9 @@ from ...cases.data.columns import (
 from ...cases.data.lmdb import (
     _array,
     write_lmdb,
+)
+from ...cases.models.dpa4c import (
+    _config,
 )
 from ...cases.training.checkpoints import (
     model_params,
@@ -129,12 +134,22 @@ def test_full_validation_inherits_comparison_and_records_it(
         model_ema=ModelEMA(energy_model, decay=0.9),
     )
 
-    for validator, budget in ((live, 6), (averaged, 9)):
+    # The signed O/H contribution is (1 - (-1)) / 2 for the EMA.
+    # Raising the live O readout by two increases its per-atom error to two.
+    oxygen = energy_model.get_fitting_net().nets[0].layers[-1].b
+    with torch.no_grad():
+        oxygen.fill_(2.0)
+    for validator, budget, energy in (
+        (live, 6, 2.0),
+        (averaged, 9, 1.0),
+        (live, 9, 2.0),
+    ):
         monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", str(budget))
         validator.restore()
         result = validator.run(display_step=1)
         assert result.selected_metric_value == 4.0
-        assert result.metrics["rmse_e_per_atom"] == 1.0
+        assert result.metrics["rmse_e_per_atom"] == energy
+        assert oxygen.item() == 2.0
         assert result.metrics["mae_s"] == pytest.approx(0.002)
         assert result.metrics["rmse_v_per_atom"] == pytest.approx(math.sqrt(5) / 3)
         assert validator.state_store["full_validation_symm_virial"] is True
@@ -156,6 +171,49 @@ def test_full_validation_inherits_comparison_and_records_it(
             restart_training=True,
             checkpoint_dir=tmp_path,
         )
+
+
+def test_full_validation_checks_charge_before_ranking(tmp_path: Path) -> None:
+    """A fractional charge must never reach the live or EMA checkpoint writer."""
+    config = _config()
+    config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0, 1])
+    model = get_model(config).to(DEVICE)
+    data = write_system(
+        tmp_path / "charged",
+        np.array([0, 1, 1]),
+        [
+            {
+                "coord": np.stack([np.eye(3), np.eye(3)]),
+                "charge_spin": np.array([[-100, 0], [1.0 + 1e-9, 1]]),
+                "energy": np.zeros((2, 1)),
+            }
+        ],
+        type_map=config["type_map"],
+    )
+    (Path(data) / "nopbc").touch()
+    task = TrainingTask("Default", model, EnergyLoss(1.0), validation_data=data)
+    task.conditions = tuple(get_additional_data_requirement(model))
+    validators = build_full_validators(
+        validating_params={
+            "full_validation": True,
+            "ema_full_validation": True,
+            "validation_freq": 1,
+            "full_val_start": 0,
+            "save_best": True,
+            "full_val_file": str(tmp_path / "val.log"),
+        },
+        wrapper=TrainingObjective({task.key: task}),
+        num_steps=1,
+        rank=0,
+        restart_training=False,
+        checkpoint_dir=tmp_path,
+        model_ema=ModelEMA(model, decay=0.9),
+    )
+    for validator in validators:
+        validator.restore()
+        with pytest.raises(RuntimeError, match="charge must be an integer"):
+            validator.run(display_step=1)
+        assert not validator.topk_records
 
 
 def test_energy_ranking_with_exclusions(
@@ -250,12 +308,21 @@ def test_full_validation_symmetric_metric_labels(
     assert profile.metric_key_map[selector] == key
     for enabled in (False, True):
         prefix = "SYMM_" if enabled and family in {"v", "s"} else ""
-        columns = profile.columns(selector, symm_virial=enabled)
-        (column,) = [entry for entry in columns if entry.key == key]
-        assert column.label == prefix + family.upper()
-        assert column.kind == "RMSE"
-        assert column.unit == unit
-        assert column.scale == 1000.0
+        report = profile.report(selector, symm_virial=enabled)
+        assert report.metric_name == selector
+        assert report.metric_key == key
+        assert report.selected.label == prefix + family.upper()
+        assert report.selected.kind == "RMSE"
+        assert report.selected.unit == unit
+        assert report.selected.scale == 1000.0
+        header = report.format_header(step_width=4)
+        assert f"{prefix}{family.upper()}_RMSE({unit})" in header
+        assert (
+            report.format_score(0.002)
+            == f"{prefix}{family.upper()}:RMSE = 2.0000 {unit}"
+        )
+        row = report.format_row(1, {key: 0.002}, step_width=4)
+        assert "2.0000" in row and "nan" in row
 
 
 def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) -> None:
@@ -311,7 +378,7 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
 
     def run_full(
         batches: list[tuple[dict, dict]],
-    ) -> list[dict[str, tuple[float, float]]]:
+    ) -> list[dict[str, MetricTotal]]:
         return [
             ENERGY_FULL_VALIDATION_PROFILE.compute_system_metrics(pred, lab, True)
             for pred, lab in batches
@@ -325,12 +392,10 @@ def test_mixed_labels_zero_and_nonfinite_validation_selection(tmp_path: Path) ->
         save_best: bool = False,
     ) -> FullValidator:
         validation = FullValidator(
+            report=ENERGY_FULL_VALIDATION_PROFILE.report(metric),
             batches=run_full(batches),
-            validating_params={
-                "validation_freq": 1,
-                "save_best": save_best,
-                "validation_metric": metric,
-            },
+            validation_freq=1,
+            save_best=save_best,
             state_store={},
             num_steps=1,
             start_step=1,

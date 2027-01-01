@@ -17,12 +17,17 @@ from deepmd.data.array.reader import (
 from deepmd.evaluation.compare import (
     evaluate_dataset,
 )
+from deepmd.execution.bindings.factory import (
+    get_model,
+)
 from deepmd.infer import (
     DeepPot,
 )
 
+from ...cases.models.dpa4c import (
+    water_model,
+)
 from ...cases.training.checkpoints import (
-    _build_graph_dpa1_model_and_params,
     _save_pt_checkpoint,
 )
 
@@ -31,9 +36,10 @@ def test_dp_test_optional_hessian(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Evaluate selected labels and preserve the atom order on both axes."""
-    model, params = _build_graph_dpa1_model_and_params()
+    params = water_model(precision="float64")
+    params["type_map"] = ["H", "O"]
     path = tmp_path / "model.pt"
-    _save_pt_checkpoint(model, params, str(path))
+    _save_pt_checkpoint(get_model(params), params, str(path))
     types = np.array([1, 0, 1])
     system = tmp_path / "data"
     system.mkdir()

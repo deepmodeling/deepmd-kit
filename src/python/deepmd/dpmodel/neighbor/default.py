@@ -5,9 +5,9 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_add_at,
     xp_hint_dynamic_size,
     xp_index_iota,
-    xp_scatter_sum,
     xp_take_along_axis,
     xp_take_rows,
 )
@@ -49,8 +49,8 @@ def _select_nearest_padded(
     xp = array_api_compat.array_namespace(center, neighbor_ext, distance)
     device = array_api_compat.device(center)
     ones = xp.ones_like(center)
-    count_per_center = xp_scatter_sum(
-        xp.zeros((ncenters,), dtype=xp.int64, device=device), 0, center, ones
+    count_per_center = xp_add_at(
+        xp.zeros((ncenters,), dtype=xp.int64, device=device), center, ones
     )
     max_candidates = int(xp.max(count_per_center))
     if max_candidates == 0:
@@ -66,16 +66,14 @@ def _select_nearest_padded(
     rank = edge_iota - xp.take(center_start, center, axis=0)
     slot = center * max_candidates + rank
 
-    neighbor_rows = xp_scatter_sum(
+    neighbor_rows = xp_add_at(
         xp.zeros((padded_size,), dtype=xp.int64, device=device),
-        0,
         slot,
         neighbor_ext + 1,
     )
     neighbor_rows = xp.reshape(neighbor_rows - 1, (ncenters, max_candidates))
-    distance_rows = xp_scatter_sum(
+    distance_rows = xp_add_at(
         xp.zeros((padded_size,), dtype=distance.dtype, device=device),
-        0,
         slot,
         distance,
     )
@@ -151,9 +149,8 @@ def _build_neighbor_list_cell(
     # Each (center, rank) slot is unique, so scatter-add into a zero array and
     # store ``neighbor + 1``; subtracting one afterwards creates -1 padding.
     slot = selected_center * nsel + selected_rank
-    nlist = xp_scatter_sum(
+    nlist = xp_add_at(
         xp.zeros((ncenters * nsel,), dtype=xp.int64, device=device),
-        0,
         slot,
         selected_neighbor + 1,
     )

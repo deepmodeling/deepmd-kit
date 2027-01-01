@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from dpa_adapt import (
+    DPAFineTuner,
     DPATrainer,
     MFTFineTuner,
 )
@@ -26,15 +27,15 @@ from dpa_adapt.evaluation import (
 def test_training_requirements(tmp_path: Path) -> None:
     systems = {"train_systems": "train", "valid_systems": "valid"}
     with pytest.raises(ValueError, match="train_systems"):
-        DPATrainer(valid_systems="valid", type_map=["O"])
+        DPATrainer(valid_systems="valid", type_map=["O"]).fit()
     with pytest.raises(ValueError, match="type_map"):
-        DPATrainer(**systems)
+        DPATrainer(**systems).fit()
     with pytest.raises(
         ValueError, match=r"pretrained checkpoint.*freeze_backbone=False"
     ):
-        DPATrainer(**systems, type_map=["O"], freeze_backbone=True)
+        DPATrainer(**systems, type_map=["O"], freeze_backbone=True).fit()
     with pytest.raises(ValueError, match="not found"):
-        DPATrainer(**systems, pretrained=str(tmp_path / "absent.pt"))
+        DPATrainer(**systems, pretrained=str(tmp_path / "absent.pt")).fit()
     for width in (-1, "3", True):
         with pytest.raises(ValueError, match="fparam_dim must be a non-negative"):
             DPATrainer(**systems, type_map=["O"], fparam_dim=width)
@@ -58,6 +59,8 @@ def test_scratch_config(systems_npy: list[str], tmp_path: Path) -> None:
     assert training["validation_data"]["systems"] == systems_npy
     descriptor = config["model"]["descriptor"]
     fitting = config["model"]["fitting_net"]
+    assert training["numb_steps"] == 100_000
+    assert fitting["property_name"] == "homo"
     assert descriptor["seed"] == fitting["seed"] == training["seed"] == 12345
     assert "seed" not in config
     assert descriptor["activation_function"] == "silut:3.0"
@@ -70,6 +73,57 @@ def test_scratch_config(systems_npy: list[str], tmp_path: Path) -> None:
     trainer.train_systems = "missing/*"
     with pytest.raises(ValueError, match="0 systems"):
         trainer._build_config()
+
+
+@pytest.mark.cpu_ci
+def test_selection_batch_rules_and_nested_systems(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate batch rules and preserve nested parent/child order without rediscovery."""
+    from deepmd.data import paths as data_paths
+    from dpa_adapt.data.loader import (
+        training_selection,
+    )
+
+    from .systems import (
+        write_system,
+    )
+
+    parent = write_system(tmp_path / "nested", nframes=2)
+    child = write_system(parent / "child", nframes=2)
+
+    bad = DPATrainer(
+        train_systems=str(parent),
+        valid_systems=str(parent),
+        type_map=["H", "O"],
+        batch_size=0,
+    )
+    with pytest.raises(ValueError, match="positive integer"):
+        bad._build_config()
+    bad.batch_size = "unknown:4"
+    with pytest.raises(ValueError, match="Unknown batch_size rule"):
+        bad._build_config()
+
+    selection = training_selection(str(parent), "training_data")
+    assert selection.systems == [str(child), str(parent)]
+
+    def fail_expand(*args: object, **kwargs: object) -> list[str]:
+        raise AssertionError("Pre-built DataSelection must not re-discover systems.")
+
+    monkeypatch.setattr(data_paths, "expand_sys_str", fail_expand)
+    trainer = DPATrainer(
+        train_systems=selection,
+        valid_systems=selection,
+        type_map=["H", "O"],
+        batch_size=2,
+    )
+    config, selected = trainer._build_config()
+    assert config["training"]["training_data"] == {
+        "systems": [str(parent)],
+        "batch_size": 2,
+    }
+    assert selected["training_data"] == [str(child), str(parent)]
+    assert selected["validation_data"] == [str(child), str(parent)]
 
 
 @pytest.mark.cpu_ci
@@ -204,6 +258,11 @@ def test_trainer_evaluate_streams_without_concatenation(
     manifest = Path(ckpt).with_name("manifest_train.txt")
     assert manifest.read_text().splitlines() == [sys_a]
     _check_checkpoint_reuse(trainer, ckpt)
+    reopened = DPATrainer(output_dir=trainer.output_dir)
+    assert reopened.evaluate(sys_b) == trainer.evaluate(sys_b)
+    for field, value in (("intensive", False), ("fparam_dim", 2)):
+        with pytest.raises(ValueError, match="requested property"):
+            DPATrainer(output_dir=trainer.output_dir, **{field: value}).evaluate(sys_b)
 
     # The parent and the explicit child select sys_a only once.
     order = [sys_b, str(training), sys_a, sys_b]
@@ -282,6 +341,132 @@ def _check_checkpoint_reuse(trainer: DPATrainer, ckpt: str) -> None:
         trainer.fit()
     trainer.valid_systems = valid
     assert Path(ckpt).read_bytes() == original
+
+
+def test_checkpoint_reuse_steps_weights_and_pinned_task(
+    pretrained: str, systems_npy: list[str], tmp_path: Path
+) -> None:
+    """Bind checkpoint reuse to planned steps, completed steps, weights and fitted task."""
+    import torch
+
+    from deepmd.execution.checkpoint import (
+        read_checkpoint,
+    )
+
+    out = tmp_path / "run"
+    trainer = DPATrainer(
+        pretrained=pretrained,
+        init_branch="source",
+        freeze_backbone=True,
+        property_name="gap",
+        train_systems=systems_npy[0],
+        valid_systems=systems_npy[1],
+        fitting_net_params={"neuron": [4], "precision": "float64"},
+        max_steps=2,
+        save_freq=1,
+        batch_size=1,
+        output_dir=str(out),
+    )
+    ckpt2 = trainer.fit()
+    assert ckpt2 == str(out / "model.ckpt-2.pt")
+    ckpt1 = out / "model.ckpt-1.pt"
+    assert ckpt1.is_file()
+    original2 = Path(ckpt2).read_bytes()
+
+    # Output cadence alone does not invalidate reuse of the completed step.
+    trainer.save_freq = 100
+    trainer.disp_freq = 100
+    assert trainer.fit() == ckpt2
+    assert Path(ckpt2).read_bytes() == original2
+
+    # Content-identical checkpoint copies share source identity; perturbed weights do not.
+    copied = tmp_path / "source_copy.pt"
+    copied.write_bytes(Path(pretrained).read_bytes())
+    trainer.pretrained = str(copied)
+    assert trainer.fit() == ckpt2
+
+    state, run = read_checkpoint(str(copied))
+    weight_key = next(
+        key
+        for key, value in state.items()
+        if key.startswith("model.selected.")
+        and torch.is_tensor(value)
+        and value.is_floating_point()
+    )
+    state[weight_key] = state[weight_key] + 1.0
+    torch.save({"model": state, **(run or {})}, copied)
+    with pytest.raises(ValueError, match="fresh output_dir"):
+        trainer.fit()
+    assert Path(ckpt2).read_bytes() == original2
+    trainer.pretrained = pretrained
+
+    # A shorter step request must not silently reuse a longer completed checkpoint.
+    trainer.max_steps = 1
+    with pytest.raises(ValueError, match="fresh output_dir"):
+        trainer.fit()
+    assert Path(ckpt2).read_bytes() == original2
+    trainer.max_steps = 2
+
+    # Evaluation stays pinned to the fitted checkpoint even if a higher number appears.
+    expected = trainer.evaluate(systems_npy)
+    decoy = out / "model.ckpt-99.pt"
+    decoy.touch()
+    assert trainer.evaluate(systems_npy) == expected
+
+    # Reopening a completed step needs only the trained file and test data.
+    def reopen(step: int, name: str = "gap", width: int = 1) -> DPAFineTuner:
+        return DPAFineTuner(
+            "absent-source.pt",
+            strategy="frozen_head",
+            property_name=name,
+            task_dim=width,
+            max_steps=step,
+            output_dir=str(out),
+        )
+
+    assert reopen(2).predict(systems_npy).mae == pytest.approx(expected["mae"])
+    with pytest.raises(ValueError, match="requested property"):
+        reopen(2, name="other").evaluate(systems_npy)
+    with pytest.raises(ValueError, match="requested property"):
+        reopen(2, width=2).predict(systems_npy)
+    with pytest.raises(RuntimeError, match="checkpoint"):
+        reopen(3).evaluate(systems_npy)
+    with pytest.raises(ValueError, match="completed step"):
+        reopen(1).evaluate(systems_npy)
+    decoy.write_bytes(original2)
+    with pytest.raises(ValueError, match="completed step"):
+        reopen(99).evaluate(systems_npy)
+    decoy.unlink()
+
+    # An intermediate checkpoint from a longer LR plan cannot satisfy a shorter plan.
+    original1 = ckpt1.read_bytes()
+    Path(ckpt2).unlink()
+    trainer.max_steps = 1
+    with pytest.raises(ValueError, match="fresh output_dir"):
+        trainer.fit()
+    assert ckpt1.read_bytes() == original1
+
+    # Requesting more steps than an existing completed run trains to the new step.
+    longer = tmp_path / "grow"
+    grow = DPATrainer(
+        pretrained=pretrained,
+        init_branch="source",
+        freeze_backbone=True,
+        property_name="gap",
+        train_systems=systems_npy[0],
+        valid_systems=systems_npy[1],
+        fitting_net_params={"neuron": [4], "precision": "float64"},
+        max_steps=1,
+        batch_size=1,
+        output_dir=str(longer),
+    )
+    first = grow.fit()
+    assert first == str(longer / "model.ckpt-1.pt")
+    grow.max_steps = 2
+    second = grow.fit()
+    assert second == str(longer / "model.ckpt-2.pt")
+    grown_state, _ = read_checkpoint(second)
+    assert grown_state["_extra_state"]["train_infos"]["step"] == 2
 
 
 @pytest.mark.cpu_ci

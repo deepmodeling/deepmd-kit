@@ -19,18 +19,16 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from deepmd.dpmodel.output_def import (
-    OutputVariableCategory,
-    OutputVariableDef,
-)
 from deepmd.execution.contract import (
-    CanonicalInputs,
     CanonicalRoute,
     resolve_canonical_lower,
 )
 from deepmd.execution.layers.module import (
     TensorVersions,
     tensor_versions,
+)
+from deepmd.execution.programs.layout import (
+    CanonicalInputs,
 )
 from deepmd.execution.runtime import (
     torch,
@@ -64,6 +62,10 @@ if TYPE_CHECKING:
     )
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
+    )
+    from deepmd.dpmodel.output_def import (
+        ModelOutputDef,
+        OutputRequest,
     )
     from deepmd.execution.programs.graph import (
         GraphInputs,
@@ -136,9 +138,9 @@ class LiveGraph:
     def canonical(
         self, inputs: CanonicalInputs, do_atomic_virial: bool
     ) -> dict[str, torch.Tensor]:
-        """Submit the bound native call in the same field order as deployment."""
+        """Submit the live graph with its original integer source indices."""
         return self.model._evaluate_canonical_graph(
-            self.route, **inputs._asdict(), do_atomic_virial=do_atomic_virial
+            self.route, inputs, do_atomic_virial=do_atomic_virial
         )
 
     def __call__(
@@ -148,14 +150,14 @@ class LiveGraph:
         n_global: torch.Tensor | None,
         domain: Domain | None = None,
         *,
-        request: frozenset[str],
-        do_atomic_virial: bool,
+        request: GraphRequest,
     ) -> dict[str, torch.Tensor]:
         return inputs.evaluate(
             self.model,
             topologies,
-            do_atomic_virial=do_atomic_virial,
-            request=request,
+            do_atomic_virial=request.atomic_virial,
+            request=request.requested,
+            fields=request.fields,
             n_global=n_global,
             comm_dict=domain,
             input_precision=inputs.external_precision,
@@ -170,9 +172,9 @@ class BoxedGraph:
         package: AOTICompiledModel,
         device: torch.device,
         output_keys: tuple[str, ...],
-        checkpoint: Callable[[], AOTICompiledModel] | None = None,
+        load_recompute_program: Callable[[], AOTICompiledModel] | None = None,
     ) -> None:
-        self._checkpoint = checkpoint
+        self._load_recompute_program = load_recompute_program
         self.device = device
         self.loader = package.loader
         self.output_keys = output_keys
@@ -192,13 +194,62 @@ class BoxedGraph:
         return dict(zip(self.output_keys, out, strict=True))
 
     @cached_property
-    def checkpoint(self) -> BoxedGraph:
+    def recompute_program(self) -> BoxedGraph:
         """Load the lower-memory program on the first frame that needs it."""
-        if self._checkpoint is None:
+        if self._load_recompute_program is None:
             raise RuntimeError("The graph has no checkpointed program")
-        runner = self._checkpoint()
-        self._checkpoint = None
+        runner = self._load_recompute_program()
+        self._load_recompute_program = None
         return BoxedGraph(runner, self.device, self.output_keys)
+
+
+GraphProgram = LiveGraph | BoxedGraph | torch.nn.Module
+
+
+@dataclass(frozen=True)
+class GraphRequest:
+    """Physical outputs and derivative requirements of one graph evaluation."""
+
+    keys: tuple[str, ...]
+    requested: frozenset[str]
+    per_frame_keys: frozenset[str]
+    fields: OutputRequest
+
+    @classmethod
+    def select(
+        cls,
+        keys: tuple[str, ...],
+        output_def: ModelOutputDef,
+        output_kind: str,
+    ) -> GraphRequest:
+        """Bind public output names to the model's physical output definitions."""
+        requested = frozenset(keys)
+        hessian = output_kind == "ener" and "hessian" in requested
+        public = {
+            target: field
+            for field, target, _ in output_def.public_fields(
+                output_kind, hessian=hessian
+            )
+            if target in requested
+        }
+        per_frame_keys = frozenset(key for key in keys if not public[key].atomic)
+        magnetic = any(field.magnetic for field in output_def.def_outp.values())
+        fields = output_def.def_outp.request(
+            requested,
+            output_kind,
+            do_atomic_virial=True,
+            magnetic=magnetic,
+            second_derivatives=hessian,
+        )
+        return cls(keys, requested, per_frame_keys, fields)
+
+    @property
+    def atomic_virial(self) -> bool:
+        return self.fields.atom_virial
+
+    @property
+    def hessian(self) -> bool:
+        return self.fields.second
 
 
 class _Tally(IntEnum):
@@ -210,123 +261,84 @@ class _Tally(IntEnum):
     ENERGY_ONLY = 3
 
 
-@dataclass(frozen=True)
-class GraphRequest:
-    """Resolve the axes and derivative work of a set of public graph outputs."""
+def native_tally(fields: OutputRequest) -> _Tally:
+    """Map physical derivative dependencies to the native reduction scope."""
+    if fields.atom_virial:
+        return _Tally.ATOMIC
+    if fields.virial:
+        return _Tally.GLOBAL
+    if fields.force or fields.magnetic or fields.second:
+        return _Tally.FORCES
+    return _Tally.ENERGY_ONLY
 
-    keys: tuple[str, ...]
-    requested: frozenset[str]
-    per_frame_keys: frozenset[str]
-    tally: _Tally
-    hessian: bool
-    precision: MatmulPrecisionPolicy
 
-    @classmethod
-    def select(
-        cls,
-        keys: tuple[str, ...],
-        fields: dict[str, OutputVariableDef],
-        precision: MatmulPrecisionPolicy,
-    ) -> GraphRequest:
-        """Bind a request to the model's physical output definitions."""
-        per_frame_keys = frozenset(key for key in keys if not fields[key].atomic)
-        categories = {fields[key].category for key in keys}
-        if OutputVariableCategory.DERV_C in categories:
-            tally = _Tally.ATOMIC
-        elif OutputVariableCategory.DERV_C_REDU in categories:
-            tally = _Tally.GLOBAL
-        elif categories.intersection(
-            (OutputVariableCategory.DERV_R, OutputVariableCategory.DERV_R_MAG)
-        ):
-            tally = _Tally.FORCES
-        else:
-            tally = _Tally.ENERGY_ONLY
-        return cls(
-            keys,
-            frozenset(keys),
-            per_frame_keys,
-            tally,
-            OutputVariableCategory.DERV_R_DERV_R in categories,
-            precision,
+def matmul_scope(
+    program: GraphProgram, precision: MatmulPrecisionPolicy
+) -> AbstractContextManager[None]:
+    """A compiled package preserves the host's external BLAS settings."""
+    return (
+        host_matmul_precision()
+        if isinstance(program, BoxedGraph)
+        else precision.applied(training=False)
+    )
+
+
+def invoke_program(
+    program: GraphProgram,
+    inputs: CanonicalInputs | tuple,
+    request: GraphRequest,
+) -> dict[str, torch.Tensor]:
+    """Invoke a bound graph program with precision already applied by the caller."""
+    if isinstance(program, BoxedGraph):
+        args = (
+            inputs.deployment_slots() if isinstance(inputs, CanonicalInputs) else inputs
         )
+        return program._run(*args)
+    if isinstance(program, LiveGraph):
+        if program.route is None:
+            with torch.no_grad():
+                return program(*inputs, request=request)
+        assert isinstance(inputs, CanonicalInputs)
+        return program.canonical(inputs, request.atomic_virial)
+    args = inputs.tensor_args() if isinstance(inputs, CanonicalInputs) else inputs
+    return program(*args)
 
-    @property
-    def atomic_virial(self) -> bool:
-        return self.tally == _Tally.ATOMIC
 
-    def matmul_scope(
-        self, program: LiveGraph | BoxedGraph | torch.nn.Module
-    ) -> AbstractContextManager[None]:
-        """A compiled package preserves the host's external BLAS settings."""
-        return (
-            host_matmul_precision()
-            if isinstance(program, BoxedGraph)
-            else self.precision.applied(training=False)
-        )
-
-    def evaluate(
-        self,
-        program: LiveGraph | BoxedGraph | torch.nn.Module,
-        inputs: tuple,
-        *,
-        bind_tally: bool = False,
-        batch_size: AutoBatchSize | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """Limit live derivatives without changing an exported program's ABI."""
-        with self.matmul_scope(program):
-            if isinstance(program, BoxedGraph):
-                run, args = program._run, inputs
-            elif isinstance(program, LiveGraph):
-                if program.route is None:
-                    with torch.set_grad_enabled(self.tally != _Tally.ENERGY_ONLY):
-                        return program(
-                            *inputs,
-                            request=self.requested,
-                            do_atomic_virial=self.atomic_virial,
-                        )
-                run, args = program.canonical, (inputs, self.atomic_virial)
-            else:
-                run = program
-                args = (
-                    inputs.tensor_args()
-                    if isinstance(inputs, CanonicalInputs)
-                    else inputs
-                )
-            if not bind_tally:
-                return run(*args)
-            return self._submit(run, inputs, args, batch_size)
-
-    def _submit(
-        self,
-        program: Callable[..., dict[str, torch.Tensor]],
-        inputs: CanonicalInputs,
-        args: tuple,
-        batch_size: AutoBatchSize | None,
-    ) -> dict[str, torch.Tensor]:
-        """Bind the requested tally to the canonical graph's owned atom counts."""
-        if self.atomic_virial and batch_size is None:
-            return program(*args)
-
+def submit_program(
+    program: GraphProgram,
+    inputs: CanonicalInputs | tuple,
+    request: GraphRequest,
+    precision: MatmulPrecisionPolicy,
+    *,
+    bind_tally: bool = False,
+    batch_size: AutoBatchSize | None = None,
+) -> dict[str, torch.Tensor]:
+    """Evaluate a program, binding native reduction scope and workspace tracking."""
+    with matmul_scope(program, precision):
+        if not bind_tally:
+            return invoke_program(program, inputs, request)
+        assert isinstance(inputs, CanonicalInputs)
+        tally = native_tally(request.fields)
+        if tally is _Tally.ATOMIC and batch_size is None:
+            return invoke_program(program, inputs, request)
         # Without a source transpose, the native default already stops at
         # the frame virial. Automatic batching can still request an estimate.
         nodes = inputs.atype.numel()
         if (
             batch_size is None
-            and self.tally is _Tally.GLOBAL
+            and tally is _Tally.GLOBAL
             and inputs.source_row_ptr.numel() != nodes + 1
         ):
-            return program(*args)
+            return invoke_program(program, inputs, request)
         result: dict[str, torch.Tensor]
 
         def submit(checkpoint: bool) -> None:
             nonlocal result
-            result = program(*args)
+            result = invoke_program(program, inputs, request)
 
         # The fused operator identifies the request by the address of n_local.
         with GraphSubmission(submit):
-            fraction = graph_session_type().submit(
-                inputs.n_local, nodes, int(self.tally)
-            )
+            fraction = graph_session_type().submit(inputs.n_local, nodes, int(tally))
         if batch_size is not None:
             # An operator may report its peak workspace fraction. Zero
             # indicates that no estimate is available for this submission.

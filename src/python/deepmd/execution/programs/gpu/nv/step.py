@@ -45,20 +45,40 @@ def supports_invariant_head(fitting: Any, *, gated: bool = False) -> bool:
         and fitting.precision == "float32"
         and not fitting.numb_fparam
         and not fitting.numb_aparam
+        and not fitting.exclude_types
+        and not getattr(fitting, "zero_reference_mask", ())
+        and (not fitting.dim_case_embd or fitting.case_embd.dtype == torch.float32)
     ):
         return False
     net = fitting.nets[()]
     if gated:
-        return (
+        if not (
             fitting.activation_function == "silu"
             and net.experts is None
             and net.out_dim == 1
-        )
-    if (
-        fitting.activation_function not in ("tanh", "silu")
-        or fitting.resnet_dt
-        or fitting.exclude_types
-    ):
+        ):
+            return False
+        layers = (*net.hidden_layers, net.output_layer)
+        if any(
+            layer.w.dtype != torch.float32
+            or (layer.b is not None and layer.b.dtype != torch.float32)
+            for layer in layers
+        ):
+            return False
+        film = net.case_film
+        if film is not None and any(
+            tensor.dtype != torch.float32
+            for tensor in (
+                film.case_layer1.w,
+                film.case_layer2.w,
+                film.adam_case_film_scale_strength_log,
+                film.adam_case_film_shift_strength_log,
+                *film.projectors,
+            )
+        ):
+            return False
+        return True
+    if fitting.activation_function not in ("tanh", "silu") or fitting.resnet_dt:
         return False
     layers = net.layers
     for layer in layers:
@@ -279,8 +299,11 @@ def _long_range_forward(
     parameters: tuple[torch.Tensor, ...],
     *,
     need_response: bool,
+    record: bool,
 ) -> tuple[tuple[torch.Tensor | None, ...], tuple[torch.Tensor | None, ...]]:
     """Build the local derivative graph whose leaves meet the outer VJP."""
+    if not record:
+        return (), long_range.evaluate(invariant, l1, *parameters)
     leaves = (
         invariant.detach().requires_grad_(need_response),
         l1.detach().requires_grad_(need_response) if l1 is not None else None,
@@ -367,6 +390,7 @@ class CudaModelFunction(torch.autograd.Function):
                     l1,
                     parameters[count:],
                     need_response=train_short,
+                    record=layout.record,
                 )
         elif long_range is None:
             raw, force, virial, force_mag, tape, csr = ops.energy_force_fwd(*args)
@@ -375,7 +399,12 @@ class CudaModelFunction(torch.autograd.Function):
             # long-range response to the node features is available.
             invariant, l1, session = ops.coupled_fwd(*args)
             leaves, values = _long_range_forward(
-                long_range, invariant, l1, parameters[count:], need_response=True
+                long_range,
+                invariant,
+                l1,
+                parameters[count:],
+                need_response=True,
+                record=layout.record,
             )
             _, scalar_grad, vector_grad, direct_force, direct_virial = values
             raw, force, virial, force_mag, tape, csr = session.physical(
@@ -483,7 +512,12 @@ class CudaModelFunction(torch.autograd.Function):
         train_short = any(active)
         if ctx.outputs.physical:
             args += (_contiguous(force), _contiguous(virial), _contiguous(force_mag))
-            if coupled and (train_short or force is not None or virial is not None):
+            if coupled and (
+                train_short
+                or force is not None
+                or virial is not None
+                or force_mag is not None
+            ):
                 scalar_tangent, vector_tangent, session = ctx.ops.coupled_bwd(*args)
                 if not train_short:
                     del session

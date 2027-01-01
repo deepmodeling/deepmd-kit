@@ -7,9 +7,13 @@ from deepmd.dpmodel.descriptor import (
     repflows,
 )
 from deepmd.dpmodel.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3DP
+from deepmd.dpmodel.fitting.base_fitting import (
+    BaseFitting,
+)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
     EnvironmentDescriptor,
+    has_trainable_parameters,
 )
 from deepmd.execution.layers.module import (
     Module,
@@ -57,6 +61,39 @@ class DescrptBlockRepflows(DescriptorModule, repflows.DescrptBlockRepflows):
 class DescrptDPA3(EnvironmentDescriptor, DescrptDPA3DP):
     _repflows_cls = DescrptBlockRepflows
     _type_embedding_cls = TypeEmbedNet
+
+    def may_have_unused_parameters(self, fitting: BaseFitting) -> bool:
+        """Follow the node, edge and angle dependencies in reverse layer order."""
+        edges, angles = fitting.requires_rotation, False
+        for layer in reversed(self.repflows.layers):
+            # Sequential updates feed angles into edges and edges into nodes
+            # within a layer. Parallel updates pass each message to the next.
+            if layer.sequential_update:
+                edges = angles = True
+            if not edges and has_trainable_parameters(
+                layer.edge_self_linear,
+                layer.edge_angle_linear1,
+                layer.edge_angle_linear2,
+                layer.a_compress_n_linear,
+                layer.a_compress_e_linear,
+                layer.e_residual,
+            ):
+                return True
+            if not angles and has_trainable_parameters(
+                layer.angle_self_linear, layer.a_residual
+            ):
+                return True
+            # Both factored and concatenated messages omit empty channel ranges.
+            if has_trainable_parameters(
+                layer.a_compress_n_linear if not layer.n_a_compress_dim else None,
+                layer.a_compress_e_linear if not layer.e_a_compress_dim else None,
+            ):
+                return True
+            angles = edges and layer.update_angle
+            edges = True
+        return (not edges and has_trainable_parameters(self.repflows.edge_embd)) or (
+            not angles and has_trainable_parameters(self.repflows.angle_embd)
+        )
 
     @torch.autocast("cuda", enabled=False)
     def _charge_spin_embedding(self, charge_spin: torch.Tensor) -> torch.Tensor:

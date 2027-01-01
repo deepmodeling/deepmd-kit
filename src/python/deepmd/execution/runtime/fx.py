@@ -12,6 +12,11 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.array_api import (
+    STOP_GRADIENT_ANNOTATION,
+    xp_stop_gradient,
+)
+
 if TYPE_CHECKING:
     from types import (
         NotImplementedType,
@@ -20,19 +25,7 @@ if TYPE_CHECKING:
 
 def stop_gradient(value: torch.Tensor) -> torch.Tensor:
     """Keep an intentional differentiation boundary in a decomposed FX trace."""
-    from torch.fx.experimental.proxy_tensor import (
-        get_proxy_mode,
-    )
-
-    if get_proxy_mode() is None:
-        return value.detach()
-    # A traced backward contains both explicit stops and incidental detaches
-    # of saved activations. Tag the former at their point of definition.
-    with (
-        torch.fx.traceback.preserve_node_meta(),
-        torch.fx.traceback.annotate({"deepmd_stop_gradient": True}),
-    ):
-        return value.detach()
+    return xp_stop_gradient(value)
 
 
 def differentiable_graph(module: torch.fx.GraphModule) -> torch.fx.GraphModule:
@@ -55,7 +48,7 @@ def differentiable_graph(module: torch.fx.GraphModule) -> torch.fx.GraphModule:
         if (
             node.op == "call_function"
             and node.target is aten.detach.default
-            and not node.meta.get("custom", {}).get("deepmd_stop_gradient")
+            and not node.meta.get("custom", {}).get(STOP_GRADIENT_ANNOTATION)
         ):
             values[node] = values[node.args[0]]
             continue

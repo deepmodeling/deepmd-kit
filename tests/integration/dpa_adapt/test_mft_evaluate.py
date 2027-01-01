@@ -128,3 +128,68 @@ def test_evaluate_missing_checkpoint(tmp_path: Path) -> None:
     tuner = MFTFineTuner("model.pt", property_name="gap", output_dir=str(tmp_path))
     with pytest.raises(RuntimeError, match="checkpoint"):
         tuner.evaluate("system")
+
+
+def test_mft_fitted_task_stays_pinned(
+    pretrained: str, systems_npy: list[str], tmp_path: Path
+) -> None:
+    """Keep a fitted MFT runner pinned to its trained checkpoint and downstream head."""
+    output = tmp_path / "out"
+    tuner = MFTFineTuner(
+        pretrained,
+        aux_branch="source",
+        downstream_task_type="property",
+        property_name="gap",
+        max_steps=1,
+        aux_batch_size=1,
+        downstream_batch_size=1,
+        output_dir=str(output),
+    )
+    tuner.fit(systems_npy, aux_data=systems_npy)
+    expected_ckpt = str(output / "model.ckpt-1.pt")
+    assert tuner.checkpoint() == expected_ckpt
+    expected = tuner.evaluate(systems_npy)
+
+    # Later directory entries or step changes do not redirect a fitted tuner.
+    decoy = output / "model.ckpt-5.pt"
+    decoy.touch()
+    tuner.max_steps = 5
+    assert tuner.checkpoint() == expected_ckpt
+    assert tuner.downstream_task() == NeuralTask(expected_ckpt, "property", "property")
+    assert tuner.evaluate(systems_npy).mae == pytest.approx(expected.mae)
+    decoy.unlink()
+
+    # An unfitted runner opening the directory resolves the requested step explicitly.
+    reopened = MFTFineTuner(
+        "absent-source.pt",
+        aux_branch="source",
+        downstream_task_type="property",
+        property_name="gap",
+        max_steps=5,
+        output_dir=str(output),
+    )
+    with pytest.raises(RuntimeError, match="checkpoint"):
+        reopened.checkpoint()
+    reopened.max_steps = 1
+    assert reopened.checkpoint() == expected_ckpt
+    assert reopened.evaluate(systems_npy).mae == pytest.approx(expected.mae)
+    reopened.property_name = "other"
+    with pytest.raises(ValueError, match="requested property"):
+        reopened.evaluate(systems_npy)
+    # Even an implicit Default alias cannot turn a joint run into a single task.
+    import torch
+
+    checkpoint = torch.load(expected_ckpt, map_location="cpu", weights_only=True)
+    tasks = checkpoint["model"]["_extra_state"]["model_params"]["model_dict"]
+    tasks["property"]["model_branch_alias"] = ["Default"]
+    saved = tmp_path / "aliased"
+    saved.mkdir()
+    torch.save(checkpoint, saved / "model.ckpt-1.pt")
+    with pytest.raises(ValueError, match="Select a task"):
+        DPAFineTuner(
+            "absent-source.pt",
+            strategy="finetune",
+            property_name="gap",
+            max_steps=1,
+            output_dir=str(saved),
+        ).evaluate(systems_npy)

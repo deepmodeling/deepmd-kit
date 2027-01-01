@@ -132,11 +132,11 @@ def convert_unimol_lmdb(
     """
     import msgpack
 
+    from deepmd.data.fields import (
+        validate_stored_types,
+    )
     from deepmd.data.lmdb.destination import (
         staged_lmdb,
-    )
-    from deepmd.data.lmdb.source import (
-        validate_stored_types,
     )
     from deepmd.dpmodel.descriptor.unimol import (
         UNIMOL_ELEMENTS,
@@ -155,7 +155,7 @@ def convert_unimol_lmdb(
         )
 
     names = list(type_map) if type_map is not None else list(UNIMOL_ELEMENTS)
-    validate_stored_types(names, dst)
+    validate_stored_types(names, f"LMDB type_map in {dst!r}")
     index_of = {sym: i for i, sym in enumerate(names)}
 
     fmt = "012d"

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Compare fused and eager results against a float64 reference.
 
-Divide each maximum absolute error by max(1, max(abs(reference64))).
-Each draw uses its own eager error and the machine epsilon of the working
-dtype. For a sum of independent contributions the error scale also includes
+Measure errors in the units of each quantity, allowing for eager error
+and rounding at the magnitude of the float64 reference. For a sum of
+independent contributions the error scale also includes
 the root sum of squared residuals before cancellation.
 """
 
@@ -41,9 +41,9 @@ class Deviation:
     name : str
         Quantity label, used in assertion messages.
     eager : float
-        Error of the eager reference relative to the ground-truth scale.
+        Maximum absolute error of the eager reference.
     fused : float
-        Error of the fused operator relative to the same scale.
+        Maximum absolute error of the fused operator.
     bound : float
         Largest fused error the comparison accepts.
     """
@@ -102,7 +102,7 @@ def deviations(
         the precision of that reduction.
     working_dtype : torch.dtype
         Precision of the eager and fused evaluations. Its machine epsilon
-        sets the lower limit on the bound for every quantity.
+        scales the peak reference magnitude to set the rounding allowance.
     project : Callable, optional
         Restriction applied to both sides before comparing, for quantities
         defined only on a subdomain (a gradient the kernels populate on the
@@ -135,17 +135,14 @@ def deviations(
             truth = truth.sum(0)
             scatter = torch.linalg.vector_norm(residual, dim=0).max().item()
             residual = residual.sum(0)
-        # The scale floor keeps a quantity that is identically zero (an
-        # inactive gradient slot) from turning rounding into a large relative
-        # error.
-        scale = truth.abs().max().clamp_min(1.0).item()
-        eager_error = residual.abs().max().item() / scale
+        rounding = epsilon * truth.abs().max().item()
+        eager_error = residual.abs().max().item()
         measured.append(
             Deviation(
                 name=name,
                 eager=eager_error,
-                fused=(got - truth).abs().max().item() / scale,
-                bound=max(factor * max(eager_error, scatter / scale), epsilon),
+                fused=(got - truth).abs().max().item(),
+                bound=max(factor * max(eager_error, scatter), rounding),
             )
         )
     return measured
@@ -187,10 +184,9 @@ def grad_chain(
     """
     Evaluate a quantity together with its first and second-order projections.
 
-    The projections reproduce what a force loss asks of an operator: the first
-    order supplies the parameter gradients, and the second order differentiates
-    a selected subset of them again, since their producers sit on the
-    coordinate graph.
+    The first pass differentiates the output with respect to the selected
+    inputs. The second propagates a force loss through their gradients to
+    both the inputs and the output cotangent.
 
     Parameters
     ----------
@@ -209,11 +205,13 @@ def grad_chain(
     -------
     tuple of torch.Tensor
         The output, the first-order gradients, and (when a second order was
-        requested) the second-order gradients, all cast to float64. Gradients
-        the second order leaves untouched are reported as explicit zeros.
+        requested) the second-order gradients with respect to the leaves
+        and the output cotangent, all cast to float64. Unused second-order
+        targets receive explicit zeros.
     """
     assert outputs.shape == cotangent.shape
     create_graph = bool(second_cotangents)
+    cotangent = cotangent.detach().requires_grad_(create_graph)
     first = torch.autograd.grad(
         (outputs.double() * cotangent).sum(), leaves, create_graph=create_graph
     )
@@ -223,12 +221,13 @@ def grad_chain(
         (first[index].double() * cot.reshape_as(first[index])).sum()
         for index, cot in second_cotangents
     )
-    second = torch.autograd.grad(scalar, leaves, allow_unused=True)
+    targets = (*leaves, cotangent)
+    second = torch.autograd.grad(scalar, targets, allow_unused=True)
     return (
         outputs.double(),
         *(g.double() for g in first),
         *(
             (torch.zeros_like(leaf) if g is None else g).double()
-            for g, leaf in zip(second, leaves, strict=True)
+            for g, leaf in zip(second, targets, strict=True)
         ),
     )

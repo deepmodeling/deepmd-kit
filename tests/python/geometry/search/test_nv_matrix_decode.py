@@ -173,13 +173,16 @@ def test_nearest_per_type_is_independent_of_batch_capacity(
     coord[:, :, 0] = torch.tensor([0.0, 2.0, 1.0, 10.0])
     atype = torch.tensor([[1, 0, 0, 1]] * 2)
     rcut, sel = 2.5, [1, 1]
-    native = build_neighbor_list(coord[:1], atype[:1], 4, rcut, sel)
     builder = NvNeighborList()
     for last_x in (10.0, 1.5):
         coord[1, 3, 0] = last_x
+        native = build_neighbor_list(coord, atype, 4, rcut, sel)
+        widths.clear()
         _, types, nlist, _ = builder.build(coord, atype, None, rcut, sel)
+        if last_x == 1.5:
+            assert widths == [2, 3]
         selected = nlist_distinguish_types(nlist, types, sel)
-        torch.testing.assert_close(selected[:1], native)
+        torch.testing.assert_close(selected, native)
         widths.clear()
         graph = build_ranked_graph(
             coord,
@@ -194,12 +197,13 @@ def test_nearest_per_type_is_independent_of_batch_capacity(
             edge_dtype=coord.dtype,
             coord_dtype=coord.dtype,
         )
-        assert len(widths) == 1
+        assert widths == [3 if last_x == 1.5 else 2]
         for species, slots in enumerate(type_slots(graph, atype.flatten(), sel)):
             src, dst = graph.edge_index[:, slots.edges]
-            expected = native[0, :, species]
-            torch.testing.assert_close(dst[dst < 4], torch.where(expected >= 0)[0])
-            torch.testing.assert_close(src[dst < 4], expected[expected >= 0])
+            expected = native[:, :, species]
+            frame, center = torch.where(expected >= 0)
+            torch.testing.assert_close(dst, frame * 4 + center)
+            torch.testing.assert_close(src, frame * 4 + expected[frame, center])
 
 
 class TestNvBuilderOnPaddedBatches:

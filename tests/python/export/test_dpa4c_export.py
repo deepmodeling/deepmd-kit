@@ -14,7 +14,6 @@ from deepmd.execution.bindings.factory import (
     get_model,
 )
 from deepmd.execution.contract import (
-    CanonicalInputs,
     CanonicalStatus,
     ReadoutMode,
     resolve_canonical_lower,
@@ -23,6 +22,9 @@ from deepmd.execution.kernels.dpa4c import canonical as dpa4c_canonical
 from deepmd.execution.kernels.dpa4c import (
     graph_compress,
     profile,
+)
+from deepmd.execution.programs.layout import (
+    CanonicalInputs,
 )
 from deepmd.execution.programs.metadata import (
     Communication,
@@ -38,13 +40,10 @@ from deepmd.execution.runtime.cxx_op import (
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
-from deepmd.export.compress import (
-    can_auto_compress,
-)
 from deepmd.export.snapshot import (
-    compressed_export_unsupported_reason,
     prepare_model,
     resolve_export,
+    select_auto_export,
 )
 from deepmd.export.tracing import (
     trace_lower,
@@ -56,6 +55,7 @@ from ...cases.models.dpa4c import (
 )
 from ..support.dpa4c_graph import (
     activate_charge_projection,
+    assert_graph_outputs,
     charge_states,
     compact_sample,
 )
@@ -113,29 +113,6 @@ def test_multiblock_communication_is_specific_to_the_lower(
         resolve_export("model.pte", data, "nlist", device=torch.device("cpu"))
 
 
-def _assert_exported_outputs(
-    exported: dict[str, torch.Tensor],
-    reference: dict[str, torch.Tensor],
-    *,
-    compact: bool = False,
-) -> None:
-    """Compare the outputs of an exported lower with those of the autograd lower."""
-    for key, name in (
-        ("energy", "energy_redu"),
-        ("force", "energy_derv_r"),
-        ("virial", "energy_derv_c_redu"),
-    ):
-        expected = reference[name]
-        if key != "energy":
-            expected = expected.squeeze(-2)
-        if compact:
-            # The fused operator returns FP64 forces and a 3 by 3 frame virial.
-            expected = expected.double()
-            if key == "virial":
-                expected = expected.unflatten(-1, (3, 3))
-        torch.testing.assert_close(exported[key], expected, atol=8e-6, rtol=1e-4)
-
-
 def test_graph_export() -> None:
     model = get_model(_config()).to("cpu").eval()
     coord = torch.tensor(
@@ -184,27 +161,28 @@ def test_compressed_graph_export(
         np.testing.assert_allclose(output, reference, atol=8e-6, rtol=1e-4, err_msg=key)
 
 
-def test_compressed_charge_state_constants(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The AOTI rebuild program identifies the charge-dependent constants by name."""
-    monkeypatch.setenv("DP_CUDA_INFER", "1")
-    monkeypatch.setattr(profile, "cuda_shape_available", lambda _: False)
-    monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: False)
-    monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
-    monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
-    config = _compressed_config()
-    config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[2.0, 3.0])
-    model = get_model(config).to("cpu").eval()
-    model.get_descriptor().enable_compression(min_nbor_dist=0.5)
-    lower = trace_model(
-        {"model": model.serialize()},
-        lower_kind="graph",
-        do_atomic_virial=True,
-        aoti=True,
+def test_compressed_charge_state_constants() -> None:
+    """Equal tables have distinct identities and empty slots keep their positions."""
+    from types import (
+        SimpleNamespace,
     )
-    assert lower.metadata["graph_edge_dtype"] == "float32"
-    pair_film, mixing, spin, embedding = lower.metadata["charge_state_constants"]
-    assert pair_film and embedding and pair_film != embedding
-    assert mixing == spin == ""
+
+    from deepmd.export.charge_state import (
+        ChargeStateRebuild,
+    )
+
+    pair = torch.ones(2, 3)
+    embedding = pair.clone()
+    empty = torch.empty(0)
+    descriptor = SimpleNamespace(
+        charge_state_constants=lambda: (pair, empty, empty, embedding)
+    )
+    rebuild = ChargeStateRebuild(descriptor, None)
+    program = SimpleNamespace(state_dict={"embedding": embedding, "pair": pair})
+    assert rebuild.constants(program) == ["pair", "", "", "embedding"]
+    program.state_dict["embedding"] = embedding.clone()
+    with pytest.raises(RuntimeError, match="output 3"):
+        rebuild.constants(program)
 
 
 def test_charge_state_with_comm_is_rejected_before_compilation(
@@ -355,10 +333,9 @@ def test_reject_unsupported_multiblock_compression(
             config[key] = value
     model = get_model(config).to("cpu").eval()
     pattern = f"compact canonical.*{condition}"
-    assert re.search(
-        pattern,
-        compressed_export_unsupported_reason(model, device=nvidia_target) or "",
-    )
+    route = resolve_canonical_lower(model, device=nvidia_target, as_compressed=True)
+    assert route.status is CanonicalStatus.REJECTED
+    assert re.search(pattern, route.reason or "")
     model.get_descriptor().enable_compression(min_nbor_dist=0.5)
     with pytest.raises(ValueError, match=pattern):
         resolve_export(
@@ -383,7 +360,9 @@ def test_compression_checks_each_term_of_a_linear_model(
         "weights": "mean",
     }
     model = get_model(config).to("cpu").eval()
-    reason = compressed_export_unsupported_reason(model, device=nvidia_target)
+    route = resolve_canonical_lower(model, device=nvidia_target, as_compressed=True)
+    assert route.status is CanonicalStatus.REJECTED
+    reason = route.reason
     assert reason is not None and "composition cannot be fused" in reason
     model.atomic_model.enable_compression(0.5, 1.0, 0.002, 0.002)
     data = {"model": model.serialize()}
@@ -414,10 +393,10 @@ def test_compression_preflight_checks_canonical_operator_availability(
     monkeypatch.setattr(profile, "cuda_shape_available", lambda _: True)
     with kernel_target(target):
         monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: True)
-        assert can_auto_compress(model)
+        assert select_auto_export(model)
         monkeypatch.setattr(dpa4c_canonical, "op_available", lambda: False)
-        assert not can_auto_compress(model)
-        reason = compressed_export_unsupported_reason(model)
+        assert not select_auto_export(model)
+        reason = resolve_canonical_lower(model, as_compressed=True).reason
         assert reason is not None and "lacks the compact canonical operators" in reason
     plain = {"model": model.serialize()}
     model.get_descriptor().enable_compression(0.5)
@@ -449,7 +428,9 @@ def test_cpu_rejects_compressed_models_with_canonical_charge_tables() -> None:
     model = get_model(config).to(cpu).eval()
     plain = {"model": model.serialize()}
     assert resolve_export("model.pt2", plain, "auto", device=cpu).lower_kind == "graph"
-    reason = compressed_export_unsupported_reason(model, device=cpu)
+    route = resolve_canonical_lower(model, device=cpu, as_compressed=True)
+    assert route.status is CanonicalStatus.REJECTED
+    reason = route.reason
     assert reason is not None and "run on CUDA devices" in reason
     model.get_descriptor().enable_compression(0.5)
     data = {"model": model.serialize()}
@@ -468,7 +449,7 @@ def test_preflight_folds_case_embedding_on_a_copy(
     config["fitting_net"]["dim_case_embd"] = 2
     model = get_model(config).to("cpu").eval()
     model.set_case_embd(1)
-    assert compressed_export_unsupported_reason(model, device=nvidia_target) is None
+    assert select_auto_export(model, device=nvidia_target) is True
     assert model.get_fitting_net().dim_case_embd == 2
 
 
@@ -518,7 +499,7 @@ def test_case_embedding_selects_available_fitting(
     reference = graph_from_sample(sample).evaluate(
         model, {}, internal=True, do_atomic_virial=True
     )
-    _assert_exported_outputs(lower.program.module()(*sample.args), reference)
+    assert_graph_outputs(lower.program.module()(*sample.args), reference)
 
 
 @_GPU
@@ -548,7 +529,7 @@ def test_compact_case_embedding_with_vacuum_reference(
     reference = model.forward_common_lower_graph(sample)
     inputs = CanonicalInputs.from_graph(compact, atype=sample.atype)
     deployed = lower.program.module()(*inputs.tensor_args())
-    _assert_exported_outputs(deployed, reference, compact=True)
+    assert_graph_outputs(deployed, reference, compact=True)
 
 
 def test_uncompressed_export_conditions_frames_independently() -> None:
@@ -584,7 +565,7 @@ def test_uncompressed_export_conditions_frames_independently() -> None:
             model, {}, internal=True, do_atomic_virial=True
         )
         actual = program(*sample.args)
-        _assert_exported_outputs(actual, expected)
+        assert_graph_outputs(actual, expected)
         energies.append(actual["energy"].clone())
     neutral, mixed = energies
     torch.testing.assert_close(neutral[0], mixed[0], atol=0, rtol=0)

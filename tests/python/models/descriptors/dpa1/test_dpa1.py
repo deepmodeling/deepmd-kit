@@ -202,9 +202,9 @@ def test_type_compression_with_empty_slots() -> None:
         precision="float16",
         seed=GLOBAL_SEED,
     ).to(env.DEVICE)
-    descriptor.disable_graph_lower()
+    descriptor.select_ranked_neighbors()
     descriptor.enable_compression(0.5)
-    assert not descriptor.uses_graph_lower()
+    assert not descriptor.uses_full_neighbors()
     result = descriptor.call_graph(*sample_graph(descriptor, "float16"))
     assert torch.isfinite(result.invariant).all()
 
@@ -227,8 +227,9 @@ def test_compressed_forward(cls: type, prec: str) -> None:
     check_attention_compression(descriptor, prec)
 
 
-def test_make_fx() -> None:
-    descriptor = DescrptDPA1(
+@pytest.mark.parametrize("cls", [DescrptDPA1, DescrptSeAttenV2])
+def test_gradient_export(cls: type) -> None:
+    descriptor = cls(
         RCUT,
         RCUT_SMTH,
         [NSEL],
@@ -250,7 +251,7 @@ def test_make_fx() -> None:
         (2, "strip", False, []),
     ],
 )
-def test_make_fx_graph(
+def test_gradient_trace(
     attn_layer: int,
     mode: str,
     smooth: bool,

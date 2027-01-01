@@ -20,17 +20,15 @@ from deepmd.data.batch import (
     frame_label,
 )
 from deepmd.data.fields import (
+    DENSITY_LABEL,
+    POPULATION_LABEL,
+    QUERY_GRID,
     DataRequirementItem,
 )
 from deepmd.evaluation.dataset import (
     REFERENCE_UNITS,
     ChunkContext,
     ModelTester,
-)
-from deepmd.evaluation.inputs import (
-    DENSITY_LABEL,
-    POPULATION_LABEL,
-    QUERY_GRID,
 )
 from deepmd.metrics.errors import (
     compute_error_stat,
@@ -42,6 +40,9 @@ if TYPE_CHECKING:
     from deepmd.data.sources import (
         TestSystem,
     )
+    from deepmd.metrics.reduction import (
+        MetricTotal,
+    )
 
 
 @dataclass(kw_only=True)
@@ -51,6 +52,7 @@ class PropertyTester(ModelTester):
     label: str
     atomic_label: str
     width: int
+    atomic: bool = False
     suffix: ClassVar[str] = "property"
     per_atom_metrics: ClassVar[tuple[str, str] | None] = None
     report_footer = REFERENCE_UNITS
@@ -84,7 +86,7 @@ class PropertyTester(ModelTester):
         data: TestSystem,
         test_data: dict[str, Any],
         context: ChunkContext,
-    ) -> dict[str, tuple[float, float]]:
+    ) -> dict[str, MetricTotal]:
         """Compare observed frames and the atomic contributions to each."""
         nframes, natoms = test_data["type"].shape
         selected = observed_frames(test_data)
@@ -136,15 +138,14 @@ class DosTester(PropertyTester):
     """Report the spectrum both per frame and per real atom."""
 
     suffix = "dos"
-    report_footer = None
     per_atom_metrics = ("mae_dosa", "rmse_dosa")
     report = (
-        ("mae_dos", "DOS MAE", "Occupation/eV"),
-        ("rmse_dos", "DOS RMSE", "Occupation/eV"),
-        ("mae_dosa", "DOS MAE/Natoms", "Occupation/eV"),
-        ("rmse_dosa", "DOS RMSE/Natoms", "Occupation/eV"),
-        ("mae_ados", "Atomic DOS MAE", "Occupation/eV"),
-        ("rmse_ados", "Atomic DOS RMSE", "Occupation/eV"),
+        ("mae_dos", "DOS MAE", None),
+        ("rmse_dos", "DOS RMSE", None),
+        ("mae_dosa", "DOS MAE/Natoms", None),
+        ("rmse_dosa", "DOS RMSE/Natoms", None),
+        ("mae_ados", "Atomic DOS MAE", None),
+        ("rmse_ados", "Atomic DOS RMSE", None),
     )
     per_system_only = ("mae_ados", "rmse_ados")
 
@@ -166,7 +167,7 @@ class DensityTester(ModelTester):
         data: TestSystem,
         test_data: dict[str, Any],
         context: ChunkContext,
-    ) -> dict[str, tuple[float, float]]:
+    ) -> dict[str, MetricTotal]:
         """A query without neighbors remains valid unless the center is excluded."""
         nframes = len(test_data["type"])
         grid = test_data["grid"].reshape(nframes, -1, 3)
@@ -203,7 +204,7 @@ class PopulationTester(ModelTester):
         data: TestSystem,
         test_data: dict[str, Any],
         context: ChunkContext,
-    ) -> dict[str, tuple[float, float]]:
+    ) -> dict[str, MetricTotal]:
         """Pool the two components of every included atom in frame order."""
         outputs = self.predict_batch(data, test_data, atomic=True)
         mask = contributing_sites(outputs, test_data["type"] >= 0)

@@ -36,6 +36,10 @@ from deepmd.config.training import (
 from deepmd.data.batch import (
     is_reserved_label,
 )
+from deepmd.data.fields import (
+    QUERY_GRID,
+    condition_fields,
+)
 from deepmd.data.group import (
     bind_batches,
 )
@@ -61,10 +65,6 @@ from deepmd.dpmodel.spin import (
 from deepmd.dpmodel.stats.cache import (
     StatFileSpec,
 )
-from deepmd.evaluation.inputs import (
-    QUERY_GRID,
-    condition_fields,
-)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -76,6 +76,9 @@ if TYPE_CHECKING:
     import numpy as np
     import torch
 
+    from deepmd.config.multi_task import (
+        SharedGroup,
+    )
     from deepmd.data.fields import (
         DataRequirementItem,
     )
@@ -104,7 +107,7 @@ class TrainingBindings:
     """Resolved source and parameter relationships for one training input."""
 
     source: TrainingSource | None = None
-    shared_links: dict[str, Any] | None = None
+    shared_links: dict[str, SharedGroup] | None = None
     finetune_links: dict[str, FinetuneRuleItem] | None = None
     inherit_model: bool = False
     input_file: str | None = None
@@ -251,7 +254,7 @@ class TrainingTask:
         return self.loss.may_have_unused_parameters or any(
             part.has_unused_additive_energy()
             or any(
-                leaf.may_have_unused_parameters
+                leaf.may_have_unused_parameters(part.fitting_net)
                 for leaf in part.descriptor.iter_leaf_descriptors()
             )
             for part in learned_atomic_models(self.model.atomic_model)

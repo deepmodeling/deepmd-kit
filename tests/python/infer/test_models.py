@@ -13,6 +13,7 @@ from deepmd.config.factory import (
 )
 from deepmd.dpmodel.serialization import (
     save_dp_model,
+    serialize_model,
 )
 from deepmd.infer import (
     DeepEval,
@@ -198,7 +199,7 @@ def test_molecular_neighbor_list(tmp_path: Path) -> None:
     def sources(descriptor: dict) -> tuple[Path | dict, ...]:
         config = {"type_map": ["C", "N"], "fitting_net": {"neuron": [4], "seed": 5}}
         model = get_model({**config, "descriptor": descriptor})
-        record = {"model": model.serialize()}
+        record = serialize_model(model)
         path = tmp_path / f"{descriptor['type']}.dp"
         save_dp_model(str(path), record)
         return (path, record) if INSTALLED_TORCH else (path,)

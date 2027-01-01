@@ -17,6 +17,11 @@ from ....cases.seed import (
 )
 
 
+def test_huber_requires_squared_errors() -> None:
+    with pytest.raises(ValueError, match=r"loss_func.*mse"):
+        EnergyLoss(1.0, use_huber=True, loss_func="mae")
+
+
 def test_weighted_energy_excludes_missing_frames_and_padding() -> None:
     """Only observed atomic contributions enter the signed sum and its gradient."""
     loss = EnergyLoss(

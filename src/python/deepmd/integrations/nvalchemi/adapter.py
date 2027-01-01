@@ -9,8 +9,8 @@ import logging
 from contextlib import (
     ExitStack,
 )
-from functools import (
-    partial,
+from os import (
+    PathLike,
 )
 from pathlib import (
     Path,
@@ -51,14 +51,11 @@ from deepmd.execution.runtime.target import (
 from deepmd.infer import (
     DeepPot,
 )
-from deepmd.infer.graph.program import (
-    BoxedGraph,
-    LiveGraph,
-)
 from deepmd.infer.session.torch import (
     InferenceSession,
 )
 from deepmd.integrations.single_domain import (
+    SingleDomainArchive,
     open_single_model,
 )
 from deepmd.pretrained import (
@@ -79,40 +76,9 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def _load(
-    source: str | BaseModel | dict | DeepPot,
-    head: str | Literal[0] | None = None,
-    *,
-    device: torch.device | None,
-) -> DeepPot:
-    with ExitStack() as cleanup:
-        if isinstance(source, DeepPot):
-            potential = source
-        else:
-            potential = DeepPot(source, auto_batch_size=False, head=head, device=device)
-            cleanup.callback(potential.close)
-        model = potential.session
-        if not isinstance(model, InferenceSession):
-            raise ValueError(
-                "nvalchemi requires a PyTorch predictor. Pass the portable "
-                "model path to load its weights on the requested device."
-            )
-        if device is not None and device != model.device:
-            raise ValueError(
-                f"The potential targets {model.device}, requested {device}."
-            )
-        if model.metadata["bounded_neighbors"]:
-            raise NotImplementedError(
-                "nvalchemi requires a full neighborhood. "
-                "Use ASE or LAMMPS for models with bounded neighborhoods."
-            )
-        require_nv_available(model.device, "DeePMDModelWrapper")
-        if not has_op("nv_matrix_to_canonical_into", model.device):
-            raise RuntimeError(
-                f"Operator deepmd::nv_matrix_to_canonical_into is unavailable for {model.device}."
-            )
-        cleanup.pop_all()
-        return potential
+def _can_change_device_type() -> bool:
+    """Whether a single-domain model can move between CPU and NVIDIA GPUs."""
+    return is_nvidia("cuda") and torch.cuda.is_available()
 
 
 class _Group:
@@ -222,12 +188,10 @@ class _Partition:
 class GraphAdapter:
     """Reuse one inference runner and workspace across packed MD steps."""
 
-    _embedding_edge_dtype = torch.float64
-
     @torch.inference_mode(False)
     def __init__(
         self,
-        model: str | BaseModel | DeepPot,
+        model: str | PathLike[str] | BaseModel | DeepPot,
         *,
         startup: ExitStack,
         device: torch.device | None,
@@ -238,8 +202,7 @@ class GraphAdapter:
         self._required_outputs = (
             ("energy", "force", "virial") if compute_stress else ("energy", "force")
         )
-        self._archive: TemporaryDirectory[str] | None = None
-        self._record: dict | None = None
+        self._archive: SingleDomainArchive | None = None
         self._evaluator: InferenceSession | None = None
         self._borrowed = isinstance(model, DeepPot)
         if self._borrowed:
@@ -247,51 +210,52 @@ class GraphAdapter:
                 raise ValueError(
                     "An existing DeepPot retains its selected head and compilation."
                 )
-            self._bind(_load(model, device=device))
+            self._bind(model, device)
             return
-        if not isinstance(model, (str, BaseModel)):
+        if not isinstance(model, (str, PathLike, BaseModel)):
             raise TypeError(
                 "Expected a model filename, DeepPot or a DeePMD model, "
                 f"got {type(model).__name__}."
             )
         source_path = None
-        if isinstance(model, str):
+        if isinstance(model, (str, PathLike)):
             model = resolve_model_path(model)
-        source: str | BaseModel | dict = model
+        source: Path | BaseModel | dict = (
+            Path(model) if isinstance(model, str) else model
+        )
         if isinstance(model, str) and is_portable_model(model):
-            source_path = Path(model).resolve()
+            source_path = Path(model)
             source = load_dp_model(model)
         elif isinstance(model, str) and model.endswith((".pte", ".pt2")):
             # Exported programs can move between CPU and CUDA. Compiled
             # packages can only move between CUDA indices. Keep one private
             # inode when a second target exists, including for symlink inputs.
             movable = (
-                is_nvidia("cuda") and torch.cuda.is_available()
+                _can_change_device_type()
                 if model.endswith(".pte")
                 else is_nvidia(backend_device(device)) and torch.cuda.device_count() > 1
             )
             if movable:
-                self._archive = TemporaryDirectory(prefix=".dp-nvalchemi-")
+                directory = TemporaryDirectory(prefix=".dp-nvalchemi-")
+                self._archive = SingleDomainArchive(directory)
                 startup.push(self._cleanup_on_failure)
-                private = Path(self._archive.name) / Path(model).name
+                private = Path(directory.name) / Path(model).name
                 copyfile(model, private)
-                source = str(private)
-        self._open(
+                source = private
+        generated = self._open(
             source, device, startup, head=head, freeze=freeze, source_path=source_path
         )
+        if generated is not None:
+            self._archive = generated
 
     def check_domain(self) -> None:
         """Require a short-range program that accepts the host's transport."""
-        model = self._model
-        metadata = model.metadata
-        if metadata.get("topologies") or metadata.get("canonical_has_long_range"):
+        inputs = self._model.graph.inputs
+        if inputs.reads_positions:
             raise NotImplementedError(
                 "Long-range models require complete frames in nvalchemi."
             )
-        runner = model.graph.runner
-        if isinstance(runner, LiveGraph) and runner.route is None:
-            return
-        if metadata["has_message_passing"]:
+        if inputs.requires_native_exchange:
             raise NotImplementedError(
                 "A deployed multi-hop program requires its native exchange. "
                 "Use a live checkpoint without compression for nvalchemi domains."
@@ -301,43 +265,57 @@ class GraphAdapter:
         self, exc_type: object, exc_value: object, traceback: object
     ) -> None:
         if exc_type is not None and self._archive is not None:
-            self._archive.cleanup()
+            self._archive.directory.cleanup()
             self._archive = None
 
     def _open(
         self,
-        source: str | BaseModel | dict,
+        source: Path | BaseModel | dict,
         device: torch.device | None,
         startup: ExitStack,
         *,
         head: str | Literal[0] | None = None,
         freeze: bool,
         source_path: Path | None = None,
-    ) -> None:
+    ) -> SingleDomainArchive | None:
         potential, archive = startup.enter_context(
             open_single_model(
                 source,
-                partial(_load, device=device),
                 head=head,
+                device=device,
                 freeze=freeze,
                 interface="nvalchemi",
                 hint="DeePMDModelWrapper(..., freeze=True)",
                 logger=log,
                 source_path=source_path,
                 report_citations=self._evaluator is None,
+                retain_record=_can_change_device_type(),
             )
         )
-        self._bind(potential)
-        if archive is not None:
-            # A package can outlive one device binding. A re-export replaces
-            # its private directory only after the target session is ready.
-            if self._archive is not None:
-                self._archive.cleanup()
-            self._archive = archive.directory
-            self._record = archive.record
+        self._bind(potential, device)
+        return archive
 
-    def _bind(self, potential: DeepPot) -> None:
+    def _bind(self, potential: DeepPot, device: torch.device | None) -> None:
         model = potential.session
+        if not isinstance(model, InferenceSession):
+            raise ValueError(
+                "nvalchemi requires a PyTorch predictor. Pass the portable "
+                "model path to load its weights on the requested device."
+            )
+        if device is not None and device != model.device:
+            raise ValueError(
+                f"The potential targets {model.device}, requested {device}."
+            )
+        if model.metadata["bounded_neighbors"]:
+            raise NotImplementedError(
+                "nvalchemi requires a full neighborhood. "
+                "Use ASE or LAMMPS for models with bounded neighborhoods."
+            )
+        require_nv_available(model.device, "DeePMDModelWrapper")
+        if not has_op("nv_matrix_to_canonical_into", model.device):
+            raise RuntimeError(
+                f"Operator deepmd::nv_matrix_to_canonical_into is unavailable for {model.device}."
+            )
         model.require_outputs(self._required_outputs)
         pair = model.graph.inputs.pair_excl
         keep = (
@@ -359,12 +337,14 @@ class GraphAdapter:
         self.condition_width = (
             fold.width if fold is not None else model.get_dim_chg_spin()
         )
-        state = model.metadata.get("default_chg_spin")
-        self.charge_default = (
-            tuple(float(x) for x in state)
-            if self.condition_width and state is not None
-            else None
-        )
+
+    @property
+    def charge_default(self) -> tuple[float, ...] | None:
+        """Read the session default for missing packed condition columns."""
+        if not self.condition_width:
+            return None
+        state = self._model.current_metadata()["default_chg_spin"]
+        return None if state is None else tuple(float(x) for x in state)
 
     @property
     def default_fparam(self) -> torch.Tensor | None:
@@ -380,8 +360,8 @@ class GraphAdapter:
         return self._evaluator
 
     @torch.inference_mode(False)
-    def to(self, device: torch.device) -> None:
-        """Move the selected potential independently of the original filename."""
+    def to(self, device: torch.device, *, retire: ExitStack) -> None:
+        """Bind the selected potential and retire resources after buffer commit."""
         if device == self.device:
             return
         if self._borrowed:
@@ -390,11 +370,9 @@ class GraphAdapter:
                 "to move the wrapper independently."
             )
         current = self._model
-        if (
-            isinstance(current.graph.runner, BoxedGraph)
-            and device.type != self.device.type
-        ):
-            if self._record is None:
+        if current.fixed_device_type and device.type != self.device.type:
+            archive = self._archive
+            if archive is None or archive.record is None:
                 raise ValueError(
                     f"The frozen package targets {self.device}, requested {device}. "
                     "Freeze the model on the target device."
@@ -402,15 +380,18 @@ class GraphAdapter:
             # Compression can specialize the weights for one device type.
             # Re-export from the selected head for the target device.
             with ExitStack() as startup:
-                self._open(self._record, device, startup, freeze=True)
+                self._archive = self._open(archive.record, device, startup, freeze=True)
+            retire.callback(archive.directory.cleanup)
         else:
-            source = current.eager_record() if current.eager else current.model_path
+            source = (
+                current.eager_record() if current.eager else Path(current.model_path)
+            )
             with ExitStack() as cleanup:
-                candidate = _load(source, device=device)
+                candidate = DeepPot(source, auto_batch_size=False, device=device)
                 cleanup.callback(candidate.close)
-                self._bind(candidate)
+                self._bind(candidate, device)
                 cleanup.pop_all()
-        current.close()
+        retire.callback(current.close)
 
     def close(self) -> None:
         """Release the session, package and any auxiliary table archives."""
@@ -418,9 +399,8 @@ class GraphAdapter:
             if not self._borrowed:
                 self._evaluator.close()
             self._evaluator = None
-            self._record = None
             if self._archive is not None:
-                self._archive.cleanup()
+                self._archive.directory.cleanup()
                 self._archive = None
             self._keep = None
             self._partition = None
@@ -479,7 +459,7 @@ class GraphAdapter:
         """
         model = self._model
         model.current_metadata()
-        states = batch.charge_spin if model.charge_state_fold is not None else None
+        states = batch.charge_spin if model.requires_uniform_charge_spin else None
         if states is not None and (batch.frames <= 1 or np.all(states == states[0])):
             states = None
 
@@ -545,8 +525,6 @@ class GraphAdapter:
     ) -> dict[str, torch.Tensor]:
         if request is None:
             return self._embed(batch)
-        if len(batch.types) == 0 and batch.domain is not None:
-            batch = batch.empty_domain()
         if len(batch.types) == 0:
             result = {}
             if "energy" in request.requested:
@@ -561,13 +539,13 @@ class GraphAdapter:
                 result["mask_mag"] = batch.types.new_empty((0,), dtype=torch.bool)
             return result
         model = self._model
-        replay = model.graph.acquire_replay_session(device_outputs=True)
-        source = MatrixGraph(batch, self.cutoff, self._keep, replay)
         state = batch.charge_spin
-        if model.charge_state_fold is not None:
+        if model.requires_uniform_charge_spin:
             state = model.prepare_charge_spin(
                 batch.frames, state[0] if state is not None else None
             )
+        replay = model.graph.acquire_replay_session(device_outputs=True)
+        source = MatrixGraph(batch, self.cutoff, self._keep, replay)
         outputs = model.graph.evaluate_graph(
             source,
             source.types,
@@ -575,6 +553,7 @@ class GraphAdapter:
             batch.fparam,
             batch.aparam,
             batch.moments,
+            session=replay,
             charge_spin=state,
             positions=source.positions,
             cells=cells,
@@ -587,20 +566,24 @@ class GraphAdapter:
         request = self._model.graph.request(batch.active_outputs)
         with torch.inference_mode(False), torch.no_grad(), kernel_target(self.device):
             cells = periodic = ptr = None
-            if self._model.metadata.get("topologies"):
+            if self._model.graph.inputs.reads_positions:
                 cells, periodic, ptr = self._long_range_cells(batch)
+            if batch.domain is not None and len(batch.types) == 0:
+                # The masked endpoint participates in every halo exchange.
+                # Only site outputs include this extra row.
+                outputs = self._run(batch.empty_domain(), request=request)
+                for key, value in outputs.items():
+                    field = self._model.graph_outputs[key]
+                    if field.atomic and not field.query:
+                        outputs[key] = value[:0]
+                return outputs
             return self._run(
                 batch, request=request, cells=cells, periodic=periodic, ptr=ptr
             )
 
     @property
-    def _embedding_spec(self) -> tuple[int, torch.dtype]:
-        model = self._model._weights("compute_embeddings")
-        return model.atomic_model.get_embedding_spec(torch, self._embedding_edge_dtype)
-
-    @property
     def embedding_dim(self) -> int:
-        return self._embedding_spec[0]
+        return self._model.embedding_spec()[0]
 
     @torch.inference_mode(False)
     @torch.no_grad()
@@ -618,13 +601,13 @@ class GraphAdapter:
             batch.frames, batch.charge_spin, output="descriptor"
         )
         if not len(batch.types):
-            width, dtype = self._embedding_spec
+            width, dtype = model.embedding_spec()
             return {"descriptor": batch.positions.new_empty((0, width), dtype=dtype)}
         source = MatrixGraph(batch, self.cutoff, self._keep)
         graph = source.compact(
             True,
             canonical=False,
-            dtype=self._embedding_edge_dtype,
+            dtype=model.graph.edge_dtype,
             capacity=source.capacity,
         )
         ret = model.embedding_graph(

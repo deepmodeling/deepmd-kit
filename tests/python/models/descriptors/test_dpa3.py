@@ -263,6 +263,60 @@ def test_zero_width_angle_compression_parity(split: bool) -> None:
     )
 
 
+def test_frozen_electronic_projections() -> None:
+    """Frozen embeddings and projections retain their weights through a reload."""
+    descriptor = DescrptDPA3(
+        1,
+        RepFlowArgs(nlayers=1, n_dim=8, e_dim=4, a_dim=4),
+        add_chg_spin_ebd=True,
+        trainable=False,
+        seed=GLOBAL_SEED,
+    )
+    for model in (descriptor, DescrptDPA3.deserialize(descriptor.serialize())):
+        for layer in (model.chg_embedding, model.spin_embedding, model.mix_cs_mlp):
+            assert not any(weight.requires_grad for weight in layer.parameters())
+        residuals = list(model.repflows.layers[0].n_residual)
+        assert residuals and all(weight.requires_grad for weight in residuals)
+
+
+def test_projection_width_follows_the_block() -> None:
+    """A one-column weight must never broadcast across the configured channels."""
+    descriptor = DPDescrptDPA3(
+        1, RepFlowArgs(nlayers=1, n_dim=8, e_dim=4, a_dim=4), add_chg_spin_ebd=True
+    )
+    for path, expected in (
+        (
+            ("repflow_variable", "repflow_layers", 0, "node_self_mlp"),
+            r"RepFlowLayer\[0\].node_self_mlp.w",
+        ),
+        (("repflow_variable", "edge_embd"), "edge_embd.w"),
+        (("mix_cs_mlp",), "mix_cs_mlp.w"),
+    ):
+        record = descriptor.serialize()
+        layer = record
+        for key in path:
+            layer = layer[key]
+        values = layer["@variables"]
+        values["w"] = values["w"][:, :1]
+        values["b"] = values["b"][:1]
+        with pytest.raises(ValueError, match=expected):
+            DPDescrptDPA3.deserialize(record)
+    record = descriptor.serialize()
+    stats = record["repflow_variable"]["@variables"]
+    stats["davg"] = stats["davg"][:, :1]
+    with pytest.raises(ValueError, match="davg"):
+        DPDescrptDPA3.deserialize(record)
+
+
+def test_fixed_scale_and_switch_precision() -> None:
+    """Check the stored scale and the active smoothing interval."""
+    with pytest.raises(ValueError, match="fix_stat_std"):
+        DPDescrptDPA3(1, {"fix_stat_std": 1e-50}, precision="float32")
+    for exponential in (False, True):
+        with pytest.raises(ValueError, match="finite"):
+            DPDescrptDPA3(1, {"use_exp_switch": exponential, "e_rcut_smth": np.nan})
+
+
 def test_exp_switch_input_stats_and_archive_preservation(tmp_path: Path) -> None:
     """Exponential switch stats match raw environment rows and keep saved weights."""
     coord = np.array([[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]])

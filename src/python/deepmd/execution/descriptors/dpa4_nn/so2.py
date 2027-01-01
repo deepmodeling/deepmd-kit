@@ -17,6 +17,9 @@ from __future__ import (
     annotations,
 )
 
+from functools import (
+    partial,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -56,6 +59,9 @@ from deepmd.execution.kernels.dpa4.topology import (
 from deepmd.execution.layers.module import (
     Module,
 )
+from deepmd.execution.runtime.device import (
+    is_nvidia,
+)
 from deepmd.execution.runtime.precision import (
     active_triton_level,
     supports_block_kernels,
@@ -92,12 +98,27 @@ if TYPE_CHECKING:
     )
 
 
+def _target_device(
+    value: torch.Tensor, export_device: torch.device | None
+) -> torch.device:
+    """Return the deployment target during export or the live operand device."""
+    return value.device if export_device is None else export_device
+
+
+def _triton_stage_active(module: Any, value: torch.Tensor) -> bool:
+    """Return whether a mode-shared Triton stage serves this operand and mode."""
+    return (
+        is_nvidia(_target_device(value, module._export_device))
+        and active_triton_level(module) >= 1
+    )
+
+
 class SO2Linear(Module, SO2LinearDP):
     """SO(2)-equivariant linear with an opt-in fused block-diagonal Triton GEMM."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._force_block_diag_matmul: bool | None = None
+        self._export_device: torch.device | None = None
 
         # The block GEMM reads strided operands directly when each
         # coefficient block is aligned to its output tile.
@@ -121,28 +142,26 @@ class SO2Linear(Module, SO2LinearDP):
             yield self.bias0, "adam"
 
     def set_export_device(self, device: torch.device) -> None:
-        """Select the block-diagonal contraction for non-CPU deployments."""
-        self._force_block_diag_matmul = device.type != "cpu"
+        """Select the deployment device when tracing with CPU tensors."""
+        self._export_device = device
 
     def _block_diagonal_matmul(self, x_flat: torch.Tensor) -> torch.Tensor:
         # Dense CPU contraction avoids the AVX2 Inductor lowering of
         # concatenated blocks. An export may trace a non-CPU target on CPU.
-        if self._force_block_diag_matmul is None:
-            use_block_diag = not x_flat.is_cpu
-        else:
-            use_block_diag = self._force_block_diag_matmul
-        if use_block_diag and (
-            self._block_diag_gemm is None or active_triton_level(self) < 1
+        target = _target_device(x_flat, self._export_device)
+        if target.type == "cpu":
+            xp = array_api_compat.array_namespace(x_flat)
+            weight = self._build_so2_weight(xp, x_flat.device)
+            return torch.einsum("fei,ifo->feo", x_flat, weight)
+        if (
+            self._block_diag_gemm is None
+            or not is_nvidia(target)
+            or active_triton_level(self) < 1
         ):
             return super()._block_diagonal_matmul(x_flat)
-        weight = self._build_so2_weight(
-            array_api_compat.array_namespace(x_flat), x_flat.device
-        )
-        if not use_block_diag:
-            return torch.einsum("fei,ifo->feo", x_flat, weight)
-        return self._block_diag_gemm(
-            x_flat, weight.permute(1, 0, 2), self._block_diag_slices
-        )
+        xp = array_api_compat.array_namespace(x_flat)
+        blocks = self._weight_blocks(xp, x_flat.device)
+        return self._block_diag_gemm(x_flat, [w.transpose(0, 1) for w in blocks])
 
 
 class DynamicRadialDegreeMixer(Module, DynamicRadialDegreeMixerDP):
@@ -152,6 +171,7 @@ class DynamicRadialDegreeMixer(Module, DynamicRadialDegreeMixerDP):
         super().__init__(*args, **kwargs)
         # The mmax=1 low-rank operator differentiates through the channel
         # basis and supports a second derivative for force-loss training.
+        self._export_device: torch.device | None = None
         self.triton_infer_level = triton_infer_level()
         self.triton_train_level = triton_train_level()
         self._radial_mix_block = None
@@ -176,10 +196,14 @@ class DynamicRadialDegreeMixer(Module, DynamicRadialDegreeMixerDP):
         kernels = compact.split(slots, dim=1)
         return [(x, kernels[(i + 1) // 2]) for i, x in enumerate(rows)]
 
+    def set_export_device(self, device: torch.device) -> None:
+        """Select the deployment device when tracing with CPU tensors."""
+        self._export_device = device
+
     def _mix_compact(
         self, compact: torch.Tensor, x_local: torch.Tensor
     ) -> torch.Tensor:
-        if self._radial_mix_block is not None and active_triton_level(self) >= 1:
+        if self._radial_mix_block is not None and _triton_stage_active(self, x_local):
             return self._radial_mix_block(
                 compact, x_local, self.channel_basis, self.lmax
             )
@@ -220,7 +244,7 @@ class SO2Convolution(Module, SO2ConvolutionDP):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._packed_weight_names: set[str] = set()
-        self._export_cuda: bool | None = None
+        self._export_device: torch.device | None = None
         self.triton_infer_level = triton_infer_level()
         self.triton_train_level = triton_train_level()
         self.use_triton_infer = self.triton_infer_level >= 1
@@ -364,8 +388,7 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         """Skip dense rotations only when all inference consumers accept packed rows."""
         self._inference_runs = None
         if self._cuda_conv_fn is not None:
-            if not self._cuda_conv_fn.requires_dense_rotation:
-                self._inference_runs = self._cuda_conv_fn.runs
+            self._inference_runs = self._cuda_conv_fn.runs
         elif self._triton_value_path is not None and self._flash_atten_fn is not None:
             # Without flash aggregation the inverse rotation needs the
             # dense matrix, even if the forward rotation accepts packed rows.
@@ -383,13 +406,11 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         self._packed_weight_names.add(name)
 
     def _clear_inference_weights(self) -> None:
-        """Drop packed matrices and reselect the mixing kernel for the target."""
+        """Discard packed layouts derived from the convolution weights."""
         super()._clear_inference_weights()
         for name in self._packed_weight_names:
             delattr(self, name)
         self._packed_weight_names.clear()
-        if self._triton_value_path is not None:
-            self._triton_value_path._bind_stack()
 
     def parameter_roles(self) -> Iterator[tuple[torch.Tensor, str]]:
         if self.n_atten_head > 0:
@@ -417,11 +438,20 @@ class SO2Convolution(Module, SO2ConvolutionDP):
 
     def set_export_device(self, device: torch.device) -> None:
         """Select the deployment device when tracing with CPU tensors."""
-        self._export_cuda = device.type == "cuda"
+        self._export_device = device
+        if self._segment_softmax_fn is not None:
+            from deepmd.execution.kernels.dpa4.gpu.nv.triton.segment_softmax import (
+                _segment_softmax_for_target,
+            )
+
+            self._segment_softmax_fn = partial(
+                _segment_softmax_for_target, target_device=device
+            )
 
     def _block_kernels_active(self, value: torch.Tensor) -> bool:
-        cuda = value.is_cuda if self._export_cuda is None else self._export_cuda
-        return cuda and supports_block_kernels(self.training)
+        return is_nvidia(
+            _target_device(value, self._export_device)
+        ) and supports_block_kernels(self.training)
 
     def wigner_provider(self) -> Any:
         """Return the packed rotation provider for the active value path."""
@@ -436,7 +466,9 @@ class SO2Convolution(Module, SO2ConvolutionDP):
     @property
     def training_wigner_on_cuda(self) -> bool:
         """Follow the packed Wigner table when the model moves between devices."""
-        return self._cuda_value_train is not None and self._cuda_run_coeff.is_cuda
+        return self._cuda_value_train is not None and is_nvidia(
+            self._cuda_run_coeff.device
+        )
 
     def supports_packed_wigner(self, *, training: bool) -> bool:
         """Check that both value and attention can consume packed rotations."""
@@ -486,7 +518,7 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         self, x: torch.Tensor, edge_cache: EdgeCache, radial_feat: torch.Tensor
     ) -> torch.Tensor:
         """Fuse the complete edge convolution and output gate."""
-        scalars = self._attention_scalars(x)
+        scalars = x[:, 0, :]
         query, key = self.attention_qk(scalars)
         gate = self.attention_head_gate(scalars)
         out = self._cuda_conv_fn(x, edge_cache, radial_feat, query, key, gate)
@@ -500,7 +532,7 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         aggregate: Callable[..., torch.Tensor],
     ) -> torch.Tensor:
         """Rotate and reduce local messages in destination CSR order."""
-        scalars = self._attention_scalars(x)
+        scalars = x[:, 0, :]
         local, radial = self._local_message(x, edge_cache, radial_feat)
         weights = self._attention_weights(
             scalars, edge_cache, self._radial_bias(radial)
@@ -553,7 +585,7 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         edge_cache: EdgeCache,
         radial_feat: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self._triton_rotate_mix is not None and active_triton_level(self) >= 1:
+        if self._triton_rotate_mix is not None and _triton_stage_active(self, x):
             u0, rad_feat = self._triton_rotate_mix(x, edge_cache, radial_feat)
             x_local = u0.view(
                 self.n_focus,
@@ -570,11 +602,8 @@ class SO2Convolution(Module, SO2ConvolutionDP):
         edge_cache: EdgeCache,
         n_nodes: int,
     ) -> torch.Tensor:
-        active_level = active_triton_level(self)
-        if (
-            self._segment_softmax_fn is not None
-            and attn_logits.is_cuda
-            and active_level >= 1
+        if self._segment_softmax_fn is not None and _triton_stage_active(
+            self, attn_logits
         ):
             # The fused operator runs the whole normalization as one
             # CSR-segmented kernel per direction (forward, backward, second
@@ -603,14 +632,10 @@ class SO2Convolution(Module, SO2ConvolutionDP):
             )
         return super()._attention_softmax(attn_logits, edge_cache, n_nodes)
 
-    def _rotation_active(self) -> bool:
-        """Whether the bound rotation kernels serve the current mode."""
-        return self._rotate_to_local_fn is not None and active_triton_level(self) >= 1
-
     def _rotate_to_local(
         self, x: torch.Tensor, edge_cache: EdgeCache
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if self._rotation_active():
+        if self._rotate_to_local_fn is not None and _triton_stage_active(self, x):
             rotation = (
                 (self.lmax,)
                 if self.mmax == 1
@@ -637,7 +662,7 @@ class SO2Convolution(Module, SO2ConvolutionDP):
     def _rotate_back(
         self, x_local: torch.Tensor, edge_cache: EdgeCache, n_edge: int
     ) -> torch.Tensor:
-        if self._rotation_active():
+        if self._rotate_back_fn is not None and _triton_stage_active(self, x_local):
             Dt_full = edge_cache.Dt_full
             if self.mmax == 1:
                 # The block kernel consumes the (E, F, D_m, Cf) focus layout in

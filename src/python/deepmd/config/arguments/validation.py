@@ -14,7 +14,7 @@ from deepmd.config.training import (
     full_validation_modes,
     validate_full_validation_task,
 )
-from deepmd.metrics.errors import (
+from deepmd.metrics.validation import (
     ENERGY_FULL_VALIDATION_PROFILE,
     FULL_VALIDATION_PROFILES,
     SPIN_FULL_VALIDATION_PROFILE,

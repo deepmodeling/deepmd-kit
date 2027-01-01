@@ -4,8 +4,12 @@ from typing import (
 )
 
 import torch
+from torch.fx.experimental.proxy_tensor import (
+    get_proxy_mode,
+)
 
 from deepmd.dpmodel.fitting.general_fitting import (
+    ElementRows,
     resolve_default_fparam,
 )
 from deepmd.dpmodel.fitting.invar_fitting import InvarFitting as InvarFittingDP
@@ -18,6 +22,7 @@ from deepmd.execution.layers.expert_route import (
 )
 from deepmd.execution.layers.module import (
     Module,
+    matching_weights,
     share_parameters,
 )
 from deepmd.execution.layers.network import (
@@ -33,11 +38,33 @@ from deepmd.execution.neighbor.exclusions import (
 class FittingModule(Module):
     """Bind the network, type mask and optional routing state of a readout."""
 
+    calibration_buffers = (
+        "fparam_avg",
+        "fparam_inv_std",
+        "aparam_avg",
+        "aparam_inv_std",
+    )
     finetune_constants = ("default_fparam_tensor",)
     _network_collection = NetworkCollection
     _atom_exclusions_cls = AtomExclusions
     router_cls = ConditionRouter
     parameter_roles = expert_parameter_roles
+
+    def _element_rows(self, atype: torch.Tensor, width: int) -> ElementRows:
+        """Avoid sorting short GPU batches when the expanded product is small."""
+        # A dense projection trades routing launches for extra columns. Bound
+        # both the expanded input and the work of the widest square layer.
+        # Traced programs must accept different row counts without shape guards.
+        expand = False
+        if (
+            atype.is_cuda
+            and not torch.compiler.is_compiling()
+            and get_proxy_mode() is None
+        ):
+            width = max(width, *self.neuron, self._net_out_dim())
+            entries = atype.numel() * self.ntypes * width
+            expand = entries <= 2**20 and entries * width <= 2**26
+        return ElementRows(atype, self.ntypes, expand=expand)
 
     def _load_from_state_dict(
         self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
@@ -68,8 +95,12 @@ class FittingModule(Module):
             "layer operations": layer_operations(self.nets),
         }
 
-    def _check_shared_fitting(self, base: Any) -> None:
-        """Check compatibility before binding parameters or merging statistics."""
+    def _shared_layers(
+        self, base: Any, level: int
+    ) -> list[tuple[torch.nn.Module, torch.nn.Module]]:
+        """Match the shared maps and their feature axes before binding."""
+        if level != 0:
+            raise NotImplementedError("Fitting networks support only shared_level=0.")
         if type(self) is not type(base):
             raise TypeError("Parameter sharing requires fitting nets of the same type.")
         reference = base.structure_signature()
@@ -79,6 +110,16 @@ class FittingModule(Module):
                     f"Shared fitting networks require matching {name}, "
                     f"got {value!r} and {reference[name]!r}."
                 )
+
+        layers = [(self.nets, base.nets)]
+        if self.has_expert_router():
+            layers.append((self.expert_router, base.expert_router))
+        return layers
+
+    def validate_sharing(self, source: Any, level: int) -> None:
+        """Check actual shared weights without attaching task statistics."""
+        for target, base in self._shared_layers(source, level):
+            matching_weights(target, base)
 
     def _share_input_stats(
         self,
@@ -113,9 +154,7 @@ class FittingModule(Module):
         Each task retains its biases, case code, exclusions, default conditions
         and expert increments. A restart reuses the merged statistics.
         """
-        if shared_level != 0:
-            raise NotImplementedError("Fitting networks support only shared_level=0.")
-        self._check_shared_fitting(base_class)
+        layers = self._shared_layers(base_class, shared_level)
         if (
             not resume
             and self.get_param_stats()
@@ -126,9 +165,8 @@ class FittingModule(Module):
                 "Shared input statistics require the same data_stat_protect, "
                 f"got {base_class._stat_protection} and {self._stat_protection}."
             )
-        share_parameters(self.nets, base_class.nets)
-        if self.has_expert_router():
-            share_parameters(self.expert_router, base_class.expert_router)
+        for target, base in layers:
+            share_parameters(target, base)
         for name in ("fparam", "aparam"):
             self._share_input_stats(base_class, name, model_prob, resume)
 

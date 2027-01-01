@@ -9,8 +9,9 @@ Fixed seeds perturb the zero-initialized projections so the learned term
 contributes a measurable magnetic force.
 
 The six-atom C++ references cover the periodic cell and isolated cluster.
-A separate four-atom LAMMPS reference places the close pair inside the
-bridging transition region.
+In the four-atom LAMMPS reference, the Ni-Ni separation is below the
+threshold where the learned radial input becomes constant. The analytical
+repulsion still varies with distance.
 """
 
 import numpy as np

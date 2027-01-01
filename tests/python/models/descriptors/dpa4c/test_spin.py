@@ -77,6 +77,11 @@ def test_native_spin_graph_without_edges(
     assert output.dtype == graph.edge_vec.dtype
     assert np.isfinite(output).all()
     assert rot_mat is None
+    if node_count:
+        onsite = output[:, descriptor.spin_output_slice()]
+        expected = np.zeros_like(onsite)
+        expected[0, 0] = 3 * descriptor.spin.adam_spin_vector_weight[0] ** 2
+        np.testing.assert_allclose(onsite, expected, rtol=1e-6, atol=0)
 
 
 def spin_reference_terms(
@@ -117,6 +122,7 @@ def spin_reference_terms(
     dot = np.sum(center_spin * neighbor_spin, axis=-1)
     projection = np.sum(center_spin * direction, axis=-1)
     neighbor_projection = np.sum(neighbor_spin * direction, axis=-1)
+    direction_norm = np.sum(direction * direction, axis=-1)
     center_norm = np.sum(center_spin * center_spin, axis=-1)
     neighbor_norm = np.sum(neighbor_spin * neighbor_spin, axis=-1)
 
@@ -147,7 +153,9 @@ def spin_reference_terms(
         "anisotropy": reduce(
             amplitude[:, : descriptor.degree_channels[2]]
             * envelope[:, None]
-            * (0.5 * (3.0 * projection * projection - center_norm))[:, None]
+            * (0.5 * (3.0 * projection * projection - center_norm * direction_norm))[
+                :, None
+            ]
         ),
     }
 
@@ -343,9 +351,16 @@ class TestSpin:
         with pytest.raises(ValueError, match="requires a per-node magnetic"):
             self.evaluate(None)
 
-    def test_two_body_terms_are_exactly_representable(self) -> None:
-        # The emitted invariants are not merely correlated with the physical
-        # sums: each is that sum times a known constant.
+    @pytest.mark.parametrize("short_bond", [False, True])
+    def test_two_body_terms_are_exactly_representable(self, short_bond: bool) -> None:
+        """Each sum includes its center weight and neighborhood normalization."""
+        if short_bond:
+            # At r = eps the regularized direction has squared norm 1/2.
+            coord = SPIN_COORD.copy()
+            coord[0, 2] = [self.descriptor._EPS, 0.0, 0.0]
+            self.graph = neighbor_graph.build_neighbor_graph(
+                coord, SPIN_ATYPE, None, self.descriptor.get_rcut()
+            )
         spin = self.descriptor.spin
         reference = spin_reference_terms(
             self.descriptor,

@@ -171,7 +171,9 @@ def test_csv_smiles_conversion(tmp_path: Path) -> None:
     train, valid = result["train_systems"], result["valid_systems"]
     assert len(train) == len(valid) == 1
     systems = load_data(train + valid)
-    rows = load_labels(systems, "stru_id").ravel()
+    rows = np.concatenate(
+        [np.load(Path(path) / "set.000/stru_id.npy").ravel() for path in train + valid]
+    )
     np.testing.assert_array_equal(np.sort(rows), [0, 1])
     np.testing.assert_array_equal(
         load_labels(systems, "Property").ravel(), np.array([1.5, 2.0])[rows]

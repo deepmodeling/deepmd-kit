@@ -389,12 +389,12 @@ def try_csr_force_virial(
         else:
             return None
 
-        # The NVIDIA operators consume both endpoint views without a mask.
-        # Zero invalid cotangents once before reducing either endpoint.
-        g = torch.where(graph.edge_mask[:, None], g_e, 0.0)
+        # A CSR row can include excluded edges. Mask both factors before
+        # the unmasked reduction so their outer product is exactly zero.
+        active = graph.edge_mask[:, None]
         force, atom_virial_flat = edge_force_assembly(
-            g,
-            edge_vec.detach(),
+            torch.where(active, g_e, 0.0),
+            torch.where(active, edge_vec.detach(), 0.0),
             graph.edge_index,
             destination_order,
             destination_row_ptr,

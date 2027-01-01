@@ -62,6 +62,8 @@ class ContactClamp(Module, ContactClampDP):
         atype: torch.Tensor,
         edge_mask: torch.Tensor,
         node_frame: torch.Tensor,
+        *,
+        nframes: int | None = None,
     ) -> None:
         """Read both types, the frame and the distance in the minima pass."""
         if self.frozen:
@@ -69,7 +71,9 @@ class ContactClamp(Module, ContactClampDP):
         if not edge_vec.is_contiguous() or not self._use_cuda_record(
             edge_vec, "contact_record.graph"
         ):
-            super().observe_edges(edge_vec, edge_index, atype, edge_mask, node_frame)
+            super().observe_edges(
+                edge_vec, edge_index, atype, edge_mask, node_frame, nframes=nframes
+            )
             return
         self.adopt(
             torch.ops.deepmd.contact_record.graph(
@@ -81,6 +85,7 @@ class ContactClamp(Module, ContactClampDP):
                 self.start,
                 self.contacts,
                 CONTACT_BIN_SCALE,
+                nframes,
             )
         )
 
@@ -138,6 +143,8 @@ class ContactClamp(Module, ContactClampDP):
         if contacts_key not in state_dict:
             state_dict[edges_key] = self.edges.detach().clone()
             state_dict[contacts_key] = self.contacts.detach().clone()
+        else:
+            self._check_record(state_dict[edges_key], state_dict[contacts_key])
         # A record of another support, such as that of a model fine-tuned with
         # a different ``bridging_support``, keeps its smallest contacts: it is
         # cut to the K smallest or padded with unfilled slots, and the edges

@@ -34,6 +34,12 @@ _ATTENTION_MEAN = (
     + " For a continuous full-neighborhood cutoff, set this to true and "
     "``attn_layer`` to zero."
 )
+_RADIAL_EXCLUSIONS = (
+    " With a nonzero radial mean, an excluded slot contributes zero after "
+    "normalization but a vacant slot contributes the negative mean divided "
+    "by the standard deviation. Energy can jump when an excluded pair crosses "
+    "the cutoff. Set ``set_davg_zero`` to true to avoid this difference."
+)
 
 
 def _embedding(*, mixed_types: bool) -> list[Argument]:
@@ -74,13 +80,19 @@ def _embedding(*, mixed_types: bool) -> list[Argument]:
 
 
 def _axis_neuron(kind: str) -> Argument:
+    doc = fields.AXIS_NEURON
+    if kind == "se_e2_a":
+        doc += (
+            " Use a value from 1 through ``neuron[-1]`` to retain geometric "
+            "invariants. At zero, SE-A supplies only the rotation basis."
+        )
     return Argument(
         "axis_neuron",
         int,
         optional=True,
         default=4,
         alias=[DESCRIPTOR_FIELD_ALIASES[kind]["axis_neuron"]],
-        doc=fields.AXIS_NEURON,
+        doc=doc,
     )
 
 
@@ -113,7 +125,7 @@ def descrpt_se_a_args() -> list[Argument]:
         ),
         fields.precision(),
         *fields.initialization(field),
-        *fields.environment(field),
+        *fields.environment(field, exclusion_note=_RADIAL_EXCLUSIONS),
         field("set_davg_zero", bool, doc=fields.SET_DAVG_ZERO),
     ]
 
@@ -142,7 +154,7 @@ def descrpt_se_r_args() -> list[Argument]:
         ),
         fields.precision(),
         *fields.initialization(field),
-        *fields.environment(field),
+        *fields.environment(field, exclusion_note=_RADIAL_EXCLUSIONS),
         field("set_davg_zero", bool, doc=fields.SET_DAVG_ZERO),
     ]
 

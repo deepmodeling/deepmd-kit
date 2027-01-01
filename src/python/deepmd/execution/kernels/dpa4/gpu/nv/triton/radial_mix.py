@@ -33,7 +33,7 @@ from torch.library import (
     wrap_triton,
 )
 
-from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     compact_degree_kernel_blocks,
 )
 
@@ -696,8 +696,9 @@ def channel_basis_grad(
     The forward is trilinear,
     ``out[e, o, c] = sum_{i, r} K[e, o, i, r] x[e, i, c] cb[r, c]``, so the
     basis gradient ``sum_{e, o, i} K x g`` does not involve ``cb`` itself. It
-    reduces the full edge axis into an ``(R, C)`` parameter, with at least float32 accumulation. The caller casts the final result
-    to the basis dtype. The ATen contraction remains differentiable.
+    contracts both degree axes and the edge axis with at least float32
+    precision. The caller casts the final result to the basis dtype.
+    The ATen contraction remains differentiable.
 
     Parameters
     ----------
@@ -716,23 +717,24 @@ def channel_basis_grad(
         Gradient of the per-rank channel basis with shape ``(R, C)``.
     """
     n_edge = x_local.shape[0]
+    dtype = torch.promote_types(x_local.dtype, torch.float32)
     grad_basis: Tensor | None = None
-    for coeff0, comp0, num_l in compact_degree_kernel_blocks(int(lmax), 1):
-        # Compact storage is ``(e, l_in, l_out, r)``; contracting the output
-        # degree against the cotangent first leaves a rank-major intermediate
-        # that the final reduction consumes elementwise. Contracting the input
-        # degree instead would leave the rank axis innermost and force a
-        # transposing copy of the whole edge tensor before the reduction.
-        kernel = compact[:, comp0 : comp0 + num_l * num_l, :].reshape(
-            n_edge, num_l, num_l, compact.shape[-1]
-        )  # (E, i, o, R)
-        x_block = x_local[:, coeff0 : coeff0 + num_l, :]  # (E, i, C)
-        g_block = grad_out[:, coeff0 : coeff0 + num_l, :]  # (E, o, C)
-        weighted = torch.einsum("eior,eoc->reic", kernel, g_block)  # (R, E, i, C)
-        term = (weighted * x_block.unsqueeze(0)).sum(
-            dim=(1, 2), dtype=torch.promote_types(weighted.dtype, torch.float32)
-        )
-        grad_basis = term if grad_basis is None else grad_basis + term
+    # Promote before contracting degrees. Rounding either the contraction
+    # or its product with the activation can erase a residual across edges.
+    with torch.autocast(x_local.device.type, enabled=False):
+        for coeff0, comp0, num_l in compact_degree_kernel_blocks(int(lmax), 1):
+            kernel = compact[:, comp0 : comp0 + num_l * num_l, :].reshape(
+                n_edge, num_l, num_l, compact.shape[-1]
+            )  # (E, i, o, R)
+            x_block = x_local[:, coeff0 : coeff0 + num_l, :]
+            g_block = grad_out[:, coeff0 : coeff0 + num_l, :]
+            # Contract output degrees first. The rank-major result avoids
+            # transposing the edge tensor before the final reduction.
+            weighted = torch.einsum(
+                "eior,eoc->reic", kernel.to(dtype), g_block.to(dtype)
+            )
+            term = (weighted * x_block.unsqueeze(0)).sum(dim=(1, 2))
+            grad_basis = term if grad_basis is None else grad_basis + term
     return grad_basis
 
 

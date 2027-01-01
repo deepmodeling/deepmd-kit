@@ -24,9 +24,6 @@ import torch.distributed as dist
 from deepmd.config.branches import (
     DEFAULT_TASK_KEY,
 )
-from deepmd.config.multi_task import (
-    parse_shared_type,
-)
 from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
@@ -43,9 +40,6 @@ from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
     expert_atomic_models,
 )
-from deepmd.dpmodel.model.native_spin_model import (
-    NativeSpinModelBase,
-)
 from deepmd.dpmodel.stats.bias import (
     collect_observed_types,
 )
@@ -58,6 +52,9 @@ from deepmd.execution.bindings.factory import (
 )
 from deepmd.execution.bindings.models import (
     BaseModel,
+)
+from deepmd.execution.bindings.state import (
+    eligible_owners,
 )
 from deepmd.execution.neighbor.statistics import (
     UpdateSel,
@@ -102,8 +99,13 @@ if TYPE_CHECKING:
         Callable,
         Iterable,
         Mapping,
+        Sequence,
     )
 
+    from deepmd.config.multi_task import (
+        SharedGroup,
+        SharedReference,
+    )
     from deepmd.data.sources import (
         NeighborStatData,
     )
@@ -248,7 +250,7 @@ def initialize_statistics(
     configs: Mapping[str, TrainingTaskConfig],
     source: TrainingSource | None,
     rules: Mapping[str, FinetuneRuleItem] | None,
-    shared_links: dict[str, Any] | None,
+    shared_links: Mapping[str, SharedGroup] | None,
     *,
     amp: bool,
     run_on_chief: Callable[..., None],
@@ -279,14 +281,17 @@ def initialize_statistics(
                 for key, params in source.task_params.items()
             }
 
-    if source is None and shared_links:
-        wrapper.bind_calibration_parameters(shared_links)
+    if shared_links:
+        wrapper.prepare_shared_parameters(shared_links, calibrate=source is None)
     for key, task in wrapper.tasks.items():
         bind_task_data(task, configs[key])
 
     def calibrate(task: TrainingTask) -> None:
         # Calibrate at model precision before the training AMP schedule starts.
         key = task.key
+        # New elements need local statistics before transfer. Reciprocal
+        # bounds depend on the final kernel and are sized in _calibrate_finetune.
+        task.sample.defer_grid = rules is not None
         if source is None and shared_links:
             task.sample.after_merge = []
         with (
@@ -336,7 +341,9 @@ def initialize_statistics(
 
 @torch.no_grad()
 def _merge_and_calibrate(
-    wrapper: TrainingObjective, shared_links: dict[str, Any], options: dict[str, Any]
+    wrapper: TrainingObjective,
+    shared_links: Mapping[str, SharedGroup],
+    options: dict[str, Any],
 ) -> None:
     """Measure task outputs with the shared weights and pooled input moments."""
     wrapper.share_params(shared_links, resume=False, **options)
@@ -349,7 +356,7 @@ def _merge_and_calibrate(
 
 def _share_statistics(
     wrapper: TrainingObjective,
-    shared_links: dict[str, Any] | None,
+    shared_links: Mapping[str, SharedGroup] | None,
     rules: Mapping[str, FinetuneRuleItem] | None,
     *,
     changed: bool,
@@ -379,11 +386,8 @@ def _share_statistics(
                 links = {
                     name: group
                     for name, group in shared_links.items()
-                    if parse_shared_type(group["links"][0]["shared_type"])[0]
-                    == "descriptor"
-                    and any(
-                        rules[link["model_key"]].has_new_type for link in group["links"]
-                    )
+                    if group.links[0].field == "descriptor"
+                    and any(rules[ref.task].has_new_type for ref in group.links)
                 }
                 if links:
                     run_on_chief(
@@ -405,7 +409,7 @@ def bind_parameters(
     configs: Mapping[str, TrainingTaskConfig],
     source: TrainingSource | None,
     rules: dict[str, FinetuneRuleItem] | None,
-    shared_links: dict[str, Any] | None,
+    shared_links: Mapping[str, SharedGroup] | None,
     *,
     changed: bool,
     distributed: bool,
@@ -580,14 +584,25 @@ def _freeze_descriptors(
         if isinstance(module, BaseDescriptor)
         and getattr(module, "trainable", True) is False
     ]
-    # Contact histories are branch-local buffers, independent of optimizer
-    # flags. Restarts without a recorded freeze policy keep observing batches.
+    # Contact histories are branch-local buffers, independent of optimizer flags.
     for descriptor in descriptors:
         clamp = getattr(descriptor, "contact_clamp", None)
-        if clamp is not None:
-            clamp.frozen = wrapper.train_infos.setdefault(
-                "freeze_descriptor_contacts", source is None or source.mode != "restart"
+        if clamp is None:
+            continue
+        if (
+            source is not None
+            and source.mode == "restart"
+            and not isinstance(
+                wrapper.train_infos.get("freeze_descriptor_contacts"), bool
             )
+        ):
+            raise ValueError(
+                f"Cannot restart '{source.path}' without the contact freeze policy "
+                "(freeze_descriptor_contacts). Use --init-model for weights alone."
+            )
+        clamp.frozen = wrapper.train_infos.setdefault(
+            "freeze_descriptor_contacts", True
+        )
     parameters = {
         parameter
         for descriptor in descriptors
@@ -617,48 +632,34 @@ class _FinetuneBinding:
     spin: set[str]
     fitting: set[str]
     long_range: set[str]
-    merge: dict[str, Any]
+    merge: dict[str, SharedGroup]
 
 
-def _first_owner(links: list[dict[str, Any]], candidates: set[str]) -> str | None:
+def _first_owner(links: Sequence[SharedReference], candidates: set[str]) -> str | None:
     """Return the first group member eligible to supply shared weights."""
-    for link in links:
-        key = link["model_key"]
-        if key in candidates:
-            return key
+    for ref in links:
+        if ref.task in candidates:
+            return ref.task
     return None
 
 
 def _descriptor_group_owner(
     models: Mapping[str, torch.nn.Module],
-    links: list[dict[str, Any]],
+    links: Sequence[SharedReference],
     *,
     spin: set[str],
     new_tasks: set[str],
 ) -> str | None:
     """Select the descriptor source at the group's lowest sharing level."""
-    min_level = min(int(link["shared_level"]) for link in links)
-    eligible = [link for link in links if int(link["shared_level"]) == min_level]
-    magnetic = {
-        link["model_key"]
-        for link in eligible
-        if link["shared_type"] == "descriptor"
-        and min_level == 0
-        and isinstance(models[link["model_key"]], NativeSpinModelBase)
-    }
-    if magnetic:
-        # Spin-free replicas share the backbone but cannot supply magnetic
-        # parameters. A converted group pools its own magnetic observations.
-        inherited_magnetic = magnetic - spin
-        if inherited_magnetic:
-            if magnetic & spin:
-                spin.difference_update(magnetic)
-            preferred = inherited_magnetic - new_tasks or inherited_magnetic
-        else:
-            preferred = magnetic - new_tasks or magnetic
-        return _first_owner(eligible, preferred)
-    inherited = {link["model_key"] for link in eligible} - new_tasks
-    return _first_owner(eligible, inherited) if inherited else None
+    eligible = eligible_owners(models, links)
+    keys = {ref.task for ref in eligible}
+    # An inherited magnetic reference takes precedence over calibration
+    # from spin-free conversions. Otherwise pool the converted tasks.
+    inherited = keys - spin
+    if inherited:
+        spin.difference_update(keys)
+    preferred = inherited or keys
+    return _first_owner(eligible, preferred - new_tasks or preferred)
 
 
 def _assign_case_codes(
@@ -675,6 +676,7 @@ def _assign_case_codes(
             part
             for part in learned_atomic_models(models[key].atomic_model)
             if getattr(part.fitting_net, "dim_case_embd", 0)
+            and (not charge or part.long_range is not None)
         ]
         for key in (*inherited, *fresh)
     }
@@ -732,7 +734,7 @@ def _assign_case_codes(
 def _finetune_binding(
     models: Mapping[str, torch.nn.Module],
     rules: Mapping[str, FinetuneRuleItem],
-    groups: dict[str, Any] | None,
+    groups: Mapping[str, SharedGroup] | None,
     readouts: Mapping[str, FreshReadouts],
 ) -> _FinetuneBinding:
     """Choose group owners once after transferring each task's weights.
@@ -744,44 +746,44 @@ def _finetune_binding(
     spin = {key for key, rule in rules.items() if rule.convert_to_native_spin}
     fitting = {key for key, fresh in readouts.items() if fresh.fitting}
     long_range = {key for key, fresh in readouts.items() if fresh.long_range}
+    new_kernels = {key for key, fresh in readouts.items() if fresh.kernel_changed}
     new_tasks = {key for key, rule in rules.items() if rule.random_fitting}
-    merge = {}
+    merge: dict[str, SharedGroup] = {}
     charge_groups = []
     for name, group in (groups or {}).items():
-        links = group["links"]
-        if len(links) < 2:
-            continue
-        component = links[0]["shared_type"]
-        kind, _ = parse_shared_type(component)
-        if kind == "descriptor":
+        links = group.links
+        field = links[0].field
+        if field == "descriptor":
             chosen = _descriptor_group_owner(
                 models, links, spin=spin, new_tasks=new_tasks
             )
             if chosen is not None:
                 owners[name] = chosen
-        elif component in ("fitting_net", "long_range"):
+        elif field in ("fitting_net", "long_range"):
             if any(
-                link["shared_type"] != component or int(link["shared_level"]) != 0
-                for link in links
+                ref.field != field or ref.index is not None or ref.level != 0
+                for ref in links
             ):
                 continue
             # RANDOM assigns a new case code even when an MoE fitting keeps
             # its shared weights. Long-range networks can be new on their own.
-            if component == "fitting_net":
+            if field == "fitting_net":
                 new, pending = new_tasks, fitting
             else:
                 new = pending = long_range
-            keys = [link["model_key"] for link in links]
+            keys = [ref.task for ref in links]
             fresh = [key for key in keys if key in new]
-            if not fresh:
-                continue
             candidates = set(keys) - new
-            if component == "fitting_net":
+            if field == "long_range":
+                if fresh:
+                    charge_groups.append((name, fresh, tuple(candidates)))
+                # A retained kernel and charge network take precedence over
+                # a retained charge network paired with an untrained kernel.
+                candidates = candidates - new_kernels or candidates
+            elif fresh:
                 _assign_case_codes(
                     models, fresh, inherited=tuple(candidates), group=name
                 )
-            else:
-                charge_groups.append((name, fresh, tuple(candidates)))
             if candidates:
                 pending.difference_update(fresh)
                 chosen = _first_owner(links, candidates)

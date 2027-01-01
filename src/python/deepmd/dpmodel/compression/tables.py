@@ -210,11 +210,13 @@ def _grid(
     count = 0
     if angular or end > hi:
         count = 1 + int((np.nextafter(end, lo) - hi) / cast(coarse))
+    fine_step = float(cast(fine))
+    coarse_step = float(cast(coarse))
     knots = np.concatenate(
         (
-            np.arange(prefix, dtype=np.float64) * coarse - float(end),
-            np.arange(left + right, dtype=np.float64) * fine + float(lo),
-            np.arange(count + 1, dtype=np.float64) * coarse + float(hi),
+            np.arange(prefix, dtype=np.float64) * coarse_step - float(end),
+            np.arange(left + right, dtype=np.float64) * fine_step + float(lo),
+            np.arange(count + 1, dtype=np.float64) * coarse_step + float(hi),
         )
     )
     info = np.array([lo, hi, end, fine, coarse, frequency], dtype=dtype)

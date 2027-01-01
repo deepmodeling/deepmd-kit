@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from copy import (
+    deepcopy,
+)
 from functools import (
     cached_property,
 )
@@ -16,9 +19,6 @@ from typing import (
     Self,
 )
 
-from deepmd.infer.frames import (
-    InputVersions,
-)
 from deepmd.infer.session import (
     open_session,
 )
@@ -61,9 +61,11 @@ class DeepEval(ModelInfo):
         A portable file (``.dp``, ``.yaml`` or ``.yml``) or a live NumPy model runs
         the reference calculation. A checkpoint (``.pt``), frozen program
         (``.pt2`` or ``.pte``), live module or serialized model record uses
-        PyTorch. A registered model name resolves to its local file.
+        PyTorch. A string can name a registered model. A path object
+        identifies a local file or prefix.
     head : str or 0, optional
-        Select a checkpoint task by name or alias. Use 0 to inspect the first branch.
+        Select a checkpoint task by name or alias. Omit ``head`` to select
+        ``Default`` by name or alias. Pass 0 to evaluate the first recorded task.
     device : str or torch.device, optional
         Device for PyTorch execution. Compiled packages retain their target.
     auto_batch_size : bool or int or AutoBatchSize, default: True
@@ -116,6 +118,10 @@ class DeepEval(ModelInfo):
             neighbor_graph_method=neighbor_graph_method,
             neighbor_skin=neighbor_skin,
         )
+        return cls._from_session(session)
+
+    @classmethod
+    def _from_session(cls, session: ModelEvaluator) -> Self:
         kind = session.output_kind
         model_type = cls._evaluators.get(kind)
         if model_type is None:
@@ -134,9 +140,13 @@ class DeepEval(ModelInfo):
         return evaluator
 
     @property
-    def metadata(self) -> dict[str, Any]:
-        """Return the current inputs and outputs of the selected model."""
+    def _metadata(self) -> dict[str, Any]:
         return self.session.current_metadata()
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        """Return an independent snapshot of the selected model's metadata."""
+        return deepcopy(self.session.current_metadata())
 
     @property
     def head(self) -> str | None:
@@ -200,7 +210,6 @@ class DeepEval(ModelInfo):
         grid: np.ndarray | None = None,
         grid_batch_size: int | None = DEFAULT_GRID_BATCH_SIZE,
         mixed_type: bool = False,
-        _input_versions: InputVersions = InputVersions(),
     ) -> dict[str, np.ndarray]:
         """Evaluate named quantities on one or more frames.
 
@@ -218,12 +227,15 @@ class DeepEval(ModelInfo):
         atomic : bool, optional
             Include site contributions and the validity mask.
         output : str or tuple of str, optional
-            Select public fields by name irrespective of ``atomic``. For example,
+            Select public fields by name, overriding ``atomic`` and
+            ``request_virial``. Leave ``hessian=False`` when selecting fields
+            by name and include ``"hessian"`` for this derivative. For example,
             ``output="energy"`` skips force and virial differentiation on a
             live energy model. A frozen program retains its exported computation.
         request_virial : bool, optional
-            Include the frame virial when available. Atomic virials require
-            the full cell response regardless of this option.
+            With ``output`` omitted and ``atomic=False``, set this to False
+            to omit the frame virial. Atomic energy output includes both
+            frame and atomic virials.
         hessian : bool, optional
             Add the exact coordinate Hessian to an energy prediction.
             Use ``output="hessian"`` to return only the matrix.
@@ -254,8 +266,9 @@ class DeepEval(ModelInfo):
             evaluator's tuple interface. For an energy model these include
             ``energy`` in eV, ``force`` in eV/angstrom and ``virial`` in eV.
             A spin model also returns ``force_mag`` and ``mask_mag``.
-            A NumPy reference can leave derivative fields unavailable.
-            Those fields contain NaNs in the returned arrays.
+            The NumPy reference returns NaNs for implicit derivative fields.
+            Explicit requests for unavailable derivatives raise
+            ``NotImplementedError``.
         """
         return self.session.eval(
             coords,
@@ -271,7 +284,6 @@ class DeepEval(ModelInfo):
             charge_spin=charge_spin,
             grid=grid,
             grid_batch_size=grid_batch_size,
-            _input_versions=_input_versions,
         )
 
     def serialize(self) -> dict[str, Any]:
@@ -443,6 +455,7 @@ class DeepEval(ModelInfo):
     def get_model(self) -> Any:
         """Return the live model or the program bound to this session.
 
-        Open a new session after changing the element order of a live model.
+        Open a new session after changing the element order of a live model
+        or the pair exclusions used by a PyTorch neighbor search.
         """
         return self.session.get_model()

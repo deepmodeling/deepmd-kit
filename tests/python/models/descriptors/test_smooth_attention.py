@@ -9,6 +9,9 @@ from deepmd.dpmodel.descriptor.smooth_attention import (
     SmoothAttention,
     slot_occupancy,
 )
+from deepmd.dpmodel.neighbor.env_mat import (
+    compute_smooth_weight,
+)
 from deepmd.dpmodel.neighbor.graph import (
     segment_softmax,
 )
@@ -36,6 +39,36 @@ class TestSmoothAttention:
     exponentials would vanish. At the cutoff an entering edge must approach
     both the vacant logit and zero occupancy.
     """
+
+    @pytest.mark.parametrize(
+        "dtype,radius", [(torch.float32, 3.998), (torch.float16, 3.99)]
+    )
+    @pytest.mark.parametrize("pair", [False, True])
+    def test_near_cutoff_gradients(
+        self, dtype: torch.dtype, radius: float, pair: bool
+    ) -> None:
+        """A weak key competes with a strongly negative logit in a full row."""
+        ids = torch.zeros(2, dtype=torch.int64, device="cpu")
+        distance = torch.tensor([1.0, radius], dtype=dtype, device="cpu")
+
+        def response(precision: torch.dtype) -> tuple[torch.Tensor, ...]:
+            r = distance.to(precision).requires_grad_()
+            logits = r.new_tensor([[-40.0], [0.0]], requires_grad=True)
+            sw = compute_smooth_weight(r, 2.0, 4.0)
+            attention = SmoothAttention.full(sw, ids, 1, 1)
+            if pair:
+                attention = attention.for_pairs(ids, ids, torch.arange(2, device="cpu"))
+            weights = attention.normalize(logits, ids, ids == 0, 2 if pair else 1, 20.0)
+            grad = torch.autograd.grad(weights.sum(), r, create_graph=True)[0]
+            mixed = torch.autograd.grad(grad.sum(), logits)[0]
+            return weights.double(), grad.double(), mixed.double()
+
+        torch.testing.assert_close(
+            response(dtype),
+            response(torch.float64),
+            atol=0,
+            rtol=1e-5 if dtype == torch.float32 else 0.07,
+        )
 
     def test_vacancies_follow_active_keys(self) -> None:
         """Masked entries cannot fill a slot or shift the exponential."""
@@ -181,6 +214,34 @@ class TestSmoothAttention:
         # at the vacancy logit cannot set the numerical shift.
         torch.testing.assert_close(weights, data.new_tensor([1.0, 1.0, 0.0]))
         torch.testing.assert_close(data.grad, data.new_tensor([-0.5, 0.5, 0.0]))
+
+    @pytest.mark.parametrize(
+        ("dtype", "raw", "tail"),
+        [(torch.float16, -65.0, 3.99), (torch.float32, -45.0, 3.999)],
+    )
+    def test_overfull_row_near_cutoff(
+        self, dtype: torch.dtype, raw: float, tail: float
+    ) -> None:
+        """A small positive key retains a finite weight and distance derivative."""
+        ids = torch.zeros(3, dtype=torch.int64)
+
+        def response(r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            r.requires_grad_()
+            switch = compute_smooth_weight(r, 3.0, 4.0)
+            attention = SmoothAttention.full(switch, ids, 1, 1)
+            logits = r.new_full((3, 1), raw)
+            weight = attention.normalize(logits, ids, ids == 0, 1, 20.0)[-1, 0]
+            (gradient,) = torch.autograd.grad(weight, r)
+            return weight, gradient[-1]
+
+        radius = torch.tensor([2.0, 2.0, tail], dtype=dtype)
+        actual = response(radius)
+        expected = response(radius.detach().double())
+        assert actual[0].dtype == dtype
+        torch.testing.assert_close(actual[0].double(), expected[0], rtol=5e-4, atol=0)
+        torch.testing.assert_close(
+            actual[1].double(), expected[1], rtol=5e-5, atol=5e-5
+        )
 
 
 def _bisect_theta(sw: np.ndarray, cap: float) -> np.ndarray:

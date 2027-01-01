@@ -19,6 +19,7 @@ from deepmd.dpmodel.nn.network import LayerNorm as LayerNormDP
 from deepmd.dpmodel.nn.network import NativeLayer as NativeLayerDP
 from deepmd.dpmodel.nn.network import NativeNet as NativeNetDP
 from deepmd.dpmodel.nn.network import NetworkCollection as NetworkCollectionDP
+from deepmd.dpmodel.nn.network import SwiGLU as SwiGLUDP
 from deepmd.dpmodel.nn.network import (
     canonical_activation,
     silu_transition,
@@ -27,6 +28,10 @@ from deepmd.dpmodel.nn.type_embed import TypeEmbedNet as TypeEmbedNetDP
 from deepmd.execution.layers.module import (
     Module,
 )
+
+
+class SwiGLU(Module, SwiGLUDP):
+    """Point-wise SwiGLU on the last feature axis."""
 
 
 class _AffineModule(Module):
@@ -69,10 +74,7 @@ class NativeLayer(_AffineModule, NativeLayerDP):
     def _activated_branch(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         if not self.autocast_output and y.dtype != x.dtype:
             y = y.to(x.dtype)
-        y = _torch_activation(y, self.activation_function)
-        if self.idt is not None:
-            y = y * self.idt
-        return y
+        return _torch_activation(y, self.activation_function)
 
 
 def layer_operations(network: torch.nn.Module) -> tuple:

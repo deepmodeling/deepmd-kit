@@ -7,6 +7,7 @@ from collections import (
 )
 from collections.abc import (
     Callable,
+    Iterable,
     Iterator,
 )
 from itertools import (
@@ -47,11 +48,9 @@ def atomic_stat_label(key: str) -> str:
     return next((src for src, dst in _ATOMIC_LABELS.items() if dst == target), target)
 
 
-def _stat_batches(
-    data: Any, sys_idx: int, filter_enabled: bool, include_undeclared: bool
-) -> Iterator[dict]:
+def _stat_batches(data: Any, sys_idx: int, filter_enabled: bool) -> Iterator[dict]:
     """Apply the training filter before inspecting label availability."""
-    for raw in data.iter_stat_batches(sys_idx, include_undeclared=include_undeclared):
+    for raw in data.iter_stat_batches(sys_idx):
         batch = normalize_training_batch(raw, filter_enabled=filter_enabled)
         if batch is None:
             continue
@@ -60,13 +59,6 @@ def _stat_batches(
             if not mask.any():
                 continue
             batch = select_frames(batch, mask)
-        # A task fits only its declared labels. A direct dataset query may
-        # also use extra columns with observations on retained frames.
-        for key in getattr(raw, "optional_labels", ()):
-            flag = f"find_{key}"
-            if not include_undeclared or (flag in batch and not np.any(batch[flag])):
-                batch.pop(key, None)
-                batch.pop(flag, None)
         yield batch
 
 
@@ -155,7 +147,6 @@ def make_stat_sampler(
             data,
             nbatches,
             filter_enabled=filter_enabled,
-            include_undeclared=False,
             outputs=outputs,
         )
 
@@ -205,12 +196,10 @@ def _supplemental_rows(
 
 def make_stat_input(
     data: Any,
-    nbatches: int,
+    nbatches: int | None,
     *,
     filter_enabled: bool = False,
-    one_pass: bool = False,
-    include_undeclared: bool = True,
-    outputs: set[str] | None = None,
+    outputs: Iterable[str] = (),
 ) -> list[dict]:
     """Collect a bounded sample of each system in stored frame order.
 
@@ -225,29 +214,21 @@ def make_stat_input(
     data
         Reader providing independent streams via ``iter_stat_batches``.
     nbatches
-        Maximum number of nonempty batches selected per stream.
+        Maximum number of nonempty batches per stream, or None for a full pass.
     filter_enabled
         Apply the registered per-source pair filter.
         A batch with no retained frames does not count toward the limit.
-    one_pass
-        Restrict bias calibration to the selected batches. A limit of zero
-        then includes all batches. Otherwise, a declared output missing
-        from the sample can use its first labeled batch in the unread tail
-        without changing the weights of any other input or output.
-    include_undeclared
-        Include observed labels beyond the registered requirements for
-        direct dataset queries. Training tasks use only registered labels.
     outputs
-        Declared outputs eligible for supplemental sampling. Without a
-        declaration, every field in the sample is eligible.
+        Each declared output missing from the sample can use its first
+        labeled batch in the unread tail without changing any other weight.
+        Without a declaration, only the selected batches contribute.
     """
     rows = []
     tails = []
-    pending = outputs.copy() if outputs is not None else None
-    limit = None if one_pass and nbatches == 0 else nbatches
+    pending = set(outputs)
     for index in range(data.get_stat_nsystems()):
-        stream = _stat_batches(data, index, filter_enabled, include_undeclared)
-        batches = list(islice(stream, limit))
+        stream = _stat_batches(data, index, filter_enabled)
+        batches = list(islice(stream, nbatches))
         if not batches:
             log.info("Skipping statistical system %d with no selected frames.", index)
             continue
@@ -257,7 +238,7 @@ def make_stat_input(
                 pending.difference_update(_labeled_outputs(row, pending))
                 if not pending:
                     tails.clear()
-        if not one_pass and len(batches) == limit and (pending is None or pending):
+        if pending and len(batches) == nbatches:
             tails.append(stream)
 
     if filter_enabled and not rows:
@@ -265,17 +246,4 @@ def make_stat_input(
     if not tails:
         return rows
 
-    if pending is None:
-        # Direct queries can also use undeclared observations.
-        fields = {
-            key.removeprefix("find_")
-            for row in rows
-            for key, value in row.items()
-            if key.startswith("find_") and not value
-        }
-        pending = fields | {field.removeprefix("atom_") for field in fields}
-        for row in rows:
-            pending.difference_update(_labeled_outputs(row, pending))
-            if not pending:
-                return rows
     return StatSample(rows, _supplemental_rows(chain.from_iterable(tails), pending))

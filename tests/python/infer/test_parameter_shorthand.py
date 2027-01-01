@@ -15,6 +15,7 @@ import pytest
 from deepmd.config.factory import get_model as get_reference_model
 from deepmd.dpmodel.serialization import (
     save_dp_model,
+    serialize_model,
 )
 from deepmd.infer import (
     DeepEval,
@@ -80,7 +81,7 @@ def test_batch_views_and_parameter_order(
     params = _config("se_e2_a", dim_aparam=2)
     path = str(tmp_path / f"model{suffix}")
     if suffix == ".dp":
-        save_dp_model(path, {"model": get_reference_model(params).serialize()})
+        save_dp_model(path, serialize_model(get_reference_model(params)))
     else:
         from deepmd.execution.bindings.factory import (
             get_model,
@@ -173,11 +174,15 @@ def test_reordered_elements_require_a_new_session(tmp_path: Path) -> None:
         model.change_type_map(["O", "Ni"])
         with pytest.raises(ValueError, match="type map changed"):
             dp.predict(_COORDS, None, _TYPES)
-        save_dp_model(path, {"model": model.serialize(), "model_def_script": config})
+        save_dp_model(path, serialize_model(model, config))
     with DeepEval(path) as dp:
-        task = inspect_model(path, ["type-map"])["tasks"]["Default"]
-        assert task["type-map"] == dp.get_type_map() == ["O", "Ni"]
-        assert inspect_model(path)["tasks"]["Default"]["type_map"] == ["Ni", "O"]
+        with patch("deepmd.dpmodel.serialization._read_variable") as read:
+            task = inspect_model(path, ["type-map"])["tasks"]["Default"]
+            assert task["type-map"] == dp.get_type_map() == ["O", "Ni"]
+            assert inspect_model(path)["tasks"]["Default"]["type_map"] == ["Ni", "O"]
+            read.assert_not_called()
+        observed = inspect_model(path, ["observed-type"])["tasks"]["Default"]
+        assert observed["observed-type"] == dp.get_observed_types()["observed_type"]
         np.testing.assert_allclose(dp.eval(_COORDS, None, 1 - _TYPES)[0], original)
 
     with _backend("dpa1", dim_aparam=0, dim_fparam=0) as dp:
@@ -187,6 +192,67 @@ def test_reordered_elements_require_a_new_session(tmp_path: Path) -> None:
                 evaluate(_COORDS, None, _TYPES)
         with pytest.raises(ValueError, match="type map changed"):
             dp.eval_typeebd()
+
+
+@pytest.mark.parametrize("descriptor", ["se_e2_a", "dpa1"])
+def test_live_pair_exclusions_require_a_new_search(descriptor: str) -> None:
+    """A search cannot restore discarded edges after exclusions change."""
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+
+    config = _config(descriptor, 0, 0)
+    config["pair_exclude_types"] = [(0, 1)]
+    args = _COORDS, None, _TYPES
+    with DeepEval(get_model(config), device="cpu") as dp:
+        original = dp.predict(*args)
+        model = dp.get_model()
+        model.atomic_model.reinit_pair_exclude([])
+        for evaluate in (dp.predict, dp.eval_descriptor):
+            with pytest.raises(ValueError, match="pair exclusions changed"):
+                evaluate(*args)
+        with DeepEval(model, device="cpu") as fresh:
+            assert not np.allclose(fresh.predict(*args)["energy"], original["energy"])
+
+
+def test_live_charge_default_follows_descriptor() -> None:
+    """Shared defaults follow in-place edits and explicit states remain independent."""
+    import torch
+
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+
+    from ...cases.models.dpa3 import (
+        deployment_config,
+    )
+
+    config = deployment_config()
+    config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0, 1])
+    args = _COORDS, None, _TYPES
+    with DeepEval(get_model(config), device="cpu") as dp:
+        original = dp.predict(*args)
+        model = dp.get_model()
+        descriptor = model.atomic_model.descriptor
+        descriptor.default_chg_spin[:] = [2, 3]
+        expected = dp.predict(*args, charge_spin=[[2, 3], [2, 3]])
+        assert not np.allclose(original["energy"], expected["energy"])
+        with DeepEval(model, device="cpu") as fresh:
+            for actual in (dp.predict(*args), fresh.predict(*args)):
+                for key, value in expected.items():
+                    np.testing.assert_allclose(actual[key], value)
+        descriptor.default_chg_spin = torch.tensor([0.0, 1.0], requires_grad=True)
+        np.testing.assert_allclose(dp.predict(*args)["energy"], original["energy"])
+        descriptor.default_chg_spin = torch.tensor([False, True])
+        with pytest.raises(ValueError, match="real integers"):
+            dp.predict(*args)
+        descriptor.default_chg_spin = None
+        assert not dp.has_default_chg_spin()
+        with pytest.raises(ValueError, match="charge_spin is required"):
+            dp.predict(*args)
+        explicit = dp.predict(*args, charge_spin=[[0, 1], [0, 1]])
+        for key, value in original.items():
+            np.testing.assert_allclose(explicit[key], value)
 
 
 def test_integral_positions_preserve_fractional_inputs() -> None:
@@ -227,6 +293,50 @@ def test_live_frame_default_follows_loaded_weights() -> None:
             actual = evaluator.predict(*args, **params)
             for name, value in reference.items():
                 np.testing.assert_allclose(actual[name], value)
+        model = evaluator.get_model()
+        model.get_fitting_net().default_fparam = _FPARAM.copy()
+        np.testing.assert_allclose(
+            evaluator.predict(*args)["energy"], original["energy"]
+        )
+
+
+def test_public_metadata_and_script_snapshots_are_isolated() -> None:
+    """Mutating public metadata, script or observed types leaves the session intact."""
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+
+    config = _config("se_e2_a", dim_aparam=0)
+    config["fitting_net"]["default_fparam"] = _FPARAM.tolist()
+    model = get_model(config)
+    script = {**config, "info": {"observed_type": ["Ni", "O"]}}
+    record = serialize_model(model, script)
+    args = _COORDS, None, _TYPES
+    with DeepEval(record, device="cpu") as evaluator:
+        baseline = evaluator.predict(*args)
+        metadata = evaluator.metadata
+        metadata["type_map"].reverse()
+        metadata["default_fparam"][0] = 99.0
+        returned_script = evaluator.get_model_def_script()
+        returned_script["type_map"].reverse()
+        returned_script["info"]["observed_type"].append("Fe")
+        observed = evaluator.get_observed_types()
+        observed["observed_type"].append("Cu")
+
+        assert evaluator.get_type_map() == ["Ni", "O"]
+        assert evaluator.metadata["default_fparam"] == _FPARAM.tolist()
+        assert evaluator.get_model_def_script()["type_map"] == ["Ni", "O"]
+        assert evaluator.get_observed_types() == {
+            "type_num": 2,
+            "observed_type": ["Ni", "O"],
+        }
+        actual = evaluator.predict(*args)
+        for name, value in baseline.items():
+            np.testing.assert_allclose(actual[name], value, rtol=0, atol=0)
+
+    with DeepEval(get_reference_model(config)) as reference:
+        reference.metadata["type_map"].reverse()
+        assert reference.get_type_map() == ["Ni", "O"]
 
 
 def test_eval_parameter_shorthand() -> None:

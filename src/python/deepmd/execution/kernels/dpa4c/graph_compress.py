@@ -31,6 +31,7 @@ import torch
 
 from deepmd.execution.kernels.dispatch import (
     bind_operator,
+    native_atom_types,
     operator_available,
 )
 from deepmd.execution.runtime.device import (
@@ -349,7 +350,7 @@ def _graph_arguments(
         graph.edge_mask.contiguous(),
         graph.destination_order.contiguous(),
         graph.destination_row_ptr.contiguous(),
-        atype.contiguous(),
+        atype,
         *compressed_operator_arguments(descriptor, spin),
         bool(graph.destination_sorted),
         int(descriptor.lmax),
@@ -392,6 +393,7 @@ def dpa4c_graph_compress(
         If the graph lacks destination CSR or magnetic forces require a
         source CSR that the graph does not supply.
     """
+    atype = native_atom_types(atype)
     operator_args = _graph_arguments(descriptor, graph, atype, spin)
     if portable:
         result = from_graph(graph.edge_vec, *operator_args).descriptor()
@@ -490,6 +492,8 @@ def dpa4c_graph_compress_energy_force(
         frame_scalar_sum,
     )
 
+    spin = None if descriptor.spin is None else descriptor.require_spin(spin)
+    atype = native_atom_types(atype)
     operator_args = _graph_arguments(descriptor, graph, atype, spin)
     if graph.source_order is None or graph.source_row_ptr is None:
         raise ValueError(

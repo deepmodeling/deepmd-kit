@@ -14,6 +14,9 @@ import torch
 from deepmd.execution.programs.compat import (
     configure_inductor,
 )
+from deepmd.execution.runtime import (
+    env,
+)
 from deepmd.execution.runtime.fx import (
     differentiable_graph,
     graph_decompositions,
@@ -136,5 +139,64 @@ def test_graph_export_sort_compaction_large_axis(tmp_path: Path) -> None:
         # Repeated sort keys distinguish stable ordering. Inactive rows
         # leave holes on both sides of the 16-bit indexing boundary.
         row = torch.arange(size, dtype=torch.float32)
-        values = torch.stack(((row * 7) % 13, row % 11 - 2), dim=1)
+        values = torch.stack(((row * 7) % 13, row % 11), dim=1)
+        if size > 32766:
+            assert 32766 < (values[:, 1] > 0).sum() < size
         torch.testing.assert_close(loaded(values), module(values))
+
+
+@pytest.mark.skipif(
+    env.DEVICE.type != "cuda" or not torch.cuda.is_available(),
+    reason="requires CUDA",
+)
+def test_aoti_cubin_cache_survives_kernel_name_reuse(tmp_path: Path) -> None:
+    """In-process AOTI autotuning refreshes CudaKernelParamCache across compilations."""
+
+    class PairAdd(torch.nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return a + b
+
+    class QuadAdd(torch.nn.Module):
+        def forward(
+            self,
+            a: torch.Tensor,
+            b: torch.Tensor,
+            c: torch.Tensor,
+            d: torch.Tensor,
+        ) -> torch.Tensor:
+            return a + b + c + d
+
+    class ShiftedPairAdd(torch.nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return (a + b) + 100.0
+
+    options = configure_inductor(aoti=True)
+    tensors = tuple(
+        torch.full((4,), float(i), dtype=torch.float64, device=env.DEVICE)
+        for i in range(1, 5)
+    )
+    a, b, c, d = tensors
+
+    def compile_and_eval(
+        name: str, module: torch.nn.Module, args: tuple[torch.Tensor, ...]
+    ) -> torch.Tensor:
+        exported = torch.export.export(module.to(env.DEVICE).eval(), args)
+        archive = torch._inductor.aoti_compile_and_package(
+            exported,
+            package_path=str(tmp_path / f"{name}.pt2"),
+            inductor_configs=options,
+        )
+        return torch._inductor.aoti_load_package(archive)(*args)
+
+    with torch._inductor.config.patch(compile_threads=1):
+        torch.testing.assert_close(compile_and_eval("pair_1", PairAdd(), (a, b)), a + b)
+        # Reuses triton_poi_fused_add_0 with a wider signature (4 vs 2 inputs).
+        torch.testing.assert_close(
+            compile_and_eval("quad", QuadAdd(), (a, b, c, d)), a + b + c + d
+        )
+        torch.testing.assert_close(compile_and_eval("pair_2", PairAdd(), (a, b)), a + b)
+        # Reuses triton_poi_fused_add_0 with the same arity but different math.
+        torch.testing.assert_close(
+            compile_and_eval("shifted", ShiftedPairAdd(), (a, b)), (a + b) + 100.0
+        )
+        torch.testing.assert_close(compile_and_eval("pair_3", PairAdd(), (a, b)), a + b)

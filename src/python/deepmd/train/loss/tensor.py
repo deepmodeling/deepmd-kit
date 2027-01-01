@@ -84,7 +84,9 @@ class _TensorLoss(Loss):
         schedule = tuple((t.metric, t.start, t.limit) for t in self.terms)
         self._metrics = {
             "rmse": Diagnostic(
-                "objective", convention=(starter_learning_rate, schedule)
+                "objective",
+                convention=(starter_learning_rate, schedule),
+                reduction="rms",
             )
         }
         for term in self.terms:
@@ -94,7 +96,10 @@ class _TensorLoss(Loss):
             )
             unit = "atom" if term.atomic else "populated"
             self._metrics[term.metric] = Diagnostic(
-                unit, (term.key,), term.atomic and self.weighted
+                unit,
+                (term.key,),
+                term.atomic and self.weighted,
+                reduction="rms",
             )
         if self.weighted:
             self._labels["atom_weight"] = DataRequirementItem(

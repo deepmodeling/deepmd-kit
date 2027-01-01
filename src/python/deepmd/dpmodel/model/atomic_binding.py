@@ -26,9 +26,6 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
 from deepmd.dpmodel.binding import (
     set_module,
 )
-from deepmd.dpmodel.charge_state import (
-    validate_charge_states,
-)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
@@ -199,13 +196,6 @@ class AtomicModelBinding:
         Any,
     ]:
         """Align continuous inputs before converting them to model precision."""
-        if (
-            charge_spin is not None
-            and array_api_compat.is_numpy_array(coord)
-            and self.get_dim_chg_spin()
-        ):
-            # A fractional table index can round to an integer in model precision.
-            charge_spin = validate_charge_states(charge_spin)
         xp = array_api_compat.array_namespace(coord)
         input_dtype = coordinate_dtype(xp, coord.dtype)
         global_dtype = get_xp_precision(
@@ -248,11 +238,14 @@ class AtomicModelBinding:
         ener_dtype = get_xp_precision(
             xp, RESERVED_PRECISION_DICT[self.global_ener_float_precision]
         )
-        for name, field in self.model_output_def().items():
-            value = model_ret.get(name)
+        # On-demand derivatives can be absent from the static definition.
+        # Only reductions use the energy accumulation precision.
+        output_def = self.model_output_def()
+        for name, value in model_ret.items():
             if value is None:
                 continue
-            if field.is_reduced():
+            field = output_def.get(name)
+            if field is not None and field.is_reduced():
                 model_ret[name] = xp.astype(value, ener_dtype, copy=False)
             elif input_prec != global_dtype and xp.isdtype(
                 value.dtype, "real floating"

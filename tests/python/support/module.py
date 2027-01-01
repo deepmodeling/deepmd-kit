@@ -83,7 +83,7 @@ class ModelMetadata:
     @classmethod
     def prepare_models(cls, model: NativeOP) -> None:
         cls.module = model
-        cls.restored = model.deserialize(deepcopy(model.serialize()))
+        cls.restored = model.deserialize(deepcopy(model).serialize())
 
     @classmethod
     def tearDownClass(cls) -> None:

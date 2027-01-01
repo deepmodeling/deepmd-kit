@@ -196,8 +196,10 @@ def check_periodic_cells(box: Array) -> np.ndarray:
     the three lattice vector lengths.
     """
     cells = np.asarray(to_numpy_array(box), dtype=np.float64).reshape(-1, 3, 3)
-    volume = np.abs(np.linalg.det(cells))
-    spanned = volume > 1e-6 * np.prod(np.linalg.norm(cells, axis=-1), axis=-1)
+    spanned = np.isfinite(cells).all(axis=(1, 2))
+    if spanned.all():
+        volume = np.abs(np.linalg.det(cells))
+        spanned = volume > 1e-6 * np.prod(np.linalg.norm(cells, axis=-1), axis=-1)
     if not np.all(spanned):
         f = int(np.argmin(spanned))
         raise ValueError(
@@ -514,7 +516,7 @@ def mesh_dims_of_cells(box: Array, spacing: float) -> tuple[int, int, int]:
         + cell[..., 1] * cell[..., 1]
         + cell[..., 2] * cell[..., 2]
     )
-    longest = np.max(length, axis=0)
+    longest = np.max(length, axis=0, initial=0.0)
     n1, n2, n3 = (_even_fft_size(math.ceil(float(a) / spacing)) for a in longest)
     return n1, n2, n3
 

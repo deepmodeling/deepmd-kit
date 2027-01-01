@@ -18,6 +18,9 @@ from deepmd.dpmodel.neighbor.graph import (
     pair_force_virial,
     segment_sum,
 )
+from deepmd.execution.runtime.fx import (
+    stop_gradient,
+)
 
 
 def releaf_topologies(
@@ -29,13 +32,16 @@ def releaf_topologies(
     backward roots at its inputs: a leaf created inside a ``make_fx`` trace
     has a NaN gradient under inductor.
     """
+
+    def make_leaf(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.is_inference():
+            tensor = tensor.clone()
+        return stop_gradient(tensor).requires_grad_(True)
+
     return {
         name: dataclasses.replace(
             topology,
-            **{
-                leaf: getattr(topology, leaf).detach().requires_grad_(True)
-                for leaf in topology.LEAVES
-            },
+            **{leaf: make_leaf(getattr(topology, leaf)) for leaf in topology.LEAVES},
         )
         for name, topology in topologies.items()
     }

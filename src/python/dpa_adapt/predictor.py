@@ -133,6 +133,7 @@ class FittedRegressor:
         """Own the inference session only after successful regression."""
         with ExitStack() as cleanup:
             cleanup.callback(extractor.close)
+            extractor.check_target_keys(target_key, fparam_dim=fparam_dim)
             values, width = regression_targets(systems, target_key, labels)
             extractor.bind_checkpoint()
             features = regression_features(
@@ -172,13 +173,15 @@ class FittedRegressor:
                 "The predictor bundle has no pooling method. "
                 "Save the fitted model again with freeze()."
             )
+        source = bundle["pretrained"]
+        digest = bundle.get("checkpoint_digest")
         extractor = DescriptorExtractor(
-            bundle["pretrained"],
+            Path(source) if digest else source,
             bundle.get("model_branch"),
             bundle["pooling"],
             bundle["type_map"],
         )
-        if digest := bundle.get("checkpoint_digest"):
+        if digest:
             extractor.bind_checkpoint(digest)
         return cls(
             extractor,
@@ -339,6 +342,11 @@ class DPAPredictor:
             if len(keys) != len(expected) or set(keys) != set(expected):
                 raise ValueError(f"Expected saved targets {expected!r}, got {keys!r}.")
             target_key = saved
+        self._result.extractor.check_target_keys(
+            target_key,
+            fparam_dim=self._result.fparam_dim,
+            has_condition_manager=self._result.condition_manager is not None,
+        )
         systems = load_data(data, fmt=fmt)
         values, width = regression_targets(systems, target_key, labels)
         if width != self._result.task_dim:

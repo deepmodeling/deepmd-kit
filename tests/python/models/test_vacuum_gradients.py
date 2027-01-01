@@ -34,7 +34,7 @@ def test_graph_vacuum_reference_preserves_parameter_gradients(kind: str) -> None
     pair = raw(coord, atype, request=request)["atom_energy"]
     isolated = (coord.reshape(2, 1, 3), atype.reshape(2, 1))
     empty = raw(*isolated, request=request)["atom_energy"]
-    raw.get_descriptor().disable_graph_lower()
+    raw.get_descriptor().select_ranked_neighbors()
     reference = raw(*isolated, request=request)["atom_energy"]
     assert (reference - empty).abs().max() > 1e-7
     expected = pair - reference.reshape_as(pair)

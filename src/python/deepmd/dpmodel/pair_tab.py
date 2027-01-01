@@ -209,17 +209,22 @@ class PairTab:
     @staticmethod
     def _extend_grid(vdata: np.ndarray, hh: float, cutoff: float) -> np.ndarray:
         """Extend a decayed table with zeros or fit a cubic tail to zero."""
-        rmin, rmax = vdata[0, 0], vdata[-1, 0]
-        count = max(1, math.ceil(cutoff / hh - rmin / hh) - (len(vdata) - 1))
+        rmax = vdata[-1, 0]
+        # A nominal knot can lie a few ulps beyond its grid index after
+        # subtracting the endpoint and dividing by the interval width.
+        steps = (cutoff - rmax) / hh
+        nearest = round(steps)
+        error = 4 * np.finfo(vdata.dtype).eps * max(abs(cutoff), abs(rmax)) / hh
+        count = max(1, nearest if abs(steps - nearest) <= error else math.ceil(steps))
         extra = np.zeros((count, vdata.shape[1]), dtype=vdata.dtype)
         extra[:, 0] = np.linspace(
             rmax + hh, rmax + hh * count, count, dtype=vdata.dtype
         )
         if np.any(vdata[-1, 1:] != 0):
             log.warning("Extrapolating the pair table beyond its last distance.")
-            # With at least two added steps in grid units, the cubic reaches
-            # zero at the penultimate knot. Rounding at this boundary matters.
-            if extra[-1, 0] / hh - rmax / hh >= 2:
+            # With at least two added steps, the cubic reaches zero at
+            # the penultimate knot.
+            if count >= 2:
                 extra = extra[:-1]
             slope = vdata[-1, 1:] - vdata[-2, 1:]
             ends = np.stack((vdata[-1], extra[-1]))

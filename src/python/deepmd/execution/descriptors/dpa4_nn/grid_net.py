@@ -25,13 +25,13 @@ from deepmd.execution.kernels.dispatch import (
 from deepmd.execution.layers.module import (
     Module,
 )
+from deepmd.execution.layers.network import (
+    SwiGLU,
+)
 from deepmd.execution.runtime.precision import (
     supports_block_kernels,
 )
 
-from .activation import (
-    SwiGLU,
-)
 from .so3 import (
     ChannelLinear,
     FocusLinear,
@@ -106,14 +106,12 @@ def prepare_sphere_grid(module: Any) -> None:
     to_original = to_numpy_array(module._to_grid_mat)
     from_original = to_numpy_array(module._from_grid_mat)
     dtype = to_original.dtype
-    slots = int(to_original.shape[1])
 
     # The actual checkpoint can use a deliberately underintegrated grid, or a
     # truncated order layout. Compare every coefficient of its bilinear map.
     # The contraction reads both tables in (grid, coefficient) order.
     original = product_tensor(to_original, from_original.T)
-    parity = np.zeros(slots, dtype=np.int64)
-    parity[to_numpy_array(module._grid_odd).astype(np.int64)] = 1
+    parity = module._grid_parity()
     retained = (
         parity[:, None, None] ^ parity[None, :, None] ^ parity[None, None, :]
     ) == 0
@@ -158,14 +156,12 @@ def prepare_sphere_grid(module: Any) -> None:
         # The reduced grid keeps one point per antipodal pair. Project
         # by parity so every retained integrand is even.
         module._set_grid_projection(matrices, antipodal_half=halved)
-        module._bind_grid_pair()
         return
 
 
 def _refresh_grid_projection(module: Any, incompatible_keys: Any) -> None:
     """Restore projection tables and their kernel bindings from the checkpoint."""
     module._set_grid_projection()
-    module._bind_grid_pair()
 
 
 class GridProduct(Module, grid_net.GridProduct):
@@ -202,33 +198,35 @@ class _GridNet(Module):
     _grid_product_cls = GridProduct
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.register_load_state_dict_post_hook(_refresh_grid_projection)
         self._export_device: torch.device | None = None
         self._cuda_infer = cuda_infer_level() >= 1
         self._triton_train = triton_train_level() >= 1
+        super().__init__(*args, **kwargs)
+        self.register_load_state_dict_post_hook(_refresh_grid_projection)
         # A single wider projection reduces launch overhead for small
         # coefficient counts. Separate larger inputs to bound peak storage.
         self._combine_grid_projection = self.projector.coeff_dim // self.n_frames <= 25
-        self._bind_grid_pair()
 
+    @property
+    def _from_grid_t(self) -> torch.Tensor:
+        """Expose the grid-major analysis as a view unless a kernel needs it packed."""
+        if self._packed_analysis is not None:
+            return self._packed_analysis
+        return self._from_grid_mat.mT
+
+    @torch.inference_mode(False)
     def _set_grid_projection(
         self,
         matrices: tuple[np.ndarray, np.ndarray] | None = None,
         *,
         antipodal_half: bool = False,
     ) -> None:
-        """Pack the analysis table in grid-major order for fused kernels."""
+        """Bind kernels and their packed analysis to the current projection."""
         super()._set_grid_projection(matrices, antipodal_half=antipodal_half)
-        self.register_buffer(
-            "_from_grid_t", self._from_grid_mat.mT.contiguous(), persistent=False
-        )
-
-    def _bind_grid_pair(self) -> None:
-        """Select operators for the number of coefficient slots including frames."""
         self._grid_pair_fn = None
         self._grid_pair_train_fn = None
         self._full_readout = False
+        self.register_buffer("_packed_analysis", None, persistent=False)
         if self.projector.to_grid_mat.dtype != torch.float32:
             return
         slots = self.projector.coeff_dim
@@ -247,6 +245,8 @@ class _GridNet(Module):
                 )
 
                 self._grid_pair_train_fn = grid_pair_train
+        if self._grid_pair_fn is not None or self._grid_pair_train_fn is not None:
+            self._packed_analysis = self._from_grid_mat.mT.contiguous()
 
     def _bind_cuda_product(self, slots: int) -> None:
         """Choose the CUDA product and its scalar quadrature convention."""
@@ -260,7 +260,7 @@ class _GridNet(Module):
 
         if not op_available():
             return
-        even = self._grid_even_count if self._project_inversion else 0
+        even = self._grid_even_count
         if even:
             supported = (slots, even) in SUPPORTED_PARITY_SLOTS
         else:
@@ -323,8 +323,8 @@ class _GridNet(Module):
                 self._to_grid_mat,
                 self._from_grid_t,
                 self.n_frames,
-                self._grid_order if self._project_inversion else None,
-                self._grid_even_count if self._project_inversion else 0,
+                self._grid_order,
+                self._grid_even_count,
             )
             if coeff is not None:
                 return self._mix_parity_branches(coeff, weights)
@@ -336,6 +336,7 @@ class S2GridNet(_GridNet, grid_net.S2GridNet):
 
     _projector_cls = S2GridProjector
 
+    @torch.inference_mode(False)
     def _load_from_state_dict(
         self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
     ) -> None:
@@ -344,7 +345,7 @@ class S2GridNet(_GridNet, grid_net.S2GridNet):
         if self._automatic_grid and matrix is not None:
             target = self.projector.to_grid_mat
             if self._restore_quadrature(matrix.shape[0]):
-                self.projector.to(target)
+                self.projector.to(target).train(self.training)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 

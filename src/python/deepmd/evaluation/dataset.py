@@ -91,6 +91,9 @@ if TYPE_CHECKING:
     from deepmd.data.sources import (
         TestSystem,
     )
+    from deepmd.metrics.reduction import (
+        MetricTotal,
+    )
 
     type EvaluationSource = (
         str
@@ -277,19 +280,11 @@ class ModelTester(ABC):
 
     The client supplies the prediction function and the condition fields
     accepted by the model. The reader groups consecutive frames by label
-    availability. Every chunk contributes unnormalized sums and counts.
+    availability. Every chunk contributes additive error totals and counts.
     """
 
     predict: Callable[..., dict[str, np.ndarray]]
     conditions: tuple[DataRequirementItem, ...] = ()
-    atomic: bool = False
-    has_hessian: bool = False
-    uniform_charge_spin: bool = False
-    model: str | None = None
-    source_file: InputFile | None = None
-    head: str | None = None
-    output_kind: str | None = None
-    readout: str | None = None
 
     report: tuple[tuple[str, str, str | None], ...] = field(init=False, repr=False)
     report_footer: ClassVar[str | None] = None
@@ -331,8 +326,8 @@ class ModelTester(ABC):
         data: TestSystem,
         test_data: dict[str, Any],
         context: ChunkContext,
-    ) -> dict[str, tuple[float, float]]:
-        """Return absolute or squared error sums with their valid weights."""
+    ) -> dict[str, MetricTotal]:
+        """Return additive error totals with their effective weights."""
 
     def _run_source(
         self,
@@ -340,6 +335,9 @@ class ModelTester(ABC):
         context: ChunkContext,
         numb_test: float,
         totals: WeightedMetrics,
+        *,
+        uniform_charge_spin: bool = False,
+        hessian_output: bool = False,
     ) -> SourceEvaluation:
         """Stream one reader, recording per-source totals without retaining frames."""
         data = data.for_evaluation([*self.conditions, *self.label_requirements()])
@@ -347,9 +345,9 @@ class ModelTester(ABC):
         metrics = WeightedMetrics()
         for chunk in evaluation_batches(
             data,
-            uniform_charge_spin=self.uniform_charge_spin,
+            uniform_charge_spin=uniform_charge_spin,
             numb_test=numb_test,
-            hessian_output=self.has_hessian,
+            hessian_output=hessian_output,
         ):
             batch = self.evaluate_chunk(data, chunk, context)
             metrics.merge(batch)
@@ -374,6 +372,9 @@ class ModelTester(ABC):
         shuffle_test: bool = False,
         numb_test: int = 0,
         detail_file: str | PathLike[str] | DetailFiles | None = None,
+        uniform_charge_spin: bool = False,
+        hessian_output: bool = False,
+        model_input: str | InputFile | None = None,
     ) -> DatasetEvaluation:
         """Stream one or more data sources and return pooled and per-source results."""
         if numb_test < 0:
@@ -389,7 +390,7 @@ class ModelTester(ABC):
             if not isinstance(detail_file, DetailFiles):
                 detail_file = DetailFiles(Path(detail_file))
             items = tuple(items)
-            outputs = detail_file.stage(self.source_file or self.model, items)
+            outputs = detail_file.stage(model_input, items)
         else:
             outputs = nullcontext()
         sources: list[SourceEvaluation] = []
@@ -403,7 +404,16 @@ class ModelTester(ABC):
                     numb_test=limit,
                 ):
                     context = ChunkContext(label, prefix, detail_group=len(sources))
-                    sources.append(self._run_source(reader, context, limit, totals))
+                    sources.append(
+                        self._run_source(
+                            reader,
+                            context,
+                            limit,
+                            totals,
+                            uniform_charge_spin=uniform_charge_spin,
+                            hessian_output=hessian_output,
+                        )
+                    )
             if not sources:
                 raise ValueError("At least one system is required for evaluation.")
             metrics = self._build_metrics(totals.result(), include_per_system=False)
@@ -415,10 +425,10 @@ class ModelTester(ABC):
             )
             self.log_errors(metrics)
         return DatasetEvaluation(
-            model=self.model,
-            head=self.head,
-            output_kind=self.output_kind,
-            readout=self.readout,
+            model=None,
+            head=None,
+            output_kind=None,
+            readout=None,
             metrics=metrics,
             sources=tuple(sources),
         )

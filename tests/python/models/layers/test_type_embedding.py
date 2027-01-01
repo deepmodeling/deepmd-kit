@@ -87,6 +87,8 @@ class TestDpmodelElectronicConfigurationBackend(unittest.TestCase):
             neuron=[4, 4],
             precision="float64",
             use_econf_tebd=True,
+            use_tebd_bias=True,
+            resnet_dt=True,
             type_map=["O", "H"],
             seed=20260717,
         )
@@ -97,11 +99,14 @@ class TestDpmodelElectronicConfigurationBackend(unittest.TestCase):
         # Model converters can replace the trainable arrays without touching
         # portable constants. This reproduces that mixed-backend boundary
         # directly, without relying on a wrapper that eagerly converts both.
+        weights = []
         for layer in type_embedding.embedding_net.layers:
             for name in ("w", "b", "idt"):
                 value = getattr(layer, name)
                 if isinstance(value, np.ndarray):
-                    layer.set_weight(name, torch.as_tensor(value))
+                    weight = torch.tensor(value, requires_grad=True)
+                    layer.set_weight(name, weight)
+                    weights.append(weight)
 
         sample_weight = type_embedding.embedding_net[0].w
         result = type_embedding()
@@ -110,6 +115,8 @@ class TestDpmodelElectronicConfigurationBackend(unittest.TestCase):
         self.assertEqual(result.dtype, sample_weight.dtype)
         self.assertEqual(result.device, sample_weight.device)
         np.testing.assert_allclose(result.detach().cpu().numpy(), expected)
+        for gradient in torch.autograd.grad(result.sum(), weights):
+            self.assertTrue(torch.isfinite(gradient).all())
 
         # change_type_map intentionally regenerates the portable NumPy table;
         # call-time conversion must continue to follow the existing weights.
@@ -125,6 +132,23 @@ class TestDpmodelElectronicConfigurationBackend(unittest.TestCase):
         np.testing.assert_allclose(
             remapped_result.detach().cpu().numpy(), numpy_reference()
         )
+
+    def test_bfloat16_econf_input(self) -> None:
+        embedding = TypeEmbedNetDP(
+            ntypes=2,
+            neuron=[4],
+            precision="bfloat16",
+            use_econf_tebd=True,
+            type_map=["O", "H"],
+            seed=20260717,
+        )
+        layer = embedding.embedding_net[0]
+        weight = torch.tensor(layer.w.astype(np.float32), dtype=torch.bfloat16)
+        layer.set_weight("w", weight)
+        expected = embedding()
+        embedding.change_type_map(["H", "O"])
+        torch.testing.assert_close(embedding(), expected.flip(0))
+        self.assertEqual(expected.dtype, torch.bfloat16)
 
 
 @pytest.mark.parametrize(

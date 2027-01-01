@@ -5,24 +5,88 @@ from __future__ import (
     annotations,
 )
 
-from typing import (
-    NamedTuple,
-)
+import math
 
 import numpy as np
+
+from deepmd.dpmodel.conditions import (
+    frame_parameter_rows,
+    matches_atom_layout,
+)
 
 _INT32_MIN = np.iinfo(np.int32).min
 
 
-class InputVersions(NamedTuple):
-    """Identify immutable host snapshots by identity.
+def _validate_periodic_cells(cells: np.ndarray) -> None:
+    """Reject non-real, nonfinite, or singular periodic lattice matrices.
 
-    Replace a snapshot when its values change. A missing version asks
-    the search or replay cache to compare values on every submission.
+    Each 3x3 lattice matrix must be invertible in double precision with a
+    finite, strictly positive volume and finite, nonzero perpendicular face
+    heights. No arbitrary skew threshold is imposed, so valid oblique cells
+    remain accepted while singular, nonfinite, overflowing, or underflowing
+    cells fail consistently at the host boundary.
     """
-
-    types_version: object | None = None
-    cell_version: object | None = None
+    if cells.dtype.kind not in "iuf":
+        raise ValueError("Periodic cells must contain real numbers.")
+    if cells.shape[0] == 1:
+        # Avoid per-call NumPy temporary allocations on the single-frame MD hot path.
+        vals = [float(v) for v in cells[0].ravel().tolist()]
+        if all(map(math.isfinite, vals)):
+            a0, a1, a2, b0, b1, b2, c0, c1, c2 = vals
+            n0x = b1 * c2 - b2 * c1
+            n0y = b2 * c0 - b0 * c2
+            n0z = b0 * c1 - b1 * c0
+            n1x = c1 * a2 - c2 * a1
+            n1y = c2 * a0 - c0 * a2
+            n1z = c0 * a1 - c1 * a0
+            n2x = a1 * b2 - a2 * b1
+            n2y = a2 * b0 - a0 * b2
+            n2z = a0 * b1 - a1 * b0
+            vol = abs(a0 * n0x + a1 * n0y + a2 * n0z)
+            if math.isfinite(vol) and vol > 0.0:
+                inv = 1.0 / vol
+                ok = True
+                for nx, ny, nz in (
+                    (n0x, n0y, n0z),
+                    (n1x, n1y, n1z),
+                    (n2x, n2y, n2z),
+                ):
+                    gx, gy, gz = nx * inv, ny * inv, nz * inv
+                    norm2 = gx * gx + gy * gy + gz * gz
+                    if not (0.0 < norm2 < math.inf):
+                        ok = False
+                        break
+                if ok:
+                    return
+        raise ValueError(
+            "The periodic cell in frame 0 is nonfinite or singular. Check "
+            "the three lattice vectors, or pass None for a nonperiodic system."
+        )
+    box = np.asarray(cells, dtype=np.float64)
+    finite = np.isfinite(box).all(axis=(1, 2))
+    valid = finite
+    if finite.all():
+        a, b, c = box[:, 0], box[:, 1], box[:, 2]
+        with np.errstate(
+            over="ignore", under="ignore", invalid="ignore", divide="ignore"
+        ):
+            n0 = np.cross(b, c)
+            n1 = np.cross(c, a)
+            n2 = np.cross(a, b)
+            vol = np.abs(np.einsum("ij,ij->i", a, n0))
+            valid = np.isfinite(vol) & (vol > 0.0)
+            if valid.all():
+                inv = 1.0 / vol[:, None]
+                for normal in (n0, n1, n2):
+                    g = normal * inv
+                    norm2 = (g * g).sum(axis=-1)
+                    valid &= np.isfinite(norm2) & (norm2 > 0.0)
+    if not valid.all():
+        frame = int(np.argmin(valid))
+        raise ValueError(
+            f"The periodic cell in frame {frame} is nonfinite or singular. Check "
+            "the three lattice vectors, or pass None for a nonperiodic system."
+        )
 
 
 def _frame_vectors(
@@ -38,7 +102,7 @@ def _frame_vectors(
     shape = (nframes, rows, 3)
     if array.shape == shape:
         return array
-    if array.shape in ((nframes * rows * 3,), (nframes, rows * 3), (nframes * rows, 3)):
+    if matches_atom_layout(array.shape, (nframes, rows), 3):
         return array.reshape(shape)
     raise ValueError(f"Expected {name} with shape {shape}, got {array.shape}.")
 
@@ -86,6 +150,7 @@ def standardize_geometry(
         raise ValueError("Atom types must be integer indices.")
     if cells is not None:
         cells = _frame_vectors(cells, "cells", 3, nframes)
+        _validate_periodic_cells(cells)
     return positions, cells, indices
 
 
@@ -190,22 +255,13 @@ def standardize_fparam_aparam(
         or full frame layout.
     """
     if fparam is not None:
-        if dim_fparam <= 0:
-            raise ValueError("This model does not accept frame parameters.")
-        fparam = np.asarray(fparam)
-        frame_shape = (nframes, dim_fparam)
-        if fparam.shape != frame_shape:
-            if fparam.ndim <= 1 and fparam.size == nframes * dim_fparam:
-                fparam = fparam.reshape(frame_shape)
-            elif fparam.shape == (1, dim_fparam) or (
-                fparam.ndim <= 1 and fparam.size == dim_fparam
-            ):
-                fparam = np.broadcast_to(fparam, frame_shape)
-            else:
-                raise RuntimeError(
-                    f"Expected {dim_fparam} shared fparam values or frame "
-                    f"parameters with shape {frame_shape}, got shape {fparam.shape}."
-                )
+        values = np.asarray(fparam)
+        fparam = frame_parameter_rows(values, nframes, dim_fparam)
+        if fparam is None:
+            raise RuntimeError(
+                f"Expected {dim_fparam} shared fparam values or frame "
+                f"parameters with shape {(nframes, dim_fparam)}, got shape {values.shape}."
+            )
     if aparam is None:
         return fparam, None
     if dim_aparam <= 0:
@@ -215,11 +271,7 @@ def standardize_fparam_aparam(
     if aparam.shape == atom_shape:
         return fparam, aparam
     per_frame = natoms * dim_aparam
-    if aparam.shape in (
-        (nframes, per_frame),
-        (nframes * natoms, dim_aparam),
-        (nframes * per_frame,),
-    ):
+    if matches_atom_layout(aparam.shape, (nframes, natoms), dim_aparam):
         aparam = aparam.reshape(atom_shape)
     elif aparam.shape in (
         (1, natoms, dim_aparam),

@@ -17,6 +17,7 @@ from deepmd.dpmodel.array_api import (
     to_numpy_array,
 )
 from deepmd.dpmodel.nn.network import (
+    NativeLayer,
     get_activation_fn,
 )
 from deepmd.dpmodel.precision import (
@@ -96,6 +97,20 @@ def test_silut_transition(name: str, threshold: float) -> None:
     (gradient,) = torch.autograd.grad(y.sum(), x)
     assert torch.isfinite(gradient).all() and (gradient != 0.0).all()
     torch.testing.assert_close(gradient[3], gradient.new_tensor(slope))
+
+
+@pytest.mark.parametrize(
+    "name", ["silut:", "silut:abc", "silut:nan", "custom_silu:inf"]
+)
+def test_invalid_silut_transition(name: str) -> None:
+    with pytest.raises(ValueError, match="threshold"):
+        NativeLayer(1, 1, activation_function=name)
+
+
+def test_negative_silut_transition() -> None:
+    """The sigmoid and slope underflow safely for a large negative threshold."""
+    fn = get_activation_fn("custom_silu:-1000")
+    np.testing.assert_array_equal(fn(np.array([-1.0, 0.0, 1.0])), 0.0)
 
 
 def test_silut_tracing() -> None:

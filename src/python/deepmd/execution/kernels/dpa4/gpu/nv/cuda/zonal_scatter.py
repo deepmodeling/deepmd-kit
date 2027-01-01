@@ -35,8 +35,7 @@ __all__ = [
     "zonal_scatter",
 ]
 
-# Degrees with an instantiation, mirroring ``DPA4_ZONAL_FOR_EACH_LMAX`` in
-# ``cpp/ops/torch/dpa4/gpu/nv/zonal_scatter.cu``.
+# Maximum degree instantiated by the CUDA zonal scatter kernels.
 _MAX_LMAX = 6
 
 
@@ -66,7 +65,7 @@ def _backward_fake(
     node_scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del grad_out, dst, node_scale
-    # The CUDA implementation allocates gradients from contiguous operands.
+    # The CUDA implementation writes compact gradients for strided inputs.
     return zonal.new_empty(zonal.shape), radial.new_empty(radial.shape)
 
 

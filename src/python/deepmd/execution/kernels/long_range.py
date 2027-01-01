@@ -435,7 +435,10 @@ def latent_charge_sum(
         are padding and join no frame.
     charge
         Raw node charges of the charge network with shape ``(N, C)``,
-        float32, with ``C`` at most :data:`MAX_CHANNELS`.
+        float32, with ``C`` at most :data:`MAX_CHANNELS`. For periodic CUDA
+        sums, each contribution to the mesh is rounded to the nearest
+        multiple of 2⁻⁴⁰ e. Each contribution and the sum at each mesh
+        point per channel must lie in [-2²³, 2²³) e.
     node_mask
         Nodes that carry charges with shape ``(N,)``, bool; the others carry
         none.

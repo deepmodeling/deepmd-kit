@@ -23,12 +23,21 @@ import torch
 from torch import (
     Tensor,
 )
+from torch._subclasses.fake_tensor import (
+    is_fake,
+)
+from torch.fx.experimental.proxy_tensor import (
+    get_proxy_mode,
+)
 
 from deepmd.execution.kernels.dpa4.so2 import (
     mixing_weights,
     rotate_mix_supported,
     value_path_supported,
     value_radial_inputs,
+)
+from deepmd.execution.layers.module import (
+    cached_inference_weights,
 )
 
 from . import (
@@ -38,7 +47,7 @@ from .so2_rotate_mix import (
     _rotate_mix_message,
 )
 from .so2_stack import (
-    _mixing_stack_op,
+    _mixing_stack_infer_op,
 )
 from .tile_configs import (
     stack_fp16x3_configs,
@@ -126,6 +135,8 @@ def make_triton_rotate_mix(conv: SO2Convolution) -> _TritonRotateMix | None:
     return _TritonRotateMix(conv)
 
 
+type _PackedWeights = tuple[Tensor, Tensor, Tensor]
+
 _PACKED_WEIGHT_BUFFER_NAMES = (
     "_triton_w0_all",
     "_triton_w1_all",
@@ -141,8 +152,8 @@ class _TritonSO2ValuePath:
     Attention reads the ``l = 0`` row of the radial features.
 
     In evaluation mode, a frozen graph reads non-persistent packed weights
-    prepared after checkpoint loading. Eager calls without those buffers
-    assemble the same layouts from the live parameters.
+    prepared before tracing. Eager inference at level 3 reuses the packed
+    matrices and their precision decision while the live weights are unchanged.
 
     At ``DP_TRITON_INFER >= 3`` the mixing stack runs through the fp16x3
     operator for FP32 activations and a validated weight layout on the
@@ -152,49 +163,52 @@ class _TritonSO2ValuePath:
 
     def __init__(self, conv: SO2Convolution) -> None:
         self._conv = conv
-        self._bind_stack()
+        self._export_fp16x3 = False
 
-    def _bind_stack(self) -> None:
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def _prepare_weights(self) -> tuple[_PackedWeights, bool]:
+        """Check the two unscaled FP16 heads once per set of packed weights."""
         conv = self._conv
-        self._fp16x3 = None
-        weight = conv.so2_linears[0].weight_m0
+        weights = mixing_weights(conv, differentiable=False)
         if (
-            conv.triton_infer_level >= 3
-            and weight.dtype is torch.float32
-            and stack_fp16x3_configs(
-                conv.so2_focus_dim, conv.lmax, conv.parity, device=weight.device
+            conv.triton_infer_level < 3
+            or weights[0].dtype != torch.float32
+            or stack_fp16x3_configs(
+                conv.so2_focus_dim, conv.lmax, conv.parity, device=weights[0].device
             )
-            is not None
+            is None
         ):
-            from .so2_stack_fp16x3 import (
-                mixing_stack_fp16x3,
-            )
-
-            self._fp16x3 = mixing_stack_fp16x3
+            return weights, False
+        peak = torch.maximum(weights[0].abs().amax(), weights[1].abs().amax())
+        return weights, bool(peak <= torch.finfo(torch.float16).max)
 
     def prepare_inference_weights(self) -> None:
-        """Cache fixed packed weights after checkpoint loading and evaluation."""
+        """Bind a frozen layout and precision before tracing the export."""
         if self._conv.training:
             raise RuntimeError("SO(2) inference weights require evaluation mode")
-        self._bind_stack()
-        with torch.no_grad():
-            weights = mixing_weights(self._conv, differentiable=False)
-            if self._fp16x3 is not None:
-                # Only the two SO(2) matrices use unscaled float16 heads.
-                peak = torch.maximum(weights[0].abs().amax(), weights[1].abs().amax())
-                if peak > torch.finfo(torch.float16).max:
-                    self._fp16x3 = None
+        weights, self._export_fp16x3 = self._prepare_weights()
         for name, weight in zip(_PACKED_WEIGHT_BUFFER_NAMES, weights, strict=True):
             self._conv._register_inference_buffer(name, weight)
 
-    def _pack_weights(self) -> tuple[Tensor, Tensor, Tensor]:
-        """Read the prepared layouts or pack live inference weights."""
-        weights = tuple(
-            getattr(self._conv, name, None) for name in _PACKED_WEIGHT_BUFFER_NAMES
+    def _pack_weights(self, x: Tensor) -> tuple[_PackedWeights, bool]:
+        """Resolve a frozen layout or derive one from the live parameters."""
+        conv = self._conv
+        if hasattr(conv, _PACKED_WEIGHT_BUFFER_NAMES[0]):
+            weights = tuple(getattr(conv, name) for name in _PACKED_WEIGHT_BUFFER_NAMES)
+            return weights, self._export_fp16x3
+        # A graph over live weights cannot specialize on their current range.
+        if (
+            conv.triton_infer_level < 3
+            or torch.compiler.is_compiling()
+            or get_proxy_mode() is not None
+            or x.is_meta
+            or is_fake(x)
+        ):
+            return mixing_weights(conv, differentiable=False), False
+        return cached_inference_weights(
+            conv, self._prepare_weights, device=x.device, layout=("triton",)
         )
-        if all(weight is not None for weight in weights):
-            return weights
-        return mixing_weights(self._conv, differentiable=False)
 
     def __call__(
         self,
@@ -224,7 +238,7 @@ class _TritonSO2ValuePath:
         """
         conv = self._conv
         src = edge_cache.src
-        w0_all, w1_all, gw_all = self._pack_weights()
+        (w0_all, w1_all, gw_all), fp16x3 = self._pack_weights(x)
 
         # === Step 1. Radial features and the compact degree kernel ===
         rad_feat, kc, cb, rank = value_radial_inputs(conv, radial_feat)
@@ -247,14 +261,17 @@ class _TritonSO2ValuePath:
                 src.shape[0], conv.n_focus, device=u0.device, dtype=u0.dtype
             )
 
-        # === Step 4. Fused mixing stack (identity layer stores edge-major) ===
+        # === Step 4. Fused mixing stack (the final layer stores edge-major) ===
         # AMP casts the rotation result before it reaches the stack. Only FP32
         # activations and weights support the compensated half-precision split.
-        stack = (
-            self._fp16x3
-            if self._fp16x3 is not None and u0.dtype == torch.float32
-            else _mixing_stack_op
-        )
+        if fp16x3 and u0.dtype == torch.float32:
+            from .so2_stack_fp16x3 import (
+                mixing_stack_fp16x3,
+            )
+
+            stack = mixing_stack_fp16x3
+        else:
+            stack = _mixing_stack_infer_op
         stack_output = stack(
             u0,
             alpha,
@@ -288,7 +305,7 @@ def make_triton_value_path(conv: SO2Convolution) -> _TritonSO2ValuePath | None:
     _TritonSO2ValuePath or None
         The entry callable when Triton is available and ``conv`` matches the
         supported configuration (``mmax == 1``, ``lmax`` 1..6, focus width in
-        {32, 64, 96, 128}, gated stack with an identity final layer, radial
+        {32, 64, 96, 128}, gated stack with identity activation in the final layer, radial
         mixer absent or ``degree_channel`` with rank 1..4, fp32 weights);
         otherwise ``None`` and the caller falls back to the reference path.
     """

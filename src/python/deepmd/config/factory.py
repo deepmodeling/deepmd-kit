@@ -34,6 +34,7 @@ from deepmd.config.model import (
     validate_component_precisions,
     validate_interaction_output,
     validate_linear_model,
+    validate_model_input,
     validate_srtab,
 )
 from deepmd.config.output_bias import (
@@ -99,9 +100,15 @@ def expand_model_composition(data: dict, *, fitting_base: type | None = None) ->
     return expand_bridging_method(data, fitting_base=fitting_base)
 
 
-def prepare_model_config(data: dict, *, fitting_base: type | None = None) -> dict:
+def prepare_model_config(
+    data: dict, *, fitting_base: type | None = None, recorded: bool = False
+) -> dict:
     """Resolve a single task into component order before binding stored weights."""
     data = expand_model_composition(data, fitting_base=fitting_base)
+    # Historical compositions can refer to the last of several identically
+    # named rows. New definitions must identify each row uniquely.
+    if not recorded:
+        validate_model_input(data)
     if data.get("lora") is not None:
         raise NotImplementedError("`lora` is not supported.")
     return resolve_preset_out_bias_tables(data)

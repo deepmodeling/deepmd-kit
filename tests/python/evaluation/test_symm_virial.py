@@ -18,12 +18,15 @@ from deepmd.evaluation.energy import (
     EnergyTester,
 )
 from deepmd.metrics.errors import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-    SPIN_FULL_VALIDATION_PROFILE,
     compute_energy_type_metrics,
 )
 from deepmd.metrics.reduction import (
+    MetricTotal,
     merge_weighted_errors,
+)
+from deepmd.metrics.validation import (
+    ENERGY_FULL_VALIDATION_PROFILE,
+    SPIN_FULL_VALIDATION_PROFILE,
 )
 
 
@@ -97,3 +100,31 @@ def test_metrics_and_details_share_projection(tmp_path: Path) -> None:
         )
     np.testing.assert_array_equal(labels["virial"], target)
     np.testing.assert_array_equal(prediction["virial"], actual)
+
+
+@pytest.mark.parametrize("symmetric", [False, True])
+def test_mixed_precision_equal_virials(tmp_path: Path, symmetric: bool) -> None:
+    virial = np.array([[1, 1.7, 4, 0.2, 0, 0, 0.5, -0.2, 3]], dtype=np.float32)
+    prediction = {"energy": np.zeros((1, 1)), "virial": virial.astype(np.float64)}
+    tester = EnergyTester(
+        predict=lambda coord, box, atype, **kwargs: prediction,
+        symm_virial=symmetric,
+        available_outputs=frozenset(prediction),
+    )
+    labels = {
+        "coord": np.zeros((1, 3)),
+        "type": np.zeros((1, 1), dtype=np.int32),
+        "box": (3 * np.eye(3, dtype=np.float32)).reshape(1, 9),
+        "energy": prediction["energy"],
+        "virial": virial,
+        "find_virial": 1.0,
+    }
+    totals = tester.evaluate_chunk(
+        SimpleNamespace(pbc=True, mixed_type=False),
+        labels,
+        ChunkContext("test", tmp_path / "detail"),
+    )
+    for suffix in ("v", "s"):
+        assert totals[f"rmse_{suffix}"] == MetricTotal(0.0, 9, "rms")
+        row = np.loadtxt(tmp_path / f"detail.{suffix}.out")
+        np.testing.assert_array_equal(row[:9], row[9:])

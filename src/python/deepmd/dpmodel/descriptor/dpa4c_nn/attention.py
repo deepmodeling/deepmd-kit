@@ -49,14 +49,14 @@ from deepmd.dpmodel.precision import (
     is_half_precision,
 )
 
-from ..dpa4_nn.mlp import (
-    SwiGLUMLP,
-)
 from ..type_tables import (
     zero_projection,
 )
 from .geometry import (
     degree_offsets,
+)
+from .mlp import (
+    SwiGLUMLP,
 )
 from .utils import (
     deserialize_projection,
@@ -86,8 +86,8 @@ class BlockAttention(NativeOP):
     .. math::
 
        a_{ijc}=\sum_\ell g_{\ell h}F_{ij\ell h}+s_{jc}
-       +\bigl[\mathrm{SiLU}\bigl(W_D\tilde D_j+W_FF_{ij}
-       +W_\phi\tilde\phi_{ij}\bigr)W_O\bigr]_c,\qquad h=c\bmod H:
+       +\bigl[\mathrm{SiLU}\bigl(\tilde D_jW_D+F_{ij}W_F
+       +\tilde\phi_{ij}W_\phi\bigr)W_O\bigr]_c,\qquad h=c\bmod H:
 
     a field per head, the encoded state :math:`s_j` of its saturated
     invariants :math:`\tilde D_j`, and a hidden layer that reads the state,
@@ -97,7 +97,7 @@ class BlockAttention(NativeOP):
     edge, which a factor of the neighbor alone cannot express. Every
     first-block amplitude is rescaled by
     :math:`m_{ijc}=1+\chi_k(r_{ij})\tanh a_{ijc}`, which lies in
-    :math:`(0,2)`, so a neighbor reweights its message but cannot invert it.
+    :math:`[0,2]` allowing for rounding, so a neighbor cannot invert its message.
 
     The keys of the neighbors also enter the non-scalar moments of the
     center, which receive the directions of the second shell through an
@@ -108,7 +108,8 @@ class BlockAttention(NativeOP):
 
        \Delta X_i^{(\ell)}=\sum_h\frac{\sum_j\mu_{ijh}\rho_{ijh}K_{jh}^{(\ell)}}
        {\zeta_{ih}+\sum_j\mu_{ijh}}O_h^{(\ell)},\qquad
-       \mu_{ijh}=\chi_k^2\chi_{ij}^2e^{c\tanh(a_{ijh}/c)},
+       \mu_{ijh}=\chi_k^2\chi_{ij}^2e^{a_{\max}\tanh(a_{ijh}/a_{\max})},
+       \qquad a_{\max}=2,
 
     with a radial weight :math:`\rho_{ijh}` of the saturated amplitude.
     Saturation bounds the invariant features and amplitudes supplied to the
@@ -430,14 +431,27 @@ class BlockAttention(NativeOP):
         rescaled = amplitude * (1.0 + block_envelope[:, None] * xp.tanh(logit))
 
         # === Step 3. Softmax transport of the neighbor keys ===
+        # Promote half-precision operands so fourth-power envelope masses do
+        # not underflow early and small null denominators stay invertible.
         n_node = sources.shape[0]
+        source_dtype = sources.dtype
+        promote = is_half_precision(source_dtype)
+        radial_weight = self.transport_radial(saturated)
+        head_logits = logit[:, :heads]
+        if promote:
+            envelope = xp.astype(envelope, xp.float32)
+            block_envelope = xp.astype(block_envelope, xp.float32)
+            head_logits = xp.astype(head_logits, xp.float32)
+            centers = xp.astype(centers, xp.float32)
+            radial_weight = xp.astype(radial_weight, xp.float32)
+            keys = xp.astype(keys, xp.float32)
         weight = envelope * block_envelope
-        capped = self.LOGIT_CAP * xp.tanh(logit[:, :heads] / self.LOGIT_CAP)
+        capped = self.LOGIT_CAP * xp.tanh(head_logits / self.LOGIT_CAP)
         mass = (weight * weight)[:, None] * xp.exp(capped)  # (E, H)
         denominator = (
             segment_sum(mass, dst, n_node) + softplus_t(centers) + self.NULL_FLOOR
         )
-        weighted = (mass * self.transport_radial(saturated))[:, None, :] * keys
+        weighted = (mass * radial_weight)[:, None, :] * keys
         reduced = segment_sum(
             xp.reshape(weighted, (n_edge, self.key_width)), dst, n_node
         )
@@ -445,6 +459,8 @@ class BlockAttention(NativeOP):
             xp.reshape(reduced, (n_node, self.harmonic_width, heads))
             / denominator[:, None, :]
         )
+        if promote:
+            reduced = xp.astype(reduced, source_dtype)
         transported = []
         start = 0
         for degree, output in enumerate(self.transport_outputs, start=1):

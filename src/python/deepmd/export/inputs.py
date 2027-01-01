@@ -17,8 +17,11 @@ from deepmd.dpmodel.neighbor.graph import (
     unflatten_topologies,
 )
 from deepmd.execution.contract import (
-    CanonicalInputs,
     CUDAFreezeProfile,
+)
+from deepmd.execution.programs.layout import (
+    CanonicalInputs,
+    graph_tail,
 )
 from deepmd.execution.programs.samples import (
     build_graph_sample,
@@ -93,30 +96,6 @@ class TraceInputs:
             values["topologies"] = unflatten_topologies(self.topology_names, fields)
         return values
 
-    def add_topologies(
-        self, topologies: dict[str, Topology], frames: Any, nodes: Any
-    ) -> None:
-        """Follow the axis declarations of the model's ordered topology fields."""
-        start = len(self.fields)
-        self.topology_names = tuple(topologies)
-        for name, topology in topologies.items():
-            dims = {
-                "frame": frames,
-                "node": nodes,
-                "entry": torch.export.Dim(f"{name}_entries", min=2),
-                "slot": torch.export.Dim(f"{name}_slots", min=2),
-                "k_point": torch.export.Dim(f"{name}_block_points", min=2),
-            }
-            for axis in ("mesh_1", "mesh_2", "mesh_3"):
-                dims[axis] = 2 * _graph_dim(f"{name}_{axis}_half", 1, 2)
-            for field in dataclasses.fields(topology):
-                self.add(
-                    f"{name}_{field.name}",
-                    getattr(topology, field.name),
-                    {i: dims[axis] for i, axis in topology.AXES[field.name].items()},
-                )
-        self.topology_slice = slice(start, len(self.fields))
-
     def add_communication(self, nloc: int, nghost: int, nswap: int) -> None:
         """Describe a host exchange that copies local row zero into every ghost."""
         from deepmd.execution.runtime.communication import (
@@ -144,6 +123,29 @@ class TraceInputs:
         self.add("nlocal", counts.new_tensor(nloc))
         self.add("nghost", counts.new_tensor(nghost))
         self.exchange_names = tuple(self.fields)[start:]
+
+
+def _topology_fields(
+    topologies: dict[str, Topology], frames: Any, nodes: Any
+) -> dict[str, _Argument]:
+    """Follow the axis declarations of the model's ordered topology fields."""
+    result = {}
+    for name, topology in topologies.items():
+        dims = {
+            "frame": frames,
+            "node": nodes,
+            "entry": torch.export.Dim(f"{name}_entries", min=2),
+            "slot": torch.export.Dim(f"{name}_slots", min=2),
+            "k_point": torch.export.Dim(f"{name}_block_points", min=2),
+        }
+        for axis in ("mesh_1", "mesh_2", "mesh_3"):
+            dims[axis] = 2 * _graph_dim(f"{name}_{axis}_half", 1, 2)
+        for field in dataclasses.fields(topology):
+            result[f"{name}_{field.name}"] = _Argument(
+                getattr(topology, field.name),
+                {i: dims[axis] for i, axis in topology.AXES[field.name].items()},
+            )
+    return result
 
 
 def _graph_dim(name: str, minimum: int, components: int) -> torch.export.Dim:
@@ -251,20 +253,37 @@ def graph_inputs(
     )
     for name, value in data.named_tensors(magnetic=data.spin is not None):
         inputs.add(name, value, axes[name])
-    if owner_index is not None:
-        inputs.add("owner_index", owner_index, {0: atoms})
-    if border is not None:
-        inputs.add("communicator", border["communicator"])
-    if topologies:
-        inputs.add_topologies(topologies, frames, nodes)
-    if border is not None:
-        inputs.add("halo_send", border["halo_send"], axes["halo_send"])
-        inputs.add("halo_swaps", border["halo_swaps"], axes["halo_swaps"])
+    topology = _topology_fields(topologies, frames, nodes) if topologies else {}
+    exchange = TraceInputs()
     if nswap is not None:
         owned = int(graph.n_local[0]) // sites
-        inputs.add_communication(owned, data.atype.numel() // sites - owned, nswap)
-    if n_global is not None:
-        inputs.add("n_global", n_global, axes["n_global"])
+        exchange.add_communication(owned, data.atype.numel() // sites - owned, nswap)
+    inputs.fields.update(
+        graph_tail(
+            owner_index=("owner_index", _Argument(owner_index, {0: atoms}))
+            if owner_index is not None
+            else None,
+            communicator=("communicator", _Argument(border["communicator"], None))
+            if border is not None
+            else None,
+            topologies=tuple(topology.items()),
+            halo=tuple(
+                (name, _Argument(border[name], axes[name]))
+                for name in ("halo_send", "halo_swaps")
+            )
+            if border is not None
+            else (),
+            exchange=tuple(exchange.fields.items()),
+            n_global=("n_global", _Argument(n_global, axes["n_global"]))
+            if n_global is not None
+            else None,
+        )
+    )
+    inputs.exchange_names = exchange.exchange_names
+    if topology:
+        start = tuple(inputs.fields).index(next(iter(topology)))
+        inputs.topology_names = tuple(topologies)
+        inputs.topology_slice = slice(start, start + len(topology))
     return inputs
 
 

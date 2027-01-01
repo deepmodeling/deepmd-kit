@@ -49,6 +49,21 @@ class DPUniMolAtomicModel(DPAtomicModel):
                 "Distance targets use the clean frame origin, which can differ "
                 "from the centroid after corruption."
             )
+        if (
+            fitting.lm_head is not None
+            and fitting.dim_descrpt != descriptor.get_dim_out()
+        ):
+            raise ValueError(
+                f"Uni-Mol token head expects dim_descrpt={descriptor.get_dim_out()}, "
+                f"got {fitting.dim_descrpt}."
+            )
+        if (
+            fitting.pair2coord_proj is not None or fitting.dist_head is not None
+        ) and fitting.attention_heads != descriptor.get_dim_emb():
+            raise ValueError(
+                f"Uni-Mol pair heads require attention_heads={descriptor.get_dim_emb()} "
+                f"to match encoder_attention_heads, got {fitting.attention_heads}."
+            )
         super().__init__(descriptor, fitting, type_map, **kwargs)
 
     def max_frame_size(self) -> int | None:

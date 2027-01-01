@@ -58,9 +58,8 @@ class TestVacuumReference(unittest.TestCase):
         charge_spin = reference_charge_spin(["O", "H", "Fe_U"], preset, [0.0, 1.0])
         np.testing.assert_array_equal(charge_spin, [[0.0, 1.0]] * 3)
 
-    def test_types_without_a_preset_need_no_condition(self) -> None:
-        # a table of some elements on a type map of all of them: only the
-        # assigned types need a condition, an unassigned one references nothing
+    def test_unassigned_type_uses_the_current_default(self) -> None:
+        """An unassigned type uses the current default without storing it."""
         type_map = ["O", "H", "Po"]
         preset = normalize_preset_out_bias(
             {
@@ -72,13 +71,12 @@ class TestVacuumReference(unittest.TestCase):
             type_map,
         )
         charge_spin = reference_charge_spin(type_map, preset, None)
-        np.testing.assert_array_equal(charge_spin[:2], [[0.0, 3.0], [0.0, 2.0]])
-        self.assertEqual(charge_spin.shape, (3, 2))
-        # the entries of the output whose bias the preset assigns are read
+        np.testing.assert_array_equal(charge_spin, [[0, 3], [0, 2], [0, 1]])
         np.testing.assert_array_equal(
-            reference_charge_spin(type_map, preset, [0.0, 1.0], "energy")[:2],
-            [[0.0, 3.0], [0.0, 2.0]],
+            reference_charge_spin(type_map, preset, [1.0, 2.0], "energy"),
+            [[0, 3], [0, 2], [1, 2]],
         )
+        self.assertIsNone(preset["@charge_spin"][2])
         # a table with one entry per type is required
         with self.assertRaisesRegex(ValueError, "one entry per type"):
             reference_charge_spin(["O"], preset, None)
@@ -90,23 +88,17 @@ class TestVacuumReference(unittest.TestCase):
         preset = normalize_preset_out_bias(
             {"energy": {"O": -3.0, "H": -13.6}}, type_map
         )
-        reference_charge_spin(type_map, preset, [0.0, 1.0])
-        self.assertEqual(preset["@charge_spin"], [[0.0, 1.0], [0.0, 1.0], None])
-        reference_charge_spin(type_map, preset, [0.0, 1.0])
-        self.assertEqual(preset["@charge_spin"], [[0.0, 1.0], [0.0, 1.0], None])
-        # an unassigned type keeps no condition even when its row was resolved
-        # under a default different from the one it later takes
-        preset["@charge_spin"][:2] = [[0.0, 3.0], [0.0, 2.0]]
-        np.testing.assert_array_equal(
-            reference_charge_spin(type_map, preset, [1.0, 2.0])[:2],
-            [[0.0, 3.0], [0.0, 2.0]],
-        )
-        self.assertIsNone(preset["@charge_spin"][2])
+        for default in ([0.0, 1.0], [1.0, 2.0]):
+            np.testing.assert_array_equal(
+                reference_charge_spin(type_map, preset, default),
+                [[0.0, 1.0], [0.0, 1.0], default],
+            )
+            self.assertEqual(preset["@charge_spin"], [[0.0, 1.0], [0.0, 1.0], None])
         # An explicit electronic condition also applies to a fitted bias.
         preset["@charge_spin"][2] = [1.0, 2.0]
-        for _ in range(2):
+        for default in ([0.0, 1.0], [0.0, 3.0]):
             np.testing.assert_array_equal(
-                reference_charge_spin(type_map, preset, [0.0, 1.0])[2], [1.0, 2.0]
+                reference_charge_spin(type_map, preset, default)[2], [1.0, 2.0]
             )
 
     def test_reference_spin_named_with_the_preset(self) -> None:

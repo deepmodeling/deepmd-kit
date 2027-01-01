@@ -14,9 +14,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.cli.main import (
-    main,
-)
 from deepmd.execution.bindings.factory import (
     get_model,
 )
@@ -30,8 +27,14 @@ from deepmd.execution.neighbor.vesin.search import (
 from deepmd.execution.runtime.env import (
     DEVICE,
 )
+from deepmd.export.checkpoint import (
+    export_checkpoint,
+)
 from deepmd.infer import (
     DeepPot,
+)
+from deepmd.infer.frames import (
+    standardize_geometry,
 )
 from deepmd.infer.graph.verlet import (
     VerletCache,
@@ -40,6 +43,7 @@ from deepmd.infer.graph.verlet import (
 from ...cases.models.dpa1 import (
     DPA1_CONFIG,
 )
+from ...cases.models.water_model import _config as _water_config
 from ...cases.training.checkpoints import (
     _save_pt_checkpoint,
 )
@@ -96,17 +100,7 @@ def _freeze_graph(config: dict, output: Path) -> torch.nn.Module:
     model = get_model(copy.deepcopy(config)).double().eval()
     checkpoint = output.with_suffix(".pt")
     _save_pt_checkpoint(model, config, str(checkpoint))
-    main(
-        [
-            "freeze",
-            "-c",
-            str(checkpoint),
-            "-o",
-            str(output),
-            "--lower-kind",
-            "graph",
-        ]
-    )
+    export_checkpoint(str(checkpoint), str(output), lower_kind="graph")
     return model
 
 
@@ -202,6 +196,18 @@ def test_graph_pt2_deepeval_parity(
         assert not np.allclose(changed, observed[0])
         restored = dp.eval(coords, box, atype, aparam=aparam)[0]
         np.testing.assert_allclose(restored, observed[0], rtol=1e-10, atol=1e-10)
+    elif pbc:
+        # Read-only broadcast views and contiguous batches represent the same frames.
+        positions = np.broadcast_to(coords, (3, natoms, 3))
+        boxes = np.broadcast_to(cells, (3, 9))
+        actual = dp.eval(positions, boxes, atype)
+        expected = dp.eval(positions.copy(), boxes.copy(), atype)
+        for value, target, single in zip(actual, expected, observed[:3], strict=True):
+            assert value.shape == target.shape
+            np.testing.assert_allclose(value, target, rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(
+                value, np.repeat(single, 3, axis=0), rtol=1e-10, atol=1e-10
+            )
 
 
 @pytest.mark.skipif(
@@ -332,7 +338,7 @@ def test_verlet_unwrapped_images(verlet_device: torch.device) -> None:
     cache = VerletCache(1.0, 0.5, verlet_device)
     for x in (0.3, 0.25 + np.spacing(1.0), 0.25, 0.25 - np.spacing(1.0)):
         points[0, 0] = x
-        pairs = cache.update(points, box, None, False)
+        pairs = cache.update(points, box, False)
         assert pairs is not None
         graph = pairs.compact(False, canonical=False, dtype=torch.float64)
         distance = 1.25 - x
@@ -379,7 +385,7 @@ def test_verlet_image_motion_and_source_order(verlet_device: torch.device) -> No
     points = np.array([[0.0, 0.0, 0.0], [0.3, 5.9, 0.4], [1.1, 9.0, 1.2]])
     for i, length in enumerate((2.35, 2.31, 1.95)):
         cell[0, 0] = length
-        pairs = cache.update(points, cell, None, i > 0)
+        pairs = cache.update(points, cell, i > 0)
         assert pairs is not None
         graph = pairs.compact(i > 0)
         validate_canonical_graph_shapes(graph, len(points))
@@ -396,7 +402,7 @@ def test_verlet_image_motion_and_source_order(verlet_device: torch.device) -> No
         row = source[: graph.destination_row_ptr[1].item()]
         assert (row == 0).sum() == (6 if i == 2 else 4)
         assert cache.reference_cell[0, 0] == (1.95 if i == 2 else 2.35)
-    isolated = cache.update(points[:1], None, None, True).compact(True)
+    isolated = cache.update(points[:1], None, True).compact(True)
     assert isolated.source.shape == (2,)
     assert isolated.destination_row_ptr.tolist() == [0, 0]
 
@@ -430,3 +436,99 @@ def test_verlet_retries_when_edges_enter_the_cutoff() -> None:
         first, retry = [call.kwargs["capacity"] for call in compact.call_args_list]
         assert first < live <= retry <= pairs.capacity
         _assert_energy_outputs(actual, _eager_reference(model, coords, None, types))
+
+
+def test_host_cell_validation_and_session_recovery() -> None:
+    """Host cell validation rejects singular/nonfinite cells while keeping valid oblique cells."""
+    coords = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]], dtype=np.float64)
+    types = np.array([0, 1], dtype=np.int32)
+    valid_f32 = (8.0 * np.eye(3, dtype=np.float32)).reshape(1, 3, 3)
+    _, out_cells, _ = standardize_geometry(coords, valid_f32, types, 2)
+    assert out_cells is valid_f32 and out_cells.dtype == np.float32
+
+    # Valid oblique (rel_vol < 1e-6) and left-handed cells remain accepted.
+    for valid_cell in (
+        np.array([[[15000.0, 0.0, 0.0], [15000.0, 10.0, 0.0], [15000.0, 10.0, 10.0]]]),
+        np.array([[[1e5, 0.0, 0.0], [1e5, 10.0, 0.0], [1e5, 10.0, 10.0]]]),
+        np.diag([-8.0, 8.0, 8.0]).reshape(1, 3, 3),
+    ):
+        _, checked, _ = standardize_geometry(coords, valid_cell, types, 2)
+        assert checked is valid_cell
+
+    for non_real in (
+        np.eye(3, dtype=np.complex128).reshape(1, 3, 3),
+        np.eye(3, dtype=bool).reshape(1, 3, 3),
+    ):
+        with pytest.raises(ValueError, match="real numbers"):
+            standardize_geometry(coords, non_real, types, 2)
+
+    invalid_cells = (
+        np.zeros((1, 9)),
+        np.array([[[2.0, 2.0, 0.0], [2.0, 2.0, 0.0], [0.0, 0.0, 3.0]]]),
+        np.diag([np.nan, 8.0, 8.0]).reshape(1, 3, 3),
+        np.diag([np.inf, 8.0, 8.0]).reshape(1, 3, 3),
+        (1e200 * np.eye(3)).reshape(1, 3, 3),
+        (1e-200 * np.eye(3)).reshape(1, 3, 3),
+        np.diag([1e160, 1e160, 1e-160]).reshape(1, 3, 3),
+        np.diag([1e-200, 1e-200, 1e200]).reshape(1, 3, 3),
+    )
+    for bad in invalid_cells:
+        with pytest.raises(ValueError, match="nonfinite or singular"):
+            standardize_geometry(coords, bad, types, 2)
+
+    # Multi-frame batches report the failing frame index; empty frames validate cells too.
+    two_frames = np.repeat(coords, 2, axis=0)
+    mixed = np.stack([8.0 * np.eye(3), np.zeros((3, 3))])
+    with pytest.raises(ValueError, match="frame 1"):
+        standardize_geometry(two_frames, mixed, types, 2)
+    with pytest.raises(ValueError, match="frame 0"):
+        standardize_geometry(np.empty((1, 0, 3)), np.zeros((1, 9)), [], 2)
+
+    model = get_model(_water_config("dpa4c")).to(DEVICE).eval()
+    box = (8.0 * np.eye(3, dtype=np.float64)).reshape(1, 9)
+    with (
+        DeepPot(model, device=DEVICE, auto_batch_size=False) as reference,
+        DeepPot(
+            model, device=DEVICE, neighbor_skin=0.5, auto_batch_size=False
+        ) as session,
+    ):
+        expected_pbc = reference.predict(coords, box, types)
+        expected_nopbc = reference.predict(coords, None, types)
+
+        first = session.predict(coords, box, types)
+        for key in ("energy", "force", "virial"):
+            np.testing.assert_allclose(first[key], expected_pbc[key], atol=1e-6)
+
+        # Repeated fixed-type evaluation retains the staged device species buffer.
+        replay = session.session.graph._session
+        staged_types = replay.types if replay is not None else None
+        second = session.predict(coords, box, types)
+        for key in ("energy", "force", "virial"):
+            np.testing.assert_allclose(second[key], expected_pbc[key], atol=1e-6)
+        if staged_types is not None:
+            assert session.session.graph._session is replay
+            assert replay.types is staged_types
+
+        for bad in (
+            np.zeros((1, 9)),
+            np.diag([np.nan, 8.0, 8.0]).reshape(1, 9),
+            np.diag([np.inf, 8.0, 8.0]).reshape(1, 9),
+        ):
+            with pytest.raises(ValueError, match="nonfinite or singular"):
+                session.predict(coords, bad, types)
+            with pytest.raises(ValueError, match="nonfinite or singular"):
+                session.predict(np.empty((1, 0, 3)), bad, [])
+
+        # Empty frames (periodic and non-periodic), non-periodic switch, and recovery.
+        for empty_box in (box, None):
+            empty = session.predict(np.empty((1, 0, 3)), empty_box, [])
+            np.testing.assert_array_equal(empty["energy"], np.zeros((1, 1)))
+            assert empty["force"].shape == (1, 0, 3)
+
+        nopbc = session.predict(coords, None, types)
+        for key in ("energy", "force", "virial"):
+            np.testing.assert_allclose(nopbc[key], expected_nopbc[key], atol=1e-6)
+
+        recovered = session.predict(coords, box, types)
+        for key in ("energy", "force", "virial"):
+            np.testing.assert_allclose(recovered[key], expected_pbc[key], atol=1e-6)

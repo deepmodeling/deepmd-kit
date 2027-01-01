@@ -46,10 +46,10 @@ def test_requires_full_neighborhood() -> None:
     descriptor = DescrptDPA4C(
         rcut=4.0, ntypes=2, channels=8, lmax=2, n_radial=4, seed=1
     )
-    assert descriptor.requires_full_neighbor_list()
+    assert descriptor.requires_full_neighbors()
     with pytest.raises(NotImplementedError, match="full neighbor list"):
-        descriptor.disable_graph_lower()
-    assert descriptor.uses_graph_lower()
+        descriptor.select_ranked_neighbors()
+    assert descriptor.uses_full_neighbors()
 
 
 @pytest.mark.cpu_ci

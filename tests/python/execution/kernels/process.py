@@ -22,7 +22,9 @@ def run_in_process(probe: Callable[..., Any], *arguments: Any) -> Any:
     code = (
         "import importlib, json, sys\n"
         "module = importlib.import_module(sys.argv[1])\n"
-        "result = getattr(module, sys.argv[2])(*json.loads(sys.argv[3]))\n"
+        "from deepmd.execution.runtime.target import backend_device, cuda_device\n"
+        "with cuda_device(backend_device()):\n"
+        "    result = getattr(module, sys.argv[2])(*json.loads(sys.argv[3]))\n"
         "print('result:', json.dumps(result))\n"
     )
     result = subprocess.run(

@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from dataclasses import (
+    dataclass,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -57,6 +60,7 @@ live_enabled = fused_energy_force_enabled
 
 
 def _canonical_layout(
+    model: Any,
     atomic_model: Any,
     parts: ModelParts | None,
     *,
@@ -72,6 +76,8 @@ def _canonical_layout(
 
     Parameters
     ----------
+    model
+        Enclosing model, checked for built-in dispatch and module hooks.
     atomic_model
         Complete atomic model, including exclusions.
     parts
@@ -100,6 +106,9 @@ def _canonical_layout(
     from deepmd.execution.kernels.fitting.graph import (
         fitting_rejection,
     )
+    from deepmd.execution.programs.compiler import (
+        has_module_hooks,
+    )
 
     if not is_nvidia(device):
         return (
@@ -111,6 +120,15 @@ def _canonical_layout(
             "the composition cannot be fused into one DPA4C energy model "
             "and an optional pair potential"
         )
+    if (
+        type(model) not in getattr(model, "_implementations", {}).values()
+        or type(atomic_model)
+        not in getattr(atomic_model, "_implementations", {}).values()
+        or type(parts.learned)
+        not in getattr(parts.learned, "_implementations", {}).values()
+        or has_module_hooks(*model.modules())
+    ):
+        return "the model uses custom components or module hooks"
     descriptor = parts.learned.descriptor
     fitting = parts.learned.fitting_net
     if getattr(descriptor, "exclude_types", None):
@@ -121,6 +139,19 @@ def _canonical_layout(
         return "the model excludes atom types (atom_exclude_types)"
     if not profile.supports_compression_profile(descriptor):
         return "the descriptor does not match a supported DPA4C compression profile"
+    if parts.pair is not None and (
+        parts.pair.precision != "float32"
+        or parts.pair.pair_table.dtype != torch.float32
+    ):
+        precision = (
+            parts.pair.precision
+            if parts.pair.precision != "float32"
+            else str(parts.pair.pair_table.dtype).removeprefix("torch.")
+        )
+        return (
+            f"the analytical pair potential uses {precision} precision "
+            "rather than float32"
+        )
     if not profile.cuda_shape_available(descriptor):
         spin = getattr(descriptor, "spin", None)
         spin_desc = (
@@ -270,7 +301,12 @@ def check_canonical(
         )
     required = requires_canonical_compression(descriptor, device=device)
     layout = _canonical_layout(
-        atomic, parts, device=device, as_compressed=as_compressed, required=required
+        model,
+        atomic,
+        parts,
+        device=device,
+        as_compressed=as_compressed,
+        required=required,
     )
     if isinstance(layout, CanonicalRoute):
         return layout
@@ -301,14 +337,24 @@ def fitting_workload(
     Both operators run at most one node tile per fitting call. An untiled
     operator measures up to the sampling limit.
     """
-    return (tile if tile > 0 else limit), _prepare_fitting_block
+    block = _FittingBlock(
+        descriptor.radial_modes, descriptor.compress_basis_table.numel() > 0
+    )
+    return (tile if tile > 0 else limit), block
 
 
-def _prepare_fitting_block(descriptor: Any) -> Callable[..., Any]:
-    """Restrict the benchmark copy to the block that consumes the fitting table."""
-    descriptor.n_blocks = 1
-    descriptor.attentions = torch.nn.ModuleList()
-    return dpa4c_canonical_compress_energy_force
+@dataclass(frozen=True)
+class _FittingBlock:
+    """Include the radial scan of the measured block in the fitting cache key."""
+
+    radial_modes: int
+    low_rank: bool
+
+    def __call__(self, descriptor: Any) -> Callable[..., Any]:
+        """Restrict the benchmark copy to the first compact block."""
+        descriptor.n_blocks = 1
+        descriptor.attentions = torch.nn.ModuleList()
+        return dpa4c_canonical_compress_energy_force
 
 
 def op_available() -> bool:
@@ -357,7 +403,7 @@ def evaluate(
     if ReadoutMode.COMPOSED in (route.fitting, route.readout):
         if border is not None:
             raise ValueError("The composed readout does not support border exchange.")
-        atype, ownership = model.atomic_model._prepare_graph_nodes(
+        atype, _, ownership = model.atomic_model._prepare_graph_nodes(
             graph.n_node, graph.n_local, atype, graph.edge_vec
         )
         energy, atom_energy, force, virial, atom_virial = composed_energy_force(

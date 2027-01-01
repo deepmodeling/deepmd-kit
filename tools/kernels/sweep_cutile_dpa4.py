@@ -235,7 +235,7 @@ def _so2_probe(
         grad_out = randn(n_focus, n_edge, layout.row)
 
         def rotation_reference() -> _Result:
-            gx, gwigner, gm = _rotate_mix_backward_reference(
+            gx, gwigner, gm, _ = _rotate_mix_backward_reference(
                 grad_out, *args, layout.lmax, n_focus, 1
             )
             nodes = torch.zeros_like(x).index_add_(0, src, gx)
@@ -255,6 +255,8 @@ def _so2_probe(
         return launch, rotation_reference
 
     dst = _endpoints(n_edge, n_local, device, source=False, check=check)
+    if check:
+        dst = dst[torch.randperm(n_edge, device=device)]
     x_local = randn(n_edge, n_focus, 3 * layout.lmax + 1, cf)
     alpha = torch.rand(n_edge, n_focus, n_head, device=device, dtype=torch.float32)
     rescale = torch.rand(dim, device=device, dtype=torch.float32) + 0.5
@@ -263,7 +265,8 @@ def _so2_probe(
         flash_atten_aggregate_reference,
     )
 
-    args = (x_local, wigner, rescale, alpha)
+    # Attention consumes the inverse rotation as a view of the forward matrix.
+    args = (x_local, wigner.mT, rescale, alpha)
     if family == "flash_fwd":
         return (
             partial(

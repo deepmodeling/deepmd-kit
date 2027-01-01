@@ -5,6 +5,8 @@ The graph addresses local owners directly. The dense path maps ghost
 atoms to their local owners at each message-passing layer.
 """
 
+import copy
+import dataclasses
 from typing import (
     Any,
 )
@@ -28,9 +30,13 @@ from deepmd.dpmodel.model.ener_model import (
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+    NeighborSelection,
     build_bounded_graph,
     build_neighbor_graph,
     graph_from_dense_quartet,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    mixed_slots,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
@@ -92,12 +98,29 @@ def _dense_quartet(
     )
 
 
+def _ranked_from_quartet(
+    ext_coord: np.ndarray,
+    ext_atype: np.ndarray,
+    nlist: np.ndarray,
+    mapping: np.ndarray | None,
+) -> tuple[NeighborGraph, np.ndarray]:
+    graph, types = graph_from_dense_quartet(ext_coord, ext_atype, nlist, mapping)
+    nf, nloc, nnei = nlist.shape
+    centers = ext_coord.reshape(nf, -1, 3)[:, :nloc, :].reshape(nf * nloc, 3)
+    ranked = dataclasses.replace(
+        graph,
+        selection=NeighborSelection(nnei, centers, None, preserve_holes=True),
+        destination_sorted=True,
+    )
+    return ranked, types
+
+
 def _block_inputs(
     block: DescrptBlockRepformers, seed: int
 ) -> tuple[tuple[np.ndarray, ...], NeighborGraph, np.ndarray, np.ndarray]:
     quartet = _dense_quartet(block, *_system(seed, nloc=6, box_size=8.0))
     ext_coord, ext_atype, mapping, nlist = quartet
-    graph, types = graph_from_dense_quartet(ext_coord, ext_atype, nlist, mapping)
+    graph, types = _ranked_from_quartet(ext_coord, ext_atype, nlist, mapping)
     g1 = np.random.default_rng(seed + 1).normal(size=(types.size, block.g1_dim))
     return quartet, graph, types, g1
 
@@ -105,26 +128,26 @@ def _block_inputs(
 def _assert_block_parity(block: DescrptBlockRepformers) -> None:
     quartet, graph, types, g1 = _block_inputs(block, seed=7)
     ext_coord, ext_atype, mapping, nlist = quartet
-    nf, nloc, nnei = nlist.shape
+    nf, nloc, _ = nlist.shape
     # Each message-passing layer gathers current owner features for each image.
     extended = np.zeros((*ext_atype.shape, block.g1_dim))
     extended[:, :nloc] = g1.reshape(nf, nloc, -1)
     dense = block.call(
         nlist, ext_coord, ext_atype, atype_embd_ext=extended, mapping=mapping
     )
-    actual = block.call_graph(graph, types, g1, static_nnei=nnei)
-    # Dense and graph paths fill masked slots differently. Compare edge features
-    # on occupied, nonexcluded slots and require zero switch weights elsewhere.
+    slots = mixed_slots(graph, types.size)
+    actual = block.call_graph(graph, types, g1, slots=slots)
+    # Dense and ranked graph paths agree on node outputs and occupied edges.
     occupied = (nlist != -1) & block.emask(nlist, ext_atype).astype(bool)
     for index, (result, reference) in enumerate(zip(actual, dense, strict=True)):
-        result = result.reshape(reference.shape)
-        if index in (1, 2):
-            result, reference = result[occupied], reference[occupied]
+        if index in (1, 2, 4):
+            reference = reference[occupied]
+        else:
+            result = result.reshape(reference.shape)
         np.testing.assert_allclose(
             result, reference, rtol=1e-12, atol=1e-12, equal_nan=False
         )
     np.testing.assert_array_equal(dense[-1][~occupied], 0.0)
-    np.testing.assert_array_equal(actual[-1].reshape(nlist.shape)[~occupied], 0.0)
 
 
 class TestRepformersBlockCallGraphParity:
@@ -142,6 +165,22 @@ class TestRepformersBlockCallGraphParity:
             smooth=smooth, use_sqrt_nnei=use_sqrt_nnei, direct_dist=direct_dist
         )
         _assert_block_parity(block)
+
+    def test_padded_centers_have_no_element_statistics(self) -> None:
+        """A padding sentinel never selects a real element by negative index."""
+        block = _make_block(sel=2)
+        block.mean[1, :, :] = 0.5
+        coord = np.zeros((1, 2, 3))
+        nlist = np.full((1, 2, 2), -1, dtype=np.int64)
+        graph, types = _ranked_from_quartet(
+            coord, np.array([[-1, -3]]), nlist, np.array([[0, 1]])
+        )
+        g1 = np.ones((2, block.g1_dim))
+        slots = mixed_slots(graph, types.size)
+        actual = block.call_graph(graph, types, g1, slots=slots)
+        expected = block.call_graph(graph, np.zeros_like(types), g1, slots=slots)
+        for result, reference in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(result, reference)
 
     def test_block_graph_equals_dense_exclude_types(self):
         block = _make_block(exclude_types=[[0, 1]])
@@ -169,31 +208,42 @@ class TestRepformersBlockCallGraphParity:
 
 
 class TestRepformersBlockCallGraphTorch:
-    def test_tensor_features_and_derivatives(self) -> None:
+    @pytest.mark.parametrize("direct_dist", [False, True])
+    def test_tensor_features_and_derivatives(self, direct_dist: bool) -> None:
         import torch
 
         from deepmd.execution.descriptors.dpa2 import (
             DescrptBlockRepformers as TorchBlock,
         )
 
-        block = _make_block()
+        block = _make_block(direct_dist=direct_dist)
         quartet, graph, atype_local, g1_input = _block_inputs(block, seed=11)
         nnei = quartet[-1].shape[-1]
-        ref = block.call_graph(graph, atype_local, g1_input, static_nnei=nnei)
+        slots = mixed_slots(graph, atype_local.size)
+        ref = block.call_graph(graph, atype_local, g1_input, slots=slots)
 
+        assert graph.selection is not None
         t_graph = type(graph)(
             n_node=torch.from_numpy(np.asarray(graph.n_node)),
             edge_index=torch.from_numpy(np.asarray(graph.edge_index)),
             edge_vec=torch.from_numpy(np.asarray(graph.edge_vec)),
             edge_mask=torch.from_numpy(np.asarray(graph.edge_mask)),
+            selection=NeighborSelection(
+                nnei,
+                torch.from_numpy(np.asarray(graph.selection.centers)),
+                None,
+                preserve_holes=True,
+            ),
+            destination_sorted=True,
         )
-        tensor_block = _make_block(TorchBlock).cpu()
+        tensor_block = _make_block(TorchBlock, direct_dist=direct_dist).cpu()
         t_graph.edge_vec.requires_grad_()
+        t_slots = mixed_slots(t_graph, atype_local.size)
         got = tensor_block.call_graph(
             t_graph,
             torch.from_numpy(np.asarray(atype_local)),
             torch.from_numpy(g1_input),
-            static_nnei=nnei,
+            slots=t_slots,
         )
         for r, g in zip(ref, got, strict=True):
             torch.testing.assert_close(g, torch.from_numpy(r), rtol=1e-12, atol=1e-12)
@@ -267,16 +317,16 @@ def _make_dpa2(
     )
 
 
-class TestDPA2UsesGraphLowerGates:
-    def test_disable_graph_lower(self) -> None:
+class TestDPA2NeighborhoodSelection:
+    def test_select_ranked_neighbors(self) -> None:
         descr = _make_dpa2()
-        assert descr.uses_graph_lower() is True
-        descr.disable_graph_lower()
-        assert descr.uses_graph_lower() is False
-        assert not DescrptDPA2.deserialize(descr.serialize()).uses_graph_lower()
+        assert descr.uses_full_neighbors() is True
+        descr.select_ranked_neighbors()
+        assert descr.uses_full_neighbors() is False
+        assert not DescrptDPA2.deserialize(descr.serialize()).uses_full_neighbors()
 
 
-class TestDPA2StaticGraph:
+class TestDPA2RankedGraph:
     @pytest.mark.parametrize(
         "repformer_nsel,box_size,nloc,seed",
         [(12, 6.0, 8, 21), (3, 3.0, 12, 22)],
@@ -284,7 +334,7 @@ class TestDPA2StaticGraph:
     def test_block_prefix(
         self, repformer_nsel: int, box_size: float, nloc: int, seed: int
     ) -> None:
-        """The static graph takes the same prefix as the Repformer sublist."""
+        """The ranked graph takes the same prefix as the Repformer sublist."""
         descr = _make_dpa2(
             repinit_nsel=200 if repformer_nsel == 3 else 32,
             repformer_nsel=repformer_nsel,
@@ -302,10 +352,8 @@ class TestDPA2StaticGraph:
         assert binds == (repformer_nsel == 3)
 
         dense = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
-        graph, local_types = graph_from_dense_quartet(
-            ext_coord, ext_atype, nlist, mapping
-        )
-        features = descr.call_graph(graph, local_types, static_nnei=nnei)
+        graph, local_types = _ranked_from_quartet(ext_coord, ext_atype, nlist, mapping)
+        features = descr.call_graph(graph, local_types)
         expected_occupied = full_sub[:, :, :ns] >= 0
         np.testing.assert_array_equal(dense[4] > 0, expected_occupied)
 
@@ -318,28 +366,45 @@ class TestDPA2StaticGraph:
             )
 
     def test_nonzero_mean_padding(self) -> None:
-        """Only the neighbor-list RepInit accumulates normalized vacant rows."""
+        """Ranked graphs retain normalized vacant rows, while full graphs omit them."""
         descr = _make_dpa2()
         assert descr.repinit.exclude_types == []
         coord, atype, box = _system(seed=41, nloc=8, box_size=6.0)
         ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
         assert (nlist == -1).any()
-        graph, local_types = graph_from_dense_quartet(
+        ranked_graph, local_types = _ranked_from_quartet(
             ext_coord, ext_atype, nlist, mapping
+        )
+        full_graph = build_neighbor_graph(
+            coord, atype, box, descr.get_rcut(), with_csr=True
         )
         for mean in (0.0, 0.3):
             descr.repinit.mean.fill(mean)
             dense = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
-            features = descr.call_graph(graph, local_types, static_nnei=nlist.shape[-1])
-            invariant = features.invariant.reshape(dense[0].shape)
-            assert np.all(np.isfinite(invariant))
-            assert np.all(np.isfinite(features.rot_mat))
+            ranked = descr.call_graph(ranked_graph, local_types)
+            full = descr.call_graph(full_graph, atype.ravel())
+            for features in (ranked, full):
+                assert np.all(np.isfinite(features.invariant))
+                assert np.all(np.isfinite(features.rot_mat))
+            np.testing.assert_allclose(
+                ranked.invariant.reshape(dense[0].shape),
+                dense[0],
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                ranked.rot_mat.reshape(dense[1].shape),
+                dense[1],
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            full_inv = full.invariant.reshape(dense[0].shape)
             if mean:
-                assert np.max(np.abs(invariant - dense[0])) > 1e-6
+                assert np.max(np.abs(full_inv - dense[0])) > 1e-6
             else:
-                np.testing.assert_allclose(invariant, dense[0], rtol=1e-12, atol=1e-12)
+                np.testing.assert_allclose(full_inv, dense[0], rtol=1e-12, atol=1e-12)
                 np.testing.assert_allclose(
-                    features.rot_mat.reshape(dense[1].shape),
+                    full.rot_mat.reshape(dense[1].shape),
                     dense[1],
                     rtol=1e-12,
                     atol=1e-12,
@@ -382,14 +447,14 @@ def test_three_body_outer_neighborhood(cutoff: float, width: int) -> None:
 def test_dense_roundtrip(three_body: bool, g1_dim: int) -> None:
     """RepInit contributes 24 channels and the optional three-body block adds 4."""
     descr = _make_dpa2(use_three_body=three_body, g1_dim=g1_dim)
-    assert descr.uses_graph_lower() is not three_body
-    restored = DescrptDPA2.deserialize(descr.serialize())
-    assert restored.uses_graph_lower() is not three_body
+    assert descr.uses_full_neighbors() is not three_body
     coord, atype, box = _system(seed=42 if three_body else 41, nloc=8, box_size=6.0)
     if three_body:
         coord[0, 1:3] = coord[0, 0] + [[0.5, 0.0, 0.0], [0.0, 0.6, 0.0]]
     ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
     expected = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
+    restored = DescrptDPA2.deserialize(copy.deepcopy(descr.serialize()))
+    assert restored.uses_full_neighbors() is not three_body
     actual = restored.call(ext_coord, ext_atype, nlist, mapping=mapping)
     nf, nloc = atype.shape
     width = descr.repformers.get_nsel()
@@ -413,6 +478,7 @@ def _make_energy_model(*, attention: bool = False) -> EnergyModel:
         ds.get_dim_out(),
         1,
         mixed_types=ds.mixed_types(),
+        seed=43,
     )
     return EnergyModel(ds, ft, type_map=["foo", "bar"])
 

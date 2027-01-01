@@ -14,6 +14,7 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.stats.cache import (
     load_required_items,
     save_items,
+    valid_moments,
 )
 from deepmd.files.paths import (
     DPPath,
@@ -102,17 +103,13 @@ def parameter_moments(
     cached = load_required_items(path, list(keys.values()))
     if cached is not None:
         for name, key in keys.items():
-            values = cached[key]
-            if (
-                values.shape == (widths[name], 3)
-                and np.isfinite(values).all()
-                and (values[:, ::2] >= 0).all()
-            ):
+            if valid_moments(cached[key], (widths[name],)):
                 continue
             if path.mode == "r":
                 raise ValueError(
                     f"Invalid {name} statistics at {path / key}. Expected "
-                    f"{widths[name]} finite rows of count, mean and centered square sum."
+                    f"{widths[name]} finite rows of count, mean and centered square "
+                    "sum, with an all-zero row for each unobserved component."
                 )
             break
         else:

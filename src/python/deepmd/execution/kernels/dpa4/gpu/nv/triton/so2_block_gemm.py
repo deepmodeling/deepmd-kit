@@ -4,7 +4,7 @@
 """Block-diagonal SO(2) contractions with strided operands.
 
 Each launch multiplies one diagonal block of the activation (F, E, K) and
-the weights (F, K, N). Output tiles of width 64 must lie inside one block.
+one weight block (F, K, N). Output tiles of width 64 must lie inside one block.
 Float32 dot products use IEEE precision.
 
 The backward pass computes gradients for the operands that require them.
@@ -48,30 +48,12 @@ _NUM_STAGES = 3
 # ======================================================================
 # Eager reference / fallback implementation
 # ======================================================================
-def block_diag_gemm_reference(
-    x_flat: Tensor, weight: Tensor, slices: list[tuple[int, int, int, int]]
-) -> Tensor:
-    """Eager ground truth: per-block ``bmm`` on the strided operands + concat.
-
-    Parameters
-    ----------
-    x_flat : Tensor
-        Activation with shape ``(F, E, K)``.
-    weight : Tensor
-        Block-diagonal weight presented as ``(F, K, N)`` (a strided view).
-    slices : list of (int, int, int, int)
-        The ``(in0, in1, out0, out1)`` diagonal blocks in m-major order.
-
-    Returns
-    -------
-    Tensor
-        Output with shape ``(F, E, N)``.
-    """
-    blocks = [
-        torch.bmm(x_flat[:, :, in0:in1], weight[:, in0:in1, out0:out1])
-        for in0, in1, out0, out1 in slices
-    ]
-    return torch.cat(blocks, dim=-1)
+def block_diag_gemm_reference(x_flat: Tensor, weights: list[Tensor]) -> Tensor:
+    """Contract each input band against the weight of its absolute order."""
+    inputs = x_flat.split([w.shape[1] for w in weights], dim=2)
+    return torch.cat(
+        [torch.bmm(x, w) for x, w in zip(inputs, weights, strict=True)], dim=2
+    )
 
 
 # ======================================================================
@@ -105,16 +87,7 @@ if TRITON_AVAILABLE:
         KLEN: tl.constexpr,
         NLEN: tl.constexpr,
     ):
-        """One diagonal block: ``C[:, :, n0:n0+NLEN] = X[:, :, k0:k0+KLEN] @ W``.
-
-        The strided operands (``x``, the permuted ``weight``, and the whole
-        output) are passed as full buffers with the block offsets ``k0 / n0``
-        applied inside the kernel; this keeps every access on the parent buffers
-        (no ``reinterpret_tensor`` slice, which Inductor would otherwise clone on
-        the strided focus-major layout). ``N`` is tiled at ``BN`` (a divisor of
-        ``NLEN``) so no column is padded; the ``KLEN`` contraction is statically
-        unrolled and pipelined.
-        """
+        """Read one strided weight block and write its columns of the shared output."""
         pid = tl.program_id(0)
         bid = tl.program_id(1).to(tl.int64)
         num_pid_n: tl.constexpr = NLEN // BN
@@ -122,15 +95,13 @@ if TRITON_AVAILABLE:
         pid_n = pid % num_pid_n
 
         offs_m = (pid_m * BM + tl.arange(0, BM)).to(tl.int64)
-        offs_n = (n0 + pid_n * BN + tl.arange(0, BN)).to(tl.int64)
+        offs_n = (pid_n * BN + tl.arange(0, BN)).to(tl.int64)
         offs_k = tl.arange(0, BK)
 
         a_ptrs = (
             a_ptr + bid * sab + (offs_m[:, None] * sae + (k0 + offs_k[None, :]) * sak)
         )
-        w_ptrs = (
-            w_ptr + bid * swb + ((k0 + offs_k[:, None]) * swk + offs_n[None, :] * swn)
-        )
+        w_ptrs = w_ptr + bid * swb + offs_k[:, None] * swk + offs_n[None, :] * swn
 
         acc = tl.zeros((BM, BN), dtype=tl.float32)
         m_mask = offs_m[:, None] < n_edge
@@ -141,13 +112,24 @@ if TRITON_AVAILABLE:
             a_ptrs += BK * sak
             w_ptrs += BK * swk
 
-        c_ptrs = c_ptr + bid * scb + (offs_m[:, None] * sce + offs_n[None, :] * scn)
+        c_ptrs = (
+            c_ptr + bid * scb + (offs_m[:, None] * sce + (n0 + offs_n[None, :]) * scn)
+        )
         tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=m_mask)
 
 
-def _launch_forward(
-    x_flat: Tensor, weight: Tensor, slices: list[tuple[int, int, int, int]], n_out: int
-) -> Tensor:
+def _forward_impl(x_flat: Tensor, weights: list[Tensor]) -> Tensor:
+    if not supports_tensor(x_flat) or not all(
+        w.device == x_flat.device
+        and w.dtype is x_flat.dtype
+        and w.shape[1] > 0
+        and w.shape[1] % _BK == 0
+        and w.shape[2] > 0
+        and w.shape[2] % _BN == 0
+        for w in weights
+    ):
+        return block_diag_gemm_reference(x_flat, weights)
+    n_out = sum(w.shape[2] for w in weights)
     n_focus, n_edge, _ = x_flat.shape
     out = torch.empty(
         (n_focus, n_edge, n_out), dtype=x_flat.dtype, device=x_flat.device
@@ -155,8 +137,9 @@ def _launch_forward(
     if has_no_edges(n_edge):
         return out
     m_tiles = triton.cdiv(n_edge, _BM)
-    for in0, in1, out0, out1 in slices:
-        klen, nlen = in1 - in0, out1 - out0
+    in0 = out0 = 0
+    for weight in weights:
+        klen, nlen = weight.shape[1:]
         wrap_triton(_block_gemm_fwd_kernel)[(m_tiles * (nlen // _BN), n_focus)](
             x_flat,
             weight,
@@ -181,46 +164,22 @@ def _launch_forward(
             num_warps=_NUM_WARPS,
             num_stages=_NUM_STAGES,
         )
+        in0 += klen
+        out0 += nlen
     return out
 
 
-def _unflatten_slices(slices_flat: list[int]) -> list[tuple[int, int, int, int]]:
-    """Rebuild ``(in0, in1, out0, out1)`` blocks from the flat ``list[int]``.
-
-    ``triton_op`` schema inference accepts ``list[int]`` but not
-    ``list[list[int]]``, so the block table is carried as groups of four.
-    """
-    return [
-        (slices_flat[i], slices_flat[i + 1], slices_flat[i + 2], slices_flat[i + 3])
-        for i in range(0, len(slices_flat), 4)
-    ]
-
-
-def _forward_impl(x_flat: Tensor, weight: Tensor, slices_flat: list[int]) -> Tensor:
-    slices = _unflatten_slices(slices_flat)
-    if not supports_tensor(x_flat):
-        return block_diag_gemm_reference(x_flat, weight, slices)
-    n_out = max(out1 for _, _, _, out1 in slices)
-    return _launch_forward(x_flat, weight, slices, n_out)
-
-
-def _backward_impl(grad_out: Tensor, weight: Tensor, slices_flat: list[int]) -> Tensor:
+def _backward_impl(grad_out: Tensor, weights: list[Tensor]) -> Tensor:
     """The diagonal blocks cover the entire input axis without overlap."""
-    slices = _unflatten_slices(slices_flat)
-    n_focus, n_edge = grad_out.shape[0], grad_out.shape[1]
-    k_total = weight.shape[1]
-    grad_x = grad_out.new_empty(n_focus, n_edge, k_total)
-    for in0, in1, out0, out1 in slices:
-        grad_x[:, :, in0:in1] = torch.bmm(
-            grad_out[:, :, out0:out1],
-            weight[:, in0:in1, out0:out1].transpose(1, 2),
-        )
+    grad_x = grad_out.new_empty(*grad_out.shape[:2], sum(w.shape[1] for w in weights))
+    in0 = out0 = 0
+    for weight in weights:
+        in1, out1 = in0 + weight.shape[1], out0 + weight.shape[2]
+        grad_x[:, :, in0:in1] = torch.bmm(grad_out[:, :, out0:out1], weight.mT)
+        in0, out0 = in1, out1
     return grad_x
 
 
-# ======================================================================
-# Functional triton_op + fake + autograd registration
-# ======================================================================
 _bd_gemm_op = torch.library.triton_op(
     "sezm_triton::so2_block_diag_gemm", mutates_args=()
 )(_forward_impl)
@@ -231,125 +190,56 @@ _bd_gemm_bwd_op = torch.library.triton_op(
 
 
 @_bd_gemm_op.register_fake
-def _(x_flat, weight, slices_flat):
-    n_out = max(slices_flat[3::4])
-    return x_flat.new_empty((x_flat.shape[0], x_flat.shape[1], n_out))
+def _(x_flat, weights):
+    return x_flat.new_empty(*x_flat.shape[:2], sum(w.shape[2] for w in weights))
 
 
 @_bd_gemm_bwd_op.register_fake
-def _(grad_out, weight, slices_flat):
-    k_total = max(slices_flat[1::4])
-    return grad_out.new_empty((grad_out.shape[0], grad_out.shape[1], k_total))
+def _(grad_out, weights):
+    return grad_out.new_empty(*grad_out.shape[:2], sum(w.shape[1] for w in weights))
 
 
-def block_diag_weight_grad(
-    x_flat: Tensor, grad_out: Tensor, slices_flat: list[int]
-) -> Tensor:
-    """Contract the activation against the output cotangent, block by block.
-
-    The weight gradient of the block-diagonal GEMM is the outer product
-    ``x^T g`` restricted to the diagonal blocks; the structural zeros off the
-    blocks stay zero. Each block is a single cuBLAS ``bmm`` over the edge axis,
-    a reduction over ``E`` rows.
-
-    The blocks tile the input axis contiguously, so the assembled gradient is a
-    concatenation of zero-padded row bands rather than an in-place scatter, which
-    keeps the whole expression differentiable for the third-order path that the
-    backward's own autograd formula relies on.
-
-    Parameters
-    ----------
-    x_flat : Tensor
-        Activation with shape ``(F, E, K)``.
-    grad_out : Tensor
-        Output cotangent with shape ``(F, E, N)``.
-    slices_flat : list[int]
-        Diagonal blocks as flattened ``(in0, in1, out0, out1)`` groups.
-
-    Returns
-    -------
-    Tensor
-        Weight gradient with shape ``(F, K, N)``.
-    """
-    slices = _unflatten_slices(slices_flat)
-    n_out = max(out1 for _, _, _, out1 in slices)
-    bands = []
-    for in0, in1, out0, out1 in slices:
-        block = torch.bmm(
-            x_flat[:, :, in0:in1].transpose(1, 2), grad_out[:, :, out0:out1]
-        )  # (F, in1 - in0, out1 - out0)
-        bands.append(
-            torch.cat(
-                [
-                    block.new_zeros(block.shape[0], block.shape[1], out0),
-                    block,
-                    block.new_zeros(block.shape[0], block.shape[1], n_out - out1),
-                ],
-                dim=2,
-            )
-        )
-    return torch.cat(bands, dim=1)
+def _weight_grads(
+    x: Tensor, grad_out: Tensor, weights: list[Tensor], needs: list[bool]
+) -> list[Tensor | None]:
+    """Reduce each order over edges without materializing off-diagonal entries."""
+    if not any(needs):
+        return [None] * len(weights)
+    inputs = x.split([w.shape[1] for w in weights], dim=2)
+    outputs = grad_out.split([w.shape[2] for w in weights], dim=2)
+    return [
+        torch.bmm(a.mT, g) if trainable else None
+        for a, g, trainable in zip(inputs, outputs, needs, strict=True)
+    ]
 
 
-def _bd_gemm_setup_context(ctx, inputs, output):
-    x_flat, weight, slices_flat = inputs
-    ctx.save_for_backward(x_flat, weight)
-    ctx.slices_flat = slices_flat
+def _setup_context(ctx, inputs, output):
+    activation, weights = inputs
+    ctx.save_for_backward(activation, *weights)
 
 
 def _bd_gemm_backward(ctx, grad_out):
-    x_flat, weight = ctx.saved_tensors
-    needs_x, needs_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-    grad_x = _bd_gemm_bwd_op(grad_out, weight, ctx.slices_flat) if needs_x else None
-    grad_weight = (
-        block_diag_weight_grad(x_flat, grad_out, ctx.slices_flat)
-        if needs_weight
-        else None
-    )
-    # ``slices_flat`` is a static block table.
-    return grad_x, grad_weight, None
-
-
-def _bd_gemm_bwd_setup_context(ctx, inputs, output):
-    grad_out, weight, slices_flat = inputs
-    ctx.save_for_backward(grad_out, weight)
-    ctx.slices_flat = slices_flat
+    x_flat, *weights = ctx.saved_tensors
+    needs_x, needs_weights = ctx.needs_input_grad
+    grad_x = _bd_gemm_bwd_op(grad_out, weights) if needs_x else None
+    return grad_x, _weight_grads(x_flat, grad_out, weights, needs_weights)
 
 
 def _bd_gemm_bwd_backward(ctx, grad_grad_x):
-    """Second order of the GEMM, bilinear in ``(x_flat, weight)``.
-
-    The activation-gradient operator computes
-    ``B_x(g, W)``, so the second order carries a single incoming cotangent and
-    the bilinear identity reduces to one forward and one weight contraction.
-    """
-    grad_out, weight = ctx.saved_tensors
-    if grad_grad_x is None:
-        return None, None, None
-    grad_grad_out = (
-        _bd_gemm_op(grad_grad_x, weight, ctx.slices_flat)
-        if ctx.needs_input_grad[0]
-        else None
-    )
-    grad_weight = (
-        block_diag_weight_grad(grad_grad_x, grad_out, ctx.slices_flat)
-        if ctx.needs_input_grad[1]
-        else None
-    )
-    return grad_grad_out, grad_weight, None
+    """The adjoint of the activation gradient applies the original block map."""
+    grad_out, *weights = ctx.saved_tensors
+    needs_grad_out, needs_weights = ctx.needs_input_grad
+    grad_grad_out = _bd_gemm_op(grad_grad_x, weights) if needs_grad_out else None
+    return grad_grad_out, _weight_grads(grad_grad_x, grad_out, weights, needs_weights)
 
 
-_bd_gemm_op.register_autograd(_bd_gemm_backward, setup_context=_bd_gemm_setup_context)
-_bd_gemm_bwd_op.register_autograd(
-    _bd_gemm_bwd_backward, setup_context=_bd_gemm_bwd_setup_context
-)
+_bd_gemm_op.register_autograd(_bd_gemm_backward, setup_context=_setup_context)
+_bd_gemm_bwd_op.register_autograd(_bd_gemm_bwd_backward, setup_context=_setup_context)
 
-# Under AMP the activation arrives in bfloat16 while the weight is still a
-# float32 parameter, a mix the kernel cannot consume. The autocast rule casts
-# every floating-point input to the training dtype exactly as the built-in
-# matmuls do, and because the cast is recorded by autograd the parameter still
-# accumulates a float32 gradient. It is inert outside an autocast region, so the
-# inference and float32 paths are unaffected.
+# Under CUDA bfloat16 autocast, cast every floating-point input to bfloat16
+# so the kernel does not mix bfloat16 activations with float32 weights. CUDA
+# float16 autocast is gated out by callers because register_autocast pins
+# bfloat16 regardless of the active autocast dtype.
 _bd_gemm_op.register_autocast("cuda", torch.bfloat16)
 
 
@@ -367,31 +257,20 @@ def slices_supported(slices: list[tuple[int, int, int, int]]) -> bool:
     )
 
 
-def block_diag_gemm(
-    x_flat: Tensor,
-    weight: Tensor,
-    slices: list[tuple[int, int, int, int]],
-) -> Tensor:
-    """Apply the ``BN=64`` block-diagonal GEMM ``(F, E, K) -> (F, E, N)``.
-
-    Computes the same result as :func:`block_diag_gemm_reference` while avoiding
-    both the block concatenation and any contiguity copy of the strided weight:
-    one Triton launch per diagonal block streams only that block's contraction
-    range from the strided operands, with the output ``N`` axis tiled at 64.
+def block_diag_gemm(x_flat: Tensor, weights: list[Tensor]) -> Tensor:
+    """Contract independent SO(2) orders into one focus-major activation.
 
     Parameters
     ----------
     x_flat : Tensor
-        Activation with shape ``(F, E, K)``.
-    weight : Tensor
-        Block-diagonal weight presented as ``(F, K, N)`` (may be strided).
-    slices : list of (int, int, int, int)
-        The ``(in0, in1, out0, out1)`` diagonal blocks in m-major order.
+        Activation with shape (F, E, sum(K)).
+    weights : list[Tensor]
+        Strided blocks in increasing absolute order, each with shape (F, K, N).
+        Block sizes must satisfy :func:`slices_supported`.
 
     Returns
     -------
     Tensor
-        Output with shape ``(F, E, N)``.
+        Output with shape (F, E, sum(N)).
     """
-    slices_flat = [int(v) for s in slices for v in s]
-    return _bd_gemm_op(x_flat, weight, slices_flat)
+    return _bd_gemm_op(x_flat, weights)

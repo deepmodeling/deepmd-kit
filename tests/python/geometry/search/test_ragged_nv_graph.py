@@ -33,6 +33,9 @@ from deepmd.execution.neighbor.nvalchemi.ragged import (
 from deepmd.execution.neighbor.nvalchemi.runtime import (
     is_nv_available,
 )
+from deepmd.execution.neighbor.nvalchemi.search import (
+    NV_NONPERIODIC_CELL_LIST_THRESHOLD,
+)
 from deepmd.execution.runtime.device import (
     is_nvidia,
 )
@@ -376,16 +379,28 @@ def test_compact_nv_preserves_images_and_empty_frame_offsets() -> None:
 
 @_REQUIRES_CUDA_OPS
 @_REQUIRES_CUDA_NV
-@pytest.mark.parametrize("nodes", [1050, 4096])
-def test_mixed_cutoff_rounding(nodes: int) -> None:
+@pytest.mark.parametrize("cell_list", [False, True])
+def test_mixed_cutoff_rounding(cell_list: bool) -> None:
     """Keep the FP32 cutoff convention of each NV search at a rounding tie."""
+    nodes = NV_NONPERIODIC_CELL_LIST_THRESHOLD - int(not cell_list)
     n_node = torch.tensor([nodes, 1], device="cuda")
     atype = torch.zeros(nodes + 1, device="cuda", dtype=torch.long)
     coord = torch.zeros((nodes + 1, 3), dtype=torch.float32, device="cuda")
     coord[:, 0] = torch.arange(nodes + 1, device="cuda") * 5
     coord[1, 0] = 2.6
     expected = _build_nv_reference(coord, atype, n_node, None, 2.6)
-    actual = build_ragged_neighbor_graph("nv", coord, atype, n_node, None, 2.6, None)
+    ops = torch.ops.deepmd
+    with patch.object(
+        ops, "ragged_nv_fill_native", wraps=ops.ragged_nv_fill_native
+    ) as fill:
+        actual = build_ragged_neighbor_graph(
+            "nv", coord, atype, n_node, None, 2.6, None
+        )
+    fill.assert_called_once()
+    # The rounded FP32 distance squared is below float32(2.6**2), but
+    # equals float32(2.6)**2 and therefore fails the cell list's strict test.
+    edges = actual.edge_index[:, actual.edge_mask].T.tolist()
+    assert sorted(edges) == ([] if cell_list else [[0, 1], [1, 0]])
     _assert_edge_multiset_close(actual, expected, atol=0, rtol=0)
 
 

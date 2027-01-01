@@ -15,12 +15,14 @@ from typing import (
 
 import numpy as np
 
+from deepmd.dpmodel.atomic_model.geometry import (
+    BoundedGeometry,
+)
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExclusions,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
-    pack_molecules,
 )
 from deepmd.dpmodel.neighbor.graph.ase_builder import (
     ase_image_edges,
@@ -43,7 +45,6 @@ from deepmd.execution.neighbor.graph_builder import (
     resolve_graph_builder,
 )
 from deepmd.execution.neighbor.ranked import (
-    build_ranked_graph,
     make_neighbor_list,
     validate_nlist_backend,
 )
@@ -220,6 +221,23 @@ class NeighborSearch:
             )
         )
 
+    @cached_property
+    def _bounded_geometry(self) -> BoundedGeometry:
+        """Read bounded neighborhood facts directly from deployment metadata."""
+        meta = self.metadata
+        return BoundedGeometry(
+            rcut=self._rcut,
+            sel=tuple(int(n) for n in meta["sel"]),
+            mixed_types=bool(meta["mixed_types"]),
+            pair_excl=self.pair_excl,
+            sort_neighbors=self._sort_neighbors,
+            complete_frames=bool(meta.get("graph_reads_coord")),
+            has_local_edges="graph_selection_limit" in meta,
+            min_frame_size=int(meta.get("min_frame_size", 0)),
+            max_frame_size=meta.get("max_frame_size"),
+            query_type=self._ntypes - 1 if meta.get("has_grid") else None,
+        )
+
     def bounded_batch(
         self,
         coords: np.ndarray,
@@ -235,7 +253,8 @@ class NeighborSearch:
         nframes, natoms = coords.shape[:2]
         atom_types = frame_types(np.asarray(atom_types, dtype=np.int64), nframes)
         types = host_tensor(atom_types, device=self.device)
-        molecular = self.metadata.get("graph_reads_coord")
+        spec = self._bounded_geometry
+        molecular = spec.complete_frames
         external = self.neighbor_list is not None
         wrap_centers = self.metadata.get("virtual_site_wrap", False)
         if positions is None and (molecular or not external):
@@ -245,48 +264,8 @@ class NeighborSearch:
             if molecular or not external or wrap_centers
             else None
         )
-        if grid is not None:
-            dtype = self.ranked_coord_dtype
-            return build_bounded_batch(
-                positions.to(dtype),
-                types,
-                box.to(dtype) if box is not None else None,
-                self._rcut,
-                self.metadata["graph_selection_limit"],
-                grid=host_tensor(grid, device=self.device, dtype=dtype),
-                query_type=self._ntypes - 1,
-                pair_excl=self.pair_excl,
-                edge_dtype=self._ranked_edge_dtype,
-            )
-        radius = self._rcut
-        molecules = None
-        if molecular:
-            molecules = BatchGraph(
-                *pack_molecules(
-                    positions.to(self.ranked_coord_dtype),
-                    types,
-                    box,
-                    min_frame_size=self.metadata["min_frame_size"],
-                    max_frame_size=self.metadata["max_frame_size"],
-                )
-            )
-            if "graph_selection_limit" not in self.metadata:
-                return molecules
-            # A local term in a molecular composition uses the same real
-            # atoms. A zero cell marks the absence of periodic images.
-            cells = box = None
-            if self._nlist_builder is not None:
-                # A molecular cutoff can be nominal. The next whole angstrom
-                # above every frame diagonal covers all real pairs even with
-                # strict search cutoffs, without oversized spatial stencils.
-                points = np.asarray(coords, dtype=np.float64)
-                real = atom_types[:, :, None] >= 0
-                lo = points.min(axis=1, where=real, initial=np.inf)
-                hi = points.max(axis=1, where=real, initial=-np.inf)
-                diameter = np.linalg.norm(hi - lo, axis=1).max(initial=0.0)
-                radius = min(radius, float(np.floor(diameter) + 1))
         candidates = None
-        if external:
+        if external and not molecular:
             candidates = self._ase_edges(coords, cells, atom_types, spins)
             positions = candidates.centers.reshape(nframes, natoms, 3)
         if self.metadata.get("spin_scheme") == "deepspin":
@@ -294,6 +273,7 @@ class NeighborSearch:
                 build_site_graph,
             )
 
+            assert positions is not None
             return build_site_graph(
                 positions,
                 types,
@@ -308,22 +288,45 @@ class NeighborSearch:
                 edge_dtype=self._ranked_edge_dtype,
                 candidates=candidates,
             )
-        graph = build_ranked_graph(
+
+        assert positions is not None
+
+        def prepare_local() -> tuple[torch.Tensor, float, Any]:
+            local_positions = positions
+            radius = self._rcut
+            if external:
+                edges = self._ase_edges(coords, None, atom_types, spins)
+                return edges.centers.reshape(nframes, natoms, 3), radius, edges
+            if self._nlist_builder is not None:
+                # A molecular cutoff can be nominal. The next whole angstrom
+                # above every frame diagonal covers all real pairs even with
+                # strict search cutoffs, without oversized spatial stencils.
+                points = np.asarray(coords, dtype=np.float64)
+                real = atom_types[:, :, None] >= 0
+                lo = points.min(axis=1, where=real, initial=np.inf)
+                hi = points.max(axis=1, where=real, initial=-np.inf)
+                diameter = np.linalg.norm(hi - lo, axis=1).max(initial=0.0)
+                radius = min(radius, float(np.floor(diameter) + 1))
+            return local_positions, radius, self._nlist_builder
+
+        grid_tensor = (
+            host_tensor(grid, device=self.device, dtype=self.ranked_coord_dtype)
+            if grid is not None
+            else None
+        )
+        return build_bounded_batch(
+            spec,
             positions,
             types,
             box,
-            radius,
-            self.metadata["sel"],
-            mixed_types=self.metadata["mixed_types"],
-            pair_excl=self.pair_excl,
-            edge_dtype=self._ranked_edge_dtype,
             coord_dtype=self.ranked_coord_dtype,
+            edge_dtype=self._ranked_edge_dtype,
+            grid=grid_tensor,
+            method="dense",
             neighbor_list=candidates if candidates is not None else self._nlist_builder,
-            sort_neighbors=self._sort_neighbors,
+            prepare_local=prepare_local if molecular else None,
+            identity_index=False,
         )
-        if molecules is None:
-            return BatchGraph(graph, types.reshape(-1), None)
-        return molecules.bind_molecular_edges(graph, types)
 
     def full_graph(
         self,
@@ -464,7 +467,8 @@ class NeighborSearch:
     def _ranked_edge_dtype(self) -> torch.dtype | None:
         """Mixed consumers subtract original images in each child's precision."""
         if (
-            self.metadata["graph_reads_sources"]
+            self._bounded_geometry.has_local_edges
+            and self.metadata["graph_reads_sources"]
             and self.edge_dtype == self.ranked_coord_dtype
         ):
             return None

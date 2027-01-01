@@ -8,6 +8,7 @@ from __future__ import (
 import copy
 from typing import (
     TYPE_CHECKING,
+    Any,
 )
 
 import numpy as np
@@ -19,6 +20,14 @@ from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
 from deepmd.execution.descriptors.dpa4 import DescrptDPA4 as ExportDescriptor
+from deepmd.execution.kernels.dispatch import (
+    triton_available,
+)
+from deepmd.execution.kernels.dpa4.gpu.nv.cuda import (
+    so2_conv,
+    so2_conv_train,
+    wigner_runs,
+)
 from deepmd.execution.runtime import (
     env,
 )
@@ -449,10 +458,6 @@ def _assert_compiled_cutoff_model(rcut: list[float], *, fused: bool = False) -> 
             )
     model = get_model(config).to(env.DEVICE).train()
     model.load_state_dict(reference.state_dict())
-    if fused:
-        for block in model.get_descriptor().blocks:
-            assert block.so2_conv._cuda_value_train is not None
-            assert block.so2_conv._segment_softmax_fn is not None
     compiled = ModelExecutor(model)
     cases = [([1.0], 1), ([1.3] * 2, 1), ([4.0] * 3, 1)]
     compact_edge_counts = []
@@ -513,12 +518,47 @@ requires_nvidia = pytest.mark.skipif(
 )
 
 
+def _require_kernels(path: str, training: bool) -> None:
+    if "triton" in path and not triton_available(env.DEVICE):
+        pytest.skip("Requires Triton on the selected device")
+    if "cuda" in path:
+        if training and not so2_conv_train.op_available():
+            pytest.skip("Requires the CUDA SO(2) value training operators")
+        if not training and not (
+            so2_conv.op_available() and wigner_runs.op_available()
+        ):
+            pytest.skip("Requires CUDA convolution and Wigner runs operators")
+
+
 @requires_nvidia
 def test_compiled_large_cutoff_axis(monkeypatch: pytest.MonkeyPatch) -> None:
     """A compact training graph grows past the int16 sorting boundary."""
+    from deepmd.execution.programs import (
+        inductor,
+    )
+
+    _require_kernels("cuda-triton", training=True)
     monkeypatch.setenv("DP_CUDA_TRAIN", "1")
     monkeypatch.setenv("DP_TRITON_TRAIN", "1")
+    compile_lower = inductor.compile_inductor
+    batch_sizes = []
+
+    def compile_fused(graph: torch.fx.GraphModule, **options: Any) -> Callable:
+        targets = [node.target for node in graph.graph.nodes]
+        assert targets.count(torch.ops.deepmd.sezm_so2_value_fwd.default) == 2
+        assert targets.count(torch.ops.sezm_triton.segment_softmax.default) == 2
+        compiled = compile_lower(graph, **options)
+
+        def run(*inputs: torch.Tensor | None) -> dict[str, torch.Tensor]:
+            result = compiled(*inputs)
+            batch_sizes.append(result["energy"].shape[0])
+            return result
+
+        return run
+
+    monkeypatch.setattr(inductor, "compile_inductor", compile_fused)
     _assert_compiled_cutoff_model([4.0, 2.5], fused=True)
+    assert batch_sizes[-1] == 6000
 
 
 @requires_nvidia
@@ -543,6 +583,7 @@ def test_compact_fused_paths(
     rcut: float | list[float],
 ) -> None:
     """Actual accelerated dispatch preserves compact-edge force derivatives."""
+    _require_kernels(path, training)
     config = descriptor_config(rcut)
     config.update(precision="float32", channels=32, focus_dim=32)
     data = sensitive_data(config, jitter_seed=41)

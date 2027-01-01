@@ -17,7 +17,7 @@ from torch import (
 from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
     GatedActivation,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+from deepmd.dpmodel.descriptor.dpa4_nn.indexing import (
     compact_degree_kernel_size,
 )
 from deepmd.dpmodel.nn.network import (

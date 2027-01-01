@@ -12,13 +12,13 @@ from deepmd.execution.runtime import (
 from deepmd.execution.runtime.batch_size import (
     AutoBatchSize,
 )
-from deepmd.execution.runtime.env import (
-    GLOBAL_PT_FLOAT_PRECISION,
+from deepmd.execution.runtime.tensor import (
+    host_tensor,
 )
 
 
 class NeighborStat(NeighborStatDP):
-    """Run periodic neighbor statistics on ``env.DEVICE`` with adaptive batching."""
+    """Run neighbor statistics on ``env.DEVICE`` with adaptive batching."""
 
     def __init__(
         self,
@@ -46,17 +46,13 @@ class NeighborStat(NeighborStatDP):
         cell: np.ndarray | None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Execute the operation on env.DEVICE."""
+        # Lattice reduction and periodic wrapping require float64 geometry to
+        # avoid catastrophic cancellation under DP_INTERFACE_PREC=low.
         minrr2, max_nnei = self.op(
-            torch.from_numpy(np.ascontiguousarray(coord)).to(
-                device=env.DEVICE, dtype=GLOBAL_PT_FLOAT_PRECISION
-            ),
-            torch.from_numpy(np.ascontiguousarray(atype)).to(
-                device=env.DEVICE, dtype=torch.long
-            ),
+            host_tensor(coord, dtype=torch.float64, device=env.DEVICE),
+            host_tensor(atype, dtype=torch.long, device=env.DEVICE),
             (
-                torch.from_numpy(np.ascontiguousarray(cell)).to(
-                    device=env.DEVICE, dtype=GLOBAL_PT_FLOAT_PRECISION
-                )
+                host_tensor(cell, dtype=torch.float64, device=env.DEVICE)
                 if cell is not None
                 else None
             ),

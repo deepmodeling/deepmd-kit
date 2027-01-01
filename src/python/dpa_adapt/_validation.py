@@ -14,8 +14,24 @@ STRATEGIES = ("frozen_sklearn", "frozen_head", "finetune", "mft")
 REGRESSORS = ("rf", "linear", "ridge", "mlp")
 POOLING_METHODS = ("mean", "sum", "mean+std", "mean+std+max+min")
 _STRUCTURE_FIELDS = frozenset(
-    {"coord", "box", "type_map", "real_atom_types", "stru_id"}
+    {
+        "coord",
+        "box",
+        "type_map",
+        "real_atom_types",
+        "stru_id",
+        "orig",
+        "atom_types",
+        "atom_names",
+        "atom_numbs",
+        "coords",
+        "cells",
+        "real_atom_names",
+        "nopbc",
+    }
 )
+_CONDITION_FIELDS = frozenset({"fparam", "aparam", "charge_spin", "spin", "spins"})
+_RESERVED_LABEL_FIELDS = _STRUCTURE_FIELDS | _CONDITION_FIELDS
 
 
 def validate_pooling(pooling: str) -> None:
@@ -57,24 +73,45 @@ def validate_property(property_name: str | None, task_dim: int) -> None:
             "property_name must be a valid Python identifier "
             f"(no spaces or slashes), got {property_name!r}."
         )
+    if property_name.casefold() in _RESERVED_LABEL_FIELDS:
+        raise ValueError(
+            f"property_name {property_name!r} conflicts with a reserved "
+            "structure or model condition column."
+        )
     if not isinstance(task_dim, int) or isinstance(task_dim, bool) or task_dim < 1:
         raise ValueError(f"task_dim must be an int >= 1, got {task_dim!r}.")
 
 
 def label_name(name: str) -> str:
-    """Require one file stem distinct from geometry, types and source row IDs."""
+    """Require one file stem distinct from geometry, types, conditions and source row IDs."""
     if (
         not isinstance(name, str)
         or not name.strip()
         or name in {".", ".."}
-        or name.endswith(".npy")
+        or name.casefold().endswith(".npy")
         or PureWindowsPath(name).name != name
-        or name.casefold() in _STRUCTURE_FIELDS
+        or name.casefold() in _RESERVED_LABEL_FIELDS
     ):
         raise ValueError(
-            f"Expected a non-structural label name without .npy, got {name!r}."
+            f"Expected a non-structural, non-condition label name without .npy, got {name!r}."
         )
     return name
+
+
+def check_target_conditions(
+    target_key: str | list[str] | None,
+    selected_conditions: frozenset[str] | set[str],
+) -> None:
+    """Reject targets that also serve as selected model or regressor conditions."""
+    if target_key is None or not selected_conditions:
+        return
+    keys = [target_key] if isinstance(target_key, str) else target_key
+    selected = {name.casefold() for name in selected_conditions}
+    for key in keys:
+        if isinstance(key, str) and key.casefold() in selected:
+            raise ValueError(
+                f"Target {key!r} cannot also serve as a selected model condition."
+            )
 
 
 def label_key(head: str | dict) -> str:

@@ -5,8 +5,14 @@ from __future__ import (
     annotations,
 )
 
+from collections.abc import (
+    Mapping,
+)
 from copy import (
     deepcopy,
+)
+from dataclasses import (
+    dataclass,
 )
 from typing import (
     Any,
@@ -35,8 +41,15 @@ class SharedReference(NamedTuple):
 
     task: str
     field: str
-    index: int | None
-    level: int
+    index: int | None = None
+    level: int = 0
+
+    @property
+    def shared_type(self) -> str:
+        """Encode the component field and optional hybrid slot for checkpoints."""
+        if self.index is None:
+            return self.field
+        return f"{self.field}_hybrid_{self.index}"
 
     def recorded_value(self, tasks: dict[str, Any]) -> Any:
         """Read the corresponding component of an expanded task record."""
@@ -53,10 +66,54 @@ class SharedReference(NamedTuple):
 
     def link(self) -> dict[str, Any]:
         """Encode the component location and sharing level for the model state."""
-        kind = self.field
-        if self.index is not None:
-            kind += f"_hybrid_{self.index}"
-        return {"model_key": self.task, "shared_type": kind, "shared_level": self.level}
+        return {
+            "model_key": self.task,
+            "shared_type": self.shared_type,
+            "shared_level": self.level,
+        }
+
+    @classmethod
+    def from_link(cls, link: Mapping[str, Any]) -> SharedReference:
+        """Decode one serialized sharing link into a structured reference."""
+        if not isinstance(link, Mapping):
+            raise ValueError(f"Expected a sharing link mapping, got {link!r}.")
+        task = link.get("model_key")
+        shared_type = link.get("shared_type")
+        if not isinstance(task, str) or not task:
+            raise ValueError(f"Invalid sharing link model_key {task!r}.")
+        if not isinstance(shared_type, str):
+            raise ValueError(f"Invalid sharing link shared_type {shared_type!r}.")
+        field, index = parse_shared_type(shared_type)
+        level = link.get("shared_level")
+        if isinstance(level, str) and level.isdecimal():
+            level = int(level)
+        if isinstance(level, bool) or not isinstance(level, int) or level < 0:
+            raise ValueError(f"Invalid sharing level {level!r} for task {task!r}.")
+        return cls(task, field, index, level)
+
+
+@dataclass(frozen=True)
+class SharedGroup:
+    """Two or more uses of a single component, in checkpoint order."""
+
+    links: tuple[SharedReference, ...]
+
+    def __post_init__(self) -> None:
+        if len(self.links) < 2 or len({ref.field for ref in self.links}) != 1:
+            raise ValueError("A shared group requires multiple uses of one component.")
+
+    @classmethod
+    def from_checkpoint(cls, record: Mapping[str, Any]) -> SharedGroup:
+        """Restore order and hybrid positions from the saved component names."""
+        if not isinstance(record, Mapping) or not isinstance(
+            record.get("links"), (list, tuple)
+        ):
+            raise ValueError(f"Invalid shared group record {record!r}.")
+        return cls(tuple(SharedReference.from_link(link) for link in record["links"]))
+
+    def to_checkpoint(self, component_type: str) -> dict[str, Any]:
+        """Record the bound implementation and the original order of references."""
+        return {"type": component_type, "links": [ref.link() for ref in self.links]}
 
 
 def shared_references(
@@ -96,6 +153,7 @@ def shared_references(
                 field == "descriptor"
                 and isinstance(value, dict)
                 and value.get("type") == "hybrid"
+                and isinstance(value.get("list"), list)
             ):
                 for index, item in enumerate(value["list"]):
                     if isinstance(item, str):
@@ -128,41 +186,38 @@ def validate_tasks(branches: Any) -> None:
             raise ValueError(f"model.model_dict.{task} must be a mapping.")
 
 
-def cascade_top_level_defaults(model_config: dict[str, Any]) -> None:
-    """Give each branch its own settings before resolving shared references."""
+def task_models(model_config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Resolve defaults into independent branches, including YAML aliases."""
     branches = model_config["model_dict"]
     validate_tasks(branches)
     defaults = {
-        key: model_config.pop(key)
-        for key in tuple(model_config)
+        key: value
+        for key, value in model_config.items()
         if key not in ("model_dict", "shared_dict")
     }
-    # YAML aliases can point several tasks at one mapping. Resolving one
-    # task's references must leave the other tasks' names available.
-    for task, branch in branches.items():
-        branches[task] = deepcopy(defaults | branch)
+    return {task: deepcopy(defaults | branch) for task, branch in branches.items()}
 
 
 def preprocess_shared_params(
     model_config: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Expand ``shared_dict`` references and generate runtime sharing links.
+) -> tuple[dict[str, Any], dict[str, SharedGroup]]:
+    """Expand ``shared_dict`` references and build structured sharing groups.
 
     Parameters
     ----------
     model_config : dict[str, Any]
         Multi-task model configuration containing ``model_dict`` and an optional
-        ``shared_dict``. String references to shared components and settings
-        are replaced in-place by their configurations. Top-level defaults
+        ``shared_dict``. The input is left unchanged. Top-level defaults
         apply to every branch without an explicit value.
 
     Returns
     -------
     model_config : dict[str, Any]
-        The input configuration with shared references expanded.
-    shared_links : dict[str, Any]
+        An expanded copy of the input configuration.
+    shared_links : dict[str, SharedGroup]
         Each referenced component of ``shared_dict`` maps to its ordered
-        task links. Its implementation is selected when building the model.
+        ``SharedReference`` group. Its implementation is selected when
+        building the model.
 
     Raises
     ------
@@ -180,10 +235,9 @@ def preprocess_shared_params(
         BaseFitting,
     )
 
-    cascade_top_level_defaults(model_config)
-    branches = model_config["model_dict"]
+    branches = task_models(model_config)
     shared_dict = model_config.get("shared_dict", {})
-    shared_links: dict[str, Any] = {}
+    shared_links: dict[str, SharedGroup] = {}
 
     for name, references in shared_references(branches).items():
         field = references[0].field
@@ -230,10 +284,12 @@ def preprocess_shared_params(
                     f"Task {ref.task!r} cannot share {field} {name!r} at level "
                     f"{ref.level}. Supported levels are {levels}."
                 )
-        # Spin models provide more general type embeddings and precede other
-        # branches when selecting the base for parameter sharing.
+        if len(references) == 1:
+            continue
+        # Checkpoint links record spin tasks first. Runtime binding selects
+        # the owner independently from the lowest sharing level.
         references.sort(key=lambda ref: ("spin" not in branches[ref.task], ref.level))
-        shared_links[name] = {"links": [ref.link() for ref in references]}
+        shared_links[name] = SharedGroup(tuple(references))
     type_maps = [params.get("type_map") for params in branches.values()]
     if (
         not type_maps
@@ -243,4 +299,7 @@ def preprocess_shared_params(
         raise ValueError(
             "Multitask models must define the same type_map, including element order."
         )
-    return model_config, shared_links
+    expanded = {"model_dict": branches}
+    if "shared_dict" in model_config:
+        expanded["shared_dict"] = deepcopy(shared_dict)
+    return expanded, shared_links

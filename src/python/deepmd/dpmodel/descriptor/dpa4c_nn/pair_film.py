@@ -42,7 +42,7 @@ from deepmd.dpmodel.precision import (
     PRECISION_DICT,
 )
 
-from ..dpa4_nn.mlp import (
+from .mlp import (
     SwiGLUMLP,
 )
 from .utils import (
@@ -84,29 +84,16 @@ class OrderedPairFiLM(NativeOP):
 
     A recorded prior extends each embedding in :math:`z_{ab}` with its
     fixed type attributes. The shift anchor uses only :math:`T_a+T_b`.
-    For a fixed frame condition the network evaluates the finite pair table
-    once, and compressed inference stores its outputs. Bounding the residuals
-    keeps the cache well conditioned in ``float32``:
-    :math:`\gamma` stays in :math:`(0,2)`, and the residual parts of
-    :math:`\beta`, :math:`U`, :math:`\gamma^{s}` and :math:`\beta^{s}` stay in
-    :math:`(-1,1)`.
+    The first projection is shared across frames. With charge conditioning
+    the descriptor adds a frame-dependent bias and evaluates the heads on
+    edges. Otherwise it evaluates each head once per ordered type pair.
+    Compression stores the pair tables for one condition.
 
-    The spin scale :math:`\gamma^{s}` is signed, unlike its geometric
-    counterpart. The exchange interaction of an ordered pair may be either
-    ferromagnetic or antiferromagnetic, and the radial map is shared across
-    pairs, so the sign has to be available in the pair cache.
-
-    That sign freedom rules out the structural anchor the geometric heads use
-    -- the constant one for :math:`\gamma`, the type embedding for
-    :math:`\beta` -- and the SwiGLU trunk is bias free, so without an anchor
-    of their own the two spin heads would emerge from a small centred product
-    and start several orders of magnitude below the geometric tables. The
-    descriptor calibration would then freeze a preconditioner at a scale the
-    first optimizer steps immediately leave. Both heads are therefore anchored
-    on a learned per-channel offset :math:`a`, initialized to
-    :math:`\pm\operatorname{artanh}` of :attr:`_SPIN_ANCHOR_MAGNITUDE` with an
-    independent random sign per channel. Each anchor gives a magnitude of
-    0.5 at zero pair logit.
+    The signed spin scale lets each pair represent ferromagnetic or
+    antiferromagnetic exchange with the shared radial map. Each spin head
+    has a learned offset per channel, initialized with an independent random
+    sign so that the scale or shift is :math:`\pm 0.5` at zero pair logit.
+    A closed spin gate leaves the spin calibration scales at one.
 
     Parameters
     ----------
@@ -274,6 +261,17 @@ class OrderedPairFiLM(NativeOP):
     def prior_dim(self) -> int:
         """Number of fixed attributes per type in the recorded pair table."""
         return 0 if self.periodic_prior is None else self.periodic_prior.shape[1]
+
+    def structure_signature(self) -> dict[str, Any]:
+        """Match the recorded network and active heads without sharing prior values."""
+        return {
+            "mlp_layers": tuple(self.network.mlp_layers),
+            **{
+                name: tuple(value.shape)
+                for name in self.parameter_names
+                if (value := getattr(self, name)) is not None
+            },
+        }
 
     def check_type_count(self, ntypes: int) -> None:
         """Require one prior row per real type and one padding row."""

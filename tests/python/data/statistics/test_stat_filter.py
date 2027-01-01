@@ -28,9 +28,7 @@ class _StatDataSystem:
     def get_stat_nsystems(self) -> int:
         return len(self.margins)
 
-    def iter_stat_batches(
-        self, sys_idx: int, *, include_undeclared: bool = True
-    ) -> Iterator[dict]:
+    def iter_stat_batches(self, sys_idx: int) -> Iterator[dict]:
         for frame, margin in enumerate(self.margins[sys_idx]):
             self.cursor[sys_idx] += 1
             yield {
@@ -73,7 +71,7 @@ class TestStatisticsFilter(unittest.TestCase):
 
     def test_one_pass_reads_each_system_to_exhaustion(self) -> None:
         data = _StatDataSystem([[1.0] * 2, [1.0] * 5])
-        packed = make_stat_input(data, nbatches=0, one_pass=True)
+        packed = make_stat_input(data, nbatches=None)
         np.testing.assert_array_equal(packed[0]["coord"][:, 0], [0.0, 1.0])
         np.testing.assert_array_equal(packed[1]["coord"][:, 0], [0, 1, 2, 3, 4])
         self.assertEqual(data.cursor, [2, 5])

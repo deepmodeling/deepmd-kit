@@ -11,16 +11,20 @@ from deepmd.config.branches import (
 )
 from deepmd.config.bridging import (
     bridge_index,
+    concise_bridging_options,
+    resolve_bridging_options,
 )
 from deepmd.config.model import (
     descriptor_leaves,
     fitting_output_kind,
     fitting_type_of,
+    has_bridging,
     owns_vacuum_reference,
     protect_grid_centers,
     validate_component_precisions,
     validate_interaction_output,
     validate_linear_model,
+    validate_model_input,
     validate_srtab,
 )
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
@@ -32,6 +36,9 @@ from deepmd.dpmodel.descriptor import (
 from deepmd.dpmodel.elements.output_bias import (
     canonical_bias,
     project_preset_out_bias,
+)
+from deepmd.dpmodel.fitting.general_fitting import (
+    default_fparam_array,
 )
 from deepmd.dpmodel.fitting.property_fitting import (
     check_property_name,
@@ -45,11 +52,10 @@ from .experts import (
 def check_model_config(data: dict[str, Any], *, pretrained: bool) -> None:
     """Check each task independently, including the children of a composition."""
     model = data.get("model", {})
-    if "model_dict" in model:
-        for task, branch in model["model_dict"].items():
-            _check_branch(branch, f"model.model_dict.{task}", pretrained=pretrained)
-    else:
-        _check_branch(model, "model", pretrained=pretrained)
+    for task, branch in model.get("model_dict", {"": model}).items():
+        validate_model_input(branch)
+        path = f"model.model_dict.{task}" if task else "model"
+        _check_branch(branch, path, pretrained=pretrained)
 
 
 def _check_child_bias(branch: dict, path: str) -> None:
@@ -84,6 +90,8 @@ def _check_branch(
             f"{path} uses 'RANDOM' as a task name or alias reserved for fine-tuning."
         )
     validate_srtab(branch)
+    if branch.get("type") == "inner_potential":
+        resolve_bridging_options(branch)
     elements = branch.get("type_map", parent_types)
     if branch.get("type") == "linear_ener":
         validate_linear_model(branch)
@@ -110,9 +118,18 @@ def _check_branch(
         suffix = "" if leaf is descriptor else f".list[{index}]"
         validate_moe_configuration(leaf, expert_types, f"{path}.descriptor{suffix}")
     fitting = branch.get("fitting_net", {})
+    defaults = fitting.get("default_fparam")
+    if defaults is not None:
+        width = fitting.get("numb_fparam", 0)
+        default_fparam_array(defaults, width, fitting.get("precision", "default"))
+        charge_net = (branch.get("long_range") or {}).get("charge_net") or {}
+        if "precision" in charge_net:
+            default_fparam_array(defaults, width, charge_net["precision"])
     validate_moe_configuration(fitting, expert_types, f"{path}.fitting_net")
     output = fitting_output_kind(fitting_type_of(branch))
     validate_interaction_output(branch, output)
+    if has_bridging(branch):
+        concise_bridging_options(branch)
     if output == "density":
         protect_grid_centers(descriptor)
     elif output == "property":

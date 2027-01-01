@@ -461,7 +461,7 @@ class StandardModelAPITest(OutputStatTest):
         return get_model_dp(data)
 
     def test_change_type_map(self) -> None:
-        """Reorder the bias and extend descriptor statistics for one new element."""
+        """Retain source statistics and use the donor only for the new element."""
         original = self._type_map_model(["O", "H"], seed=1)
         extended = ["O", "H", "Li"]
         donor = self._type_map_model(extended, seed=2)
@@ -469,6 +469,11 @@ class StandardModelAPITest(OutputStatTest):
         bias[:, 0, :] = 1.5
         bias[:, 1, :] = -3.7
         original.set_out_bias(bias.copy())
+        if self.output_name == "energy":
+            original.atomic_model.out_std[0, :, 0] = [2.0, 3.0]
+            donor.atomic_model.out_bias[0, :, 0] = [4.0, 5.0, 6.0]
+            donor.atomic_model.out_std[0, :, 0] = [7.0, 8.0, 9.0]
+            extended_bias = np.concatenate((bias, donor.get_out_bias()[:, 2:]), axis=1)
 
         rng = np.random.default_rng(42)
         for model in (original, donor):
@@ -503,6 +508,13 @@ class StandardModelAPITest(OutputStatTest):
             )
             model.change_type_map(extended, model_with_new_type_stat=reference)
             self.assertEqual(model.get_type_map(), extended)
+            if self.output_name == "energy":
+                np.testing.assert_array_equal(
+                    to_numpy_array(model.get_out_bias()), extended_bias
+                )
+                np.testing.assert_array_equal(
+                    to_numpy_array(model.atomic_model.out_std)[0, :, 0], [2.0, 3.0, 9.0]
+                )
             actual = model.get_descriptor().get_stat_mean_and_stddev()
             for value, target in zip(actual, expected, strict=True):
                 np.testing.assert_allclose(

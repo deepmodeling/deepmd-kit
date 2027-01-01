@@ -51,6 +51,7 @@ from ....cases.models.dpa4 import (
 )
 from .terms import (
     TABLE,
+    learned_term,
 )
 
 
@@ -233,6 +234,32 @@ def test_compression_checks_all_terms_before_building_tables() -> None:
     with pytest.raises(RuntimeError, match="strip"):
         model.enable_compression(0.5)
     assert not any(term.descriptor.compress for term in terms)
+    shared = LinearEnergyAtomicModel([terms[0], terms[0]], type_map=types)
+    shared.enable_compression(0.5)
+    assert terms[0].descriptor.compress
+
+
+def test_nested_embeddings_follow_the_first_learned_term() -> None:
+    types = ["O", "H"]
+    first = _energy_model(types[::-1])
+    inner = LinearEnergyAtomicModel([first], type_map=types, atom_exclude_types=[1])
+    outer = LinearEnergyAtomicModel(
+        [inner, learned_term(types, seed=5)], type_map=types
+    )
+    coord = np.array([[[0.0, 0, 0], [1.0, 0, 0], [2.5, 0, 0]]])
+    atype = np.array([[0, 1, 0]])
+    graph = build_neighbor_graph(coord, atype, None, outer.get_rcut())
+    expected = first.forward_common_embedding_graph(graph, 1 - atype.ravel())
+    for model in (outer, LinearEnergyAtomicModel.deserialize(outer.serialize())):
+        width, _ = model.get_embedding_spec(np, coord.dtype)
+        assert width == expected["descriptor"].shape[1]
+        actual = model.forward_common_embedding_graph(graph, atype.ravel())
+        for key in ("descriptor", "atomic_feature"):
+            np.testing.assert_allclose(actual[key], expected[key])
+        np.testing.assert_allclose(
+            actual["structural_feature"],
+            expected["atomic_feature"][[0, 2]].sum(0, keepdims=True),
+        )
 
 
 def test_full_graph_child_cutoffs() -> None:
@@ -314,7 +341,7 @@ def test_linear_graph_requires_compatible_neighborhoods(tmp_path: Path) -> None:
     compatible = LinearEnergyAtomicModel(
         [full, InnerPotentialAtomicModel(**inputs)], type_map=["Ni", "O"], weights="sum"
     )
-    assert compatible.uses_graph_lower()
+    assert compatible.uses_full_neighbors()
     assert not compatible.supports_native_spin()
     mixed = LinearEnergyAtomicModel(
         [full, PairTabAtomicModel(str(path), rcut=0.02, sel=8, type_map=["Ni", "O"])],

@@ -264,6 +264,6 @@ def test_reference_descriptor_preserves_selected_slots(
         assert not torch.allclose(expected, zero_mean)
         with _cpu_reference_descriptors(model):
             assert am.descriptor is not descriptor
-            assert am.descriptor.uses_neighbor_slots
+            assert am.descriptor.uses_ranked_neighbors()
             torch.testing.assert_close(am.vacuum_descriptor(), expected)
     assert am.descriptor is descriptor

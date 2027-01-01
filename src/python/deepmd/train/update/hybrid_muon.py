@@ -60,13 +60,16 @@ from deepmd.config.optimization import (
 )
 from deepmd.execution.kernels.train.muon import (
     ADAM_EPS,
+    DTensor,
     MuonGroup,
     MuonKernels,
     MuonMatrix,
+    Replicate,
     damping,
 )
 
 from .optimizer_state import (
+    checkpoint_scalar,
     validate_moments,
 )
 
@@ -80,7 +83,6 @@ if TYPE_CHECKING:
 
 _GradientSignature = tuple[int, ...]
 _MatrixShape = tuple[int, int, int]
-_AdamClock = tuple[torch.Tensor, torch.Tensor]
 _POWER_KEYS = ("beta1_pow_device", "beta2_pow_device")
 _PARAMETER_POWER_KEYS = ("beta1_pow", "beta2_pow")
 _CORRECTION_KEYS = ("bias_correction1", "bias_correction2")
@@ -94,6 +96,55 @@ class _Routing:
     adamw: list[torch.Tensor]
     muon: list[tuple[torch.Tensor, _MatrixShape]]
     matrix_capacity: int
+
+
+def _replicate_dtensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Redistribute a distributed tensor to replicated placement across its mesh."""
+    replicated = (Replicate(),) * tensor.device_mesh.ndim
+    if tensor.placements == replicated:
+        return tensor
+    return tensor.redistribute(device_mesh=tensor.device_mesh, placements=replicated)
+
+
+def _as_matrix_batch(tensor: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+    """View a parameter update as ``(batch, rows, cols)`` without illegal shard views."""
+    if not isinstance(tensor, DTensor):
+        return tensor.reshape(-1, rows, cols)
+    # Replicate leading shards narrower than the mesh to avoid empty-rank
+    # Newton-Schulz calls, and replicate reshapes that cross a sharded axis.
+    if (
+        any(p.is_shard(0) for p in tensor.placements)
+        and tensor.shape[0] < tensor.device_mesh.size()
+    ):
+        return _replicate_dtensor(tensor).reshape(-1, rows, cols)
+    if tensor.ndim == 2 and tensor.shape == (rows, cols):
+        return tensor.unsqueeze(0)
+    if tensor.ndim == 3 and tensor.shape[1:] == (rows, cols):
+        return tensor
+    return _replicate_dtensor(tensor).reshape(-1, rows, cols)
+
+
+def _apply_matrix_update(
+    param: torch.Tensor, delta: torch.Tensor, lr: torch.Tensor
+) -> None:
+    """Apply an orthogonalized matrix step while preserving sharded parameter placement."""
+    if not isinstance(param, DTensor):
+        param.add_((delta.reshape_as(param) * lr).to(param.dtype), alpha=-1)
+        return
+    if isinstance(delta, DTensor) and delta.shape != param.shape:
+        direct_squeeze = (
+            param.ndim == 2
+            and delta.shape == (1, *param.shape)
+            and not any(p.is_shard(0) for p in delta.placements)
+        )
+        if not direct_squeeze:
+            delta = _replicate_dtensor(delta)
+    update = (delta.reshape_as(param) * lr).to(param.dtype)
+    if isinstance(update, DTensor) and update.placements != param.placements:
+        update = update.redistribute(
+            device_mesh=param.device_mesh, placements=param.placements
+        )
+    param.add_(update, alpha=-1)
 
 
 def _compute_muon_nesterov_updates(
@@ -121,15 +172,26 @@ def _compute_muon_nesterov_updates(
     list[torch.Tensor]
         Nesterov-style Muon updates with the same shapes as ``gradients``.
     """
+    # Scaling the endpoints keeps their difference finite for gradients
+    # of opposite sign near the dtype limit. FP16 interpolation already
+    # computes this difference in FP32 and can retain subnormal endpoints.
+    scales = [1.0 if g.dtype == torch.float16 else 0.5 for g in gradients]
     if use_foreach and len(gradients) > 1:
-        torch._foreach_lerp_(momentum_buffers, gradients, 1.0 - momentum)
-        return torch._foreach_lerp(gradients, momentum_buffers, momentum)
-    for momentum_buffer, grad in zip(momentum_buffers, gradients, strict=True):
-        momentum_buffer.lerp_(grad, 1.0 - momentum)
-    return [
-        torch.lerp(grad, momentum_buffer, momentum)
-        for grad, momentum_buffer in zip(gradients, momentum_buffers, strict=True)
-    ]
+        inverse = [1.0 / scale for scale in scales]
+        scaled = torch._foreach_mul(gradients, scales)
+        torch._foreach_mul_(momentum_buffers, scales)
+        torch._foreach_lerp_(momentum_buffers, scaled, 1.0 - momentum)
+        updates = torch._foreach_lerp(scaled, momentum_buffers, momentum)
+        torch._foreach_mul_(momentum_buffers, inverse)
+        torch._foreach_mul_(updates, inverse)
+        return updates
+    updates = []
+    for buf, grad, scale in zip(momentum_buffers, gradients, scales, strict=True):
+        scaled = grad * scale
+        buf.mul_(scale).lerp_(scaled, 1.0 - momentum)
+        updates.append(torch.lerp(scaled, buf, momentum).div_(scale))
+        buf.div_(scale)
+    return updates
 
 
 def parameter_roles(module: torch.nn.Module) -> tuple[str, ...]:
@@ -300,45 +362,55 @@ def validate_muon_group(
 ) -> None:
     """Match saved slots to their update rules before loading or partitioning."""
     _validate_options(group)
-    shared = _read_clock(group, _POWER_KEYS, "group Adam clock")
+    shared = _validate_clock(group)
     for parameter, slot in zip(parameters, group["params"], strict=True):
         if slot not in state:
             continue
         _, matrix = _route(parameter, group["muon_mode"], roles)
         _check_moments(state[slot], slot, matrix)
         validate_moments(parameter, slot, state[slot])
-        if matrix is None:
-            corrections, powers = _parameter_clocks(state[slot])
-            if corrections is None and powers is None and shared is None:
-                raise ValueError(f"HybridMuon Adam slot {slot} is missing its clock")
+        if matrix is None and not _validate_clock(state[slot], slot) and not shared:
+            raise ValueError(f"HybridMuon Adam slot {slot} is missing its clock")
 
 
-def _read_clock(
+def _validate_clock(record: dict[str, Any], slot: int | str | None = None) -> bool:
+    """Validate the paired corrections or powers of a populated Adam clock."""
+    label = "group" if slot is None else "per-parameter"
+    powers = _POWER_KEYS if slot is None else _PARAMETER_POWER_KEYS
+    formats = ((_CORRECTION_KEYS, "correction"), (powers, "power"))
+    clocks = [entry for entry in formats if not record.keys().isdisjoint(entry[0])]
+    if not clocks:
+        return False
+    if len(clocks) > 1:
+        raise ValueError(
+            f"HybridMuon {label} Adam clock contains both corrections and powers"
+        )
+    keys, kind = clocks[0]
+    if not set(keys) <= record.keys():
+        raise ValueError(
+            f"HybridMuon checkpoint contains an incomplete {label} Adam {kind}"
+        )
+    for key in keys:
+        field = f"HybridMuon {key}" + ("" if slot is None else f" for slot {slot!r}")
+        value = checkpoint_scalar(record[key], field)
+        if not (0 < value <= 1 if keys == _CORRECTION_KEYS else 0 <= value < 1):
+            raise ValueError(f"Invalid {field}: {value}")
+    return True
+
+
+def _restore_clock(
     record: dict[str, Any],
-    keys: tuple[str, str],
-    label: str,
+    powers: tuple[str, str],
     device: torch.device | None = None,
-) -> _AdamClock | None:
-    """Read paired scalar clocks before sharding or on the owner's device."""
-    first, second = (record.get(name) for name in keys)
-    if (first is None) != (second is None):
-        raise ValueError(f"HybridMuon checkpoint contains an incomplete {label}")
-    if first is None:
-        return None
-    return (
-        torch.as_tensor(first, dtype=torch.float32, device=device).reshape(()),
-        torch.as_tensor(second, dtype=torch.float32, device=device).reshape(()),
-    )
-
-
-def _parameter_clocks(
-    state: dict[str, Any], device: torch.device | None = None
-) -> tuple[_AdamClock | None, _AdamClock | None]:
-    """Read current and historical representations of a parameter's Adam clock."""
-    return (
-        _read_clock(state, _CORRECTION_KEYS, "per-parameter Adam correction", device),
-        _read_clock(state, _PARAMETER_POWER_KEYS, "per-parameter Adam power", device),
-    )
+) -> None:
+    """Convert historical powers to the FP32 correction on the owning device."""
+    for key, power in zip(_CORRECTION_KEYS, powers, strict=True):
+        if power in record:
+            record[key] = 1.0 - record.pop(power)
+        if key in record:
+            record[key] = torch.as_tensor(
+                record[key], dtype=torch.float32, device=device
+            )
 
 
 class HybridMuonOptimizer(Optimizer):
@@ -347,7 +419,8 @@ class HybridMuonOptimizer(Optimizer):
 
     Bind the owning modules' roles with :meth:`bind_parameters` before
     restoring optimizer state or taking a step. Without a binding, the
-    effective shape alone selects the update.
+    effective shape alone selects the update. Parameter groups are fixed
+    once roles are bound or the first update builds a routing plan.
 
     Parameters
     ----------
@@ -426,13 +499,11 @@ class HybridMuonOptimizer(Optimizer):
             "enable_gram": bool(enable_gram),
             "magma_muon": bool(magma_muon),
         }
-        super().__init__(params, defaults)
-        for group in self.param_groups:
-            _validate_options(group)
-
-        self._multiple_tasks = False
         self._roles: dict[torch.Tensor, str] | None = None
         self._routing: list[_Routing] = []
+        super().__init__(params, defaults)
+
+        self._multiple_tasks = False
         self._kernels = MuonKernels(flash=flash_muon, use_cuda_graph=use_cuda_graph)
         self._use_foreach = True if use_foreach is None else bool(use_foreach)
         self._next_grad_scale: torch.Tensor | None = None
@@ -443,6 +514,13 @@ class HybridMuonOptimizer(Optimizer):
         self._adam_signature: _GradientSignature | None = None
         self._per_parameter_adam_clock = False
         self._clocks_initialized = False
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        """Register a parameter group before binding the update plan."""
+        if self._roles is not None or self._routing:
+            raise RuntimeError("Cannot add a parameter group after binding HybridMuon")
+        _validate_options({**self.defaults, **param_group})
+        super().add_param_group(param_group)
 
     def bind_parameters(
         self,
@@ -460,6 +538,19 @@ class HybridMuonOptimizer(Optimizer):
         self._roles = dict(zip(parameters, roles, strict=True))
         self._multiple_tasks = multiple_tasks
         self._invalidate_binding()
+
+    @staticmethod
+    def checkpoint_record(
+        record: dict[str, Any], *, slot: int | str | None = None
+    ) -> dict[str, Any]:
+        """Normalize saved Adam clocks before sharding creates its own slots."""
+        powers = _POWER_KEYS if slot is None else _PARAMETER_POWER_KEYS
+        if powers[0] not in record:
+            return record
+        _validate_clock(record, slot)
+        record = record.copy()
+        _restore_clock(record, powers)
+        return record
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """
@@ -483,8 +574,11 @@ class HybridMuonOptimizer(Optimizer):
         ):
             group.setdefault("enable_gram", True)
             group.setdefault("magma_muon", True)
+            if group["params"]:
+                _restore_clock(group, _POWER_KEYS, group["params"][0].device)
             for p, key in zip(group["params"], saved["params"], strict=True):
-                for name, value in self.state.get(p, {}).items():
+                state = self.state.get(p, {})
+                for name, value in state.items():
                     if not isinstance(value, torch.Tensor):
                         continue
                     source = state_dict["state"][key][name]
@@ -492,7 +586,8 @@ class HybridMuonOptimizer(Optimizer):
                     # Same-device loads can retain the caller's live state tensor.
                     if value is source or value.dtype != dtype:
                         value = source.to(device=p.device, dtype=dtype, copy=True)
-                    self.state[p][name] = value.contiguous()
+                    state[name] = value.contiguous()
+                _restore_clock(state, _PARAMETER_POWER_KEYS, p.device)
         self._invalidate_binding()
 
     def _invalidate_binding(self) -> None:
@@ -517,7 +612,9 @@ class HybridMuonOptimizer(Optimizer):
             adam = []
             adamw = []
             for p in group["params"]:
-                if not p.numel():
+                # A bound training run fixes trainability, including across
+                # delayed task activation. Keep the full checkpoint slot order.
+                if not p.numel() or (self._roles is not None and not p.requires_grad):
                     continue
                 role, matrix = _route(p, group["muon_mode"], self._roles)
                 if matrix is None:
@@ -545,16 +642,17 @@ class HybridMuonOptimizer(Optimizer):
         exp_avg  = beta1 * exp_avg  + (1 - beta1) * grad
         exp_avg_sq = beta2 * exp_avg_sq + (1 - beta2) * grad^2
         """
+        # Weight one gradient factor before multiplying. The weighted
+        # second moment can fit in FP32 even when the raw square does not.
         if self._use_foreach and len(exp_avgs) > 1:
             torch._foreach_lerp_(exp_avgs, grads_fp32, 1.0 - beta1)
-            grad_sq = torch._foreach_mul(grads_fp32, grads_fp32)
-            torch._foreach_lerp_(exp_avg_sqs, grad_sq, 1.0 - beta2)
+            torch._foreach_mul_(exp_avg_sqs, beta2)
+            weighted = torch._foreach_mul(grads_fp32, 1.0 - beta2)
+            torch._foreach_addcmul_(exp_avg_sqs, weighted, grads_fp32)
         else:
-            for ea, g in zip(exp_avgs, grads_fp32, strict=True):
-                ea.lerp_(g, 1.0 - beta1)
-            grad_sq = [g * g for g in grads_fp32]
-            for eas, gsq in zip(exp_avg_sqs, grad_sq, strict=True):
-                eas.lerp_(gsq, 1.0 - beta2)
+            for avg, sq, g in zip(exp_avgs, exp_avg_sqs, grads_fp32, strict=True):
+                avg.lerp_(g, 1.0 - beta1)
+                sq.mul_(beta2).addcmul_(g * (1.0 - beta2), g)
 
     def _weight_decay_inplace(
         self,
@@ -586,14 +684,6 @@ class HybridMuonOptimizer(Optimizer):
                 device=device, dtype=torch.float32
             )
 
-        if self._per_parameter_adam_clock:
-            return
-        for key in _POWER_KEYS:
-            if key not in group:
-                group[key] = torch.ones((), dtype=torch.float32, device=device)
-            elif group[key].device != device or group[key].dtype != torch.float32:
-                group[key] = group[key].to(device=device, dtype=torch.float32)
-
     def _adam_one(self, device: torch.device) -> torch.Tensor:
         """Return the cached scalar target for Adam correction recurrences."""
         one = self._adam_ones.get(device)
@@ -602,25 +692,25 @@ class HybridMuonOptimizer(Optimizer):
             self._adam_ones[device] = one
         return one
 
-    def _update_adam_bias_corrections(
-        self,
-        bias_correction1: list[torch.Tensor],
-        bias_correction2: list[torch.Tensor],
-        beta1: float,
-        beta2: float,
+    def _advance_clocks(
+        self, active: MuonGroup, skip: torch.Tensor | None = None
     ) -> None:
-        """Advance per-parameter Adam corrections with fused EMA kernels."""
-        one = self._adam_one(bias_correction1[0].device)
-        targets = [one] * len(bias_correction1)
-        if self._use_foreach and len(bias_correction1) > 1:
-            torch._foreach_lerp_(bias_correction1, targets, 1.0 - beta1)
-            torch._foreach_lerp_(bias_correction2, targets, 1.0 - beta2)
-            return
-        for correction1, correction2 in zip(
-            bias_correction1, bias_correction2, strict=True
+        """Accumulate 1 - beta**t with the same interpolation weight as the moment."""
+        one = self._adam_one(active.adam[0].device)
+        for clocks, beta in zip(
+            active.corrections, active.group["adam_betas"], strict=True
         ):
-            correction1.lerp_(one, 1.0 - beta1)
-            correction2.lerp_(one, 1.0 - beta2)
+            weight = 1.0 - beta
+            if skip is not None:
+                weight = torch.where(skip, 0.0, weight)
+            if not self._per_parameter_adam_clock:
+                clocks[0].lerp_(one, weight)
+            elif self._use_foreach and len(clocks) > 1:
+                weights = weight if skip is None else [weight] * len(clocks)
+                torch._foreach_lerp_(clocks, [one] * len(clocks), weights)
+            else:
+                for clock in clocks:
+                    clock.lerp_(one, weight)
 
     def _adam_apply_updates(self, active: MuonGroup) -> None:
         """Apply the Adam increment with group or per-parameter corrections."""
@@ -632,13 +722,12 @@ class HybridMuonOptimizer(Optimizer):
             if self._per_parameter_adam_clock:
                 step_sizes = torch._foreach_reciprocal(bias_correction1)
                 torch._foreach_mul_(step_sizes, group["lr_device"] * lr_factor)
-                denom = torch._foreach_div(exp_avg_sqs, bias_correction2)
+                root = torch._foreach_sqrt(bias_correction2)
             else:
-                correction1 = 1.0 - group["beta1_pow_device"]
-                correction2 = 1.0 - group["beta2_pow_device"]
-                step_size = group["lr_device"] * (lr_factor / correction1)
-                denom = torch._foreach_div(exp_avg_sqs, correction2)
-            torch._foreach_sqrt_(denom)
+                step_size = group["lr_device"] * (lr_factor / bias_correction1[0])
+                root = bias_correction2[0].sqrt()
+            denom = torch._foreach_sqrt(exp_avg_sqs)
+            torch._foreach_div_(denom, root)
             torch._foreach_add_(denom, ADAM_EPS)
             deltas = torch._foreach_div(exp_avgs, denom)
             if self._per_parameter_adam_clock:
@@ -656,25 +745,24 @@ class HybridMuonOptimizer(Optimizer):
                 torch._foreach_add_([params[i] for i in idxs], dtype_deltas, alpha=-1)
             return
 
-        pairs: Iterable[tuple[torch.Tensor, torch.Tensor]]
-        if self._per_parameter_adam_clock:
-            pairs = zip(bias_correction1, bias_correction2, strict=True)
-        else:
-            pair = (1.0 - group["beta1_pow_device"], 1.0 - group["beta2_pow_device"])
-            pairs = [pair] * len(params)
-        for p, exp_avg, exp_avg_sq, (correction1, correction2) in zip(
-            params, exp_avgs, exp_avg_sqs, pairs, strict=True
+        for p, avg, sq, c1, c2 in zip(
+            params,
+            exp_avgs,
+            exp_avg_sqs,
+            bias_correction1,
+            bias_correction2,
+            strict=True,
         ):
-            step_size = group["lr_device"] * (lr_factor / correction1)
-            denom = (exp_avg_sq / correction2).sqrt().add_(ADAM_EPS)
-            delta = (exp_avg / denom).mul_(step_size)
+            step_size = group["lr_device"] * (lr_factor / c1)
+            denom = sq.sqrt().div_(c2.sqrt()).add_(ADAM_EPS)
+            delta = (avg / denom).mul_(step_size)
             p.add_(delta.to(p.dtype), alpha=-1)
 
     @staticmethod
     def attach_shard_clocks(
         state: dict[int | str, Any], groups: list[dict[str, Any]]
     ) -> None:
-        """Attach each shard's Adam powers to its serialized moments.
+        """Attach each shard's Adam corrections to its serialized moments.
 
         A change of active parameters can split the clock on only one rank.
         The group on that rank no longer represents the other shards. All
@@ -685,76 +773,35 @@ class HybridMuonOptimizer(Optimizer):
                 slot = state.get(index)
                 if not slot or "exp_avg" not in slot:
                     continue
-                if "bias_correction1" in slot or "beta1_pow" in slot:
-                    continue
-                for key in _POWER_KEYS:
-                    slot[key] = group[key]
+                if "bias_correction1" not in slot:
+                    for key in _CORRECTION_KEYS:
+                        slot[key] = group[key]
 
     @staticmethod
     def merge_shard_clocks(
         state: dict[int | str, Any], groups: list[dict[str, Any]]
     ) -> None:
         """Keep a shared checkpoint clock only when every initialized slot agrees."""
-        split = any(
-            "bias_correction1" in slot or "beta1_pow" in slot for slot in state.values()
-        )
         for group in groups:
             slots = [state[i] for i in group["params"] if "exp_avg" in state.get(i, {})]
-            if not slots and not split:
-                continue
-            for key in _POWER_KEYS:
+            for key in _CORRECTION_KEYS:
                 group.pop(key, None)
-            if not split and all(
-                key in slot and torch.equal(slot[key], slots[0][key])
-                for slot in slots
-                for key in _POWER_KEYS
+            if slots and all(
+                torch.equal(slot[key], slots[0][key])
+                for slot in slots[1:]
+                for key in _CORRECTION_KEYS
             ):
-                for key in _POWER_KEYS:
+                for key in _CORRECTION_KEYS:
                     group[key] = slots[0][key]
                     for slot in slots:
                         del slot[key]
-            else:
-                for slot in slots:
-                    if "beta1_pow_device" in slot:
-                        for key, power in zip(
-                            _CORRECTION_KEYS, _POWER_KEYS, strict=True
-                        ):
-                            slot[key] = 1.0 - slot.pop(power)
 
     def _restore_adam_clocks(self) -> None:
-        """Normalize saved per-parameter powers and corrections at first use.
-
-        Only a single-task checkpoint with uniform group powers can retain a
-        shared clock, which belongs strictly to the Adam parameters already
-        holding moments. An empty signature means group powers have already
-        advanced with no active local Adam parameters and is distinct from an
-        unstepped optimizer (``None``). All partitions of a multi-task model
-        start with local clocks, including ranks without task-specific
-        parameters.
-        """
-        individual = self._multiple_tasks
-        has_group_clock = False
-        for group in self.param_groups:
-            device = (
-                group["params"][0].device if group["params"] else torch.device("cpu")
-            )
-            shared = _read_clock(group, _POWER_KEYS, "group Adam clock", device)
-            if shared is not None:
-                group.update(zip(_POWER_KEYS, shared, strict=True))
-                has_group_clock = True
-            for p in group["params"]:
-                state = self.state.get(p)
-                if not state or "exp_avg" not in state:
-                    continue
-                corrections, powers = _parameter_clocks(state, p.device)
-                if powers is not None:
-                    for key in _PARAMETER_POWER_KEYS:
-                        del state[key]
-                    if corrections is None:
-                        corrections = (1.0 - powers[0], 1.0 - powers[1])
-                if corrections is not None:
-                    state.update(zip(_CORRECTION_KEYS, corrections, strict=True))
-                    individual = True
+        """Rebuild clock ownership from populated slots on the local partition."""
+        individual = self._multiple_tasks or any(
+            "bias_correction1" in slot for slot in self.state.values()
+        )
+        has_group_clock = any("bias_correction1" in g for g in self.param_groups)
         if individual:
             self._split_adam_clock()
         elif has_group_clock:
@@ -771,9 +818,9 @@ class HybridMuonOptimizer(Optimizer):
     def _split_adam_clock(self) -> None:
         """Give each initialized Adam parameter independent correction scalars."""
         for group in self.param_groups:
-            if "beta1_pow_device" not in group:
+            if "bias_correction1" not in group:
                 continue
-            corrections = tuple(1.0 - group.pop(key) for key in _POWER_KEYS)
+            corrections = tuple(group.pop(key) for key in _CORRECTION_KEYS)
             for p in group["params"]:
                 state = self.state.get(p)
                 if not state or "exp_avg" not in state or "bias_correction1" in state:
@@ -794,7 +841,7 @@ class HybridMuonOptimizer(Optimizer):
             index for index in signature if index in self._adam_param_indices
         )
         if self._adam_signature is None:
-            self._adam_signature = adam_signature
+            self._adam_signature = adam_signature or None
         elif adam_signature != self._adam_signature:
             self._split_adam_clock()
 
@@ -825,17 +872,13 @@ class HybridMuonOptimizer(Optimizer):
             if "exp_avg" not in state:
                 state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
                 state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
-                if self._per_parameter_adam_clock:
-                    for name in _CORRECTION_KEYS:
-                        state[name] = torch.zeros(
-                            (), dtype=torch.float32, device=p.device
-                        )
             for name in ("exp_avg", "exp_avg_sq"):
                 state[name] = state[name].to(p.device).contiguous()
-            if self._per_parameter_adam_clock:
-                for clock, name in zip(corrections, _CORRECTION_KEYS, strict=True):
-                    state[name] = state[name].to(p.device)
-                    clock.append(state[name])
+            owner = state if self._per_parameter_adam_clock else group
+            for clock, name in zip(corrections, _CORRECTION_KEYS, strict=True):
+                if name not in owner:
+                    owner[name] = torch.zeros((), dtype=torch.float32, device=p.device)
+                clock.append(owner[name])
             averages.append(state["exp_avg"])
             squares.append(state["exp_avg_sq"])
         muon = [
@@ -889,20 +932,6 @@ class HybridMuonOptimizer(Optimizer):
             gram=group["enable_gram"] and rows != cols,
         )
 
-    def _advance_individual_clocks(
-        self, active: MuonGroup, skip: torch.Tensor | None = None
-    ) -> None:
-        if not self._per_parameter_adam_clock:
-            return
-        betas = active.group["adam_betas"]
-        if skip is None:
-            self._update_adam_bias_corrections(*active.corrections, *betas)
-            return
-        one = self._adam_one(skip.device)
-        for clocks, beta in zip(active.corrections, betas, strict=True):
-            weight = torch.where(skip, 0.0, 1.0 - beta)
-            torch._foreach_lerp_(clocks, [one] * len(clocks), [weight] * len(clocks))
-
     def _reference_step(self, active: MuonGroup, clip: torch.Tensor | None) -> None:
         """Apply the PyTorch update for tensors without a dense CUDA layout."""
         if not active.adam and not active.muon:
@@ -911,14 +940,18 @@ class HybridMuonOptimizer(Optimizer):
         lr, decay = group["lr_device"], group["weight_decay"]
 
         def gradient(p: torch.Tensor) -> torch.Tensor:
-            return p.grad if clip is None else p.grad * clip
+            if clip is None:
+                return p.grad
+            if p.grad.dtype in (torch.float16, torch.bfloat16):
+                return (p.grad.float() * clip).to(p.dtype)
+            return p.grad * clip
 
         if active.adam:
             if decay > 0 and active.decay:
                 self._weight_decay_inplace(
                     active.decay, 1.0 - lr * (active.adam_factor * decay)
                 )
-            self._advance_individual_clocks(active)
+            self._advance_clocks(active)
             avg, sq = active.averages, active.squares
             grads = [gradient(p).float() for p in active.adam]
             self._adam_update_moments(avg, sq, grads, *group["adam_betas"])
@@ -935,13 +968,28 @@ class HybridMuonOptimizer(Optimizer):
         updates = _compute_muon_nesterov_updates(
             grads, buffers, group["momentum"], self._use_foreach
         )
-        buckets: dict[tuple[int, int, torch.device, torch.dtype], list[int]] = {}
+        matrices = [
+            _as_matrix_batch(u, entry.rows, entry.cols)
+            for u, entry in zip(updates, active.muon, strict=True)
+        ]
+        buckets: dict[tuple[Any, ...], list[int]] = {}
         for i, entry in enumerate(active.muon):
-            key = entry.rows, entry.cols, params[i].device, params[i].dtype
+            matrix = matrices[i]
+            if isinstance(matrix, DTensor):
+                # Keep batch-sharded DTensors independent so cat along dim 0
+                # neither all-gathers slices nor mixes incompatible placements.
+                dist_key: Any = (
+                    ("s0", i)
+                    if any(p.is_shard(0) for p in matrix.placements)
+                    else matrix.placements
+                )
+            else:
+                dist_key = None
+            key = (entry.rows, entry.cols, params[i].device, params[i].dtype, dist_key)
             buckets.setdefault(key, []).append(i)
-        for (rows, cols, _, _), indices in buckets.items():
-            matrices = [updates[i].reshape(-1, rows, cols) for i in indices]
-            x = matrices[0] if len(matrices) == 1 else torch.cat(matrices)
+        for indices in buckets.values():
+            batch = [matrices[i] for i in indices]
+            x = batch[0] if len(batch) == 1 else torch.cat(batch)
             if active.muon[indices[0]].gram:
                 y = self._kernels.gram(x)
             else:
@@ -954,7 +1002,7 @@ class HybridMuonOptimizer(Optimizer):
                 if entry.score is not None:
                     factor = damping(buffers[i], grads[i], entry.score)
                     delta = delta * factor.to(delta.dtype).view(-1, 1, 1)
-                p.add_((delta.reshape_as(p) * lr).to(p.dtype), alpha=-1)
+                _apply_matrix_update(p, delta, lr)
                 pos = end
 
     def set_next_grad_scale(
@@ -1017,15 +1065,6 @@ class HybridMuonOptimizer(Optimizer):
                     rate.fill_(float(group["lr"]))
                 else:
                     rate.copy_(torch.where(skip, rate, float(group["lr"])))
-                # ZeRO stores the group clock on the writer, which may own
-                # only Muon matrices while another rank owns all Adam tensors.
-                if not self._per_parameter_adam_clock:
-                    beta1, beta2 = group["adam_betas"]
-                    if skip is not None:
-                        beta1 = torch.where(skip, 1.0, beta1)
-                        beta2 = torch.where(skip, 1.0, beta2)
-                    group["beta1_pow_device"].mul_(beta1)
-                    group["beta2_pow_device"].mul_(beta2)
         if not signature:
             return loss
         if cuda is not None:
@@ -1035,7 +1074,7 @@ class HybridMuonOptimizer(Optimizer):
                 grads,
                 self.param_groups,
                 self._active_group,
-                self._advance_individual_clocks,
+                self._advance_clocks,
                 clip,
                 skip,
             )

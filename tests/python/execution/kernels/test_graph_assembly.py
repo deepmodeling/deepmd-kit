@@ -177,10 +177,13 @@ def test_build_graph_csr_rejects_unsorted_destinations() -> None:
         torch.ops.deepmd.build_graph_csr(edge_index, 2, 2)
 
 
-@pytest.mark.skipif(
+requires_training_graph = pytest.mark.skipif(
     not has_op("nodes", DEVICE, namespace="deepmd_train", allow_composite=False),
     reason="Requires the CUDA training graph operators",
 )
+
+
+@requires_training_graph
 def test_training_graph_reference_and_halo_rows() -> None:
     """Only owned sites feed the outputs and subtract their type references."""
     ops = torch.ops.deepmd_train
@@ -253,9 +256,71 @@ def test_training_graph_reference_and_halo_rows() -> None:
                 False,
             )
 
-        # Wide electronic keys require the general table but still reject bad indices.
-        for state in (charge, charge + 65536 * charge.new_tensor([1, 0])):
-            with pytest.raises(RuntimeError, match="node frame"):
-                ops.dedup_keys(frame - 1, frame[:0], frame[:0], state)
-            with pytest.raises(RuntimeError, match="destination"):
-                ops.dedup_keys(frame, frame[:1] - 1, frame[:1], state)
+
+@requires_training_graph
+def test_training_graph_condition_axes() -> None:
+    """Expanding isolated references preserves both electronic state axes."""
+    with torch.device(DEVICE):
+        types = torch.arange(3)
+        count = torch.ones_like(types)
+        state = torch.tensor([[0, 1], [1, 2], [2, 3]], dtype=torch.float32)
+        reference = state.flip(0)
+        nodes = torch.ops.deepmd_train.nodes
+        args = types, count, None, None
+        charge = nodes(*args, state, reference, 3, 3)[-1]
+        torch.testing.assert_close(
+            charge, torch.cat((state, state.new_zeros(1, 2), reference))
+        )
+        with pytest.raises(RuntimeError, match="charge"):
+            nodes(*args, state.T.contiguous(), reference, 3, 3)
+        with pytest.raises(RuntimeError, match="reference"):
+            nodes(*args, state, reference.T.contiguous(), 3, 3)
+        with pytest.raises(RuntimeError, match="charge"):
+            nodes(*args, state[:0], None, 3, 3)
+        assert nodes(*args, state.new_empty(0), None, 3, 3)[-1].shape == (0,)
+
+
+@requires_training_graph
+@pytest.mark.parametrize(
+    ("unique", "offset"),
+    [(0, 0), (256, 0), (257, 0), (4096, 0), (4097, 0), (4, 65536)],
+)
+def test_training_graph_pair_indices(unique: int, offset: int) -> None:
+    """Empty, block-sorted, device-sorted and wide tables invert every edge."""
+    ops = torch.ops.deepmd_train
+    with torch.device(DEVICE):
+        frame = torch.tensor([2, 1, 0])
+        state = torch.tensor([[-1, 2], [1, 1], [-1, 2]], dtype=torch.float32)
+        state[:, 0] += offset
+        # Alternate states for each directed pair. Repeating the keys with
+        # node 2 in place of node 0 changes the frame but preserves its state.
+        row = torch.arange(unique)
+        dst = torch.cat((row % 2, 2 - row % 2)).flip(0)
+        pair = (5 * (row // 2) + 3 + offset).repeat(2).flip(0)
+        table, uid = ops.dedup_pairs(pair, 65536)
+        expected = 5 * torch.arange((unique + 1) // 2) + 3 + offset
+        torch.testing.assert_close(table, expected)
+        torch.testing.assert_close(table[uid], pair)
+        pairs, states, edge, values, node = ops.dedup_keys(frame, dst, pair, state)
+        torch.testing.assert_close(values, state[:2])
+        torch.testing.assert_close(values[node], state[frame])
+        torch.testing.assert_close(
+            pairs, torch.cat((expected, expected[: unique // 2]))
+        )
+        torch.testing.assert_close(states, (row >= expected.numel()).long())
+        torch.testing.assert_close(pairs[edge], pair)
+        torch.testing.assert_close(states[edge], node[dst])
+
+
+@requires_training_graph
+@pytest.mark.parametrize("offset", [0, 65536])
+def test_training_graph_rejects_invalid_indices(offset: int) -> None:
+    """A wide electronic state cannot mask invalid frame or node indices."""
+    with torch.device(DEVICE):
+        state = torch.tensor([[offset, 1]], dtype=torch.float32)
+        frame = torch.zeros(1, dtype=torch.int64)
+        keys = torch.ops.deepmd_train.dedup_keys
+        with pytest.raises(RuntimeError, match="node frame"):
+            keys(frame - 1, frame[:0], frame[:0], state)
+        with pytest.raises(RuntimeError, match="destination"):
+            keys(frame, frame - 1, frame, state)

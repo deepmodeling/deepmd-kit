@@ -23,14 +23,14 @@ from ....cases.models.long_range import (
     KERNELS,
     _config,
 )
+from ...support.dpa4_parity import (
+    message_sensitive_descriptor,
+)
 from ...support.long_range import (
     _assert_energy_derivatives,
     _model,
     _periodic_model,
     _tensor,
-)
-from ...support.torch_module import (
-    message_sensitive_descriptor,
 )
 
 

@@ -117,6 +117,45 @@ def generate_monomials(
     return monomials
 
 
+def lift_monomial_coefficients(coeff: np.ndarray, degree: int) -> np.ndarray:
+    """Multiply degree-``2 * degree`` polynomials by the squared quaternion norm.
+
+    Each column follows the order of ``generate_monomials``. The multiplication
+    preserves all values on the unit sphere and raises the total degree by two.
+    """
+    terms = generate_monomials(4, 2 * degree + 2)
+    index = {term: i for i, term in enumerate(terms)}
+    lifted = np.zeros((coeff.shape[0], len(terms)), dtype=coeff.dtype)
+    for column, powers in enumerate(generate_monomials(4, 2 * degree)):
+        for axis in range(4):
+            term = list(powers)
+            term[axis] += 2
+            lifted[:, index[tuple(term)]] += coeff[:, column]
+    return lifted
+
+
+def wigner_monomial_coefficients(degree: int) -> np.ndarray:
+    """Return the FP64 monomial coefficients of one real Wigner block.
+
+    Rows enumerate block entries in row-major order. Columns follow
+    ``generate_monomials(4, 2 * degree)``, independent of the grouping and
+    storage order used to evaluate the reference rotations.
+    """
+    if degree < 0 or degree >= _POLY_LMIN:
+        raise ValueError(
+            f"Monomial Wigner tables support 0 <= degree < {_POLY_LMIN}, got {degree}."
+        )
+    if degree == 0:
+        return np.ones((1, 1), dtype=np.float64)
+    tables = WignerDCalculator._degree_tables(degree)
+    if degree == 2:
+        return tables["C_l2_monomial"][::-1].T
+    if degree % 2:
+        return tables[f"C_l{degree}"]
+    width = (2 * degree + 1) ** 2
+    return tables[f"C_combined_l{degree - 1}l{degree}"][-width:]
+
+
 def quaternion_normalize(q: Any, eps: float = 1e-7) -> Any:
     """Normalize quaternions with a differentiable epsilon floor."""
     return q / safe_norm(q, eps)
@@ -546,6 +585,11 @@ class WignerDCalculator(NativeOP):
         Each fit depends only on its degree. Odd-degree projections also
         serve as the first part of the following even-degree table.
         """
+        if degree < 1 or degree >= _POLY_LMIN:
+            raise ValueError(
+                f"Small-order Wigner tables support 1 <= degree < {_POLY_LMIN}, "
+                f"got {degree}."
+            )
         rng = np.random.default_rng(20260404)
         terms = generate_monomials(4, 2 * degree)
         exponents = np.array(terms, dtype=np.int64)
@@ -567,12 +611,8 @@ class WignerDCalculator(NativeOP):
             return {f"exp_l{degree}": exponents, f"C_l{degree}": coeff}
 
         odd = degree - 1
-        combined = calc._combine_monomial_coefficients(
-            calc._degree_tables(odd)[f"C_l{odd}"],
-            coeff,
-            generate_monomials(4, 2 * odd),
-            terms,
-        )
+        lifted = lift_monomial_coefficients(calc._degree_tables(odd)[f"C_l{odd}"], odd)
+        combined = np.concatenate([lifted, coeff], axis=0)
         return {f"exp_l{degree}": exponents, f"C_combined_l{odd}l{degree}": combined}
 
     @classmethod
@@ -615,31 +655,6 @@ class WignerDCalculator(NativeOP):
                 dense[:, :, a, b, c, d] = share.reshape(5, 5)
                 compact[column] += share
         return dense, compact
-
-    @staticmethod
-    def _combine_monomial_coefficients(
-        odd_coeff: np.ndarray,
-        even_coeff: np.ndarray,
-        odd_terms: list[tuple[int, ...]],
-        even_terms: list[tuple[int, ...]],
-    ) -> np.ndarray:
-        """Lift the odd block to the next degree's monomial basis.
-
-        Multiplication by the sum of squared quaternion components raises
-        the polynomial degree by two and preserves values on the unit sphere.
-        The odd block precedes the even block in the shared projection.
-        """
-        index = {term: i for i, term in enumerate(even_terms)}
-        lifted = np.zeros((odd_coeff.shape[0], len(even_terms)), dtype=odd_coeff.dtype)
-        for column, (a, b, c, d) in enumerate(odd_terms):
-            for term in (
-                (a + 2, b, c, d),
-                (a, b + 2, c, d),
-                (a, b, c + 2, d),
-                (a, b, c, d + 2),
-            ):
-                lifted[:, index[term]] += odd_coeff[:, column]
-        return np.concatenate([lifted, even_coeff], axis=0)
 
     @staticmethod
     def _precompute_powers(

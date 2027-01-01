@@ -6,7 +6,6 @@ from __future__ import (
 )
 
 import copy
-import os
 from collections.abc import (
     MutableMapping,
 )
@@ -42,9 +41,6 @@ from dpa_adapt._validation import (
     validate_fparam_dim,
     validate_property,
 )
-from dpa_adapt.data.loader import (
-    training_selection,
-)
 from dpa_adapt.evaluation import (
     DotDict,
     NeuralTask,
@@ -52,18 +48,22 @@ from dpa_adapt.evaluation import (
 from dpa_adapt.training import (
     TrainingSchedule,
     adaptation_inputs,
-    checkpoint_store,
     load_pretrained,
+    prepare_data_split,
     property_fitting_net,
     property_loss,
     resolve_pretrained,
     train_model,
+    training_checkpoint,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
         Mapping,
+    )
+    from pathlib import (
+        Path,
     )
 
 _ENER_LOSS = {
@@ -196,7 +196,7 @@ class MFTFineTuner(TrainingSchedule):
 
     def __init__(
         self,
-        pretrained: str,
+        pretrained: str | Path,
         aux_branch: str = "Default",
         aux_prob: float = 0.5,
         type_map: list[str] | None = None,
@@ -248,7 +248,7 @@ class MFTFineTuner(TrainingSchedule):
             disp_freq=disp_freq,
         )
         self.type_map = type_map
-        self.pretrained = os.fspath(pretrained)
+        self.pretrained = pretrained
         self.aux_branch = aux_branch
         self.aux_prob = aux_prob
         self._fitting_net_params: MutableMapping[str, Any] | None = fitting_net_params
@@ -264,6 +264,7 @@ class MFTFineTuner(TrainingSchedule):
         self.train_data = None
         self.aux_data = None
         self.valid_data = None
+        self._trained_task: NeuralTask | None = None
 
     @property
     def fitting_net_params(self) -> MutableMapping[str, Any]:
@@ -323,6 +324,19 @@ class MFTFineTuner(TrainingSchedule):
             head["preset_out_bias"] = remap_preset_out_bias(preset, indices)
         return head
 
+    def _batch_sizes(self) -> tuple[str | int, str | int]:
+        """Resolve and validate auxiliary and downstream batch-size rules."""
+        is_property = self.downstream_task_type == "property"
+        aux_batch = self.aux_batch_size
+        downstream_batch = self.downstream_batch_size
+        if aux_batch is None:
+            aux_batch = "auto:128" if is_property else self.batch_size
+        if downstream_batch is None:
+            downstream_batch = "auto:512" if is_property else self.batch_size
+        BatchRule.parse(aux_batch)
+        BatchRule.parse(downstream_batch)
+        return aux_batch, downstream_batch
+
     def _build_config(self, params: dict) -> dict:
         inputs, indices = adaptation_inputs(params, self.type_map, trainable=True)
         descriptor = inputs.pop("descriptor")
@@ -360,14 +374,7 @@ class MFTFineTuner(TrainingSchedule):
             downstream_head = copy.deepcopy(aux_head)
             downstream_loss = dict(_ENER_LOSS)
 
-        aux_batch = self.aux_batch_size
-        downstream_batch = self.downstream_batch_size
-        if aux_batch is None:
-            aux_batch = "auto:128" if is_property else self.batch_size
-        if downstream_batch is None:
-            downstream_batch = "auto:512" if is_property else self.batch_size
-        BatchRule.parse(aux_batch)
-        BatchRule.parse(downstream_batch)
+        aux_batch, downstream_batch = self._batch_sizes()
         downstream_prob = (1.0 - self.aux_prob) if is_property else 1.0
 
         config = self.training_options(property_task=is_property)
@@ -413,16 +420,29 @@ class MFTFineTuner(TrainingSchedule):
         valid_data: str | list[str] | None = None,
     ) -> None:
         """Fit on downstream and auxiliary systems with optional downstream validation."""
-        train = training_selection(train_data, "train_data", self.fparam_dim)
-        aux = training_selection(aux_data, "aux_data")
-        self.train_data = train.config["systems"]
-        self.aux_data = aux.config["systems"]
-        selected = {"training_data": train.systems, "aux_data": aux.systems}
+        aux_batch, downstream_batch = self._batch_sizes()
+        train_cfg, train_systems = prepare_data_split(
+            train_data,
+            "train_data",
+            batch_size=downstream_batch,
+            fparam_dim=self.fparam_dim,
+        )
+        aux_cfg, aux_systems = prepare_data_split(
+            aux_data, "aux_data", batch_size=aux_batch
+        )
+        self.train_data = train_cfg["systems"]
+        self.aux_data = aux_cfg["systems"]
+        selected = {"training_data": train_systems, "aux_data": aux_systems}
         self.valid_data = None
         if valid_data is not None:
-            valid = training_selection(valid_data, "valid_data", self.fparam_dim)
-            self.valid_data = valid.config["systems"]
-            selected["validation_data"] = valid.systems
+            valid_cfg, valid_systems = prepare_data_split(
+                valid_data,
+                "valid_data",
+                batch_size=downstream_batch,
+                fparam_dim=self.fparam_dim,
+            )
+            self.valid_data = valid_cfg["systems"]
+            selected["validation_data"] = valid_systems
         source, params, self.aux_branch = load_pretrained(
             resolve_pretrained(self.pretrained), self.aux_branch
         )
@@ -431,7 +451,13 @@ class MFTFineTuner(TrainingSchedule):
         if not self.type_map:
             self.type_map = list(params["type_map"])
         config = self._build_config(params)
-        train_model(config, source, selected)
+        downstream = config["model"]["model_dict"][self.downstream_head]
+        downstream.setdefault("info", {})["adaptation_steps"] = self.max_steps
+        self._trained_task = None
+        checkpoint = train_model(config, source, selected)
+        self._trained_task = NeuralTask(
+            checkpoint, self.downstream_head, self.downstream_task_type
+        )
 
     @property
     def downstream_head(self) -> str:
@@ -440,15 +466,29 @@ class MFTFineTuner(TrainingSchedule):
 
     def checkpoint(self) -> str:
         """Locate the final checkpoint of this joint training run."""
-        path = checkpoint_store(self.output_dir).path_for(self.max_steps)
-        if not path.is_file():
-            raise RuntimeError(
-                f"Expected checkpoint {path} not found. Call fit() first."
-            )
-        return str(path)
+        if self._trained_task is not None:
+            return self._trained_task.checkpoint
+        expected = {
+            "type": self.downstream_task_type,
+            "property_name": self.property_name,
+            "task_dim": self.task_dim,
+            "intensive": self.intensive,
+            "numb_fparam": self.fparam_dim,
+        }
+        if self.downstream_task_type == "ener" and not self.fparam_dim:
+            # The auxiliary energy head supplies its own condition width.
+            del expected["numb_fparam"]
+        return training_checkpoint(
+            self.output_dir,
+            step=self.max_steps,
+            expected=expected,
+            head=self.downstream_head,
+        )
 
     def downstream_task(self) -> NeuralTask:
         """Identify the selected task in the final joint checkpoint."""
+        if self._trained_task is not None:
+            return self._trained_task
         return NeuralTask(
             self.checkpoint(), self.downstream_head, self.downstream_task_type
         )

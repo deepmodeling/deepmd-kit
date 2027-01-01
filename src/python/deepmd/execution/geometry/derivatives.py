@@ -53,6 +53,9 @@ from deepmd.execution.kernels.graph.edge_force_virial import (
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.execution.runtime.fx import (
+    stop_gradient,
+)
 
 
 def bind_edge_geometry(graph: NeighborGraph, vectors: torch.Tensor) -> None:
@@ -62,11 +65,11 @@ def bind_edge_geometry(graph: NeighborGraph, vectors: torch.Tensor) -> None:
     if selection is not None and selection.sources is not None:
         # Children cast both endpoints before subtracting. Link the original
         # images to the displacement leaf without reconstructing rounded values.
-        delta = vectors - vectors.detach()
+        delta = vectors - stop_gradient(vectors)
         graph.selection = dataclasses.replace(
             selection,
-            sources=selection.sources.detach() + delta,
-            centers=selection.centers.detach(),
+            sources=stop_gradient(selection.sources) + delta,
+            centers=stop_gradient(selection.centers),
         )
 
 
@@ -74,20 +77,21 @@ def differentiable_geometry(graph: NeighborGraph) -> NeighborGraph:
     """Bind the local geometry without mutating a graph shared by tasks.
 
     Complete molecules use one Cartesian leaf for global attention and
-    local descriptors. A selected graph can carry a dependency on an
-    outer potential. Full neighborhoods own independent edge leaves.
+    local descriptors. Existing differentiable edge or coordinate inputs
+    keep their outer autograd graph while non-differentiable geometries
+    receive fresh local leaves.
     """
     graph = dataclasses.replace(graph)
     selection, coord = graph.selection, graph.coord
     if coord is None:
         vectors = graph.edge_vec
-        if selection is None or not vectors.requires_grad:
-            vectors = vectors.detach().requires_grad_(True)
+        if not vectors.requires_grad:
+            vectors = stop_gradient(vectors).requires_grad_(True)
         bind_edge_geometry(graph, vectors)
         return graph
 
     if not coord.requires_grad:
-        graph.coord = coord.detach().requires_grad_(True)
+        graph.coord = stop_gradient(coord).requires_grad_(True)
     if selection is not None:
         src, dst = graph.edge_index
         centers = graph.coord
@@ -99,6 +103,15 @@ def differentiable_geometry(graph: NeighborGraph) -> NeighborGraph:
         endpoints = centers.to(graph.edge_vec.dtype)
         graph.edge_vec = endpoints[src] - endpoints[dst]
     return graph
+
+
+def force_dtype(graph: NeighborGraph) -> torch.dtype:
+    """Return the dtype of forces differentiated from ``graph`` before output casts."""
+    if graph.coord is not None:
+        return graph.coord.dtype
+    if graph.selection is not None and graph.selection.displacements is not None:
+        return graph.selection.displacements.dtype
+    return graph.edge_vec.dtype
 
 
 def edge_energy_deriv(
@@ -329,7 +342,9 @@ def fit_output_to_model_output_graph(
     use_scalar_sum = (
         not force_graph and fused_operators_enabled() and frame_scalar_sum_available()
     )
-    site_centered = graph.coord is not None or coordinate_virial is not None
+    site_centered = graph.coord is not None or (
+        coordinate_virial is not None and coordinate_virial.active
+    )
     moment_rows: dict[str, torch.Tensor] | None = (
         {} if do_atomic_virial and site_centered else None
     )
@@ -399,13 +414,7 @@ def fit_output_to_model_output_graph(
                     topologies=geometry,
                     node_mask=mask if mask is not None else fit_ret.get("mask"),
                     spin_leaf=spin_leaf,
-                    project=coordinate_virial.component(
-                        graph,
-                        atomic,
-                        column,
-                        intensive=field.intensive,
-                        create_graph=force_graph,
-                    )
+                    project=coordinate_virial.component(graph, atomic, column)
                     if atomic is not None and coordinate_virial is not None
                     else None,
                 )

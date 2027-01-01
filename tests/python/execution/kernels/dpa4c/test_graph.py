@@ -114,6 +114,24 @@ def test_forward_backward_parity(
 
 
 @_CPU
+def test_compiled_backward_flattens_strided_edges() -> None:
+    """The compiled graph may view the returned edge cotangent as a flat buffer."""
+    descriptor = _build_descriptor(8, device="cpu")
+    graph, atype = _build_graph(descriptor, canonical=False)
+    arguments = _arguments(descriptor, graph, atype)
+    output, state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
+    seed = _cotangent(output)
+
+    def flatten(edge: torch.Tensor) -> torch.Tensor:
+        return _descriptor_backward(seed, state, edge, *arguments)[0].view(-1)
+
+    edge = graph.edge_vec.T.contiguous().T
+    assert not edge.is_contiguous()
+    compiled = torch.compile(flatten, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(edge), flatten(graph.edge_vec))
+
+
+@_CPU
 def test_uncovered_edge_slots_have_zero_gradient() -> None:
     """Trailing slots outside every CSR row contribute no values or gradients."""
     descriptor = _build_descriptor(32, device="cpu")
@@ -140,19 +158,23 @@ def test_uncovered_edge_slots_have_zero_gradient() -> None:
     assert torch.all(gradient[graph.edge_vec.shape[0] :] == 0.0)
 
 
+def _mask_all_edges(graph: NeighborGraph, nodes: int) -> NeighborGraph:
+    masked = graph.mask_edges(torch.zeros_like(graph.edge_mask))
+    return attach_edge_csr(masked, nodes, canonicalize=graph.destination_sorted)
+
+
 @_CPU
 def test_empty_graph_produces_the_isolated_atom_descriptor() -> None:
     """Isolated nodes have the zero-moment readout and no edge gradients."""
     descriptor = _build_descriptor(32, device="cpu")
     graph, atype = _build_graph(descriptor, canonical=True)
-    arguments = list(_arguments(descriptor, graph, atype))
-    arguments[_graph_slots()["destination_row_ptr"]] = torch.zeros_like(
-        graph.destination_row_ptr
-    )
+    graph = _mask_all_edges(graph, len(atype))
+    artifacts = build_compression_artifacts(descriptor, stride=0.01)
+    arguments = _arguments(descriptor, graph, atype, artifacts)
     output, state = torch.ops.deepmd.dpa4c_graph_compress(graph.edge_vec, *arguments)
     empty, _ = _empty_graph("cpu", len(atype))
     reference = from_graph(
-        empty.edge_vec, *_arguments(descriptor, empty, atype)
+        empty.edge_vec, *_arguments(descriptor, empty, atype, artifacts)
     ).descriptor()
     torch.testing.assert_close(output, reference, atol=3e-5, rtol=3e-5)
     gradient = _descriptor_backward(
@@ -182,12 +204,13 @@ def test_wide_backward_is_deterministic() -> None:
 
 
 @_GPU
-@pytest.mark.parametrize(("channels", "clamp"), [(8, {}), (128, _CLAMP)])
+@pytest.mark.parametrize(("channels", "lmax", "clamp"), [(8, 2, {}), (128, 3, _CLAMP)])
 def test_compressed_matches_uncompressed_descriptor(
     channels: int,
+    lmax: int,
     clamp: dict[str, float],
 ) -> None:
-    descriptor = _build_descriptor(channels, **clamp)
+    descriptor = _build_descriptor(channels, lmax, **clamp)
     graph, atype = _build_graph(descriptor, canonical=False)
     if clamp:
         frozen, transition, plain = _contact_zones(descriptor, graph, atype)
@@ -256,9 +279,9 @@ def test_regularized_direction(device: str, channels: int, lmax: int) -> None:
 
 
 @_GPU
-@pytest.mark.parametrize("channels", [8, 128])
-def test_compressed_cutoff_matches_removed_topology(channels: int) -> None:
-    descriptor = _build_descriptor(channels)
+@pytest.mark.parametrize(("channels", "lmax"), [(8, 2), (128, 3)])
+def test_compressed_cutoff_matches_removed_topology(channels: int, lmax: int) -> None:
+    descriptor = _build_descriptor(channels, lmax)
     edge_vec = torch.tensor(
         [[descriptor.rcut, 0.0, 0.0], [-descriptor.rcut, 0.0, 0.0]],
         device="cuda",
@@ -266,15 +289,16 @@ def test_compressed_cutoff_matches_removed_topology(channels: int) -> None:
     )
     graph = _pair_graph(edge_vec)
     atype = torch.zeros(2, dtype=torch.long, device="cuda")
-    arguments = _arguments(descriptor, graph, atype)
+    artifacts = build_compression_artifacts(descriptor)
+    arguments = _arguments(descriptor, graph, atype, artifacts)
     retained, _state = torch.ops.deepmd.dpa4c_graph_compress(
         edge_vec,
         *arguments,
     )
     (gradient,) = torch.autograd.grad(retained.sum(), edge_vec)
 
-    removed_arguments = list(arguments)
-    removed_arguments[_graph_slots()["edge_mask"]] = torch.zeros_like(graph.edge_mask)
+    masked = _mask_all_edges(graph, len(atype))
+    removed_arguments = _arguments(descriptor, masked, atype, artifacts)
     removed_edge = edge_vec.detach().clone().requires_grad_(True)
     removed, _removed_state = torch.ops.deepmd.dpa4c_graph_compress(
         removed_edge,
@@ -352,11 +376,18 @@ def test_in_row_mask_matches_removed_edge(
     assert torch.count_nonzero(masked_gradient[0]).item() > 0
 
 
-@_GPU
 @pytest.mark.parametrize(
-    ("canonical", "channels"), [(False, 8), (True, 64), (False, 128)]
+    ("device", "channels", "lmax", "canonical"),
+    [
+        pytest.param("cpu", 64, 2, True, marks=_CPU),
+        pytest.param("cuda", 8, 2, False, marks=_GPU),
+        pytest.param("cuda", 64, 2, True, marks=_GPU),
+        pytest.param("cuda", 128, 3, False, marks=_GPU),
+    ],
 )
-def test_frozen_edge_does_not_read_its_length(channels: int, canonical: bool) -> None:
+def test_frozen_edge_does_not_read_its_length(
+    device: str, channels: int, lmax: int, canonical: bool
+) -> None:
     """A bond below ``a e`` is read at one separation whatever its length.
 
     The contact clamp freezes the separation that the radial table and the
@@ -367,26 +398,26 @@ def test_frozen_edge_does_not_read_its_length(channels: int, canonical: bool) ->
     which makes the angle between the bonds, and hence the direction of the
     first, matter.
     """
-    descriptor = _build_descriptor(channels, **_CLAMP)
+    descriptor = _build_descriptor(channels, lmax, device=device, **_CLAMP)
     frozen_below = descriptor.contact_clamp.inner * float(
         descriptor.contact_clamp.edges[0, 0]
     )
-    frozen = torch.tensor([[0.6, -0.48, 0.64]], dtype=torch.float32, device="cuda")
-    fixed = torch.tensor([[-1.6, 0.7, 1.2]], dtype=torch.float32, device="cuda")
+    frozen = torch.tensor([[0.6, -0.48, 0.64]], dtype=torch.float32, device=device)
+    fixed = torch.tensor([[-1.6, 0.7, 1.2]], dtype=torch.float32, device=device)
     assert fixed.norm() > descriptor.contact_clamp.edges[0, 0]
     assert fixed.norm() < descriptor.rcut
-    edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.long, device="cuda")
-    atype = torch.zeros(3, dtype=torch.long, device="cuda")
+    edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.long, device=device)
+    atype = torch.zeros(3, dtype=torch.long, device=device)
 
     artifacts = build_compression_artifacts(descriptor)
 
     def evaluate(length: float) -> tuple[torch.Tensor, torch.Tensor]:
         edge_vec = torch.cat([length * frozen, fixed])
         graph = NeighborGraph(
-            n_node=torch.tensor([3], dtype=torch.long, device="cuda"),
+            n_node=torch.tensor([3], dtype=torch.long, device=device),
             edge_index=edge_index,
             edge_vec=edge_vec,
-            edge_mask=torch.ones(2, dtype=torch.bool, device="cuda"),
+            edge_mask=torch.ones(2, dtype=torch.bool, device=device),
         )
         graph = attach_edge_csr(graph, 3, canonicalize=canonical)
         arguments = _arguments(descriptor, graph, atype, artifacts)
@@ -567,3 +598,44 @@ def test_int32_edge_indices() -> None:
         return output, state, gradient
 
     torch.testing.assert_close(evaluate(graph32), evaluate(graph))
+
+
+@_GPU
+def test_canonical_table_lookup_clamps_far_edges() -> None:
+    """Destination-sorted graphs clamp distances beyond table_max without NaN."""
+    descriptor = _build_descriptor(32)
+    vectors = torch.tensor(
+        [[1.5, 0.0, 0.0], [1.0e8, 0.0, 0.0]], device="cuda", dtype=torch.float32
+    )
+    edge_index = torch.tensor([[1, 1], [0, 0]], device="cuda", dtype=torch.int64)
+    edge_mask = torch.tensor([True, True], device="cuda", dtype=torch.bool)
+    order = torch.tensor([0, 1], device="cuda", dtype=torch.int64)
+    row_ptr = torch.tensor([0, 2, 2], device="cuda", dtype=torch.int64)
+    n_node = torch.tensor([2], device="cuda", dtype=torch.int64)
+    atype = torch.tensor([0, 1], device="cuda", dtype=torch.int64)
+    operator = torch.ops.deepmd.dpa4c_graph_compress
+
+    def run(*, sorted_rows: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        edge_vec = vectors.clone().requires_grad_(True)
+        graph = NeighborGraph(
+            edge_index=edge_index,
+            edge_vec=edge_vec,
+            edge_mask=edge_mask,
+            n_node=n_node,
+            destination_order=order,
+            destination_row_ptr=row_ptr,
+            destination_sorted=sorted_rows,
+        )
+        arguments = _arguments(descriptor, graph, atype)
+        output, state = operator(edge_vec, *arguments)
+        gradient = _descriptor_backward(
+            _cotangent(output), state, edge_vec, *arguments
+        )[0]
+        return output, gradient
+
+    canonical_out, canonical_grad = run(sorted_rows=True)
+    general_out, general_grad = run(sorted_rows=False)
+    assert torch.isfinite(canonical_out).all()
+    assert torch.isfinite(canonical_grad).all()
+    torch.testing.assert_close(canonical_out, general_out, rtol=0, atol=0)
+    torch.testing.assert_close(canonical_grad, general_grad, rtol=0, atol=0)

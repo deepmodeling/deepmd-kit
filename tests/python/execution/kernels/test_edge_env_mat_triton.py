@@ -32,26 +32,26 @@ requires_triton = pytest.mark.skipif(
 def test_protected_overlap_and_virtual_center(device: str) -> None:
     """An empty virtual row and an overlapping real pair have finite pullbacks."""
     coord = torch.tensor(
-        [[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.25, 0.0, 0.0]]],
+        [[[torch.nan, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.25, 0.0, 0.0]]],
         device=device,
         dtype=torch.float32,
         requires_grad=True,
     )
-    types = torch.tensor([[0, -1, 1, 1]], device=device)
-    neighbors = torch.tensor([[[2, 3], [-1, -1]]], device=device)
+    types = torch.tensor([[-1, 0, 1, 1]], device=device)
+    neighbors = torch.tensor([[[-1, -1], [2, 3], [3, -1]]], device=device)
     mean = torch.arange(16, device=device, dtype=coord.dtype).reshape(2, 2, 4)
     std = torch.full_like(mean, 2.0)
     reference = EnvMat(6.0, 1.0, 0.3).call(coord, types, neighbors, mean, std)
     with patch.object(env_mat, "wrap_triton", wraps=env_mat.wrap_triton) as launches:
         observed = torch.ops.deepmd_triton.env_mat(
-            coord, neighbors, types[:, :2], mean, std, 6.0, 1.0, False, 0.3, False
+            coord, neighbors, types[:, :3], mean, std, 6.0, 1.0, False, 0.3, False
         )
-        (gradient,) = torch.autograd.grad(observed[0].sum(), coord)
+        (gradient,) = torch.autograd.grad(sum(y.sum() for y in observed), coord)
     if device == "cuda":
         launches.assert_any_call(env_mat._env_mat_fwd_kernel)
         launches.assert_any_call(env_mat._env_mat_bwd_kernel)
     torch.testing.assert_close(observed, reference)
-    (expected,) = torch.autograd.grad(reference[0].sum(), coord)
+    (expected,) = torch.autograd.grad(sum(y.sum() for y in reference), coord)
     assert torch.isfinite(gradient).all()
     torch.testing.assert_close(gradient, expected)
 

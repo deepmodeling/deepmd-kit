@@ -397,3 +397,16 @@ def test_aux_prob_must_be_probability(aux_prob: float | str) -> None:
             property_name="homo",
             aux_prob=aux_prob,
         )
+
+
+@pytest.mark.cpu_ci
+def test_fit_validates_batch_size_before_loading() -> None:
+    """Reject invalid batch-size rules before touching datasets or checkpoints."""
+    for field in ("aux_batch_size", "downstream_batch_size"):
+        tuner = MFTFineTuner(
+            pretrained="/does/not/exist.pt",
+            property_name="homo",
+            **{field: 0},
+        )
+        with pytest.raises(ValueError, match="positive integer"):
+            tuner.fit("missing_train", "missing_aux")

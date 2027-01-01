@@ -1,23 +1,42 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """PyTorch state and compression for smooth edition descriptors."""
 
+from collections.abc import (
+    Callable,
+)
+
 import torch
 
 from deepmd.dpmodel import descriptor as dp
 from deepmd.dpmodel.binding import (
     parameter_list,
 )
-from deepmd.dpmodel.compression.tables import (
-    build_tables,
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    CompressionSettings,
+)
+from deepmd.dpmodel.descriptor.se import (
+    prepare_embedding_tables,
+)
+from deepmd.dpmodel.descriptor.se_angular import (
+    angular_matrix,
+)
+from deepmd.dpmodel.fitting.base_fitting import (
+    BaseFitting,
 )
 from deepmd.execution.descriptors.base_descriptor import (
     EnvironmentDescriptor,
+    has_trainable_parameters,
 )
 from deepmd.execution.kernels.tabulation import (
     tabulate_points,
 )
 from deepmd.execution.neighbor.exclusions import (
     PairExclusions,
+)
+
+# Slot dot products can overflow FP16 before the pair sum is normalized.
+angular_matrix = torch.autocast("cuda", enabled=False)(
+    torch.autocast("cpu", enabled=False)(angular_matrix)
 )
 
 
@@ -41,31 +60,6 @@ class TabulatedSE(EnvironmentDescriptor):
             self.training
         )
 
-    @torch.no_grad()
-    def _tabulate(
-        self,
-        block: torch.nn.Module,
-        min_nbor_dist: float,
-        extrapolate: float,
-        stride_1: float,
-        stride_2: float,
-        check_frequency: int,
-        *,
-        angular: bool = False,
-    ) -> None:
-        """Build and bind geometric splines in embedding network order."""
-        self._bind_splines(
-            *build_tables(
-                block,
-                min_nbor_dist,
-                extrapolate,
-                stride_1,
-                stride_2,
-                check_frequency,
-                angular=angular,
-            )
-        )
-
 
 class SECommon(TabulatedSE):
     """Type-indexed embeddings and statistics shared by SE-A, SE-R and SE-T."""
@@ -73,26 +67,10 @@ class SECommon(TabulatedSE):
     _pair_exclusions_cls = PairExclusions
     _angular = False
 
-    def enable_compression(
-        self,
-        min_nbor_dist: float,
-        table_extrapolate: float = 5,
-        table_stride_1: float = 0.01,
-        table_stride_2: float = 0.1,
-        check_frequency: int = -1,
-    ) -> None:
-        """Replace geometric embedding evaluation with frozen spline tables."""
-        self.validate_compression()
-        self._tabulate(
-            self,
-            min_nbor_dist,
-            table_extrapolate,
-            table_stride_1,
-            table_stride_2,
-            check_frequency,
-            angular=self._angular,
-        )
-        self.compress = True
+    @torch.no_grad()
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
+        """Tabulate the species networks in checkpoint order."""
+        return prepare_embedding_tables(self, self, settings, angular=self._angular)
 
 
 class DescrptSeA(SECommon, dp.DescrptSeA):
@@ -107,3 +85,13 @@ class DescrptSeT(SECommon, dp.DescrptSeT):
     """Tabulate three-body embeddings over angular dot products."""
 
     _angular = True
+    _angular_matrix = staticmethod(angular_matrix)
+
+    def may_have_unused_parameters(self, fitting: BaseFitting) -> bool:
+        # Each unordered pair uses a single network. The opposite orientation
+        # retains its checkpoint and optimizer slots.
+        return any(
+            has_trainable_parameters(self.embeddings[i, j])
+            for i in range(self.ntypes)
+            for j in range(i)
+        )

@@ -15,6 +15,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.config.branches import (
+    resolve_checkpoint_head,
+)
 from deepmd.config.presets import (
     expand_model_preset,
 )
@@ -613,18 +616,70 @@ class TestTorchLoadPtMultiTask(unittest.TestCase):
             cls.models, cls.model_params, cls.pt_path_compiled, compiled=True
         )
 
-    def test_zero_head_inspects_first_branch(self) -> None:
-        """Only the inspection sentinel used by show selects the first task."""
+    def _check_branch_metadata(self, dp: DeepPot, name: str) -> None:
+        """Selecting weights preserves all tasks and the selected model's metadata."""
+        source = self.models[name]
+        self.assertEqual(dp.head, name)
+        self.assertEqual(dp.get_type_map(), source.get_type_map())
+        self.assertEqual(dp.get_model_def_script(), self.model_params)
+        observed = ["foo"] if name == "head_a" else ["foo", "bar"]
+        self.assertEqual(
+            dp.get_observed_types(),
+            {"type_num": len(observed), "observed_type": observed},
+        )
+        counts = dp.get_model_size()
+        for key, module in (
+            ("total", source),
+            ("descriptor", source.atomic_model.descriptor),
+            ("fitting-net", source.atomic_model.fitting_net),
+        ):
+            self.assertEqual(counts[key], sum(p.numel() for p in module.parameters()))
+        restored = EnergyModel.deserialize(dp.serialize()).to(DEVICE)
+        torch.testing.assert_close(
+            restored.state_dict(),
+            source.state_dict(),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_multitask_predictions(self) -> None:
+        """Each recorded name and alias selects its own weights and predictions."""
+        coords = np.random.default_rng(GLOBAL_SEED + 1).random((1, 4, 3)) * 8.0
+        cell = np.eye(3).reshape(1, 9) * 10.0
+        types = np.array([0, 1, 0, 1], dtype=np.int32)
+        energies = {}
+        branches = self.model_params["model_dict"]
+        for name, named_path, alias_path in (
+            ("head_a", self.pt_path, self.pt_path_compiled),
+            ("head_b", self.pt_path_compiled, self.pt_path),
+        ):
+            alias = branches[name]["model_branch_alias"][0]
+            source = self.models[name]
+            reference = source(
+                torch.as_tensor(coords, device=DEVICE).requires_grad_(),
+                torch.as_tensor(types[None], dtype=torch.int64, device=DEVICE),
+                torch.as_tensor(cell, device=DEVICE),
+            )
+            energies[name] = reference["energy"].detach().cpu().numpy()
+            for head in (name, alias, alias.swapcase(), name.upper()):
+                self.assertEqual(resolve_checkpoint_head(branches, head), name)
+            for path, head in ((named_path, name), (alias_path, alias.swapcase())):
+                with self.subTest(path=path, head=head), DeepPot(path, head=head) as dp:
+                    self._check_branch_metadata(dp, name)
+                    _assert_energy_outputs(
+                        dp.eval(coords, cell, types), reference, atomic=False
+                    )
+        self.assertFalse(np.allclose(energies["head_a"], energies["head_b"]))
+
+    def test_zero_selects_first_branch(self) -> None:
+        """Zero selects the first recorded task by position."""
         for path in (self.pt_path, self.pt_path_compiled):
-            with (
-                self.subTest(path=path),
-                DeepPot(path, head=0) as selected,
-                DeepPot(path, head="head_a") as named,
-            ):
+            with self.subTest(path=path), DeepPot(path, head=0) as selected:
+                self.assertEqual(selected.head, "head_a")
                 self.assertEqual(selected.get_model_def_script(), self.model_params)
                 torch.testing.assert_close(
                     selected.get_model().state_dict(),
-                    named.get_model().state_dict(),
+                    self.model_a.state_dict(),
                     rtol=0,
                     atol=0,
                 )
@@ -635,76 +690,19 @@ class TestTorchLoadPtMultiTask(unittest.TestCase):
             ):
                 DeepPot(self.pt_path, head=head)
 
-    def test_named_head_preserves_all_branch_definitions(self) -> None:
-        """Selecting a task must not discard the other tasks' metadata."""
-        for path in (self.pt_path, self.pt_path_compiled):
-            for head in self.models:
-                with self.subTest(path=path, head=head), DeepPot(path, head=head) as dp:
-                    self.assertEqual(dp.get_model_def_script(), self.model_params)
-                    observed = ["foo"] if head == "head_a" else ["foo", "bar"]
-                    self.assertEqual(
-                        dp.get_observed_types(),
-                        {"type_num": len(observed), "observed_type": observed},
-                    )
-                    model = self.models[head]
-                    counts = dp.get_model_size()
-                    for key, module in (
-                        ("total", model),
-                        ("descriptor", model.atomic_model.descriptor),
-                        ("fitting-net", model.atomic_model.fitting_net),
-                    ):
-                        self.assertEqual(
-                            counts[key], sum(p.numel() for p in module.parameters())
-                        )
-                    restored = EnergyModel.deserialize(dp.serialize()).to(DEVICE)
-                    torch.testing.assert_close(
-                        restored.state_dict(),
-                        self.models[head].state_dict(),
-                        rtol=0,
-                        atol=0,
-                    )
-
-    def test_multitask_predictions(self) -> None:
-        """Named, aliased and compiled checkpoints select the same physical head."""
-        coords = np.random.default_rng(GLOBAL_SEED + 1).random((1, 4, 3)) * 8.0
-        cell = np.eye(3).reshape(1, 9) * 10.0
-        types = np.array([0, 1, 0, 1], dtype=np.int32)
-        energies = {}
-        for name, alias in (("head_a", "MaterialAlias"), ("head_b", "MoleculeAlias")):
-            source = self.models[name]
-            reference = source(
-                torch.as_tensor(coords, device=DEVICE).requires_grad_(),
-                torch.as_tensor(types[None], dtype=torch.int64, device=DEVICE),
-                torch.as_tensor(cell, device=DEVICE),
-            )
-            energies[name] = reference["energy"].detach().cpu().numpy()
-            for path in (self.pt_path, self.pt_path_compiled):
-                with self.subTest(path=path, head=name), DeepPot(path, head=name) as dp:
-                    self.assertEqual(dp.get_type_map(), source.get_type_map())
-                    direct = dp.eval(coords, cell, types)
-                    _assert_energy_outputs(direct, reference, atomic=False)
-                for head in (alias, alias.swapcase(), name.upper()):
-                    with (
-                        self.subTest(path=path, head=head),
-                        DeepPot(path, head=head) as selected,
-                    ):
-                        self.assertEqual(selected.get_type_map(), source.get_type_map())
-                        result = selected.eval(coords, cell, types)
-                        for actual, expected in zip(result, direct, strict=True):
-                            np.testing.assert_array_equal(actual, expected)
-        self.assertFalse(np.allclose(energies["head_a"], energies["head_b"]))
-
     def test_default_alias_selects_branch(self) -> None:
+        """An implicit Default alias works for inference but not checkpoint export."""
         params = copy.deepcopy(self.model_params)
         params["model_dict"]["head_b"]["model_branch_alias"].append("Default")
         path = str(self.directory / "default_alias.pt")
         _save_pt_checkpoint(self.models, params, path)
         with self.assertRaisesRegex(ValueError, "Select a task from"):
             export_checkpoint(path, str(self.directory / "default.pte"))
-        with DeepPot(path) as selected, DeepPot(path, head="head_b") as reference:
+        with DeepPot(path) as selected:
+            self.assertEqual(selected.head, "head_b")
             torch.testing.assert_close(
                 selected.get_model().state_dict(),
-                reference.get_model().state_dict(),
+                self.model_b.state_dict(),
                 rtol=0,
                 atol=0,
             )

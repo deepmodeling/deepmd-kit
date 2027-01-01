@@ -12,6 +12,9 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.atomic_model.geometry import (
+    mask_graph_spin,
+)
 from deepmd.execution.kernels.dispatch import (
     bind_operator,
 )
@@ -21,6 +24,7 @@ from deepmd.execution.neighbor.canonical_graph import (
 
 from .reference import (
     ReferenceInputs,
+    pullback_operand,
 )
 from .shapes import (
     SCALAR_COUNT,
@@ -165,6 +169,7 @@ def _cpu_energy_force(
     from deepmd.dpmodel.neighbor.graph import (
         frame_id_from_n_node,
         node_ownership_mask,
+        node_validity_mask,
     )
 
     check_split_tensors(*args[_ENERGY_FORCE_TAIL_COUNT:])
@@ -188,10 +193,15 @@ def _cpu_energy_force(
         outputs[0].zero_()
         outputs[3].zero_()
         return outputs
-    real = atype >= 0
+    in_frame = node_validity_mask(n_node, node_count)
+    real = in_frame & (atype >= 0)
     frame_id = frame_id_from_n_node(n_node, n_total=node_count)
     mask = real & node_ownership_mask(n_node, n_local, node_count, frame_id=frame_id)
     atype = torch.where(real, atype, torch.zeros_like(atype))
+    descriptor_args = list(args[:_DESCRIPTOR_TAIL_COUNT])
+    spin = descriptor_args[SPIN_ARGUMENT_SLOT]
+    if spin.ndim == 2:
+        descriptor_args[SPIN_ARGUMENT_SLOT] = mask_graph_spin(spin, real)
     seed = mask.to(torch.float64)
     # The reference reads cutoffs from the block records and uses only
     # forward fitting matrices. The tile and routes apply to CUDA kernels.
@@ -213,7 +223,7 @@ def _cpu_energy_force(
         source,
         destination_row_ptr,
         atype,
-        *args[:_DESCRIPTOR_TAIL_COUNT],
+        *descriptor_args,
         blocks_record=blocks,
         exchange=_self_swap_exchange(halo_send, halo_swaps, communicator, n_local),
     )
@@ -235,6 +245,10 @@ def _cpu_energy_force(
     vector = inputs.edge_vec.to(torch.float64)[:, None, :]
     outer = -(g[:, :, None] * vector)
     source_index, destination_index = inputs.edge_index
+    # A periodic self-image changes under strain, but its displacement
+    # is invariant under translation of its node. Retain nonfinite diagnostics.
+    self_image = source_index == destination_index
+    g = torch.where(self_image[:, None] & g.isfinite(), 0.0, g)
     destination_force = torch.zeros(
         node_count, 3, dtype=torch.float64, device=device
     ).index_add_(0, destination_index, g)
@@ -259,7 +273,6 @@ def _cpu_energy_force(
     ).index_add_(0, destination_index, outer)
     # Padding nodes past the last frame belong to none: they enter no frame
     # total, as in the CUDA operator.
-    in_frame = torch.arange(node_count, dtype=torch.int64, device=device) < n_node.sum()
     virial = torch.zeros(
         n_node.shape[0], 3, 3, dtype=torch.float64, device=device
     ).index_add_(0, frame_id[in_frame], node_virial[in_frame])
@@ -322,7 +335,13 @@ def _self_swap_exchange(
         raise RuntimeError("A halo requires one frame and a five-column swap table.")
     if int(swaps[0, 4]) != int(n_local[0]):
         raise RuntimeError("The first halo row must follow the owned nodes.")
-    return BorderPlan(send_nodes, swaps, communicator).exchange
+    # The exchange adjoint saves its plan alongside the descriptor inputs.
+    with torch.inference_mode(False):
+        return BorderPlan(
+            pullback_operand(send_nodes),
+            pullback_operand(swaps),
+            pullback_operand(communicator),
+        ).exchange
 
 
 def _cpu_inputs(
@@ -369,7 +388,7 @@ def _cpu_backward(
         edge = torch.nn.functional.pad(edge, (0, 0, 0, tail))
         if edge_spin.ndim == 2:
             edge_spin = torch.nn.functional.pad(edge_spin, (0, 0, 0, tail))
-    return edge, spin, edge_spin
+    return edge.contiguous(), spin.contiguous(), edge_spin.contiguous()
 
 
 def _cpu_backward_inplace(

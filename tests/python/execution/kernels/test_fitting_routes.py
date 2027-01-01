@@ -345,6 +345,7 @@ def _route_model(
     n_blocks: int = 1,
     resnet_dt: bool = False,
     channels: int = 8,
+    radial_modes: int = 0,
     neuron: tuple[int, ...] = (192, 192, 192),
 ) -> Any:
     """Return a DPA4C energy model for route measurement and export."""
@@ -363,6 +364,7 @@ def _route_model(
                     "channels": channels,
                     "lmax": 2,
                     "n_radial": 8,
+                    "radial_modes": radial_modes,
                     "precision": "float32",
                     "seed": 3,
                 },
@@ -391,6 +393,7 @@ def _frozen_route_kernels(directory: str) -> None:
     )
 
     from deepmd.execution.neighbor.canonical_graph import (
+        canonical_graph_from_rows,
         canonical_index_bytes,
     )
     from deepmd.export import (
@@ -409,7 +412,15 @@ def _frozen_route_kernels(directory: str) -> None:
     key = fitting_routes.network_key(route.fitting_networks[0])
     multiprocessors = torch.cuda.get_device_properties(device).multi_processor_count
     node_count = 32 * multiprocessors * 4
-    graph = fitting_routes._bulk_graph(4.0, node_count, device)
+    bulk = fitting_routes._bulk_graph(model.get_rcut(), node_count, device)
+    # Atomic virials need the source reduction omitted during tuning.
+    graph = canonical_graph_from_rows(
+        bulk.source,
+        bulk.edge_vec,
+        bulk.destination_row_ptr,
+        bulk.n_node,
+        with_source_csr=True,
+    )
     atype = torch.arange(node_count, device=device) % 2
     inputs = (
         atype,
@@ -423,6 +434,13 @@ def _frozen_route_kernels(directory: str) -> None:
     )
     model.to(device)
     reference = model.forward_lower_canonical_graph(*inputs, do_atomic_virial=True)
+    assert reference["atom_virial"].any()
+    torch.testing.assert_close(
+        reference["atom_virial"].double().sum(0),
+        reference["virial"][0],
+        atol=1e-5,
+        rtol=1e-5,
+    )
     default = _default_kernels(
         fitting_operator_arguments(route.fitting_networks[0]), node_count
     )
@@ -545,13 +563,14 @@ def test_the_route_tuner_leaves_other_models_alone(
     assert fitting_routes.fitting_routes(route) == [[]]
 
 
-def test_a_measured_table_names_only_its_departures_from_the_rules() -> None:
+@pytest.mark.parametrize("width", [96, 192])
+def test_a_measured_table_names_only_its_departures_from_the_rules(width: int) -> None:
     """Keep only measured departures from the rule for the current device.
 
     The synthetic winner switches inside a band. Probe both sides of every
     band boundary and of the switch found by bisection.
     """
-    fitting = _energy_fitting(_build_descriptor(8), 192, 3, seed=31)
+    fitting = _energy_fitting(_build_descriptor(8), width, 3, seed=31)
     network = fitting_operator_arguments(fitting)
     ws = network.weights
     device = torch.device("cuda", torch.cuda.current_device())
@@ -566,6 +585,13 @@ def test_a_measured_table_names_only_its_departures_from_the_rules() -> None:
             network.activation,
         )
     ]
+    low = 1
+    rule_for = torch.ops.deepmd.graph_fitting_route_rule
+    for high in bands:
+        assert rule_for(ws, low, network.activation) == rule_for(
+            ws, high, network.activation
+        )
+        low = high + 1
     multiprocessors = torch.cuda.get_device_properties(device).multi_processor_count
     band = next(
         index
@@ -671,6 +697,9 @@ def test_the_route_tuner_measures_a_table_that_changes_no_output(
         return
     (table,) = fitting_routes.fitting_routes(route)
     assert list(tables.values()) == [tuple(table)]
+    # The fitting widths agree but the surrounding radial scans differ.
+    other = resolve_canonical_lower(_route_model(radial_modes=8), device=device)
+    assert fitting_routes.fitting_routes(other) == [[]]
     fingerprint = list(fitting_routes._fingerprint(device))
     header = 1 + len(fingerprint)
     assert table[:header] == [ROUTE_TABLE_MAGIC, *fingerprint]

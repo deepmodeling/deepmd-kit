@@ -7,6 +7,9 @@ import pytest
 from deepmd.config.factory import (
     get_model,
 )
+from deepmd.dpmodel.atomic_model.geometry import (
+    build_batch_graph,
+)
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
 )
@@ -46,6 +49,15 @@ def test_spin_predictions_bias_and_reload() -> None:
     )
     doubled = model(coord, atype, 2.0 * spin, box=box)
     assert not np.allclose(out["energy"], doubled["energy"])
+    graph, types, _ = build_batch_graph(
+        model.atomic_model, coord, atype, box, bounded_neighbors=False
+    )
+    args = types, graph.n_node, graph.edge_index, graph.edge_vec, graph.edge_mask
+    flat = model.call_lower_graph(*args, spin=spin.ravel())
+    np.testing.assert_allclose(flat["energy_redu"], out["energy"], rtol=1e-12)
+    with pytest.raises(ValueError, match="spin"):
+        model.call_lower_graph(*args, spin=spin[0, :1])
+
     data = model.serialize()
     shifts = np.array([0.7, -1.2])
     for moments, reference in ((spin, out), (2.0 * spin, doubled)):

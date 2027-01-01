@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Input contracts, physical capabilities and compact graph deployment."""
 
-from collections.abc import (
-    Iterator,
-)
 from dataclasses import (
     dataclass,
     replace,
@@ -24,22 +21,20 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.descriptor.hybrid import (
+    DescrptHybrid,
+)
 from deepmd.dpmodel.model.base_model import (
     model_uses_bounded_neighbors,
 )
-from deepmd.dpmodel.neighbor.graph import (
-    NeighborGraph,
+from deepmd.dpmodel.neighbor.graph.selection import (
+    needs_ranked_view,
 )
 from deepmd.dpmodel.precision import (
     RESERVED_PRECISION_DICT,
 )
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
-)
-from deepmd.execution.neighbor.canonical_graph import (
-    CanonicalGraph,
-    canonical_index_bytes,
-    canonical_index_dtype,
 )
 from deepmd.execution.runtime.communication import (
     supports_exchange,
@@ -57,6 +52,51 @@ if TYPE_CHECKING:
         BaseAtomicModel,
         DPAtomicModel,
         InnerPotential,
+    )
+
+
+def has_portable_components(atomic: "DPAtomicModel") -> bool:
+    """Check that each learned component binds a portable definition.
+
+    An extension can inherit a component's methods and change its equation.
+    A hybrid requires an explicit binding for the parent and every child.
+    """
+    fittings = atomic.base_fitting_cls._implementations.values()
+    descriptors = atomic.base_descriptor_cls._implementations.values()
+
+    def portable(descriptor: Any) -> bool:
+        return type(descriptor) in descriptors and (
+            not isinstance(descriptor, DescrptHybrid)
+            or all(portable(child) for child in descriptor.descrpt_list)
+        )
+
+    return (
+        type(atomic) in atomic._implementations.values()
+        and type(atomic.fitting_net) in fittings
+        and portable(atomic.descriptor)
+    )
+
+
+def has_portable_long_range(long_range: Any) -> bool:
+    """Check that a long-range module and its subcomponents are built-in."""
+    from deepmd.execution.interactions import (
+        BaseLongRange,
+    )
+    from deepmd.execution.layers.radial import (
+        BaseInteractionKernel,
+    )
+
+    if type(long_range) not in BaseLongRange._implementations.values():
+        return False
+    charge_net = getattr(long_range, "charge_net", None)
+    if charge_net is not None and type(charge_net) is not getattr(
+        type(long_range), "charge_fitting_cls", None
+    ):
+        return False
+    kernel = getattr(long_range, "kernel", None)
+    return (
+        kernel is None
+        or type(kernel) in BaseInteractionKernel._implementations.values()
     )
 
 
@@ -93,84 +133,18 @@ class ModelParts(NamedTuple):
         return None
 
 
-class CanonicalInputs(NamedTuple):
-    """Tensor slots of a compact program in deployment order.
-
-    Optional inputs occupy no slot when absent. Long-range evaluation and
-    halo exchange share one communicator even when both are active.
-    """
-
-    atype: torch.Tensor
-    n_node: torch.Tensor
-    n_local: torch.Tensor
-    source: torch.Tensor
-    edge_vec: torch.Tensor
-    destination_row_ptr: torch.Tensor
-    source_row_ptr: torch.Tensor
-    source_order: torch.Tensor
-    spin: torch.Tensor | None = None
-    charge_spin: torch.Tensor | None = None
-    coord: torch.Tensor | None = None
-    communicator: torch.Tensor | None = None
-    box: torch.Tensor | None = None
-    halo_send: torch.Tensor | None = None
-    halo_swaps: torch.Tensor | None = None
-    n_global: torch.Tensor | None = None
-
-    @classmethod
-    def from_graph(
-        cls,
-        graph: CanonicalGraph | NeighborGraph,
-        *,
-        atype: torch.Tensor,
-        **conditions: torch.Tensor | None,
-    ) -> "CanonicalInputs":
-        """Bind a compact graph or a destination-major trace sample."""
-        if isinstance(graph, CanonicalGraph):
-            source = graph.source
-        else:
-            if (
-                graph.n_local is None
-                or graph.destination_row_ptr is None
-                or graph.source_row_ptr is None
-                or graph.source_order is None
-            ):
-                raise ValueError(
-                    "A compact graph sample requires n_local and both CSR views."
-                )
-            source = graph.edge_index[0].to(canonical_index_dtype(atype.numel()))
-        return cls(
-            atype=atype,
-            n_node=graph.n_node,
-            n_local=graph.n_local,
-            source=canonical_index_bytes(source),
-            edge_vec=graph.edge_vec,
-            destination_row_ptr=graph.destination_row_ptr,
-            source_row_ptr=graph.source_row_ptr,
-            source_order=graph.source_order,
-            **conditions,
-        )
-
-    def named_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
-        """Yield the names and tensors carried by the selected program."""
-        for name, value in zip(self._fields, self, strict=True):
-            if value is not None:
-                yield name, value
-
-    def tensor_args(self) -> tuple[torch.Tensor, ...]:
-        """Flatten the active slots at the program call boundary."""
-        return tuple(value for value in self if value is not None)
-
-
 def graph_edge_dtype(model: Any, lower_kind: str) -> str:
     """Precision in which the deployed descriptor takes endpoint differences."""
     if lower_kind == CANONICAL_LOWER_KIND:
         return "float32"
     if model_uses_bounded_neighbors(model):
-        return (
-            model.atomic_model.ranked_edge_precision()
-            or RESERVED_PRECISION_DICT[model.global_np_float_precision]
+        # A molecular graph with no local edges carries an empty view of
+        # the input positions, independent of the network precision.
+        atomic = model.atomic_model
+        precision = (
+            atomic.ranked_edge_precision() if needs_ranked_view(atomic) else None
         )
+        return precision or RESERVED_PRECISION_DICT[model.global_np_float_precision]
     return str(model.atomic_model.graph_edge_dtype())
 
 
@@ -192,7 +166,7 @@ def model_supports_embedding(model: Any) -> bool:
     ):
         return False
     return (
-        atomic.supports_ranked_graph()
+        atomic.supports_ranked_neighbors()
         or atomic.requires_complete_frames()
         or model.can_use_full_neighbors()
     )
@@ -212,7 +186,7 @@ def can_export_selected_graph(model: Any) -> bool:
     ):
         return False
     if model_uses_bounded_neighbors(model):
-        return atomic.supports_ranked_graph() or atomic.requires_complete_frames()
+        return atomic.supports_ranked_neighbors() or atomic.requires_complete_frames()
     return model.can_use_full_neighbors()
 
 

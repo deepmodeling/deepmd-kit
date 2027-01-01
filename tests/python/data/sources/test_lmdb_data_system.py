@@ -149,19 +149,26 @@ def _check_unavailable_energy(path: str, *, batch_size: int, filtered: bool) -> 
             compute_output_stats(required, 2, "energy")
 
 
-def test_incomplete_atomic_bias_column(tmp_path: Path) -> None:
-    """A flag without data cannot override a complete global energy column."""
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_incomplete_atomic_bias_column(tmp_path: Path, batch_size: int) -> None:
+    """A task fitting total energies ignores unrequested atomic observations."""
     path = incomplete_atomic_labels(tmp_path)
-    with closing(LmdbDataSystem(path, ["O", "H"], batch_size=2, num_workers=0)) as data:
+    with closing(
+        LmdbDataSystem(path, ["O", "H"], batch_size=batch_size, num_workers=0)
+    ) as data:
         data.add_data_requirements([DataRequirementItem("energy", 1)])
-        bias, _ = compute_output_stats(make_stat_input(data, 1), 2, "energy")
+        bias, _ = compute_output_stats(make_stat_input(data, 2), 2, "energy")
         np.testing.assert_allclose(bias["energy"].sum(), 3.0)
 
 
-def test_optional_energy_across_stat_batches(tmp_path: Path) -> None:
-    """Fit only valid frames of batches with a complete optional column."""
+@pytest.mark.parametrize("batch_size", [1, 2, 3, 4])
+def test_optional_energy_across_stat_batches(tmp_path: Path, batch_size: int) -> None:
+    """Fit the measured zero and the seven, excluding missing and masked rows."""
     path = _create_lmdb(str(tmp_path / "global.lmdb"), nframes=4, natoms=2)
     with lmdb.open(path) as env, env.begin(write=True) as txn:
+        zero = water_frame(2)
+        zero["energies"] = _array(np.array([0.0]))
+        txn.put(b"000000000000", msgpack.packb(zero))
         frame = water_frame(2, seed=1)
         del frame["energies"]
         frame["find_energy"] = 0.0
@@ -175,10 +182,13 @@ def test_optional_energy_across_stat_batches(tmp_path: Path) -> None:
         masked["energies"]["data"] = np.array([27.0]).tobytes()
         txn.put(b"000000000003", msgpack.packb(masked))
 
-    with closing(LmdbDataSystem(path, ["O", "H"], batch_size=2, num_workers=0)) as data:
-        data.add_data_requirements([DataRequirementItem("force", 3, atomic=True)])
-        bias, _ = compute_output_stats(make_stat_input(data, 2), 2, "energy")
-        np.testing.assert_allclose(bias["energy"].sum(), 7.0)
+    with closing(
+        LmdbDataSystem(path, ["O", "H"], batch_size=batch_size, num_workers=0)
+    ) as data:
+        data.add_data_requirements([DataRequirementItem("energy", 1)])
+        bias, std = compute_output_stats(make_stat_input(data, 4), 2, "energy")
+        np.testing.assert_allclose(bias["energy"].sum(), 3.5)
+        np.testing.assert_allclose(std["energy"], 3.5)
 
 
 def test_filtered_bias_labels(tmp_path: Path) -> None:
@@ -195,7 +205,7 @@ def test_filtered_bias_labels(tmp_path: Path) -> None:
 
 
 def test_lmdb_model_conditions(tmp_path: Path) -> None:
-    """Task projection retains only declared conditions and keeps bias labels."""
+    """Training and statistics use the same task-specific projection."""
     path = _create_lmdb_with_extra_keys(
         str(tmp_path / "conditions.lmdb"),
         nframes=2,
@@ -217,9 +227,8 @@ def test_lmdb_model_conditions(tmp_path: Path) -> None:
         for batch in (train, stats):
             assert not {"aparam", "spin", "charge_spin"} & batch.keys()
             np.testing.assert_array_equal(batch["fparam"], raw["fparam"][batch["fid"]])
-        for key in ("energy", "force"):
-            assert key not in train and f"find_{key}" not in train
-            np.testing.assert_array_equal(stats[key], raw[key][stats["fid"]])
+            for key in ("energy", "force"):
+                assert key not in batch and f"find_{key}" not in batch
 
 
 def test_task_ignores_unrelated_observations(tmp_path: Path) -> None:
@@ -231,12 +240,13 @@ def test_task_ignores_unrelated_observations(tmp_path: Path) -> None:
         txn.put(b"000000000000", msgpack.packb(frame))
     with closing(LmdbDataSystem(path, None, num_workers=0)) as data:
         data.add_data_requirements([DataRequirementItem("score", 1)])
-        (stats,) = make_stat_input(data, 1, include_undeclared=False)
+        (stats,) = make_stat_input(data, 1)
         for batch in (stats, data.get_batch(), data.data_systems[0].get_test()):
             assert batch["score"].item() == 0.5
             assert not {"force", "energy"} & batch.keys()
+    with closing(LmdbDataReader(path, None)) as reader:
         with pytest.raises(ValueError, match=r"energy.*expects shape"):
-            make_stat_input(data, 1)
+            reader.decode_batch([0])
 
 
 def test_optional_atom_columns_across_batches(tmp_path: Path) -> None:
@@ -386,7 +396,7 @@ def test_hessians_with_inactive_slots(tmp_path: Path) -> None:
         ordinary.use_ragged_batches(True)
         batch = ordinary.get_batch()
         assert (batch["atype"] >= 0).all() and "hessian" not in batch
-        assert next(ordinary.iter_stat_batches(0))["find_atom_energy"]
+        assert "atom_energy" not in next(ordinary.iter_stat_batches(0))
 
     with closing(
         LmdbDataSystem(path, ["O", "H"], batch_size="mix:120", num_workers=2)

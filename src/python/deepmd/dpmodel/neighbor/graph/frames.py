@@ -10,6 +10,7 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_rows,
+    xp_type_indices,
 )
 
 from .graph import (
@@ -73,6 +74,7 @@ def pack_molecules(
     device = array_api_compat.device(atype)
     if box is not None and xp.any(box != 0):
         raise ValueError("A molecular descriptor cannot evaluate periodic frames.")
+    atype = xp_type_indices(atype)
     index = None
     if n_node is None:
         if atype.ndim != 2 or coord.shape not in (
@@ -100,6 +102,7 @@ def pack_molecules(
             raise ValueError(
                 "Packed molecular frames require n_node counts matching real atoms."
             )
+        n_node = xp.astype(n_node, xp.int64, copy=False)
         positions, types = coord, atype
         width = int(xp.max(n_node)) if n_node.shape[0] else 0
     if xp.any(n_node < min_frame_size):
@@ -118,7 +121,7 @@ def pack_molecules(
         n_node=n_node,
         coord=positions,
         token_mask=xp.concat((marker, mask, marker), axis=1),
-        edge_index=xp.empty((2, 0), dtype=atype.dtype, device=device),
+        edge_index=xp.empty((2, 0), dtype=xp.int64, device=device),
         edge_vec=positions[:0, :],
         edge_mask=xp.empty((0,), dtype=xp.bool, device=device),
     )

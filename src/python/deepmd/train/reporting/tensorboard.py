@@ -14,6 +14,10 @@ from typing import (
 import numpy as np
 import torch.distributed as dist
 
+from deepmd.config.training import (
+    tensorboard_frequency,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
         Mapping,
@@ -31,9 +35,7 @@ class TensorBoard:
             if training.get("tensorboard")
             else None
         )
-        self.frequency = training.get("tensorboard_freq", 1)
-        if self.directory is not None and self.frequency < 1:
-            raise ValueError("tensorboard_freq must be positive")
+        self.frequency = tensorboard_frequency(training)
         self.writer = None
 
     def open(self, start_step: int) -> None:

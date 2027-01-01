@@ -88,8 +88,8 @@ def test_single_task_requires_a_run_length() -> None:
         )
 
 
-@pytest.mark.parametrize("epochs", [0.0, np.nan, np.inf])
-def test_single_task_rejects_invalid_epochs(epochs: float) -> None:
+@pytest.mark.parametrize("epochs", [0.0, np.nan, np.inf, True, [1]])
+def test_single_task_rejects_invalid_epochs(epochs: object) -> None:
     with pytest.raises(
         ValueError, match=r"training\.numb_epoch must be finite and positive"
     ):
@@ -107,6 +107,26 @@ def test_empty_training_data_is_rejected() -> None:
             multi_task=False,
             tasks=_tasks("Default", batches=0),
         )
+
+
+def test_invalid_budget_scalars() -> None:
+    tasks = _tasks("a", "b", batches=10)
+    for steps in (True, -1, 1.5):
+        with pytest.raises(ValueError, match="numb_steps"):
+            resolve_step_schedule({"numb_steps": steps}, multi_task=True, tasks=tasks)
+    for invalid in (False, [1], -1.0, np.nan):
+        with pytest.raises(ValueError, match="num_epoch_dict"):
+            resolve_step_schedule(
+                {"num_epoch_dict": {"a": 1.5, "b": invalid}},
+                multi_task=True,
+                tasks=tasks,
+            )
+        with pytest.raises(ValueError, match="model_prob"):
+            resolve_step_schedule(
+                {"numb_steps": 0, "model_prob": {"a": 1, "b": invalid}},
+                multi_task=True,
+                tasks=tasks,
+            )
 
 
 def test_epoch_lengths_are_pinned_to_rank_zero() -> None:

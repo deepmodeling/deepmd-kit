@@ -232,11 +232,11 @@ def test_sampled_validation_missing_zero_and_nonfinite_in_training_loop(
     trainer = Trainer(training_config)
     try:
         trainer.tensorboard.open(0)
+        trainer.wrapper.eval()
         zero_batches = make_batches(trainer, "zero")
         n_frames_0 = zero_batches[0].inputs["atype"].shape[0]
         n_atoms_0 = int((zero_batches[0].inputs["atype"] >= 0).sum())
         n_atoms_1 = int((zero_batches[1].inputs["atype"] >= 0).sum())
-        trainer.wrapper.eval()
         with patch.object(trainer, "next_batch", side_effect=zero_batches):
             stats = trainer.evaluate_validation(trainer.tasks["Default"], 0, 1e-3)
         assert stats is not None

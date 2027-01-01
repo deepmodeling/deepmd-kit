@@ -1,10 +1,20 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
+import torch
+
 from deepmd.dpmodel.descriptor.unimol import DescrptUniMol as DescrptUniMolDP
+from deepmd.dpmodel.fitting.base_fitting import (
+    BaseFitting,
+)
+from deepmd.dpmodel.fitting.unimol_pretrain import (
+    UniMolPretrainFitting,
+)
 from deepmd.execution.descriptors.base_descriptor import (
     DescriptorModule,
+    has_trainable_parameters,
 )
 from deepmd.execution.layers.module import (
+    matching_weights,
     share_parameters,
 )
 from deepmd.execution.layers.unimol import (
@@ -21,6 +31,35 @@ class DescrptUniMol(DescriptorModule, DescrptUniMolDP):
     _projection_cls = NonLinearHead
     _encoder_cls = TransformerEncoderWithPair
 
+    def _shared_modules(
+        self, base_class: "DescrptUniMol", level: int
+    ) -> tuple[torch.nn.Module, torch.nn.Module]:
+        if type(self) is not type(base_class):
+            raise TypeError("Only Uni-Mol descriptors can share these parameters.")
+        if self.vocabulary != base_class.vocabulary:
+            raise ValueError("Shared Uni-Mol embeddings require the same token order.")
+        if level == 0:
+            return self, base_class
+        if level == 1:
+            return self.embed_tokens, base_class.embed_tokens
+        raise NotImplementedError("Uni-Mol supports sharing levels 0 and 1.")
+
+    def validate_sharing(self, source: "DescrptUniMol", level: int) -> None:
+        """Check the vocabulary and the selected weight slots."""
+        matching_weights(*self._shared_modules(source, level))
+
+    def may_have_unused_parameters(self, fitting: BaseFitting) -> bool:
+        # Only the coordinate head reads normalized pair differences. With no
+        # attention blocks the pair bias cannot reach the token readout.
+        pretrain = isinstance(fitting, UniMolPretrainFitting)
+        if pretrain and fitting.pair2coord_proj is not None:
+            return False
+        return has_trainable_parameters(self.encoder.final_head_layer_norm) or (
+            not self.encoder.layers
+            and (not pretrain or fitting.dist_head is None)
+            and has_trainable_parameters(self.gbf, self.gbf_proj)
+        )
+
     def share_params(
         self,
         base_class: "DescrptUniMol",
@@ -30,13 +69,4 @@ class DescrptUniMol(DescriptorModule, DescrptUniMolDP):
     ) -> None:
         """Share token or backbone weights while preserving task dropout rates."""
         del model_prob, resume
-        if type(self) is not type(base_class):
-            raise TypeError("Only Uni-Mol descriptors can share these parameters.")
-        if self.vocabulary != base_class.vocabulary:
-            raise ValueError("Shared Uni-Mol embeddings require the same token order.")
-        if shared_level == 0:
-            share_parameters(self, base_class)
-        elif shared_level == 1:
-            share_parameters(self.embed_tokens, base_class.embed_tokens)
-        else:
-            raise NotImplementedError("Uni-Mol supports sharing levels 0 and 1.")
+        share_parameters(*self._shared_modules(base_class, shared_level))

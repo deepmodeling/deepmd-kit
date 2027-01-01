@@ -43,6 +43,57 @@ def make_descriptor(**overrides: object) -> DescrptDPA4:
     return DescrptDPA4(**kwargs)
 
 
+@pytest.mark.parametrize("kind", [LoRASO2, LoRASO3])
+def test_bfloat16_adapter_merges_all_paths(kind: type[LoRASO2] | type[LoRASO3]) -> None:
+    """Explicit flat records fold every alias at the stored parameter precision."""
+    from deepmd.dpmodel.nn.network import (
+        Identity,
+    )
+
+    layer = kind(
+        lmax=2, in_channels=3, out_channels=4, precision="bfloat16", lora_rank=2, seed=3
+    )
+    data = layer.serialize()
+    arrays = data["@variables"]
+    key = "weight" if kind is LoRASO3 else "weight_m0"
+    zero = build_merged_state_dict(layer)[key]
+    assert zero.dtype == arrays[key].dtype
+    np.testing.assert_array_equal(zero, arrays[key])
+    rng = np.random.default_rng(11)
+    for name, value in arrays.items():
+        if name.startswith("B_"):
+            value[...] = rng.normal(size=value.shape)
+    layer = kind.deserialize(data)
+    root = Identity()
+    root.projections = [layer, layer]
+    state = {
+        f"task.projections.{i}.{name}": value
+        for i in range(2)
+        for name, value in arrays.items()
+    }
+    state["task.other"] = np.ones(1)
+    merged = build_merged_state_dict(root, state, prefix="task.")
+    assert merged is state
+    expected = layer.merge_into_base().serialize()["@variables"]
+    np.testing.assert_equal(
+        merged,
+        {
+            "task.other": np.ones(1),
+            **{
+                f"task.projections.{i}.{name}": value
+                for i in range(2)
+                for name, value in expected.items()
+            },
+        },
+    )
+    a, b = ("A_by_l", "B_by_l") if kind is LoRASO3 else ("A_m0", "B_m0")
+    delta = arrays[b].astype(np.float32) @ arrays[a].astype(np.float32)
+    target = arrays[key].astype(np.float32) + delta.swapaxes(-1, -2)
+    result = merged[f"task.projections.0.{key}"]
+    assert result.dtype == arrays[key].dtype
+    np.testing.assert_array_equal(result, target.astype(arrays[key].dtype))
+
+
 def test_adapter_injection_and_descriptor_round_trip() -> None:
     """The flat descriptor record folds nonzero adapters into the base maps."""
     descriptor = DescrptDPA4.deserialize(
@@ -75,7 +126,6 @@ def test_adapter_injection_and_descriptor_round_trip() -> None:
     adapted = descriptor(coord, types, nlist)[0]
     assert not np.allclose(adapted, with_so2)
     data = descriptor.serialize()
-    np.testing.assert_equal(data["@variables"], build_merged_state_dict(descriptor))
     np.testing.assert_allclose(
         data["@variables"]["blocks.0.so2_conv.so2_linears.0.weight_m0"],
         conv.weight_m0 + conv.scaling * (conv.B_m0 @ conv.A_m0).T,

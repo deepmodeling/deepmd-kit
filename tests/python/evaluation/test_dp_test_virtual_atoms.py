@@ -22,6 +22,7 @@ from deepmd.data.array.reader import (
 )
 from deepmd.dpmodel.serialization import (
     save_dp_model,
+    serialize_model,
 )
 from deepmd.evaluation.compare import (
     evaluate_dataset,
@@ -35,12 +36,13 @@ from deepmd.evaluation.energy import (
 from deepmd.infer import (
     DeepEval,
 )
-from deepmd.metrics.errors import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-)
 from deepmd.metrics.reduction import (
+    MetricTotal,
     merge_weighted_errors,
     weighted_average,
+)
+from deepmd.metrics.validation import (
+    ENERGY_FULL_VALIDATION_PROFILE,
 )
 
 from ...cases.data.lmdb import (
@@ -70,7 +72,7 @@ def _save_readout(
         },
         "fitting_net": {"neuron": [4], "seed": 12, **fitting},
     }
-    save_dp_model(str(path), {"model": get_model(params).serialize()})
+    save_dp_model(str(path), serialize_model(get_model(params)))
 
 
 def test_property_with_tensor_name(tmp_path: Path) -> None:
@@ -171,6 +173,8 @@ def test_atomic_contributions(
             errors = report.sources[0].metrics
             mae = errors[f"mae_{metric}"]
             assert (mae.value, mae.weight) == pytest.approx((2.0, target.size))
+            if name == "dos":
+                assert all(m.unit is None for m in errors.values())
             if name == "type":
                 assert errors["mae_property"].value == pytest.approx(0.0, abs=1e-12)
                 frame = np.loadtxt(f"{prefix}.property.out.0")
@@ -524,8 +528,18 @@ def test_per_atom_metrics_match_details(tmp_path: Path) -> None:
 
 def test_zero_weight_nan_does_not_corrupt_merge() -> None:
     """Zero-weight placeholders are ignored while observed NaNs are preserved."""
-    merged = merge_weighted_errors([{"mae_e": (np.nan, 0.0)}, {"mae_e": (4.0, 2.0)}])
+    merged = merge_weighted_errors(
+        [
+            {"mae_e": MetricTotal(np.nan, 0.0, "mean")},
+            {"mae_e": MetricTotal(4.0, 2.0, "mean")},
+        ]
+    )
     assert merged == {"mae_e": (2.0, 2.0)}
-    observed = merge_weighted_errors([{"mae_e": (np.nan, 1.0)}, {"mae_e": (4.0, 2.0)}])
+    observed = merge_weighted_errors(
+        [
+            {"mae_e": MetricTotal(np.nan, 1.0, "mean")},
+            {"mae_e": MetricTotal(4.0, 2.0, "mean")},
+        ]
+    )
     assert np.isnan(observed["mae_e"][0])
     assert observed["mae_e"][1] == 3.0

@@ -20,11 +20,17 @@ from torch.fx.experimental.proxy_tensor import (
     get_proxy_mode,
 )
 
+from deepmd.dpmodel.atomic_model import (
+    BaseAtomicModel,
+)
 from deepmd.dpmodel.model.base_model import (
     model_output_kind,
 )
 from deepmd.execution.contract import (
     ModelParts,
+)
+from deepmd.execution.programs.compiler import (
+    has_module_hooks,
 )
 from deepmd.execution.runtime.target import (
     backend_device,
@@ -66,26 +72,6 @@ class TrainingRequest(NamedTuple):
     compute_virial: bool
     do_atomic_virial: bool
 
-    def matches(
-        self,
-        model: torch.nn.Module,
-        *,
-        device: torch.device,
-        request: frozenset[str] | None,
-        compute_virial: bool,
-        do_atomic_virial: bool,
-        second_derivatives: bool,
-    ) -> bool:
-        """Match the bound model and physical request before inspecting the batch."""
-        return (
-            self.model is model
-            and self.device == device
-            and self.keys == request
-            and self.compute_virial == compute_virial
-            and self.do_atomic_virial == do_atomic_virial
-            and self.fields.second == second_derivatives
-        )
-
 
 class TrainingEngine(Protocol):
     """A descriptor's bound implementation of a whole model or a subregion."""
@@ -120,14 +106,40 @@ class TrainingEngine(Protocol):
         ...
 
 
+def _second_derivatives(
+    model: torch.nn.Module,
+    output_kind: str,
+    request: frozenset[str] | None,
+    second_derivatives: bool | None,
+) -> bool:
+    if second_derivatives is not None:
+        return second_derivatives
+    if request is None:
+        return bool(getattr(model, "_hessian_enabled", False))
+    return output_kind == "ener" and ("hessian" in request or "hvp" in request)
+
+
+def _model_has_spin(model: torch.nn.Module) -> bool:
+    return model.has_spin() or model.atomic_model.supports_native_spin()
+
+
+def _has_bypassed_hooks(model: torch.nn.Module, learned: torch.nn.Module) -> bool:
+    """Whether any module bypassed by a descriptor training engine carries hooks."""
+    readouts = set(learned.fitting_net.modules())
+    if learned.long_range is not None:
+        readouts.update(learned.long_range.modules())
+    return any(
+        has_module_hooks(module) for module in model.modules() if module not in readouts
+    )
+
+
 def resolve_training_engine(
     model: torch.nn.Module,
-    *,
     device: torch.device,
-    request: frozenset[str] | None = None,
-    compute_virial: bool = True,
-    do_atomic_virial: bool = False,
-    second_derivatives: bool | None = None,
+    kind: str,
+    request: frozenset[str] | None,
+    fields: OutputRequest,
+    do_atomic_virial: bool,
 ) -> TrainingEngine | None:
     """Bind the descriptor's training engine before tracing any tensor program.
 
@@ -141,47 +153,48 @@ def resolve_training_engine(
         or get_proxy_mode() is not None
     ):
         return None
-    parts = ModelParts.resolve(model.atomic_model)
+    if type(model) not in getattr(model, "_implementations", {}).values():
+        return None
+    atomic = model.atomic_model
+    if any(
+        isinstance(term, BaseAtomicModel)
+        and type(term) not in term._implementations.values()
+        for term in model.modules()
+    ):
+        return None
+    parts = ModelParts.resolve(atomic)
     if parts is None:
         return None
     learned = parts.learned
+    if _has_bypassed_hooks(model, learned):
+        return None
     select = getattr(learned.descriptor, "training_engine", None)
     if not callable(select) or not learned.descriptor.training:
         return None
-    if second_derivatives is None:
-        second_derivatives = (
-            getattr(model, "_hessian_enabled", False)
-            if request is None
-            else "hessian" in request or "hvp" in request
-        )
-    kind = model_output_kind(model)
-    fields = model.atomic_output_def().request(
-        request,
-        kind,
-        do_atomic_virial=do_atomic_virial,
-        compute_virial=compute_virial,
-        magnetic=learned.add_spin_ebd,
-        second_derivatives=second_derivatives,
-    )
     task = TrainingRequest(
         model,
         parts,
-        backend_device(device),
+        device,
         kind,
         request,
         fields,
-        compute_virial,
-        do_atomic_virial,
+        compute_virial=True,
+        do_atomic_virial=do_atomic_virial,
     )
     return select().bind_training(task)
 
 
 class TrainingCall(NamedTuple):
-    """Outputs and kernel bound to one geometry of a training objective."""
+    """Public outputs, resolved derivatives and kernel bound to one evaluation."""
 
+    model: torch.nn.Module
+    device: torch.device
     request: frozenset[str] | None
+    fields: OutputRequest
     engine: TrainingEngine | None
     mask_only: bool
+    do_atomic_virial: bool = False
+    magnetic: bool = False
 
     @property
     def scope(self) -> CompileScope:
@@ -224,6 +237,45 @@ def can_use_graph_mask(request: frozenset[str] | None, *, magnetic: bool) -> boo
     return not magnetic and request is not None and request.issubset({"mask"})
 
 
+def bind_call(
+    model: torch.nn.Module,
+    device: torch.device,
+    *,
+    request: frozenset[str] | None = None,
+    do_atomic_virial: bool = False,
+    magnetic: bool | None = None,
+    second_derivatives: bool | None = None,
+) -> TrainingCall:
+    """Resolve physical outputs once and bind any matching training engine."""
+    kind = model_output_kind(model)
+    target = backend_device(device)
+    has_spin = _model_has_spin(model) if magnetic is None else magnetic
+    second = _second_derivatives(model, kind, request, second_derivatives)
+    fields = model.atomic_output_def().request(
+        request,
+        kind,
+        do_atomic_virial=do_atomic_virial,
+        magnetic=has_spin,
+        second_derivatives=second,
+    )
+    mask_only = not second and can_use_graph_mask(request, magnetic=has_spin)
+    engine = None
+    if not mask_only:
+        engine = resolve_training_engine(
+            model, target, kind, request, fields, do_atomic_virial
+        )
+    return TrainingCall(
+        model=model,
+        device=target,
+        request=request,
+        fields=fields,
+        engine=engine,
+        mask_only=mask_only,
+        do_atomic_virial=do_atomic_virial,
+        magnetic=has_spin,
+    )
+
+
 @torch.enable_grad()
 def bind_training(
     model: torch.nn.Module,
@@ -231,25 +283,39 @@ def bind_training(
     *,
     request: frozenset[str] | None = None,
     hessian_method: str | None = None,
+    do_atomic_virial: bool | None = None,
+    magnetic: bool | None = None,
 ) -> TrainingPlan:
     """Resolve the derivative requirements once for each task."""
+    has_spin = _model_has_spin(model) if magnetic is None else magnetic
 
-    def bind(keys: frozenset[str] | None) -> TrainingCall:
-        mask_only = can_use_graph_mask(keys, magnetic=model.has_spin())
-        engine = None
-        if not mask_only:
-            engine = resolve_training_engine(
-                model,
-                device=device,
-                request=keys,
-                do_atomic_virial=keys is not None and "atom_virial" in keys,
-                second_derivatives=(
-                    hessian_method == "exact" if hessian_method is not None else None
-                ),
-            )
-        return TrainingCall(keys, engine, mask_only)
+    def bind(
+        keys: frozenset[str] | None,
+        *,
+        atomic_virial: bool | None = do_atomic_virial,
+        second_derivatives: bool | None = None,
+    ) -> TrainingCall:
+        site_virial = (
+            keys is not None and "atom_virial" in keys
+            if atomic_virial is None
+            else atomic_virial
+        )
+        return bind_call(
+            model,
+            device,
+            request=keys,
+            do_atomic_virial=site_virial,
+            magnetic=has_spin,
+            second_derivatives=second_derivatives,
+        )
 
     if hessian_method == "finite_difference":
         center, force = finite_difference_requests(request)
-        return TrainingPlan(model, request, bind(center), bind(force))
-    return TrainingPlan(model, request, bind(request), None)
+        return TrainingPlan(
+            model,
+            request,
+            bind(center, second_derivatives=False),
+            bind(force, atomic_virial=False, second_derivatives=False),
+        )
+    second = hessian_method == "exact" if hessian_method is not None else None
+    return TrainingPlan(model, request, bind(request, second_derivatives=second), None)

@@ -5,6 +5,7 @@ from abc import (
     abstractmethod,
 )
 from collections.abc import (
+    Callable,
     Iterable,
     Iterator,
 )
@@ -12,11 +13,11 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    NamedTuple,
     Self,
 )
 
 import array_api_compat
-import numpy as np
 
 from deepmd.components import (
     DESCRIPTOR_TYPE_ALIASES,
@@ -28,6 +29,10 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.binding import (
     AtomicComponent,
+)
+from deepmd.dpmodel.conditions import (
+    common_default,
+    folded_charge_state,
 )
 from deepmd.dpmodel.descriptor.descriptor import (
     DescriptorOp,
@@ -57,29 +62,39 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.nn.expert_route import (
         ExpertScenario,
     )
+    from deepmd.dpmodel.stats.env_mat import (
+        ParentNeighborhood,
+    )
 
 
-def common_default(
-    defaults: Iterable[Array | list[float] | None], *, continuous: bool = False
-) -> Array | list[float] | None:
-    """Return the shared default of the selected consumers, if any.
+class CompressionSettings(NamedTuple):
+    """Tabulation arguments in the order used by the embedding networks."""
 
-    Integer conditions must agree exactly. Continuous values can differ
-    within floating-point tolerance. Keep the first consumer's layout.
-    """
-    compare = np.allclose if continuous else np.array_equal
-    values = iter(defaults)
-    first = next(values, None)
-    if first is None:
-        return None
-    reference = np.asarray(first, dtype=float).reshape(-1)
-    for value in values:
-        if value is None:
-            return None
-        row = np.asarray(value, dtype=float).reshape(-1)
-        if row.shape != reference.shape or not compare(row, reference):
-            return None
-    return first
+    min_nbor_dist: float
+    extrapolate: float
+    stride_1: float
+    stride_2: float
+    check_frequency: int
+
+
+def prepare_descriptor_tables(
+    descriptors: Iterable["BaseDescriptor"], settings: CompressionSettings
+) -> list[Callable[[], None]]:
+    """Prepare one binding per distinct descriptor without changing live weights."""
+    leaves = {}
+    for descriptor in descriptors:
+        descriptor.validate_compression()
+        for leaf in descriptor.iter_leaf_descriptors():
+            leaves[id(leaf)] = leaf
+    # A shared frame cannot satisfy two different conditions baked into tables.
+    states = [
+        leaf.get_default_chg_spin()
+        for leaf in leaves.values()
+        if leaf.has_chg_spin_ebd()
+    ]
+    if len(states) > 1 and common_default(states) is None:
+        raise ValueError("Cannot compress conflicting charge/spin states together.")
+    return [leaf._prepare_compression(settings) for leaf in leaves.values()]
 
 
 class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
@@ -87,9 +102,6 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
 
     _aliases = DESCRIPTOR_TYPE_ALIASES
 
-    # Slot-based descriptors consume a ranked neighborhood with a finite
-    # capacity. This is independent of the default execution protocol.
-    uses_neighbor_slots: bool = False
     # The constructor accepts native spin options. An instance reports
     # whether those options are active through supports_native_spin().
     accepts_native_spin: ClassVar[bool] = False
@@ -140,6 +152,10 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         runtime input width to zero without removing the conditioning.
         """
         return False
+
+    def folded_charge_states(self) -> tuple[tuple[float, ...] | None, ...]:
+        """Return distinct electronic states baked into compressed tables."""
+        return folded_charge_state(self)
 
     @property
     def neutral_requires_global_count(self) -> bool:
@@ -214,7 +230,7 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         return True
 
     def supports_native_spin(self) -> bool:
-        """Whether ``call_graph`` accepts a per-node ``spin`` keyword."""
+        """Whether this descriptor conditions on per-node magnetic moments."""
         return False
 
     def has_additive_spin_energy(self) -> bool:
@@ -290,35 +306,59 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """
 
     def supports_charge_spin(self) -> bool:
-        """Whether the atomic model may pass ``charge_spin`` to ``call_graph``."""
+        """Whether the graph calculation consumes the frame charge and multiplicity."""
+        return self.has_chg_spin_ebd()
+
+    def calibration_uses_charge_spin(self) -> bool:
+        """Whether ``compute_input_stats`` evaluates frame charge and spin states."""
         return False
 
     def iter_leaf_descriptors(self) -> Iterator["BaseDescriptor"]:
         """Yield the constituent descriptors, or this descriptor if it is a leaf."""
         yield self
 
-    def uses_graph_lower(self) -> bool:
-        """Whether the descriptor selects the full cutoff neighborhood.
-
-        A bounded descriptor evaluates the selected graph with its
-        configured neighbor counts and slot statistics.
-        """
-        return False
-
-    def supports_graph_lower(self) -> bool:
-        """Whether the descriptor can evaluate a full neighbor graph.
+    def supports_full_neighbors(self) -> bool:
+        """Whether the descriptor can evaluate every neighbor inside the cutoff.
 
         Descriptors with a selectable neighbor limit report the capability
         of their weights independently of the current selection.
         """
-        return self.uses_graph_lower()
+        return False
 
-    def disable_graph_lower(self) -> None:
-        """Select bounded neighbor ranks when the descriptor supports them."""
-        if self.requires_full_neighbor_list():
+    def supports_ranked_neighbors(self) -> bool:
+        """Whether the descriptor can evaluate a distance-ranked neighbor selection."""
+        return False
+
+    def uses_full_neighbors(self) -> bool:
+        """Whether the descriptor currently selects the full cutoff neighborhood.
+
+        A bounded descriptor evaluates the selected graph with its
+        configured neighbor counts and slot statistics.
+        """
+        return self.supports_full_neighbors() and self.mixed_types()
+
+    def requires_full_neighbors(self) -> bool:
+        """Whether every neighbor inside the cutoff must be retained.
+
+        Selection counts cannot bound the neighborhood of a descriptor that
+        supports full neighborhoods without ranked neighbor selection.
+        """
+        return self.supports_full_neighbors() and not self.supports_ranked_neighbors()
+
+    def uses_ranked_neighbors(self) -> bool:
+        """Whether the descriptor currently evaluates a ranked neighbor selection."""
+        return not self.uses_full_neighbors() and self.supports_ranked_neighbors()
+
+    def select_ranked_neighbors(self) -> None:
+        """Select bounded distance-ranked neighbors when the descriptor supports them."""
+        if not self.supports_ranked_neighbors():
+            if self.requires_full_neighbors():
+                raise NotImplementedError(
+                    "A descriptor requiring a full neighbor list cannot use "
+                    "a bounded neighborhood."
+                )
             raise NotImplementedError(
-                "A descriptor requiring a full neighbor list cannot use "
-                "a bounded neighborhood."
+                f"{type(self).__name__} does not support ranked neighbor selection."
             )
 
     def graph_output_dtype(self, xp: Any, edge_dtype: Any) -> Any:
@@ -363,19 +403,6 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """
         return None
 
-    def requires_full_neighbor_list(self) -> bool:
-        """Whether every neighbor inside the cutoff must be retained.
-
-        This requirement is independent of graph-lower availability and
-        spin conditioning. Selection counts cannot bound the neighborhood
-        of a descriptor that requires every neighbor.
-        """
-        return False
-
-    def supports_ranked_graph(self) -> bool:
-        """Whether the descriptor can evaluate a graph with neighbor slots."""
-        return self.uses_neighbor_slots
-
     def supports_graph_vacuum(self) -> bool:
         """Whether isolated references can be appended to the physical graph.
 
@@ -404,6 +431,19 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
     def _environment_blocks(self) -> tuple[DescriptorOp, ...]:
         """Return the owners of environment statistics in transfer order."""
         return ()
+
+    def _env_stat_targets(
+        self, selection: "ParentNeighborhood"
+    ) -> list[tuple[DescriptorOp, "ParentNeighborhood"]] | None:
+        """Bind each environment block to its parent neighborhood view.
+
+        Returns ``None`` for descriptors whose ``compute_input_stats`` does not
+        consume bounded environment-matrix statistics.
+        """
+        blocks = self._environment_blocks()
+        if not blocks:
+            return None
+        return [(block, selection) for block in blocks]
 
     def validate_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
@@ -484,13 +524,26 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         check_frequency
             Stored table metadata. Values beyond a table use endpoint tangents.
         """
-        self.validate_compression()
+        settings = CompressionSettings(
+            min_nbor_dist,
+            table_extrapolate,
+            table_stride_1,
+            table_stride_2,
+            check_frequency,
+        )
+        for bind in prepare_descriptor_tables([self], settings):
+            bind()
+
+    def _prepare_compression(self, settings: CompressionSettings) -> Callable[[], None]:
+        """Build tables without replacing any live descriptor state."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support compression."
+        )
 
     def compression_needs_min_nbor_dist(self) -> bool:
         """Whether tabulation requires a measured minimum neighbor distance."""
         return True
 
-    @abstractmethod
     def call(
         self,
         coord_ext: Array,
@@ -502,7 +555,7 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
     ) -> tuple[Array, Array | None, Array | None, Array | None, Array | None]:
-        """Evaluate explicitly supplied neighbor slots.
+        """Evaluate explicitly supplied neighbor slots when supported.
 
         Parameters
         ----------
@@ -527,6 +580,10 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
             Center invariants, rotation basis, invariant and equivariant
             pair features, and switch weights. Unused outputs are ``None``.
         """
+        raise NotImplementedError(
+            f"{type(self).__name__} evaluates a NeighborGraph through call_graph "
+            "and does not implement explicit neighbor-slot evaluation."
+        )
 
     @abstractmethod
     def serialize(self) -> dict:
@@ -557,32 +614,27 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
 class SelectableDescriptor(BaseDescriptor):
     """Attention descriptors with a choice of full or ranked neighborhoods."""
 
-    _graph_lower_disabled = False
+    _ranked_neighbors = False
 
     @abstractmethod
-    def supports_graph_lower(self) -> bool:
+    def supports_full_neighbors(self) -> bool:
         """Whether the configured weights can evaluate the full neighborhood."""
 
-    def uses_graph_lower(self) -> bool:
-        """Select all neighbors unless finite ranks are required or requested."""
-        return not self._graph_lower_disabled and self.supports_graph_lower()
-
-    def disable_graph_lower(self) -> None:
-        """Retain bounded neighbor ranks across serialization."""
-        self._graph_lower_disabled = True
-
-    @property
-    def uses_neighbor_slots(self) -> bool:
-        """Whether the model uses a finite set of ranked neighbor slots."""
-        return not self.uses_graph_lower()
-
-    def supports_ranked_graph(self) -> bool:
+    def supports_ranked_neighbors(self) -> bool:
         """Evaluate the same descriptor with explicit neighbor ranks."""
         return True
 
+    def uses_full_neighbors(self) -> bool:
+        """Select all neighbors unless finite ranks are required or requested."""
+        return not self._ranked_neighbors and super().uses_full_neighbors()
+
+    def select_ranked_neighbors(self) -> None:
+        """Retain bounded neighbor ranks across serialization."""
+        self._ranked_neighbors = True
+
     def supports_graph_vacuum(self) -> bool:
         """Only a ranked graph retains the normalized rows of vacant slots."""
-        return self.uses_neighbor_slots
+        return self.uses_ranked_neighbors()
 
     def graph_type_embedding_table(self) -> Array:
         """Return the type embeddings including the final padding row."""

@@ -32,12 +32,16 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.dpmodel.array_api import (
+    xp_index_iota,
+)
+
 from .graph import (
-    frame_id_from_n_node,
+    count_frame_nodes,
     pad_and_guard_edges,
 )
-from .segment import (
-    segment_sum,
+from .pairs import (
+    expand_ranges,
 )
 
 if TYPE_CHECKING:
@@ -81,9 +85,8 @@ def unordered_pair_index(n_node: Array, node_mask: Array | None = None) -> Array
 
     Within a frame of ``n`` valid nodes the pairs follow the row-major order
     of the strict upper triangle, ``(0, 1), (0, 2), ..., (0, n-1), (1, 2), ...``.
-    Row ``i`` starts at rank ``S(i) = i (2n - 1 - i) / 2``; the row of rank
-    ``k`` is the floor of the smaller root of ``S(i) = k``, evaluated in
-    float64 and corrected by one integer step against rounding.
+    In the compact sequence of valid nodes, each source contributes one
+    contiguous range from the next node to the end of its own frame.
 
     The pair count is data dependent, so the enumeration runs eagerly.
 
@@ -101,42 +104,13 @@ def unordered_pair_index(n_node: Array, node_mask: Array | None = None) -> Array
         The ``[src, dst]`` node indices with shape ``(2, P)``, int64.
     """
     xp = array_api_compat.array_namespace(n_node)
-    device = array_api_compat.device(n_node)
-    n_node = xp.astype(n_node, xp.int64)
-    if node_mask is None:
-        count = n_node
-    else:
-        frame_id = frame_id_from_n_node(n_node, n_total=node_mask.shape[0])
-        count = segment_sum(xp.astype(node_mask, xp.int64), frame_id, n_node.shape[0])
-    n_pair = count * (count - 1) // 2
-    total = int(xp.sum(n_pair))
-    if total == 0:
-        return xp.zeros((2, 0), dtype=xp.int64, device=device)
-    pair_end = xp.cumulative_sum(n_pair)
-    rank = xp.arange(total, dtype=xp.int64, device=device)
-    pair_frame = xp.astype(xp.searchsorted(pair_end, rank, side="right"), xp.int64)
-    local = rank - xp.take(pair_end - n_pair, pair_frame, axis=0)
-    n = xp.take(count, pair_frame, axis=0)
-
-    def row_start(row: Array) -> Array:
-        return row * (2 * n - 1 - row) // 2
-
-    b = xp.astype(2 * n - 1, xp.float64)
-    discriminant = b * b - 8.0 * xp.astype(local, xp.float64)
-    discriminant = xp.where(
-        discriminant > 0.0, discriminant, xp.zeros_like(discriminant)
-    )
-    row = xp.astype(xp.floor((b - xp.sqrt(discriminant)) / 2.0), xp.int64)
-    row = xp.where(local < row_start(row), row - 1, row)
-    row = xp.where(local >= row_start(row + 1), row + 1, row)
-    col = row + 1 + (local - row_start(row))
-    first = xp.take(xp.cumulative_sum(count) - count, pair_frame, axis=0)
-    src = first + row
-    dst = first + col
+    count = xp.astype(n_node, xp.int64, copy=False)
     if node_mask is not None:
-        # The ranks above count valid nodes only; map them to node positions.
-        position = xp.reshape(xp.nonzero(node_mask)[0], (-1,))
-        position = xp.astype(position, xp.int64)
+        count = count_frame_nodes(count, node_mask)
+    stop = xp.repeat(xp.cumulative_sum(count), count)
+    src, dst = expand_ranges(stop, stop - xp_index_iota(stop) - 1)
+    if node_mask is not None:
+        position = xp.astype(xp.nonzero(node_mask)[0], xp.int64, copy=False)
         src = xp.take(position, src, axis=0)
         dst = xp.take(position, dst, axis=0)
     return xp.stack([src, dst])

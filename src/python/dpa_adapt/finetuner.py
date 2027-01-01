@@ -28,10 +28,6 @@ from dpa_adapt.data.loader import (
 from dpa_adapt.descriptors import (
     DescriptorExtractor,
 )
-from dpa_adapt.evaluation import (
-    DotDict,
-    NeuralTask,
-)
 from dpa_adapt.predictor import (
     FittedRegressor,
 )
@@ -40,6 +36,11 @@ if TYPE_CHECKING:
     import numpy as np
     from sklearn.pipeline import (
         Pipeline,
+    )
+
+    from dpa_adapt.evaluation import (
+        DotDict,
+        NeuralTask,
     )
 
 
@@ -131,7 +132,7 @@ class DPAFineTuner:
 
     def __init__(
         self,
-        pretrained: str,
+        pretrained: str | Path,
         model_branch: str | None = None,
         predictor: str = "rf",
         pooling: str = "mean",
@@ -166,7 +167,7 @@ class DPAFineTuner:
         validate_fparam_dim(fparam_dim)
 
         self.strategy = strategy
-        self.pretrained = os.fspath(pretrained)
+        self.pretrained = pretrained
         self.model_branch = model_branch
         self.predictor_type = predictor
         self.pooling = pooling
@@ -327,7 +328,7 @@ class DPAFineTuner:
             valid_systems=valid_data,
         )
         checkpoint = trainer.fit()
-        self._trained_task = NeuralTask(checkpoint)
+        self._trained_task = trainer.property_task()
         self.type_map = trainer.type_map
         return checkpoint
 
@@ -339,11 +340,7 @@ class DPAFineTuner:
             return self._trained_task
         if self.strategy == "mft":
             return self._joint(**self._training_inputs(self.type_map)).downstream_task()
-        from dpa_adapt.training import (
-            training_checkpoint,
-        )
-
-        return NeuralTask(training_checkpoint(self.output_dir))
+        return self._single(**self._training_inputs(self.type_map)).property_task()
 
     def _regressor(self) -> FittedRegressor:
         if self._result is None:
@@ -408,7 +405,7 @@ class DPAFineTuner:
         path = Path(resolve_export_path(target)).absolute()
         path.parent.mkdir(parents=True, exist_ok=True)
         export_checkpoint(
-            self._trained_task.checkpoint,
+            Path(self._trained_task.checkpoint),
             output=str(path),
             head=self._trained_task.head,
         )

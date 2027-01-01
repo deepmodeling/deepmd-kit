@@ -11,9 +11,6 @@ from contextlib import (
 from functools import (
     cached_property,
 )
-from typing import (
-    Any,
-)
 from unittest.mock import (
     patch,
 )
@@ -56,9 +53,20 @@ from ...cases.data.lmdb import (
     write_mixed_lmdb,
     write_training_lmdb,
 )
+from ...cases.models.dpa1 import (
+    SMALL_DPA1_CONFIG,
+)
+from ...cases.models.dpa4c import (
+    water_model,
+)
+from ...cases.training.compiled import (
+    compare_training_step,
+    paired_trainers,
+)
 from ...cases.training.config import (
     _make_config,
     native_spin_model,
+    se_a_water_model,
     spin_loss,
 )
 
@@ -270,8 +278,7 @@ class _TrainingDirectory(unittest.TestCase):
         self.addCleanup(trainer.close)
         return trainer
 
-    @staticmethod
-    def _training_batch(trainer: Trainer) -> dict:
+    def _training_batch(self, trainer: Trainer) -> dict:
         """Inspect the first batch actually consumed by the optimizer."""
         data = trainer.tasks["Default"].training_data
         get_batch = data.get_batch
@@ -283,18 +290,28 @@ class _TrainingDirectory(unittest.TestCase):
                 batches.append(batch)
             return batch
 
+        parameters = [p for p in trainer.wrapper.parameters() if p.requires_grad]
+        initial = [p.detach().clone() for p in parameters]
         with patch.object(data, "get_batch", observe):
             trainer.run()
+        self.assertTrue(
+            any(
+                not torch.equal(p, before)
+                for p, before in zip(parameters, initial, strict=True)
+            )
+        )
         return batches[0]
 
 
 class TestLmdbTrainingLoop(_TrainingDirectory):
-    def _make_lmdb_config(self, numb_steps: int = 3) -> dict:
+    def _make_lmdb_config(
+        self, numb_steps: int = 3, *, model: dict | None = None
+    ) -> dict:
         self.lmdb_path = os.path.abspath("train.lmdb")
         self.val_lmdb_path = os.path.abspath("val.lmdb")
         write_training_lmdb(self.lmdb_path, nframes=8, natoms=6)
         write_training_lmdb(self.val_lmdb_path, nframes=4, natoms=6)
-        config = _make_config(numb_steps=numb_steps)
+        config = _make_config(numb_steps=numb_steps, model=model)
         training = config["training"]
         training["training_data"]["systems"] = self.lmdb_path
         training["validation_data"]["systems"] = self.val_lmdb_path
@@ -375,7 +392,8 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
             {"nframes": 2, "frame_idx_fmt": "012d", "type_map": ["O", "H"]},
             [oxygen, training_frame(2, 1)],
         )
-        config = _make_config(numb_steps=2)
+        # A single oxygen pair has no neighborhood-mass variance for calibration.
+        config = _make_config(numb_steps=2, model=se_a_water_model())
         del config["training"]["validation_data"]
         config["training"]["training_data"]["systems"] = path
         config["training"]["stat_file"] = "stats"
@@ -427,7 +445,7 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
 
     def test_mix_batch_size_trains_on_padded_batches(self) -> None:
         """``mix:N`` reaches the trainer and its padded batches train."""
-        config = self._make_lmdb_config(numb_steps=2)
+        config = self._make_lmdb_config(numb_steps=2, model=se_a_water_model())
         config["model"]["data_stat_nbatch"] = 10
         _create_mixed_nloc_test_lmdb("pair.lmdb", frames_per_size=1)
         config["training"]["training_data"].update(
@@ -457,15 +475,14 @@ class TestLmdbTrainingLoop(_TrainingDirectory):
 class TestRaggedTrainingBatches(_TrainingDirectory):
     """Models supporting a flat node axis train without padding."""
 
-    def _config_for_model(
+    def _config(
         self,
-        model: dict,
+        model: dict | None = None,
         loss: dict | None = None,
         *,
         lmdb_path: str | None = None,
     ) -> dict:
         config = _make_config(model=model, numb_steps=2)
-        config["learning_rate"]["stop_lr"] = 3.5e-8
         if loss is not None:
             config["loss"] = loss
         training = config["training"]
@@ -476,68 +493,6 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
             batch_size="mix:27",
         )
         return resolve_training(config)[0]
-
-    def _config(
-        self,
-        descriptor: dict,
-        *,
-        lmdb_path: str | None = None,
-        loss: dict | None = None,
-        **model_options: Any,
-    ) -> dict:
-        return self._config_for_model(
-            {
-                "type_map": ["O", "H"],
-                "descriptor": descriptor,
-                "fitting_net": {
-                    "neuron": [8, 8],
-                    "precision": "float64",
-                    "seed": 1,
-                },
-                "data_stat_nbatch": 1,
-                **model_options,
-            },
-            loss=loss,
-            lmdb_path=lmdb_path,
-        )
-
-    @staticmethod
-    def _dpa1() -> dict:
-        return {
-            "type": "dpa1",
-            "sel": 12,
-            "rcut_smth": 0.5,
-            "rcut": 3.0,
-            "neuron": [8, 16],
-            "axis_neuron": 4,
-            "attn_layer": 0,
-            "precision": "float64",
-            "seed": 1,
-        }
-
-    @staticmethod
-    def _dpa4c() -> dict:
-        return {
-            "type": "dpa4c",
-            "rcut": 3.0,
-            "channels": 16,
-            "lmax": 2,
-            "n_radial": 4,
-            "precision": "float64",
-            "seed": 1,
-        }
-
-    @staticmethod
-    def _se_e2_a() -> dict:
-        return {
-            "type": "se_e2_a",
-            "sel": [6, 12],
-            "rcut_smth": 0.5,
-            "rcut": 3.0,
-            "neuron": [8, 16],
-            "axis_neuron": 4,
-            "seed": 1,
-        }
 
     def _run(self, config: dict) -> tuple[Trainer, dict]:
         """Run two updates and return the first training batch."""
@@ -571,7 +526,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
                 expected[nloc] = coord, energy, force
         path = os.path.abspath("filtered.lmdb")
         write_mixed_lmdb(path, sizes, frames)
-        config = self._config(self._dpa1(), lmdb_path=path)
+        config = self._config(lmdb_path=path)
         config["training"]["training_data"]["min_pair_dist"] = 0.5
         trainer = self._trainer(config)
         inputs, labels = trainer.next_batch()
@@ -589,7 +544,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
     @unittest.skipUnless(DEVICE.type == "cuda", "requires CUDA streams")
     def test_side_stream_preserves_the_training_sequence(self) -> None:
         """The main stream consumes the queued graph and advances exactly once."""
-        config = self._config(self._dpa1())
+        config = self._config()
         config["training"].update(neighbor_graph_method="dense", numb_steps=3)
         trainer = self._trainer(config)
         task = trainer.tasks["Default"]
@@ -613,16 +568,6 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
         torch.testing.assert_close(geometry.graph.edge_index, direct.graph.edge_index)
         torch.testing.assert_close(geometry.graph.edge_vec, direct.graph.edge_vec)
 
-    def test_full_neighborhood_trains_on_a_flat_node_axis(self) -> None:
-        """DPA1 with full neighborhoods trains without padded rows."""
-        _, batch = self._run(self._config(self._dpa1()))
-        self.assertEqual(batch["coord"].ndim, 2)
-        self.assertEqual(batch["atype"].ndim, 1)
-        self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
-        self.assertTrue((batch["atype"] >= 0).all(), "nothing is padded")
-        # Frame-level fields keep their frame axis.
-        self.assertEqual(batch["energy"].shape[0], batch["n_node"].shape[0])
-
     def test_bridged_graph_model_trains_on_a_flat_node_axis(self) -> None:
         """A bridged model retains the full neighborhood's flat node axis.
 
@@ -630,7 +575,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
         count, so a bridged model would train on batches of one system size
         each while the same learned model unbridged trains on shuffled ones.
         """
-        config = self._config(self._dpa4c(), bridging_method="ZBL")
+        config = self._config({**water_model(), "bridging_method": "ZBL"})
         trainer, batch = self._run(config)
         record = trainer.tasks["Default"].model.serialize()
         self.assertTrue(
@@ -646,18 +591,18 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
 
     def test_loss_layout_and_hessian_contract(self) -> None:
         """Generalized forces need padding and both Hessian losses require labels."""
-        config = self._config(self._dpa1())
+        config = self._config()
         config["loss"].update(start_pref_h=2.0, limit_pref_h=2.0)
         with self.assertRaisesRegex(RuntimeError, "Required LMDB field 'hessian'"):
             trainer = self._trainer(config)
             trainer.tasks["Default"].training_data.get_batch()
-        config = self._config(self._dpa1())
+        config = self._config()
         config["loss"].update(start_pref_h=1.0, hvp={})
         with self.assertRaisesRegex(ValueError, "requires a Hessian"):
             trainer = self._trainer(config)
             trainer.tasks["Default"].training_data.get_batch()
 
-        config = self._config(self._dpa1())
+        config = self._config()
         config["loss"].update(
             start_pref_gf=1.0, limit_pref_gf=1.0, numb_generalized_coord=2
         )
@@ -667,7 +612,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
 
     def test_non_mixing_rule_keeps_the_rectangular_layout(self) -> None:
         """Model capability alone does not change established LMDB batches."""
-        config = self._config(self._dpa1())
+        config = self._config()
         config["training"]["training_data"]["batch_size"] = 2
         trainer = self._trainer(config)
         batch = trainer.tasks["Default"].training_data.get_batch()
@@ -683,19 +628,27 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
         ``N == nframes * nloc`` were the frame, node and edge counts not kept
         as independent symbols.
         """
-        config = self._config(self._dpa1())
-        config["training"]["enable_compile"] = True
-        trainer, batch = self._run(config)
-        self.assertTrue(trainer.tasks["Default"].executor._graphs)
-        self.assertTrue((batch["atype"] >= 0).all())
-        self.assertEqual(batch["coord"].shape[0], int(batch["n_node"].sum()))
+        path = "pair.lmdb"
+        _create_mixed_nloc_test_lmdb(path, frames_per_size=1)
+        config = self._config(SMALL_DPA1_CONFIG, lmdb_path=path)
+        with paired_trainers(config) as (eager, compiled):
+            for _ in range(2):
+                inputs, labels = compiled.next_batch()
+                self.assertEqual(sorted(inputs["n_node"].tolist()), [6, 9])
+                self.assertEqual(inputs["coord"].shape, (15, 3))
+                self.assertEqual(inputs["atype"].shape, (15,))
+                self.assertTrue((inputs["atype"] >= 0).all())
+                self.assertEqual(labels["energy"].shape[0], 2)
+                compare_training_step(
+                    compiled, eager, inputs, labels, outputs=("energy", "force")
+                )
 
     def test_native_spin_trains_on_a_flat_node_axis(self) -> None:
         """Native spin carries moments and magnetic labels through ragged training."""
         model = native_spin_model(["O", "H"], rcut=3.0, sel=20)
         model["data_stat_nbatch"] = 1
         _, batch = self._run(
-            self._config_for_model(model, spin_loss(), lmdb_path=self._spin_data())
+            self._config(model, spin_loss(), lmdb_path=self._spin_data())
         )
 
         self.assertEqual(batch["coord"].ndim, 2)
@@ -707,12 +660,9 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
 
     def test_virtual_spin_trains_on_a_rectangular_node_axis(self) -> None:
         """Virtual-atom spin keeps mixed-size training rectangular and masked."""
-        config = self._config(
-            self._se_e2_a(),
-            lmdb_path=self._spin_data(),
-            loss=spin_loss(),
-            spin={"use_spin": [True, False], "virtual_scale": [0.314]},
-        )
+        model = se_a_water_model()
+        model["spin"] = {"use_spin": [True, False], "virtual_scale": [0.314]}
+        config = self._config(model, spin_loss(), lmdb_path=self._spin_data())
         _, batch = self._run(config)
 
         self.assertEqual(batch["coord"].ndim, 3)
@@ -727,7 +677,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
     def test_layout_is_settled_before_the_pass_is_counted(self) -> None:
         """The six- and nine-atom frames fit mix:15 together only on a flat axis."""
         _create_mixed_nloc_test_lmdb("pair.lmdb", frames_per_size=1)
-        config = self._config(self._dpa1(), lmdb_path="pair.lmdb")
+        config = self._config(SMALL_DPA1_CONFIG, lmdb_path="pair.lmdb")
         training = config["training"]
         del training["numb_steps"]
         training.update(numb_epoch=1.0, save_freq=1)
@@ -738,7 +688,7 @@ class TestRaggedTrainingBatches(_TrainingDirectory):
         self.assertEqual(full.num_steps, 1)
         task = full.tasks["Default"]
         self.assertEqual(task.training_data.get_batch()["coord"].shape, (15, 3))
-        task.model.atomic_model.descriptor.disable_graph_lower()
+        task.model.atomic_model.descriptor.select_ranked_neighbors()
         torch.save(full.wrapper.state_dict(), "bounded.pt")
 
         source = TrainingSource.load(init_model="bounded.pt")

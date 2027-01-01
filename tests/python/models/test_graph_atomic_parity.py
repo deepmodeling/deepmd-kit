@@ -77,44 +77,6 @@ def _check_slots(
     return result
 
 
-def test_flat_atomic_outputs() -> None:
-    """Both the raw fitting and masked atomic outputs use flat graph rows."""
-    coord = np.random.default_rng(0).normal(size=(1, 5, 3)) * 1.5
-    atype = np.array([[0, 1, 0, 1, 0]], dtype=np.int64)
-    energy_model = _energy_model()
-    model = energy_model.atomic_model
-    positions, types, mapping, slots = extend_input_and_build_neighbor_list(
-        coord, atype, 4.0, [30], mixed_types=True, box=None
-    )
-    graph = from_dense_quartet(positions, slots, mapping)
-    for dense, flat, masked in (
-        (model.forward_atomic, model.forward_atomic_graph, False),
-        (model.forward_common_atomic, model.forward_common_atomic_graph, True),
-    ):
-        expected = dense(positions, types, slots, mapping=mapping)
-        actual = flat(graph, atype.ravel())
-        assert actual["energy"].shape == (5, 1)
-        np.testing.assert_allclose(
-            actual["energy"], expected["energy"].reshape(5, 1), rtol=1e-12, atol=1e-12
-        )
-        if masked:
-            np.testing.assert_array_equal(actual["mask"], expected["mask"].reshape(5))
-            lower = energy_model.call_lower_graph(
-                atype=atype.ravel(),
-                n_node=graph.n_node,
-                edge_index=graph.edge_index,
-                edge_vec=graph.edge_vec,
-                edge_mask=graph.edge_mask,
-            )
-            atomic = expected["energy"]
-            np.testing.assert_allclose(
-                lower["energy"].reshape(atomic.shape), atomic, rtol=1e-12, atol=1e-12
-            )
-            np.testing.assert_allclose(
-                lower["energy_redu"], atomic.sum(axis=1), rtol=1e-12, atol=1e-12
-            )
-
-
 @pytest.mark.parametrize("virtual,type_one_side", [(False, True), (True, False)])
 def test_virtual_atoms(virtual: bool, type_one_side: bool) -> None:
     coord = np.random.default_rng(2).normal(size=(2, 6, 3)) * 1.5
@@ -181,8 +143,24 @@ def test_frame_parameters() -> None:
     atype = np.array([[0, 1, 0, 1, 0]] * 2, dtype=np.int64)
     box = np.tile(np.eye(3).reshape(1, 9) * 20.0, (2, 1))
     model = _energy_model(numb_fparam=3)
-    result = _check_slots(model, coord, atype, box, rng.normal(size=(2, 3)))
-    assert not np.allclose(result["energy_redu"][0], result["energy_redu"][1])
+    frame = rng.normal(size=(2, 3))
+    energies = _check_slots(model, coord, atype, box, frame)["energy_redu"]
+    assert not np.allclose(energies[0], energies[1])
+    shared = model(coord, atype, box, fparam=frame[:1])
+    np.testing.assert_allclose(shared["energy"], energies[:1].repeat(2, axis=0))
+
+    graph = build_neighbor_graph(coord, atype, box, model.get_rcut())
+    args = (
+        atype.ravel(),
+        graph.n_node,
+        graph.edge_index,
+        graph.edge_vec,
+        graph.edge_mask,
+    )
+    flat = model.call_lower_graph(*args, fparam=frame.ravel())
+    np.testing.assert_allclose(flat["energy_redu"], energies, rtol=1e-12, atol=1e-12)
+    with pytest.raises(ValueError, match="fparam"):
+        model.call_lower_graph(*args, fparam=np.vstack((frame, -frame)))
 
 
 def test_atomic_bias_and_exclusion() -> None:
@@ -191,15 +169,40 @@ def test_atomic_bias_and_exclusion() -> None:
     atype = np.array([[0, 1, 0, 1, 0, 1]], dtype=np.int64)
     box = np.eye(3).reshape(1, 9) * 20.0
     model = _energy_model(exclude_atoms=(0,))
-    before = _check_slots(model, coord, atype, box)
-    np.testing.assert_array_equal(before["mask"], atype != 0)
-    np.testing.assert_array_equal(before["energy"][atype == 0], 0.0)
-    assert not np.allclose(before["energy"][atype == 1], 0.0)
-    model.atomic_model.out_bias[0, :, 0] = [0.3, -0.7]
-    after = _check_slots(model, coord, atype, box)
+    atomic = model.atomic_model
+    bias = np.array([0.3, -0.7], dtype=model.global_np_float_precision)
+    atomic.out_bias[0, :, 0] = bias
+    positions, types, mapping, slots = extend_input_and_build_neighbor_list(
+        coord, atype, model.get_rcut(), model.get_sel(), mixed_types=True, box=box
+    )
+    graph = from_dense_quartet(positions, slots, mapping)
+    raw = atomic.forward_atomic(positions, types, slots, mapping=mapping)
+    flat = atomic.forward_atomic_graph(graph, atype.ravel())
+    assert raw.keys() == flat.keys() == {"energy"}
+    assert raw["energy"].shape == (*atype.shape, 1)
+    assert not np.allclose(raw["energy"][atype == 1], 0.0)
+    np.testing.assert_allclose(flat["energy"], raw["energy"][0], rtol=1e-12, atol=1e-12)
+
+    mask = atype != 0
+    expected = np.where(mask, raw["energy"][..., 0] + bias[atype], 0.0)[..., None]
+    dense = atomic.forward_common_atomic(positions, types, slots, mapping=mapping)
+    final = atomic.forward_common_atomic_graph(graph, atype.ravel())
+    assert dense.keys() == final.keys() == {"energy", "mask"}
+    np.testing.assert_array_equal(dense["mask"], mask)
+    np.testing.assert_array_equal(final["mask"], mask[0])
+    np.testing.assert_allclose(dense["energy"], expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(final["energy"], expected[0], rtol=1e-12, atol=1e-12)
+    lower = model.call_lower_graph(
+        atype=atype.ravel(),
+        n_node=graph.n_node,
+        edge_index=graph.edge_index,
+        edge_vec=graph.edge_vec,
+        edge_mask=graph.edge_mask,
+    )
+    np.testing.assert_allclose(lower["energy"], expected[0], rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(
-        after["energy"] - before["energy"],
-        np.where(atype == 0, 0.0, -0.7)[..., None],
+        lower["energy_redu"],
+        expected.sum(axis=1, dtype=np.float64),
         rtol=1e-12,
         atol=1e-12,
     )

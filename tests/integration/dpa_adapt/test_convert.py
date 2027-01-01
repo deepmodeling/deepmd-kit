@@ -308,6 +308,45 @@ def test_replacing_one_label_preserves_others(tmp_path: Path) -> None:
     np.testing.assert_array_equal(np.load(root / "set.000/bandgap.npy"), [4, 5, 6])
 
 
+def test_condition_columns_protected_from_label_writes(tmp_path: Path) -> None:
+    """Label attachment and molecular conversion must not overwrite condition columns."""
+    from dpa_adapt.data import (
+        smiles_to_npy,
+    )
+
+    root = write_system(tmp_path / "sys")
+    fparam = root / "set.000/fparam.npy"
+    np.save(fparam, np.array([[10.0], [20.0], [30.0]]))
+    original = fparam.read_bytes()
+
+    for head in (
+        "fparam",
+        "FPARAM",
+        "aparam",
+        "charge_spin",
+        "spin",
+        {"type": "property", "property_name": "fparam", "task_dim": 1},
+    ):
+        with pytest.raises(ValueError, match="label name"):
+            attach_labels(root, head, np.ones(3))
+    assert fparam.read_bytes() == original
+
+    # A literal type label remains valid and distinct from atom types.
+    attach_labels(root, "type", np.array([1.0, 2.0, 3.0]))
+    np.testing.assert_array_equal(np.load(root / "set.000/type.npy"), [1, 2, 3])
+    assert fparam.read_bytes() == original
+
+    xyz = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
+    data = {
+        "atoms": [["O", "H"], ["H", "H"]],
+        "coordinates": [xyz, xyz],
+        "target": [1.0, 2.0],
+    }
+    for reserved in ("fparam", "aparam", "charge_spin", "spin"):
+        with pytest.raises(ValueError, match="label name"):
+            smiles_to_npy(data, output_dir=tmp_path / reserved, property_name=reserved)
+
+
 def test_invalid_system_path(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match=r"No set.*directories or system"):
         attach_labels(tmp_path, "energy", np.ones(1))

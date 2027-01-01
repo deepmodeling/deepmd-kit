@@ -49,6 +49,7 @@ from ...cases.paths import (
 )
 from ...cases.training.config import (
     _make_config,
+    se_a_water_model,
 )
 
 if TYPE_CHECKING:
@@ -180,12 +181,12 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     if torch.cuda.get_device_capability()[0] < 7:
         pytest.skip("FP16 requires compute capability 7.0")
     monkeypatch.chdir(tmp_path)
-    cfg = _make_config(WATER_TRAIN, numb_steps=4)
+    cfg = _make_config(WATER_TRAIN, numb_steps=4, model=se_a_water_model())
     cfg["training"].pop("validation_data")
     for name in ("descriptor", "fitting_net"):
         cfg["model"][name]["precision"] = "float32"
     cfg["training"].update(
-        enable_amp="fp16:0.5",
+        enable_amp="fp16:0.75",
         enable_tf32=True,
         enable_ema=True,
         gradient_max_norm=2.0,
@@ -223,18 +224,20 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         batches.append(kwargs["coord"].detach().clone())
 
     trainer.wrapper.register_forward_pre_hook(record, with_kwargs=True)
+
+    def overflow(grad: torch.Tensor) -> torch.Tensor:
+        return torch.full_like(grad, float("inf"))
+
     shadow = {k: t.clone() for k, t in trainer.model_ema.shadow_params.items()}
-    p = next(iter(saved))
-    hook = p.register_hook(lambda grad: torch.full_like(grad, float("inf")))
     scale = trainer.training_amp.scaler.get_scale()
     with (
+        next(iter(saved)).register_hook(overflow),
         patch.object(trainer.tensorboard, "directory", str(tmp_path)),
         patch.object(trainer.tensorboard, "write_train") as write,
     ):
         skipped = trainer.train_step(task, 0)
         assert not skipped.step_applied and skipped.train_results is None
         write.assert_not_called()
-    hook.remove()
     assert descriptor_modes and all(descriptor_modes)
     assert fitting_modes and not any(fitting_modes)
     assert trainer.scheduler.last_epoch == 0
@@ -261,23 +264,49 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert run.scheduler.last_epoch == 1
     torch.testing.assert_close(batches, [first, second, second], rtol=0, atol=0)
     assert any(not torch.equal(p, initial) for p, initial in saved.items())
-    expected = trainer.optimizer.state_dict()
-    actual = resumed.optimizer.state_dict()
-    assert actual["param_groups"] == expected["param_groups"]
-    torch.testing.assert_close(actual["state"], expected["state"], rtol=0, atol=0)
-    torch.testing.assert_close(
-        trainer.model_ema.shadow_params, resumed.model_ema.shadow_params, rtol=0, atol=0
+
+    def check_update() -> None:
+        expected = trainer.optimizer.state_dict()
+        actual = resumed.optimizer.state_dict()
+        assert actual["param_groups"] == expected["param_groups"]
+        torch.testing.assert_close(actual["state"], expected["state"], rtol=0, atol=0)
+        torch.testing.assert_close(
+            trainer.model_ema.shadow_params,
+            resumed.model_ema.shadow_params,
+            rtol=0,
+            atol=0,
+        )
+        for a, b in zip(
+            trainer.wrapper.parameters(), resumed.wrapper.parameters(), strict=True
+        ):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+    check_update()
+    # The second overflow must preserve nonzero moments and distinct shadows.
+    assert any(
+        not torch.equal(param, trainer.model_ema.shadow_params[name])
+        for name, param in model.named_parameters()
     )
-    for a, b in zip(
-        trainer.wrapper.parameters(), resumed.wrapper.parameters(), strict=True
-    ):
-        torch.testing.assert_close(a, b, rtol=0, atol=0)
-    resumed.train_step(resumed.tasks["Default"], 2)
+    assert any(
+        value.count_nonzero()
+        for slot in trainer.optimizer.state.values()
+        for key, value in slot.items()
+        if key in ("exp_avg", "exp_avg_sq", "momentum_buffer")
+    )
+    scale = resumed.training_amp.scaler.get_scale()
+    parameter = next(p for p in resumed.wrapper.parameters() if p.requires_grad)
+    with parameter.register_hook(overflow):
+        skipped = resumed.train_step(resumed.tasks["Default"], 2)
+    assert not skipped.step_applied and skipped.train_results is None
+    assert resumed.training_amp.scaler.get_scale() < scale
+    assert resumed.scheduler.last_epoch == 1
+    check_update()
+    assert resumed.train_step(resumed.tasks["Default"], 3).step_applied
     assert resumed.training_amp.scaler is None
     assert resumed.scheduler.last_epoch == 2
-    resumed.save_checkpoint(3)
+    resumed.save_checkpoint(4)
     tuned = torch.load(
-        tmp_path / "model.ckpt-3.pt", map_location="cpu", weights_only=True
+        tmp_path / "model.ckpt-4.pt", map_location="cpu", weights_only=True
     )
     assert "grad_scaler" not in tuned and tuned["scheduler_step"] == 2
     resumed.close()

@@ -78,6 +78,7 @@ def _run_compression(
     scan = mock.Mock(wraps=compress_mod._measure_min_nbor_dist)
     export = mock.Mock(return_value=[])
     archive = mock.Mock()
+    archive.metadata = {"has_comm_artifact": False, "graph_main_halo": False}
     archive.model_record.return_value = record
     monkeypatch.setattr(
         "deepmd.execution.programs.archive.read_archive", lambda _: archive
@@ -96,6 +97,7 @@ def _run_compression(
     assert export.call_args.args[1]["lower_input_kind"] == "graph"
     assert export.call_args.args[1]["bounded_neighbors"] is record["bounded_neighbors"]
     assert export.call_args.kwargs["do_atomic_virial"] is record["do_atomic_virial"]
+    assert export.call_args.kwargs["with_comm"] is False
     return export.call_args.args[1], scan
 
 
@@ -140,13 +142,13 @@ def pair_script(tmp_path: Path) -> Path:
     return script
 
 
+@pytest.mark.usefixtures("isolated_logging")
 @pytest.mark.parametrize("system", ["pair", "triple"])
 def test_scan_protects_coordinates(
     pair_script: Path, monkeypatch: pytest.MonkeyPatch, system: str
 ) -> None:
     """A log cannot replace a coordinate file discovered through the input script."""
     monkeypatch.chdir(pair_script.parent)
-    monkeypatch.delenv("RANK", raising=False)
     config = copy.deepcopy(SMALL_DPA1_CONFIG)
     config["descriptor"]["tebd_input_mode"] = "strip"
     save_dp_model("model.dp", {"model": get_model(config).serialize()})

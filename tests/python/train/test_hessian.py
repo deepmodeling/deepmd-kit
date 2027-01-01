@@ -18,8 +18,14 @@ from deepmd.train.run import (
     Trainer,
 )
 
+from ...cases.models.dpa1 import (
+    SMALL_DPA1_CONFIG,
+)
 from ...cases.seed import (
     GLOBAL_SEED,
+)
+from ...cases.training.config import (
+    se_a_water_model,
 )
 from ...cases.training.restart import (
     _config,
@@ -217,7 +223,8 @@ def test_projected_hessian_training(preset: str) -> None:
 def _mixed_hessian_config(path: Path, *, mode: str) -> dict:
     """Supervise only second derivatives on a batch of three- and four-atom frames."""
     _write_lmdb(path, mixed=True)
-    config = _config(path, mode=mode, multitask=False)
+    model = se_a_water_model() if mode == "lmdb" else SMALL_DPA1_CONFIG
+    config = _config(path, mode=mode, multitask=False, model=model)
     config["training"]["numb_steps"] = 1
     config["training"]["training_data"]["batch_size"] = "mix:24"
     config["loss"].update(
@@ -240,7 +247,7 @@ def test_molecular_hvp_dropout(
     monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
     path = tmp_path / "data.lmdb"
     _write_lmdb(path, mixed=True, periodic=False)
-    config = _config(path, mode="ragged", multitask=False)
+    config = _config(path, mode="ragged", multitask=False, model=SMALL_DPA1_CONFIG)
     config["loss"].update(start_pref_h=1.0, limit_pref_h=1.0, hvp={"method": method})
     molecule = {
         "type": "unimol",
@@ -300,8 +307,12 @@ def test_bounded_hvp_reselects_displaced_neighbors(
         probe[:] = (atype >= 0)[..., None]
         probe[:, 0, 0] = -1
         batch.labels["hvp"].zero_()
-        minus = model(coord - h * probe, atype, box=batch.inputs["box"])["force"]
-        plus = model(coord + h * probe, atype, box=batch.inputs["box"])["force"]
+        # Construct the physical displacement independently of the label dtype.
+        delta = coord.new_full(coord.shape, h)
+        delta[atype < 0] = 0
+        delta[:, 0, 0] = -h
+        minus = model(coord - delta, atype, box=batch.inputs["box"])["force"]
+        plus = model(coord + delta, atype, box=batch.inputs["box"])["force"]
         assert (minus[:, 0, 0] * plus[:, 0, 0] < 0).all()
         dof = 3 * (atype >= 0).sum(dim=1)
         product = (minus - plus) / (2 * h)
@@ -334,7 +345,7 @@ def test_compiled_mixed_hessian_step(
         # Each species network receives one vacancy and a dynamic number
         # of occupied rows, including zero when no edge of that type wins.
         config["model"]["descriptor"].update(
-            sel=[1, 1], neuron=[2], type_one_side=False
+            sel=[1, 1], neuron=[2], axis_neuron=2, type_one_side=False
         )
     config["training"]["enable_compile"] = True
     trainer = Trainer(config)
@@ -393,3 +404,39 @@ def test_compiled_mixed_hessian_step(
             torch.testing.assert_close(actual, reference)
     finally:
         trainer.close()
+
+
+def test_curvature_follows_coordinate_precision() -> None:
+    """Mixed-precision directions must not change the precision of a prediction."""
+    from deepmd.execution.bindings.factory import (
+        get_model,
+    )
+    from deepmd.execution.programs.graph import (
+        finite_difference_hvp,
+    )
+    from deepmd.execution.runtime import (
+        env,
+    )
+
+    model = get_model(se_a_water_model()).cpu().eval()
+    direction_dtype = env.GLOBAL_PT_FLOAT_PRECISION
+    dtype = torch.float32 if direction_dtype == torch.float64 else torch.float64
+    coord = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.82, 0.06, -0.11], [0.2, 1.0, 0.35]]], dtype=dtype
+    )
+    atype = torch.tensor([[0, 1, 1]], dtype=torch.int64)
+    direction = torch.tensor([1.0, -1.0, 1.0], dtype=direction_dtype)
+    probes = torch.zeros_like(coord, dtype=direction_dtype)
+    probes[0, 0] = direction
+    probes = probes.unsqueeze(-1)
+
+    result = forward_graph(model, coord, atype, compute_hessian=True)
+    exact = forward_graph(model, coord, atype, probes=probes)
+    finite = finite_difference_hvp(
+        model, coord, atype=atype, probes=probes, displacement=1e-3
+    )
+    assert result["hessian"].dtype == result["force"].dtype == dtype
+    expected = (result["hessian"] @ probes.to(dtype).flatten(1, 2)).reshape_as(probes)
+    assert torch.count_nonzero(expected)
+    torch.testing.assert_close(exact["hvp"], expected, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(finite["hvp"], expected, rtol=1e-2, atol=1e-2)

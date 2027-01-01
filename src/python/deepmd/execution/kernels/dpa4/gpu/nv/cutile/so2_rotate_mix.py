@@ -233,9 +233,9 @@ def _generate(
                 )
             )
             walk(
-                f"g{reduced} = ct.load_advanced_indexing(gout, (entry,"
-                f" ct.Slice({(focus * n_row + reduced) * cf}, CF)),"
-                " padding_mode=ct.PaddingMode.ZERO) * keep"
+                f"g{reduced} = ct.reshape(ct.load_advanced_indexing(gout,"
+                f" (ct.Slice({focus}, 1), entry, ct.Slice({reduced * cf}, CF)),"
+                " padding_mode=ct.PaddingMode.ZERO), (BS, CF)) * keep"
             )
         # The mixing is linear in both operands: the kernel gradient is the
         # channel-summed product of the rotated row with the output gradient,
@@ -435,7 +435,7 @@ def _launch_backward(
             wigner,
             mixer,
             channel,
-            grad_out.permute(1, 0, 2).reshape(n_edge, -1),
+            grad_out,
             grad_x,
             grad_wigner,
             grad_mixer,

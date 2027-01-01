@@ -22,6 +22,21 @@ from deepmd.execution.runtime.cxx_op import (
 )
 
 
+def test_element_reference_applies_only_to_its_network() -> None:
+    """A reference outside the type map leaves the single element unchanged."""
+    fitting = EnergyFittingNet(
+        ntypes=1, dim_descrpt=4, neuron=[4], mixed_types=False, seed=7
+    ).to(env.DEVICE)
+    record = fitting.serialize()
+    record["atom_ener"] = [None, 2.5]
+    restored = EnergyFittingNet.deserialize(record).to(env.DEVICE)
+    descriptor = torch.zeros(1, 4, device=env.DEVICE)
+    atype = torch.zeros(1, dtype=torch.int64, device=env.DEVICE)
+    torch.testing.assert_close(
+        restored.call_graph(descriptor, atype), fitting.call_graph(descriptor, atype)
+    )
+
+
 def test_shared_reference_survives_type_remapping() -> None:
     """One reference enables subtraction on the entire mixed-type network."""
     fitting = (

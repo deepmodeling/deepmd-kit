@@ -91,6 +91,20 @@ def test_explicit_glob_format(tmp_path: Path) -> None:
     np.testing.assert_array_equal(system.data["coords"], [[[0, 0, 0], [1, 2, 3]]])
 
 
+def test_labels_exclude_structure_columns_and_paths(tmp_path: Path) -> None:
+    """Only labels within the same coordinate set can supply supervision."""
+    values = np.arange(3)
+    root = write_system(tmp_path / "sys", type=values, stru_id=values, coords=values)
+    np.save(root / "outside.npy", values)
+    systems = load_data(root)
+    for key in ("coord", "coords", "box", "stru_id", "../outside"):
+        with pytest.raises(ValueError, match="label name"):
+            load_dataset(systems, label_key=key)
+        with pytest.raises(ValueError, match="label name"):
+            load_labels(systems, key)
+    np.testing.assert_array_equal(load_labels(systems, "type"), values)
+
+
 def test_custom_label(tmp_path: Path) -> None:
     root = write_system(tmp_path / "sys", property=np.array([10.0, 20.0, 30.0]))
     (system,) = load_data(root)

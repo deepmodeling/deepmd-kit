@@ -78,7 +78,7 @@ def _monomials_backward_reference(
     """Closed-form eager backward returning ``grad_q`` with shape (E, 4)."""
     n_mono = len(exponents) // 4
     table = _power_table(q, max_power)
-    grad_q = torch.zeros_like(q)
+    grad_q = q.new_zeros(q.shape)
     for m in range(n_mono):
         e = exponents[4 * m : 4 * m + 4]
         g = grad_out[:, m]

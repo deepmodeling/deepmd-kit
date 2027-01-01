@@ -28,6 +28,17 @@ if TYPE_CHECKING:
     )
 
 
+def variables_with_prefix(
+    variables: dict[str, np.ndarray], prefix: str
+) -> dict[str, np.ndarray]:
+    """Extract a child module's variables relative to its checkpoint prefix."""
+    return {
+        key[len(prefix) :]: value
+        for key, value in variables.items()
+        if key.startswith(prefix)
+    }
+
+
 def serialize_parameters(module: NativeOP) -> dict[str, np.ndarray]:
     """Collect the active learned arrays using their optimizer names."""
     return {

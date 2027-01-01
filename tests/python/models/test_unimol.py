@@ -139,6 +139,24 @@ class TestUniMolTorch(unittest.TestCase):
         )
         return BaseModel.deserialize(record).cpu().eval()
 
+    def test_enabled_head_dimensions(self) -> None:
+        config = self.config(8)
+        config["model"]["type_map"] = ["H", "O", "[MASK]"]
+        head = config["model"]["fitting_net"]
+        head.update(attention_heads=SMALL["heads"] + 1, coord_head=False)
+        with self.assertRaisesRegex(ValueError, "attention_heads"):
+            get_model(normalize(config)["model"])
+        # Token logits are indexed by vocabulary position. Hydrogen occupies
+        # column eight, irrespective of its position in the model type map.
+        head.update(dist_head=False, n_token=8)
+        options = {"masked_coord_loss": 0, "masked_dist_loss": 0}
+        model = get_model(normalize(config)["model"])
+        with self.assertRaisesRegex(ValueError, "n_token"):
+            UniMolLoss.from_config(model, 1e-3, **options)
+        head["n_token"] = 9
+        model = get_model(normalize(config)["model"])
+        UniMolLoss.from_config(model, 1e-3, **options)
+
     def test_optional_distance_head(self) -> None:
         config = self.config(8)
         config["model"]["fitting_net"]["dist_head"] = False
@@ -199,23 +217,20 @@ class TestUniMolTorch(unittest.TestCase):
         for name in ("x_norm", "delta_pair_norm"):
             rows = out[name].detach().reshape_as(mask)
             assert not torch.count_nonzero(rows[mask == 0])
-            for frame, valid in zip(rows, mask.bool(), strict=True):
-                values = frame[valid]
-                torch.testing.assert_close(
-                    values, values[0].expand_as(values), rtol=0, atol=1e-10
-                )
+            # Inference reports the same batch mean on every real row.
+            values = rows[mask.bool()]
+            torch.testing.assert_close(
+                values, values[0].expand_as(values), rtol=0, atol=0
+            )
 
         objective = UniMolLoss(
             masked_token_loss=0, masked_coord_loss=0, masked_dist_loss=0
         )
-        for sites in ([[1, 1]], [[1, 0, 1, 0]]):
-            mask = torch.tensor(sites)
-            prediction = {
-                "mask": mask,
-                "x_norm": mask[..., None] * 1.25,
-                "delta_pair_norm": mask[..., None] * 2.5,
-            }
-            labels = {"unimol_token_target": torch.zeros_like(mask)}
+        mask = torch.tensor([[1, 0, 1], [1, 1, 0]])
+        x = torch.tensor([1.25, 3.0])
+        for values in (x, x[:, None, None] * mask[..., None]):
+            prediction = {"mask": mask, "x_norm": values, "delta_pair_norm": 2 * values}
+            labels = {"frame_mask": torch.tensor([True, False])}
             _, terms = objective(1.0, 0, prediction, labels)
             self.assertAlmostEqual(float(terms["x_norm_loss"]), 1.25)
             self.assertAlmostEqual(float(terms["delta_pair_norm_loss"]), 2.5)
@@ -315,6 +330,66 @@ class TestUniMolTorch(unittest.TestCase):
             rtol=1e-5,
             atol=1e-8,
         )
+
+    def test_masked_frame_matches_single_molecule(self) -> None:
+        """An excluded molecule contributes neither penalties nor gradients."""
+        coord, atype = self.inputs()
+        nloc = coord.shape[1]
+        model = self.build_torch_model(nloc)
+        coord.requires_grad_()
+        labels = {
+            "unimol_token_target": torch.tensor(
+                self.golden["target/tokens_target"][:, 1 : nloc + 1], dtype=torch.int64
+            ),
+            "unimol_coord_target": torch.tensor(
+                self.golden["target/coord_target"][:, 1 : nloc + 1], dtype=torch.float64
+            ),
+        }
+        objective = UniMolLoss.from_config(model, 1e-3)
+        single = model(coord[:1], atype[:1])
+        loss, expected = objective(
+            1.0, nloc, single, {key: value[:1] for key, value in labels.items()}
+        )
+        expected_grad = torch.autograd.grad(loss, coord)[0]
+        self.assertGreater(expected_grad[0].abs().max(), 0)
+        prediction = model(coord, atype)
+        for include in (True, False):
+            labels["frame_mask"] = (torch.arange(len(coord)) == 0) & include
+            total, observed = objective(1.0, nloc, prediction, labels)
+            grad = torch.autograd.grad(total, coord, retain_graph=include)[0]
+            torch.testing.assert_close(grad, expected_grad * include)
+            for name, value in expected.items():
+                torch.testing.assert_close(observed[name], value * include)
+
+    def test_half_precision_geometry_losses(self) -> None:
+        """Compute coordinate and distance errors before casting gradients to FP16."""
+        objective = UniMolLoss(
+            masked_token_loss=0,
+            masked_coord_loss=1,
+            masked_dist_loss=1,
+            x_norm_loss=0,
+            delta_pair_repr_norm_loss=0,
+        )
+        target = torch.tensor(
+            [[[-40000.0, 0.0, 0.0], [40000.0, 0.0, 0.0]]], dtype=torch.float16
+        )
+        for explicit in (True, False):
+            values = []
+            for dtype in (torch.float32, torch.float16):
+                coord = (-target).to(dtype).requires_grad_()
+                pair = torch.zeros(1, 2, 258, dtype=dtype, requires_grad=True)
+                mask = torch.ones(1, 2, dtype=torch.int64)
+                pred = {"coord_update": coord, "mask": mask, "pair_dist": pair}
+                labels = {
+                    "unimol_token_target": mask,
+                    "unimol_coord_target": target.to(dtype),
+                }
+                if explicit:
+                    labels["unimol_dist_target"] = torch.full_like(pair, 40000.0)
+                total, terms = objective(1.0, 2, pred, labels)
+                gradients = torch.autograd.grad(total, (coord, pair))
+                values.append((terms, [g.half() for g in gradients]))
+            torch.testing.assert_close(*values)
 
     def test_dropout_is_active_only_in_training(self) -> None:
         """Shared weights retain each task's dropout rates and training mode."""
@@ -446,6 +521,7 @@ class TestUniMolTorch(unittest.TestCase):
         plus = model(coord + delta, atype)
         minus = model(coord - delta, atype)
         derivative = ((minus["energy"] - plus["energy"]) / (2 * eps)).squeeze()
+        assert derivative.abs() > 1e-6
         for value in (pred["force"][0, 1, 2], pred["virial"][0, 7]):
             torch.testing.assert_close(value, derivative, atol=1e-8, rtol=1e-6)
 

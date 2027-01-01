@@ -219,6 +219,7 @@ class TestNeighList(unittest.TestCase):
 @pytest.mark.parametrize(
     ("types", "rows", "expected"),
     [
+        ([[0, 1]], [[[0, 1]]], [[[0, -1, -1, 1, -1, -1]]]),
         (
             [[0, 1, 2, 0, 1, 2, 0], [2, 0, 1, 1, 0, -1, 2]],
             [

@@ -28,6 +28,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     ranked_graph_view,
     type_slots,
 )
+from deepmd.dpmodel.neighbor.neighbor_stat import (
+    NeighborStatOP,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
@@ -205,6 +208,20 @@ class TestNeighborGraphBuilder(unittest.TestCase):
                 np.sort(graph.edge_vec[graph.edge_mask, 0]),
                 [-5.5, -2.5, -0.8, 0.8, 2.5, 5.5],
             )
+
+    def test_translation_parallel_to_a_cell_face(self) -> None:
+        """Moving parallel to the x face cannot change its image assignment."""
+        box = np.array([[[8.0, 2, 0], [0, 8, 0], [0, 0, 8]]])
+        coord = np.array([[[8 - 2**-44, 3, 0], [8 - 3 * 2**-46, 5, 0]]])
+        types = np.zeros((1, 2), dtype=np.int64)
+        expected = _lattice_edges(coord, box, 8.0)
+        for shift in (0, 4, -4):
+            points = coord.copy()
+            points[0, 0] += shift * box[0, 1]
+            graph = build_neighbor_graph(points, types, box, 8.0)
+            assert edge_multiset(graph, decimals=6) == expected
+            _, count = NeighborStatOP(1, 8.0, True)(points, types, box)
+            np.testing.assert_array_equal(count, [[3]])
 
     def test_sparse_cell_keys_keep_frames_and_padding_separate(self) -> None:
         coord = np.zeros((2, 256, 3))

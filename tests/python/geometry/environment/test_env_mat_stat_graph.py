@@ -11,14 +11,21 @@ import pytest
 
 from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
+    DescrptDPA2,
+    DescrptHybrid,
     DescrptSeA,
     DescrptSeR,
+)
+from deepmd.dpmodel.descriptor.dpa2 import (
+    RepformerArgs,
+    RepinitArgs,
 )
 from deepmd.dpmodel.descriptor.repflows import (
     DescrptBlockRepflows,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
+    compute_smooth_weight,
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExclusions,
@@ -265,3 +272,215 @@ def test_duplicate_sample_doubles_counts() -> None:
     for key, count in counts.items():
         assert base.stats[key].number == 2 * count
     np.testing.assert_allclose(base.get_stat_mean_and_stddev(), expected)
+
+
+def test_hybrid_subquota_sees_third_neighbor_in_stats_and_cache(tmp_path: Path) -> None:
+    """With quotas [1, 1] and [2, 1] on A, A, B, child 0 sees B and isolates its cache."""
+    # Center 0 (A @ 0.0) has neighbors A(1.0), A(2.1), B(2.5); center 1 (A @ 1.0)
+    # has A(1.0), A(1.1), B(1.5). Standalone [1, 1] truncates to the nearest 2
+    # candidates and omits B on both centers; inside the hybrid with [2, 1]
+    # (parent limit 3), forward and stats both see B.
+    coord = np.array(
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.1, 0.0, 0.0], [2.5, 0.0, 0.0]]]
+    )
+    atype = np.array([[0, 0, 0, 1]], dtype=np.int64)
+    sample = {"coord": coord, "atype": atype}
+    rcut, rcut_smth = 6.0, 5.5
+
+    standalone = DescrptSeA(rcut, rcut_smth, [1, 1], seed=1)
+    first = DescrptSeA(rcut, rcut_smth, [1, 1], seed=1)
+    second = DescrptSeA(rcut, rcut_smth, [2, 1], seed=2)
+    hybrid = DescrptHybrid(list=[first, second])
+
+    cache = DPPath(str(tmp_path), "a")
+    standalone.compute_input_stats([sample], cache)
+
+    draws = 0
+
+    def draw() -> list[dict]:
+        nonlocal draws
+        draws += 1
+        return [sample]
+
+    hybrid.compute_input_stats(draw, cache)
+    assert draws == 1
+
+    # Hand-compute child 0's raw radial and angular moments from the actual
+    # hybrid parent slots [2, 1] sliced to [1, 1] for each center.
+    _, _, _, nlist = extend_input_and_build_neighbor_list(
+        coord, atype, rcut, [2, 1], mixed_types=False
+    )
+    child0_nlist = nlist[:, :, [0, 2]]
+    env, _, _ = EnvMat(rcut, rcut_smth).call(coord, atype, child0_nlist)
+    for t in range(2):
+        rows = env[atype == t]
+        _assert_moments(first.stats[f"r_{t}"], rows[..., 0])
+        _assert_moments(first.stats[f"a_{t}"], rows[..., 1:])
+    # Standalone [1, 1] misses B (atom 3) on centers 0 (d=2.5) and 1 (d=1.5),
+    # both inside the unsmoothed region r <= rcut_smth where w(r) = 1.
+    np.testing.assert_allclose(
+        first.stats["r_0"].sum - standalone.stats["r_0"].sum,
+        1.0 / 2.5 + 1.0 / 1.5,
+        rtol=1e-14,
+        atol=1e-14,
+    )
+    assert first.stats["r_1"] == standalone.stats["r_1"]
+
+    # Child 1 matches standalone [2, 1] and reuses its cache entry.
+    standalone_wide = DescrptSeA(rcut, rcut_smth, [2, 1], seed=3)
+    standalone_wide.compute_input_stats(
+        lambda: pytest.fail("Widest child cache must be reused by standalone [2, 1]"),
+        cache,
+    )
+    np.testing.assert_allclose(
+        standalone_wide.get_stat_mean_and_stddev(), second.get_stat_mean_and_stddev()
+    )
+
+    # Re-reading the hybrid from the cache skips sampling completely.
+    restored = DescrptHybrid(
+        list=[
+            DescrptSeA(rcut, rcut_smth, [1, 1], seed=4),
+            DescrptSeA(rcut, rcut_smth, [2, 1], seed=5),
+        ]
+    )
+    restored.compute_input_stats(
+        lambda: pytest.fail("Cached hybrid must not resample"),
+        DPPath(str(tmp_path), "r"),
+    )
+    for actual, expected in zip(
+        restored.descrpt_list, hybrid.descrpt_list, strict=True
+    ):
+        np.testing.assert_allclose(
+            actual.get_stat_mean_and_stddev(), expected.get_stat_mean_and_stddev()
+        )
+
+    # A hybrid with a wider sibling uses a distinct cache entry for child 0.
+    wider_first = DescrptSeA(rcut, rcut_smth, [1, 1], seed=6)
+    wider_hybrid = DescrptHybrid(
+        list=[wider_first, DescrptSeA(rcut, rcut_smth, [4, 1], seed=7)]
+    )
+    with pytest.raises(FileNotFoundError):
+        wider_hybrid.compute_input_stats([], DPPath(str(tmp_path), "r"))
+
+    # Deserializing a hybrid preserves existing weight statistics without recomputation.
+    saved = DescrptHybrid.deserialize(hybrid.serialize())
+    for actual, expected in zip(saved.descrpt_list, hybrid.descrpt_list, strict=True):
+        np.testing.assert_array_equal(
+            actual.get_stat_mean_and_stddev(), expected.get_stat_mean_and_stddev()
+        )
+
+
+def test_hybrid_model_vs_descriptor_exclusions_and_padding() -> None:
+    """Model exclusions compact before mixed child prefixes; descriptor exclusions do not."""
+    # Center 0 (type 0) has neighbors at x = 0.5 (type 1), 1.0 (type 0), 1.5 (type 0),
+    # 2.0 (type 2), plus a padded column (-1) that must be ignored.
+    coord = np.array(
+        [
+            [
+                [0.0, 0.0, 0.0],
+                [0.5, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.5, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [99.0, 99.0, 99.0],
+            ]
+        ]
+    )
+    atype = np.array([[0, 1, 0, 0, 2, -1]], dtype=np.int8)
+    rcut, rcut_smth = 6.0, 5.5
+
+    def make_hybrid(desc_excl: list[tuple[int, int]]) -> DescrptHybrid:
+        return DescrptHybrid(
+            list=[
+                DescrptDPA1(
+                    rcut,
+                    rcut_smth,
+                    2,
+                    ntypes=3,
+                    attn_layer=0,
+                    exclude_types=desc_excl,
+                    seed=1,
+                ),
+                DescrptSeA(rcut, rcut_smth, [1, 0, 2], seed=2),
+                DescrptSeR(rcut, rcut_smth, [3, 1, 0], seed=3),
+            ]
+        )
+
+    # Model exclusion (0, 1) removes atom 1 from the parent's 4-neighbor row before
+    # DPA1 takes its 2-neighbor prefix -> center 0 sees atoms 2 (1.0) and 3 (1.5).
+    model_excl = make_hybrid([])
+    model_excl.compute_input_stats(
+        [{"coord": coord, "atype": atype, "pair_exclude_types": [(0, 1)]}]
+    )
+    # Descriptor exclusion (0, 1) applies after DPA1 takes its first 2 candidates
+    # [atom 1 (0.5), atom 2 (1.0)] -> atom 1 is zeroed and center 0 sees only atom 2.
+    desc_excl = make_hybrid([(0, 1)])
+    desc_excl.compute_input_stats([{"coord": coord, "atype": atype}])
+
+    r_model = model_excl.descrpt_list[0].se_atten.stats["r_0"]
+    r_desc = desc_excl.descrpt_list[0].se_atten.stats["r_0"]
+    # Three type-0 centers with 2 slots each -> 6 slots, ignoring the -1 padding row.
+    assert r_model.number == r_desc.number == 6
+    # Compaction adds atom 3 (d=1.5) for center 0 and atom 0 (d=1.0) for center 2.
+    np.testing.assert_allclose(
+        r_model.sum - r_desc.sum,
+        1.0 / 1.5 + 1.0 / 1.0,
+        rtol=1e-14,
+        atol=1e-14,
+    )
+
+    # Without padding, the moments are identical.
+    unpadded = make_hybrid([])
+    unpadded.compute_input_stats(
+        [
+            {
+                "coord": coord[:, :-1],
+                "atype": atype[:, :-1].astype(np.int64),
+                "pair_exclude_types": [(0, 1)],
+            }
+        ]
+    )
+    for actual, expected in zip(
+        model_excl.descrpt_list, unpadded.descrpt_list, strict=True
+    ):
+        np.testing.assert_allclose(
+            actual.get_stat_mean_and_stddev(),
+            expected.get_stat_mean_and_stddev(),
+            rtol=1e-15,
+            atol=1e-15,
+        )
+
+
+def test_dpa2_repformers_compacts_model_exclusions_from_parent_limit() -> None:
+    """DPA2 blocks share one parent graph so model exclusions match call_graph."""
+    coord = np.array(
+        [[[0.0, 0.0, 0.0], [0.6, 0.0, 0.0], [1.0, 0.0, 0.0], [1.4, 0.0, 0.0]]]
+    )
+    atype = np.array([[0, 1, 1, 0]], dtype=np.int64)
+
+    def make_dpa2(exclude_types: list[tuple[int, int]]) -> DescrptDPA2:
+        return DescrptDPA2(
+            ntypes=2,
+            repinit=RepinitArgs(rcut=6.0, rcut_smth=5.5, nsel=3, set_davg_zero=False),
+            repformer=RepformerArgs(
+                rcut=4.0, rcut_smth=3.5, nsel=2, nlayers=1, set_davg_zero=False
+            ),
+            exclude_types=exclude_types,
+            seed=1,
+        )
+
+    model_excl = make_dpa2([])
+    model_excl.compute_input_stats(
+        [{"coord": coord, "atype": atype, "pair_exclude_types": [(0, 1)]}]
+    )
+    desc_excl = make_dpa2([(0, 1)])
+    desc_excl.compute_input_stats([{"coord": coord, "atype": atype}])
+
+    # Under model exclusion (0, 1), center 0 (type 0) compacts out atoms 1 and 2
+    # from the 3-neighbor parent and sees atom 3 (d=1.4) in repformers (nsel=2).
+    # Under descriptor exclusion, atoms 1 and 2 occupy both repformer slots.
+    r_model = model_excl.repformers.stats["r_0"].sum
+    r_desc = desc_excl.repformers.stats["r_0"].sum
+    expected_edge = compute_smooth_weight(np.array([1.4]), 3.5, 4.0)[0] / 1.4
+    # Both type-0 centers (atoms 0 and 3) gain the (0, 3) edge at d=1.4.
+    np.testing.assert_allclose(r_model - r_desc, 2.0 * expected_edge, rtol=1e-14)

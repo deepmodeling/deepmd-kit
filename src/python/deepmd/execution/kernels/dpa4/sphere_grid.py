@@ -155,8 +155,12 @@ def verified_grid_tables(
     in the corresponding weighted norms, including after FP32 rounding.
     """
     synthesis, analysis = grid._to_grid_mat, grid._from_grid_t
-    order = grid._grid_order.long()
-    tables = synthesis, analysis, order
+    order = grid._grid_order
+    if order is None:
+        order = torch.as_tensor(
+            np.argsort(grid._grid_parity(), kind="stable"), device=synthesis.device
+        )
+    tables = synthesis, analysis.contiguous(), order
     if not grid.parity or grid.n_frames != 1:
         return tables
     if not scalar_only and grid.lmax not in separable_degrees:
@@ -178,6 +182,7 @@ def verified_grid_tables(
     return diagonal, analysis.new_empty(0), order.new_empty(0)
 
 
+@torch.inference_mode(False)
 def _refresh_training_grid(grid: Any, incompatible_keys: Any = None) -> None:
     """Verify the current projector, including matrices loaded from a checkpoint."""
     del incompatible_keys

@@ -21,8 +21,15 @@ from deepmd.dpmodel.output_def import (
     get_deriv_name_mag,
     get_reduce_name,
 )
+from deepmd.execution.contract import (
+    has_portable_long_range,
+)
 from deepmd.execution.kernels.dispatch import (
     cuda_train_level,
+)
+from deepmd.execution.programs.compiler import (
+    has_module_hooks,
+    topology_inputs,
 )
 from deepmd.execution.programs.gpu.nv.step import (
     CudaModelFunction,
@@ -92,6 +99,7 @@ class CUDATrainingEngine(NamedTuple):
         if (
             probes is not None
             or hessian_layout is not None
+            or inputs.atype.numel() == 0
             or inputs.graph.selection is not None
             or inputs.graph.coord is not None
             or (spin is not None) != learned.add_spin_ebd
@@ -99,6 +107,24 @@ class CUDATrainingEngine(NamedTuple):
             or not learned.descriptor.training
         ):
             return False
+        if torch.is_grad_enabled():
+            if (
+                inputs.graph.edge_vec.requires_grad
+                or (spin is not None and spin.requires_grad)
+                or (inputs.charge_spin is not None and inputs.charge_spin.requires_grad)
+            ):
+                return False
+            if learned.has_long_range():
+                detach = bool(self.outputs.derivatives & Derivative.SPATIAL)
+                if (
+                    (inputs.fparam is not None and inputs.fparam.requires_grad)
+                    or (inputs.aparam is not None and inputs.aparam.requires_grad)
+                    or any(
+                        t.requires_grad
+                        for t in topology_inputs(topologies, detach_leaves=detach)
+                    )
+                ):
+                    return False
         if self.outputs.head == Head.ENERGY and not learned.has_long_range():
             return inputs.fparam is None and inputs.aparam is None and not topologies
         return topologies.keys() == self.topology_names
@@ -228,7 +254,7 @@ def bind_training(
     energy = task.output_kind == "ener"
     long_range = learned.has_long_range()
     if (
-        not desc.uses_graph_lower()
+        not desc.uses_full_neighbors()
         or (learned.add_spin_ebd and not energy)
         or learned.has_experts()
         or atomic.atom_exclude_types
@@ -250,7 +276,10 @@ def bind_training(
         return None
     scope = CompileScope.NONE
     if energy:
-        if not engine.supports_energy(fitting):
+        if (
+            type(fitting) not in learned.base_fitting_cls._implementations.values()
+            or not engine.supports_energy(fitting)
+        ):
             return None
         head = Head.ENERGY
     else:
@@ -261,7 +290,7 @@ def bind_training(
         )
 
         if (
-            isinstance(fitting, PropertyFittingNet)
+            type(fitting) is PropertyFittingNet
             and not fitting.vacuum_ref
             and supports_invariant_head(fitting)
         ):
@@ -269,10 +298,13 @@ def bind_training(
         else:
             head = Head.DESCRIPTOR
             scope = CompileScope.PROPERTY
-    if head != Head.DESCRIPTOR and not supports_weight(
-        next(fitting.parameters(), None), target
-    ):
-        return None
+    if head != Head.DESCRIPTOR:
+        if len(atomic.fitting_output_def()) != 1 or has_module_hooks(
+            *fitting.modules()
+        ):
+            return None
+        if not supports_weight(next(fitting.parameters(), None), target):
+            return None
     outputs = Outputs(
         head,
         fields.atomic,
@@ -293,9 +325,11 @@ def bind_training(
         return None
     readout = None
     if long_range:
-        select_readout = getattr(learned.long_range, "training_readout", None)
-        if select_readout is not None:
-            readout = select_readout()
+        lr = learned.long_range
+        if has_portable_long_range(lr) and not has_module_hooks(*lr.modules()):
+            select_readout = getattr(lr, "training_readout", None)
+            if select_readout is not None:
+                readout = select_readout()
         if readout is None:
             scope = CompileScope.LONG_RANGE
     log.debug(

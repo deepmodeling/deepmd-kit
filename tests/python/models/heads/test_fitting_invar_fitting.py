@@ -55,6 +55,21 @@ class TestInvarFitting(unittest.TestCase):
             if excluded:
                 np.testing.assert_allclose(actual[np.isin(atype, excluded)], 0.0)
 
+    def test_input_configuration(self) -> None:
+        for options, field in (
+            ({"neuron": [4, 0, 4]}, "neuron"),
+            ({"default_fparam": [1.0]}, "default_fparam"),
+            ({"numb_fparam": 1, "default_fparam": [[1.0]]}, "default_fparam"),
+            ({"numb_fparam": 2, "default_fparam": [1.0, np.bool_(False)]}, "real"),
+            ({"numb_fparam": 1, "default_fparam": [np.complex64(1j)]}, "real"),
+            ({"numb_fparam": 1, "default_fparam": [1e7]}, "finite in float16"),
+            ({"bias_atom": np.zeros((2, 2))}, "bias_atom_e"),
+        ):
+            with self.assertRaisesRegex(ValueError, field):
+                InvarFitting("energy", 2, 5, 1, precision="float16", **options)
+        linear = InvarFitting("energy", 2, 5, 1, neuron=[], default_fparam=[])
+        self.assertEqual(linear.get_default_fparam(), [])
+
     def test_input_dimensions(self) -> None:
         fitting = InvarFitting(
             "energy", 2, 5, 1, numb_fparam=3, numb_aparam=4, seed=GLOBAL_SEED

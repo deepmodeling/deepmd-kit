@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Two-rank training, gradient reduction and checkpoint transfer on NCCL or Gloo."""
 
+from contextlib import (
+    closing,
+)
 from copy import (
     deepcopy,
 )
@@ -14,6 +17,7 @@ from unittest.mock import (
     patch,
 )
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -32,9 +36,11 @@ from deepmd.train.progress.checkpoint import (
 )
 from deepmd.train.run import (
     Trainer,
+    TrainStepResult,
 )
 from deepmd.train.tasks import (
     TrainingBindings,
+    TrainingTask,
 )
 from deepmd.train.workflow import (
     resolve_training,
@@ -43,6 +49,12 @@ from deepmd.train.workflow import (
 from ...cases.data.lmdb import (
     write_training_lmdb,
 )
+from ...cases.models.bounded_descriptors import (
+    DPA2_CONFIG,
+)
+from ...cases.models.dpa3 import (
+    deployment_config,
+)
 from ...cases.models.dpa4 import (
     dpa4_model_config,
 )
@@ -50,9 +62,13 @@ from ...cases.paths import (
     REFERENCE,
     WATER_TRAIN,
 )
+from ...cases.training.compiled import (
+    expect_compiled_training,
+)
 from ...cases.training.config import (
     _create_small_system,
     _make_config,
+    se_a_water_model,
 )
 from ...cases.training.multitask import (
     _descriptor_se_e2_a,
@@ -80,6 +96,8 @@ def data(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str]:
     training, validation = str(root / "train"), str(root / "validation")
     _create_small_system(training, nframes=7)
     _create_small_system(validation, nframes=2)
+    for path, frames in ((training, 7), (validation, 2)):
+        np.save(Path(path) / "set.000" / "dipole.npy", np.ones((frames, 3)))
     return training, validation
 
 
@@ -187,6 +205,23 @@ def _gradients(trainer: Trainer) -> dict[str, torch.Tensor]:
     }
 
 
+def _run_training(trainer: Trainer) -> list[str]:
+    """Exclude precompilation and validation from observations of each update."""
+    tasks = []
+    train_step = trainer.train_step
+
+    def record_step(task: TrainingTask, step: int) -> TrainStepResult:
+        tasks.append(task.key)
+        if trainer.enable_compile:
+            with expect_compiled_training(task):
+                return train_step(task, step)
+        return train_step(task, step)
+
+    with patch.object(trainer, "train_step", record_step):
+        trainer.run()
+    return tasks
+
+
 def _worker_train(rank: int, config: dict) -> dict:
     """Record reduced gradients and task choices at the optimizer boundary."""
     trainer = _trainer(config)
@@ -197,18 +232,12 @@ def _worker_train(rank: int, config: dict) -> dict:
     ) -> None:
         gradients.append(_gradients(trainer))
 
-    with (
-        trainer.optimizer.register_step_pre_hook(record_gradients),
-        patch.object(trainer, "train_step", wraps=trainer.train_step) as steps,
-    ):
-        trainer.run()
-    if trainer.enable_compile:
-        for task in trainer.tasks.values():
-            assert task.executor._graphs
+    with trainer.optimizer.register_step_pre_hook(record_gradients):
+        tasks = _run_training(trainer)
     return {
         "weights": _training_weights(rank, trainer),
         "gradients": gradients,
-        "tasks": [call.args[0].key for call in steps.call_args_list],
+        "tasks": tasks,
     }
 
 
@@ -237,6 +266,24 @@ def test_ddp_depth_attention(data: tuple[str, str]) -> None:
     _check_updates(_make_config(*data, numb_steps=2, model=model))
 
 
+def test_ddp_molecular_token_readout(tmp_path: Path) -> None:
+    """Without encoder layers the token readout bypasses the pair projections."""
+    data = str(tmp_path / "molecules")
+    _create_small_system(data)
+    (Path(data) / "nopbc").touch()
+    config = _make_config(data, data, numb_steps=2, model=se_a_water_model())
+    config["model"]["descriptor"] = {
+        "type": "unimol",
+        "encoder_layers": 0,
+        "no_final_head_layer_norm": True,
+        "encoder_embed_dim": 8,
+        "encoder_attention_heads": 2,
+        "seed": 17,
+    }
+    config["loss"].update(start_pref_f=0, limit_pref_f=0)
+    _check_updates(config)
+
+
 def test_ddp_population() -> None:
     """Both ranks agree on consecutive population updates."""
     data = REFERENCE / "population" / "data"
@@ -258,7 +305,7 @@ def test_ddp_population() -> None:
 
 
 def test_ddp_compile_single_task(data: tuple[str, str]) -> None:
-    config = _make_config(*data, numb_steps=2)
+    config = _make_config(*data, numb_steps=2, model=se_a_water_model())
     config["training"]["enable_compile"] = True
     _check_updates(config)
 
@@ -275,55 +322,169 @@ def _backward(
     trainer: Trainer,
     inputs: dict[str, torch.Tensor],
     labels: dict[str, torch.Tensor],
+    learning_rate: float,
 ) -> dict[str, torch.Tensor]:
     """Run a backward pass without an optimizer update."""
     trainer.wrapper.train()
     trainer.optimizer.zero_grad(set_to_none=True)
-    loss, _, _ = trainer.wrapper(
-        **inputs, cur_lr=trainer.scheduler.get_last_lr()[0], label=labels
-    )
+    loss, _, _ = trainer.wrapper(**inputs, cur_lr=learning_rate, label=labels)
     loss.backward()
     return _gradients(trainer)
 
 
-def _gradient_config(data: tuple[str, str]) -> dict:
-    config = _make_config(*data, numb_steps=1)
-    for key in ("descriptor", "fitting_net"):
-        config["model"][key]["precision"] = "float64"
-    return config
+def _worker_gradients(rank: int, config: dict) -> dict:
+    """Retain both updates and the local batches for single-process replay."""
+    trainer = _trainer(config)
+    initial = _state(trainer)
 
+    def snapshot(trainer: Trainer, result: TrainStepResult) -> dict:
+        gradients = _gradients(trainer)
+        assert {
+            name
+            for name, param in trainer._unwrapped.named_parameters()
+            if param in trainer.optimizer.state
+        } == gradients.keys()
+        return {
+            "grads": gradients,
+            "weights": _state(trainer),
+            "lr": result.learning_rate,
+        }
 
-def _worker_gradients(rank: int, data: tuple[str, str]) -> dict:
-    """Retain each rank's local batch for independent single-process replay."""
-    trainer = _trainer(_gradient_config(data))
-    inputs, labels = trainer.next_batch(is_train=True)
+    records = _record_training(trainer, snapshot=snapshot)
     return {
-        "grads": _backward(trainer, inputs, labels),
-        "inputs": {key: value.detach().cpu() for key, value in inputs.items()},
-        "labels": {key: torch.as_tensor(value).cpu() for key, value in labels.items()},
-        "initial": _state(trainer),
+        "initial": initial,
+        "steps": records,
+        "detect_unused": trainer.wrapper.find_unused_parameters,
     }
 
 
+def _gradient_config(data: tuple[str, str], case: str) -> tuple[dict, set[str]]:
+    """Identify the projections and residual groups bypassed by each fitting."""
+    config = _make_config(*data, numb_steps=2, model=se_a_water_model())
+    config["training"]["seed"] = 42
+    config["optimizer"] = {"type": "AdamW", "weight_decay": 0.03}
+    unused = set()
+    if case == "se_e3":
+        descriptor = config["model"]["descriptor"]
+        descriptor["type"] = case
+        del descriptor["type_one_side"], descriptor["axis_neuron"]
+        unused = {
+            "embeddings._module_networks.1.layers.0",
+            "embeddings._module_networks.1.layers.1",
+        }
+    elif case == "dpa2":
+        config["model"] = deepcopy(DPA2_CONFIG)
+        config["model"]["descriptor"]["repformer"].update(
+            update_g1_has_conv=False, update_g1_has_grrg=False
+        )
+        unused = {"repformers.g2_embd"}
+    elif case == "dpa4":
+        config["model"] = dpa4_model_config()
+        config["model"]["descriptor"].update(
+            n_blocks=0, lmax=0, mmax=0, kmax=0, random_gamma=False
+        )
+        unused = {
+            "radial_embedding.net.0",
+            "radial_embedding.net.1",
+            "radial_embedding.net.3",
+        }
+    elif case.startswith("dpa3"):
+        model = config["model"] = deployment_config()
+        if case == "dpa3-sequential":
+            model["descriptor"]["repflow"]["sequential_update"] = True
+        elif case == "dpa3-empty-edge-projection":
+            model["descriptor"]["repflow"].update(
+                sequential_update=True,
+                optim_update=False,
+                a_compress_rate=1,
+                a_compress_e_rate=0,
+                a_compress_use_split=False,
+            )
+            unused = {
+                "repflows.layers.0.a_compress_e_linear",
+                "repflows.layers.1.a_compress_e_linear",
+            }
+        else:
+            unused = {
+                "repflows.layers.1.angle_self_linear",
+                "repflows.layers.1.a_residual",
+            }
+            if case == "dpa3-dipole":
+                model["fitting_net"].update(type="dipole")
+                config["loss"] = {"type": "tensor", "pref": 1.0, "pref_atomic": 0.0}
+            else:
+                unused.update(
+                    {
+                        "repflows.layers.0.angle_self_linear",
+                        "repflows.layers.0.a_residual",
+                        "repflows.layers.1.edge_self_linear",
+                        "repflows.layers.1.edge_angle_linear1",
+                        "repflows.layers.1.edge_angle_linear2",
+                        "repflows.layers.1.e_residual",
+                    }
+                )
+    for key in ("descriptor", "fitting_net"):
+        config["model"][key]["precision"] = "float64"
+    return config, unused
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "se_e2_a",
+        "se_e3",
+        "dpa2",
+        "dpa3",
+        "dpa3-sequential",
+        "dpa3-empty-edge-projection",
+        "dpa3-dipole",
+        "dpa4",
+    ],
+)
 def test_ddp_gradient_equals_average(
-    data: tuple[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    data: tuple[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    first, second = run_two_ranks(_worker_gradients, data)
-    assert not torch.equal(first["inputs"]["coord"], second["inputs"]["coord"])
-    torch.testing.assert_close(first["grads"], second["grads"], atol=0, rtol=0)
+    config, unused = _gradient_config(data, case)
+    first, second = run_two_ranks(_worker_gradients, config)
+    assert first["detect_unused"] == second["detect_unused"] == bool(unused)
     monkeypatch.chdir(tmp_path)
-    trainer = _trainer(_gradient_config(data))
+    trainer = _trainer(config)
     state = trainer._unwrapped.state_dict()
     state.update(first["initial"])
-    trainer._unwrapped.load_state_dict(state)
-    local = []
-    for rank in (first, second):
-        inputs = {key: value.to(DEVICE) for key, value in rank["inputs"].items()}
-        labels = {key: value.to(DEVICE) for key, value in rank["labels"].items()}
-        local.append(_backward(trainer, inputs, labels))
-    assert local[0] and local[0].keys() == local[1].keys()
-    expected = {key: (local[0][key] + local[1][key]) / 2 for key in local[0]}
-    torch.testing.assert_close(first["grads"], expected, atol=1e-10, rtol=1e-10)
+    assert len(first["steps"]) == 2
+    for left, right in zip(first["steps"], second["steps"], strict=True):
+        assert not torch.equal(left[1][0]["coord"], right[1][0]["coord"])
+        torch.testing.assert_close(left[2], right[2], atol=0, rtol=0)
+        trainer._unwrapped.load_state_dict(state)
+        local = []
+        for _, (inputs, labels), _ in (left, right):
+            local.append(
+                _backward(
+                    trainer,
+                    {key: value.to(DEVICE) for key, value in inputs.items()},
+                    {
+                        key: torch.as_tensor(value, device=DEVICE)
+                        for key, value in labels.items()
+                    },
+                    left[2]["lr"],
+                )
+            )
+        assert local[0] and local[0].keys() == local[1].keys()
+        expected = {key: (local[0][key] + local[1][key]) / 2 for key in local[0]}
+        torch.testing.assert_close(left[2]["grads"], expected, atol=1e-10, rtol=1e-10)
+        missing = {
+            name
+            for name, p in trainer._unwrapped.named_parameters()
+            if p.requires_grad and name not in expected
+        }
+        assert {
+            name.split(".descriptor.")[-1].rsplit(".", 1)[0] for name in missing
+        } == unused
+        weights = left[2]["weights"]
+        assert all(torch.equal(weights[name], state[name]) for name in missing)
+        assert any(not torch.equal(weights[name], state[name]) for name in expected)
+        state.update(weights)
+    trainer.close()
 
 
 def _state(trainer: Trainer) -> dict[str, torch.Tensor]:
@@ -347,17 +508,30 @@ def pretrained(
         return root / "model.ckpt-2.pt", _state(trainer)
 
 
+def _type_embeddings(trainer: Trainer) -> dict[str, dict[str, torch.Tensor]]:
+    """Match the learned embedding rows by element, excluding padding."""
+    embeddings = {}
+    for key, task in trainer.tasks.items():
+        rows = task.model.get_descriptor().type_embedding().detach().cpu().clone()
+        embeddings[key] = {
+            name: rows[i] for i, name in enumerate(task.model.get_type_map())
+        }
+    return embeddings
+
+
 def _worker_transfer(
     rank: int, config: dict, path: Path, mode: str, branch: str = ""
 ) -> dict:
     source = TrainingSource.load(**{f"{mode}_model": str(path)})
     trainer = _trainer(config, source, branch)
     initial = _state(trainer)
+    embeddings = _type_embeddings(trainer) if len(trainer.tasks) > 1 else None
     start_step = trainer.start_step
     lr = float(trainer.scheduler.get_last_lr()[0])
     trainer.run()
     return {
         "initial": initial,
+        "embeddings": embeddings,
         "step": start_step,
         "lr": lr,
         "weights": _training_weights(rank, trainer),
@@ -453,9 +627,23 @@ def test_ddp_multitask_finetune(
     torch.testing.assert_close(initial, second["initial"])
     torch.testing.assert_close(first["weights"], second["weights"])
 
+    # Expanding the type map can reparameterize the residual connection.
+    # Compare the shared embedding outputs before the first fine-tuning step.
+    original = _type_embeddings(trainer)["model_1"]
+    assert set(original) == {"O", "H"}
+    assert first["embeddings"].keys() == heads.keys()
+    torch.testing.assert_close(first["embeddings"], second["embeddings"])
+    for rows in first["embeddings"].values():
+        for name, expected in original.items():
+            torch.testing.assert_close(rows[name], expected)
+        assert rows["B"].shape == original["O"].shape
+        assert torch.isfinite(rows["B"]).all()
+
     # A direct calibration on the target frame supplies the new element's
     # row independently of the distributed transfer and the shared descriptor.
-    single = _make_config(str(target), str(target), numb_steps=1)
+    single = _make_config(
+        str(target), str(target), numb_steps=1, model=se_a_water_model()
+    )
     single["model"].update(type_map=["O", "H", "B"], descriptor=descriptor)
     calibrated = _trainer(single)
     target_state = _state(calibrated)
@@ -573,6 +761,7 @@ def _worker_sharded_norm(rank: int) -> None:
     )
 
     from deepmd.train.update.gradient import (
+        NonFiniteGradGuard,
         clip_grad_norm_,
     )
 
@@ -590,9 +779,21 @@ def _worker_sharded_norm(rank: int) -> None:
             actual = p.grad.full_tensor()
             torch.testing.assert_close(actual, torch.full_like(actual, 0.5))
 
+    # Only rank one holds a non-finite value. Its peer must stop without
+    # trying to reduce the gradient of a locally absent parameter.
+    guard = NonFiniteGradGuard()
+    if rank == 1:
+        params[0].grad.to_local()[0] = float("inf")
+    else:
+        params[0].grad = None
+    guard.accumulate_local_max(params)
+    message = "sharded: max_abs=inf" if rank == 1 else "other ranks"
+    with pytest.raises(RuntimeError, match=message):
+        guard.raise_if_nonfinite(lambda: [("sharded", params[0])], synchronize=True)
+
 
 def test_sharded_norm_counts_replica_once(tmp_path: Path) -> None:
-    spawn_two_ranks(_worker_sharded_norm, tmp_path, device=DEVICE.type)
+    spawn_two_ranks(_worker_sharded_norm, tmp_path, device=DEVICE.type, timeout=30)
 
 
 def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
@@ -620,11 +821,15 @@ def _worker_zero_stage(rank: int, data: tuple[str, str], stage: int) -> None:
     if stage == 2:
         _check_positional_restart(deepcopy(config), checkpoint)
     source = TrainingSource.load(restart_model=checkpoint)
+    saved = source.progress.optimizer["state"]
+    counters = [slot["step"] for slot in saved.values()]
+    before = [step.clone() for step in counters]
     resumed = Trainer(config, TrainingBindings(source=source))
     assert resumed.start_step == 2
     assert resumed.scheduler.get_last_lr()[0] == learning_rate
     torch.testing.assert_close(_local_weights(resumed), trained, rtol=0, atol=0)
     _assert_records_equal(batches[-1:], _record_training(resumed))
+    torch.testing.assert_close(counters, before, rtol=0, atol=0)
     updated = _local_weights(resumed)
     assert any(not torch.equal(value, updated[name]) for name, value in trained.items())
     torch.testing.assert_close(updated, _local_weights(trainer), rtol=0, atol=0)
@@ -669,7 +874,7 @@ def _worker_fsdp2_fp16_overflow(
     """Verify FSDP2 + FP16 AMP keeps scale, LR and shards synchronized on overflow."""
 
     def make_config() -> dict[str, Any]:
-        config = _make_config(*data, numb_steps=3)
+        config = _make_config(*data, numb_steps=3, model=se_a_water_model())
         config["training"].pop("validation_data", None)
         for key in ("descriptor", "fitting_net"):
             config["model"][key]["precision"] = "float32"
@@ -727,6 +932,7 @@ def _worker_fsdp2_fp16_overflow(
         step0 = trainer.train_step(task, 0)
         trainer._optimizer_step = original_step
         assert not step0.step_applied
+        assert not trainer.optimizer.state
         assert trainer.scheduler.last_epoch == 0
         scale0 = scaler.get_scale()
         assert scale0 == initial_scale / 2
@@ -765,9 +971,31 @@ def _worker_fsdp2_fp16_overflow(
             _local_weights(resumed), after_step1, atol=1e-6, rtol=1e-6
         )
 
+        torch.testing.assert_close(
+            _local_moments(resumed), _local_moments(trainer), atol=1e-6, rtol=1e-6
+        )
+        if stage == 2:
+            trainer.save_checkpoint(2)
+            dist.barrier()
         step2 = trainer.train_step(task, 2)
         assert step2.step_applied
         after_step2 = _local_weights(trainer)
+        if stage == 2:
+            # The same AMP update must also run on replicated parameters.
+            # Their fused Adam path consumes the scaler state differently.
+            config["training"]["zero_stage"] = 0
+            source = TrainingSource.load(restart_model="model.ckpt-2.pt")
+            with closing(Trainer(config, TrainingBindings(source=source))) as replica:
+                replica.on_train_begin()
+                result = replica.train_step(replica.tasks["Default"], 2)
+                assert result.step_applied
+                assert (
+                    replica.scheduler.get_last_lr() == trainer.scheduler.get_last_lr()
+                )
+                assert replica.training_amp.scaler.state_dict() == scaler.state_dict()
+                torch.testing.assert_close(
+                    _full_weights(replica), _full_weights(trainer), atol=1e-6, rtol=1e-6
+                )
         assert any(
             value.numel() and not torch.equal(value, after_step1[name])
             for name, value in after_step2.items()
@@ -882,8 +1110,8 @@ def test_zero_stage_1_keeps_weights_out_of_optimizer_state(tmp_path: Path) -> No
     write_training_lmdb(str(data), nframes=8, natoms=6)
     for rank in run_two_ranks(_worker_zero_stage_muon, data, shared=True):
         assert rank["tensor_keys"] == [
-            "beta1_pow_device",
-            "beta2_pow_device",
+            "bias_correction1",
+            "bias_correction2",
             "lr_device",
         ]
 
@@ -930,8 +1158,8 @@ def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dic
     ckpt2 = torch.load("model.ckpt-2.pt", map_location="cpu", weights_only=True)
     beta1, beta2 = ckpt2["optimizer"]["param_groups"][0]["adam_betas"]
     torch.testing.assert_close(
-        ckpt2["optimizer"]["param_groups"][0]["beta1_pow_device"],
-        torch.tensor(beta1**2),
+        ckpt2["optimizer"]["param_groups"][0]["bias_correction1"],
+        torch.tensor(1.0 - beta1**2),
         rtol=0.0,
         atol=1e-6,
     )
@@ -964,7 +1192,7 @@ def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dic
 
     ckpt4 = torch.load("model.ckpt-4.pt", map_location="cpu", weights_only=True)
     group4 = ckpt4["optimizer"]["param_groups"][0]
-    assert "beta1_pow_device" not in group4 and "beta2_pow_device" not in group4
+    assert "bias_correction1" not in group4 and "bias_correction2" not in group4
     delayed = delayed_slots[0]
     for slot_id, slot in ckpt4["optimizer"]["state"].items():
         if "exp_avg" not in slot:
@@ -1000,7 +1228,7 @@ def _worker_zero_stage_muon_split_clock(rank: int, data: tuple[str, str]) -> dic
     phase2.save_checkpoint(5)
     dist.barrier()
     ckpt5 = torch.load("model.ckpt-5.pt", map_location="cpu", weights_only=True)
-    assert "beta1_pow_device" not in ckpt5["optimizer"]["param_groups"][0]
+    assert "bias_correction1" not in ckpt5["optimizer"]["param_groups"][0]
     for slot_id, slot in ckpt5["optimizer"]["state"].items():
         if "exp_avg" not in slot:
             continue
@@ -1051,15 +1279,14 @@ def _experts_config(data: tuple[str, str], multi_task: bool) -> dict:
 
 def _worker_experts_train(rank: int, config: dict) -> dict:
     trainer = _trainer(config)
-    trainer.run()
+    tasks = _run_training(trainer)
+    assert len(tasks) == config["training"]["numb_steps"]
     local = [
         parameter
         for task in trainer.tasks.values()
         for parameter in branch_local_parameters(task.model)
     ]
     assert len(set(local)) == len(local)
-    if trainer.enable_compile:
-        assert trainer.tasks["Default"].executor._graphs
     return _training_weights(rank, trainer)
 
 
@@ -1163,3 +1390,218 @@ def test_element_rows_reduce_to_the_whole_average(data: tuple[str, str]) -> None
     for result in run_two_ranks(_worker_experts_gradients, data):
         both, oxygen = result["reduced"]
         assert 0 < oxygen < both < result["whole"]
+
+
+def _worker_fsdp2_hybrid_muon_shapes(rank: int) -> None:
+    """Check FSDP2 HybridMuon parity on single-slice, mixed-rank and flat shapes."""
+    from torch.distributed.device_mesh import (
+        init_device_mesh,
+    )
+    from torch.distributed.fsdp import (
+        fully_shard,
+    )
+
+    from deepmd.train.update.hybrid_muon import (
+        HybridMuonOptimizer,
+    )
+
+    mesh = init_device_mesh(DEVICE.type, (2,))
+    for shapes, mode in (
+        ([(32, 64), (3, 32, 64), (1, 32, 64)], "slice"),
+        ([(3, 32, 64), (1, 32, 64)], "flat"),
+    ):
+        torch.manual_seed(19)
+        init_w = [torch.randn(shape, device=DEVICE) for shape in shapes]
+        init_g = [torch.randn(shape, device=DEVICE) for shape in shapes]
+
+        ref_params = [torch.nn.Parameter(w.clone()) for w in init_w]
+        ref_opt = HybridMuonOptimizer(
+            ref_params,
+            lr=1e-2,
+            weight_decay=0.01,
+            muon_mode=mode,
+            use_foreach=False,
+            use_cuda_graph=False,
+        )
+        for _ in range(2):
+            for param, grad in zip(ref_params, init_g, strict=True):
+                param.grad = grad.clone()
+            ref_opt.step()
+
+        class _MixedModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weights = torch.nn.ParameterList(
+                    [torch.nn.Parameter(w.clone()) for w in init_w]
+                )
+
+            def forward(self, grads: list[torch.Tensor]) -> torch.Tensor:
+                return sum(
+                    (p * g).sum() for p, g in zip(self.weights, grads, strict=True)
+                )
+
+        module = fully_shard(_MixedModel(), mesh=mesh, reshard_after_forward=False)
+        opt = HybridMuonOptimizer(
+            module.parameters(),
+            lr=1e-2,
+            weight_decay=0.01,
+            muon_mode=mode,
+            use_foreach=False,
+            use_cuda_graph=False,
+        )
+        for _ in range(2):
+            opt.zero_grad(set_to_none=True)
+            module(init_g).backward()
+            opt.step()
+        for expected, sharded in zip(ref_params, module.parameters(), strict=True):
+            torch.testing.assert_close(
+                sharded.full_tensor(), expected, atol=1e-4, rtol=1e-4
+            )
+
+
+def test_fsdp2_hybrid_muon_handles_single_slice_and_flat_shapes(
+    tmp_path: Path,
+) -> None:
+    """FSDP2 HybridMuon matches unsharded updates across size-1, mixed and flat shapes."""
+    spawn_two_ranks(
+        _worker_fsdp2_hybrid_muon_shapes, tmp_path, device=DEVICE.type, timeout=60
+    )
+
+
+def _worker_fsdp2_dpa4_pro_and_les(
+    rank: int, data: tuple[str, str], case: str
+) -> dict[str, torch.Tensor]:
+    """Train with FSDP2 + HybridMuon, restart on FSDP2 and resume unsharded."""
+    if case == "dpa45-pro":
+        model: dict[str, Any] = {
+            "preset": "dpa4.5-pro-v20261111",
+            "type_map": ["O", "H"],
+            "descriptor": {
+                "channels": 32,
+                "focus_dim": 16,
+                "l_schedule": [2, 2],
+                "mixing_layers": [2, 2],
+                "seed": 1,
+            },
+            "fitting_net": {"seed": 1},
+        }
+    else:
+        model = {
+            "preset": "dpa4c-mini-v20261111",
+            "type_map": ["O", "H"],
+            "descriptor": {"seed": 1},
+            "fitting_net": {"seed": 1},
+            "long_range": {"type": "latent_charge", "periodic": True},
+        }
+    config = _make_config(*data, numb_steps=2, model=model)
+    config["training"].pop("validation_data", None)
+    config["training"].update(zero_stage=2, save_freq=2)
+    config["optimizer"] = {"type": "HybridMuon", "weight_decay": 0.01}
+
+    with closing(_trainer(deepcopy(config))) as trainer:
+        trainer.run()
+    dist.barrier()
+
+    checkpoint = "model.ckpt-2.pt"
+    config["training"].update(numb_steps=3, save_freq=10)
+    with closing(
+        _trainer(deepcopy(config), TrainingSource.load(restart_model=checkpoint))
+    ) as resumed:
+        resumed.run()
+        weights = _full_weights(resumed)
+    dist.barrier()
+
+    config["training"]["zero_stage"] = 0
+    with closing(
+        _trainer(deepcopy(config), TrainingSource.load(restart_model=checkpoint))
+    ) as replica:
+        replica.run()
+        unsharded = _full_weights(replica)
+    return {"sharded": weights, "unsharded": unsharded}
+
+
+@pytest.mark.parametrize("case", ["dpa45-pro", "dpa4c-les"])
+def test_fsdp2_v20261111_readout_and_les_kernel(
+    data: tuple[str, str], case: str
+) -> None:
+    """FSDP2 HybridMuon trains and restarts DPA4.5 so3_readout='none' and LES models."""
+    first, second = run_two_ranks(
+        _worker_fsdp2_dpa4_pro_and_les, data, case, shared=True
+    )
+    torch.testing.assert_close(first["sharded"], second["sharded"], rtol=0, atol=0)
+    torch.testing.assert_close(first["unsharded"], second["unsharded"], rtol=0, atol=0)
+
+
+def _worker_dpa4_gated_fast_path(rank: int, data: tuple[str, str]) -> dict[str, Any]:
+    """Verify last-block gated DPA4 with so3_readout='none' keeps DDP fast path."""
+    model = dpa4_model_config()
+    model["descriptor"].update(
+        lmax=2,
+        n_blocks=1,
+        mixing_layers=2,
+        so3_readout="none",
+        ffn_so3_grid=False,
+        s2_activation=[False, False],
+        sandwich_norm=[False, True, True, False],
+        random_gamma=False,
+    )
+    config = _make_config(*data, numb_steps=2, model=model)
+    with closing(_trainer(config)) as trainer:
+        detect_unused = trainer.wrapper.find_unused_parameters
+        trainer.run()
+        return {
+            "detect_unused": detect_unused,
+            "weights": _training_weights(rank, trainer),
+        }
+
+
+def test_ddp_dpa4_last_block_gated_uses_fast_path(data: tuple[str, str]) -> None:
+    """Last-block gated activation with scalar readout runs DDP without unused scan."""
+    first, second = run_two_ranks(_worker_dpa4_gated_fast_path, data)
+    assert first["detect_unused"] is False
+    assert second["detect_unused"] is False
+    torch.testing.assert_close(first["weights"], second["weights"])
+
+
+def test_dpa4c_and_les_state_dict_contracts() -> None:
+    """Verify DPA4C unused SOC detection and legacy 0D LES log_alpha loading."""
+    from deepmd.dpmodel.descriptor.dpa4c_nn.pair_film import (
+        OrderedPairFiLM,
+    )
+    from deepmd.execution.descriptors.dpa4c import (
+        DescrptDPA4C,
+    )
+    from deepmd.execution.heads.ener_fitting import (
+        EnergyFittingNet,
+    )
+    from deepmd.execution.layers.radial import (
+        LESKernel,
+    )
+
+    base = DescrptDPA4C(rcut=4.0, ntypes=2, channels=8, lmax=2, seed=1)
+    fitting = EnergyFittingNet(
+        ntypes=2,
+        dim_descrpt=base.get_dim_out(),
+        neuron=[8],
+        mixed_types=True,
+        seed=1,
+    )
+    assert not base.may_have_unused_parameters(fitting)
+
+    record = base.serialize()
+    record["pair_film"] = OrderedPairFiLM(8, soc_channels=1, seed=11).serialize()
+    with_soc = DescrptDPA4C.deserialize(record)
+    assert with_soc.may_have_unused_parameters(fitting)
+    with_soc.pair_film.adamw_soc_pair_film.requires_grad_(False)
+    assert not with_soc.may_have_unused_parameters(fitting)
+
+    kernel = LESKernel(alpha=1.0)
+    assert kernel.log_alpha.shape == (1,)
+    kernel.load_state_dict(
+        {"log_alpha": torch.tensor(float(np.log(0.5)), dtype=torch.float64)}
+    )
+    assert kernel.log_alpha.shape == (1,)
+    torch.testing.assert_close(
+        kernel.log_alpha.cpu(),
+        torch.tensor([float(np.log(0.5))], dtype=torch.float64),
+    )

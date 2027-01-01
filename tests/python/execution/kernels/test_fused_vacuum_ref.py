@@ -136,8 +136,8 @@ def test_fused_route_yields_to_autograd_with_fparam(
     condition = coords.new_tensor([[0.0], [2.0]])
     with patch.object(
         descriptor,
-        "fused_energy_force_graph",
-        wraps=descriptor.fused_energy_force_graph,
+        "resolve_fused_energy_force",
+        wraps=descriptor.resolve_fused_energy_force,
     ) as fused:
         result = model(coords.repeat(2, 1, 1), types.repeat(2, 1), fparam=condition)
         fused.assert_not_called()

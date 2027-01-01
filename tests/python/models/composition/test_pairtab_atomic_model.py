@@ -110,15 +110,18 @@ def test_rounded_last_interval(
     assert "does not decay to zero at rcut" not in caplog.text
 
     path = tmp_path / "pairs.txt"
-    np.savetxt(path, [[1.28, 2.0], [2.56, 1.0], [3.84, 0.75]])
-    table = PairTabAtomicModel(str(path), rcut=3.84, sel=1, type_map=["H"])
-    assert "does not decay to zero at rcut" in caplog.text
     coord = np.zeros((3, 2, 3))
-    coord[:, 1, 0] = [2.56, np.nextafter(3.84, -np.inf), 3.84]
     atype = np.zeros((3, 2), dtype=np.int64)
     neighbors = np.tile([[[1], [0]]], (3, 1, 1))
-    energy = table.forward_atomic(coord, atype, neighbors)["energy"]
-    np.testing.assert_allclose(energy.sum(axis=(1, 2)), [1.0, 0.75, 0.0], atol=1e-14)
+    for start, middle, end in ((1.28, 2.56, 3.84), (0.2, 0.55, 0.9)):
+        np.savetxt(path, [[start, 2.0], [middle, 1.0], [end, 0.75]])
+        table = PairTabAtomicModel(str(path), rcut=end, sel=1, type_map=["H"])
+        assert "does not decay to zero at rcut" in caplog.text
+        coord[:, 1, 0] = [middle, np.nextafter(end, -np.inf), end]
+        energy = table.forward_atomic(coord, atype, neighbors)["energy"]
+        np.testing.assert_allclose(
+            energy.sum(axis=(1, 2)), [1.0, 0.75, 0.0], atol=1e-14
+        )
 
 
 def test_extrapolation_nonzero_rmax(tmp_path: Path) -> None:
@@ -131,7 +134,10 @@ def test_extrapolation_nonzero_rmax(tmp_path: Path) -> None:
         (0.022, [0.015, 0.020, 0.021], [0.25, 0.125, 0.0922]),
         (0.025, [0.0216161, 0.025, 0.026], [0.0713, 0.0, 0.0]),
         (0.030, [0.025], [0.0]),
-        (0.035, [0.025], [0.0923]),
+        # The last energy is 0.25 with slope -0.25. At the midpoint of
+        # the two-interval tail, the Hermite basis weights are 1/2 and 1/8.
+        (0.035, [0.025], [0.5 * (0.25 / 2 - 0.25 * 0.010 / 8)]),
+        (0.036, [0.025], [0.0923]),
     ):
         table = PairTabAtomicModel(str(path), rcut=cutoff, sel=2, type_map=["S"])
         frames = len(distances)

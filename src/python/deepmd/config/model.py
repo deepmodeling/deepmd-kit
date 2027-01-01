@@ -17,6 +17,9 @@ from deepmd.components import (
     DPA4_ENERGY_FITTINGS,
     DPA4_TYPES,
 )
+from deepmd.dpmodel.elements.type_map import (
+    validate_type_map,
+)
 from deepmd.dpmodel.precision import (
     validate_model_precision,
 )
@@ -26,6 +29,9 @@ from deepmd.dpmodel.spin import (
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
+)
+from deepmd.numeric import (
+    is_finite_number,
 )
 
 DEFAULT_STAT_NBATCH = 10
@@ -168,6 +174,22 @@ def validate_interaction_output(data: dict, output: str | None) -> None:
             )
 
 
+def _check_floor(options: dict, field: str) -> None:
+    value = options.get(field, 0.0)
+    if not is_finite_number(value) or value < 0:
+        raise ValueError(f"{field} must be finite and nonnegative, got {value!r}.")
+
+
+def validate_model_input(data: dict) -> None:
+    """Check user-supplied type orders and normalization floors before binding."""
+    for part in (data, *data.get("models", ())):
+        if "type_map" in part:
+            validate_type_map(part["type_map"])
+        _check_floor(part, "data_stat_protect")
+        for leaf in descriptor_leaves(part.get("descriptor", {})):
+            _check_floor(leaf, "env_protection")
+
+
 def validate_component_precisions(data: dict) -> None:
     """Validate each explicit parameter dtype before model arrays are allocated."""
     for descriptor in descriptor_leaves(data["descriptor"]):
@@ -183,6 +205,8 @@ def validate_component_precisions(data: dict) -> None:
 
 def descriptor_leaves(descriptor: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Yield the configurations that own descriptor-local options."""
+    if not isinstance(descriptor, dict):
+        raise ValueError(f"Expected a descriptor mapping, got {descriptor!r}.")
     if descriptor.get("type") == "hybrid":
         for child in descriptor["list"]:
             yield from descriptor_leaves(child)
@@ -202,6 +226,7 @@ def env_protection_descriptors(
     """
     kind = descriptor["type"].lower()
     if kind == "hybrid":
+        _check_floor(descriptor, "env_protection")
         protection = descriptor.pop("env_protection", inherited_protection)
         for child in descriptor["list"]:
             yield from env_protection_descriptors(child, protection)

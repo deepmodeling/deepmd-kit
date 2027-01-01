@@ -20,6 +20,8 @@ from deepmd.dpmodel.neighbor.graph import (
     edge_force_virial,
     expand_node_values,
     frame_id_from_n_node,
+    node_ownership_mask,
+    node_validity_mask,
     pack_molecules,
 )
 
@@ -39,6 +41,28 @@ def test_frame_ids(counts: list[int], total: int | None, expected: list[int]) ->
     """Static padding belongs to the last frame."""
     actual = frame_id_from_n_node(np.array(counts), n_total=total)
     np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.uint8])
+def test_frame_offsets_exceed_the_count_dtype(dtype: type) -> None:
+    """A per-frame count need not represent the entire padded node axis."""
+    counts = np.full(3, 100, dtype=dtype)
+    types = np.zeros(300, dtype=np.int64)
+    graph, _, _ = pack_molecules(
+        np.zeros((300, 3)), types, None, counts, min_frame_size=1
+    )
+    np.testing.assert_array_equal(
+        frame_id_from_n_node(graph.n_node), np.repeat(np.arange(3), 100)
+    )
+    index = np.arange(302)
+    valid = index < 300
+    np.testing.assert_array_equal(
+        frame_id_from_n_node(counts, 302), np.minimum(index // 100, 2)
+    )
+    np.testing.assert_array_equal(node_validity_mask(counts, 302), valid)
+    np.testing.assert_array_equal(
+        node_ownership_mask(counts, counts - 2, 302), valid & (index % 100 < 98)
+    )
 
 
 def test_molecular_counts_match_the_packed_atom_axis() -> None:

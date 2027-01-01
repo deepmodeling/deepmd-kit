@@ -7,6 +7,9 @@ import pytest
 from deepmd.config.factory import (
     get_model,
 )
+from deepmd.config.input import (
+    normalize,
+)
 from deepmd.dpmodel.model.spin_model import (
     SpinModel,
 )
@@ -36,6 +39,23 @@ def _spin_dpa1_config() -> dict:
             "seed": 0,
         },
     }
+
+
+def test_spin_hybrid_protection() -> None:
+    model = _spin_dpa1_config()
+    hybrid = {"type": "hybrid", "list": [model["descriptor"]]}
+    model["descriptor"] = hybrid
+    training = {"numb_steps": 1, "training_data": {"systems": "dataset"}}
+    hybrid["env_protection"] = -1.5
+    with pytest.raises(ValueError, match="env_protection"):
+        get_model(model)
+    hybrid["env_protection"] = 0.0
+    explicit = normalize({"model": model, "training": training})["model"]
+    assert get_model(explicit).get_descriptor().get_env_protection() == 0.0
+    del hybrid["env_protection"]
+    restart = normalize({"model": model, "training": training}, recorded=explicit)
+    assert get_model(restart["model"]).get_descriptor().get_env_protection() == 0.0
+    assert get_model(model).get_descriptor().get_env_protection() == 1e-6
 
 
 def test_spin_neighbors_are_selected_before_exclusions() -> None:

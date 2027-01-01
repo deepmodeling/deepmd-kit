@@ -280,6 +280,8 @@ def test_spin_free_transfer_rejects_unrelated_shape_change(
         ("type_map", "aligned type maps"),
         ("child_type_map", "aligned learned-part type maps"),
         ("descriptor_family", "same descriptor family"),
+        ("extra_block", "matching DPA4 descriptor.n_blocks"),
+        ("missing_block", "matching DPA4 descriptor.n_blocks"),
         ("native_source", "spin-free source descriptor"),
         ("spin_free_target", "native-spin target descriptor"),
     ],
@@ -292,6 +294,8 @@ def test_spin_free_transfer_rejects_incompatible_models(
         "dpa4c" if invalid == "descriptor_family" else "dpa4",
         invalid != "spin_free_target",
     )
+    if invalid in ("extra_block", "missing_block"):
+        target_config["descriptor"]["n_blocks"] = 2 if invalid == "extra_block" else 0
     if invalid == "type_map":
         target_config["type_map"] = ["C", "Fe"]
     if invalid == "child_type_map":

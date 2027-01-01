@@ -272,8 +272,8 @@ def _edge_cache_from_arrays(
     edge_envelope: Callable[[Any], Any],
     radial_basis: Callable[[Any], Any],
     random_gamma: bool,
-    wigner_calc: WignerCalculatorFn,
-    build_wigner: bool = True,
+    wigner_calc: WignerCalculatorFn | None,
+    need_quaternion: bool = False,
     gamma: Any = None,
     fused_radial: FusedRadialFn | None = None,
 ) -> EdgeCache:
@@ -316,9 +316,9 @@ def _edge_cache_from_arrays(
     wigner_calc
         Callable that converts edge-aligned quaternions into packed Wigner-D
         blocks.
-    build_wigner
-        Set to False to compute edge quaternions without materializing the
-        Wigner matrices.
+    need_quaternion
+        Keep the edge quaternion for zonal or packed rotations even when
+        ``wigner_calc`` is None and no dense matrices are needed.
     gamma
         Optional per-edge roll angles with shape (E,), used only when
         ``random_gamma`` is True. When None, drawn with the backend's RNG
@@ -368,7 +368,7 @@ def _edge_cache_from_arrays(
         random_gamma=random_gamma,
         wigner_calc=wigner_calc,
         gamma=gamma,
-        build_full=build_wigner,
+        need_quaternion=need_quaternion,
     )  # (E, D, D), (E, D, D), (E, 4)
 
     # === Step 5. Edge type features ===
@@ -399,9 +399,9 @@ def _build_edge_wigner(
     edge_len: Any,
     eps: float,
     random_gamma: bool,
-    wigner_calc: WignerCalculatorFn,
+    wigner_calc: WignerCalculatorFn | None,
     gamma: Any = None,
-    build_full: bool = True,
+    need_quaternion: bool,
 ) -> tuple[Any, Any, Any]:
     """
     Build packed Wigner-D blocks from edge vectors.
@@ -424,20 +424,26 @@ def _build_edge_wigner(
         ``random_gamma`` is True. When None, drawn with the backend's RNG
         (:func:`~deepmd.dpmodel.array_api.xp_uniform`) uniformly in
         ``[0, 2*pi)``.
-    build_full
-        Whether to materialize the full ``(E, D, D)`` Wigner-D blocks. When
-        False, only the quaternion is returned. The initial embedding can
-        compute zonal coefficients directly from this quaternion.
+    need_quaternion
+        Whether the initial embedding or a packed rotation needs the
+        quaternion without dense Wigner matrices.
 
     Returns
     -------
     tuple[Array, Array, Array]
         Packed Wigner-D matrices ``(D_full, Dt_full)`` with shape ``(E, D, D)``
-        (or ``None`` when ``build_full`` is False) and the quaternion used to
-        build them with shape ``(E, 4)``.
+        (or ``None`` when ``wigner_calc`` is None) and the quaternion with
+        shape ``(E, 4)``. All three entries are None for a global-frame graph
+        without angular initialization.
     """
     xp = array_api_compat.array_namespace(edge_vec)
     device = array_api_compat.device(edge_vec)
+    # Preserve the training generator's position across rotation strategies.
+    if random_gamma and gamma is None:
+        gamma = xp_uniform(edge_vec, edge_vec.shape[0], 0.0, 2.0 * math.pi)
+    if wigner_calc is None and not need_quaternion:
+        return None, None, None
+
     # === Step 1. Build edge-aligned quaternions ===
     edge_quat = build_edge_quaternion(
         edge_vec,
@@ -446,18 +452,14 @@ def _build_edge_wigner(
     )
 
     # === Step 2. Apply optional random local-Z roll ===
-    # Training-only augmentation: drawn with the backend's own RNG so torch
-    # replays it under setup_seed and keeps the draw on-device.
     if random_gamma:
-        if gamma is None:
-            gamma = xp_uniform(edge_quat, edge_quat.shape[0], 0.0, 2.0 * math.pi)
         gamma = xp.astype(
             xp_asarray_nodetach(xp, gamma, device=device), edge_quat.dtype, copy=False
         )
         edge_quat = quaternion_multiply(quaternion_z_rotation(gamma), edge_quat)
 
     # === Step 3. Convert quaternions to packed Wigner-D blocks ===
-    if not build_full:
+    if wigner_calc is None:
         return None, None, edge_quat
     D_full, Dt_full = wigner_calc(edge_quat)
     return D_full, Dt_full, edge_quat
@@ -527,13 +529,13 @@ def edge_cache_to_dtype(cache: EdgeCache, dtype: Any) -> EdgeCache:
         src=cache.src,
         dst=cache.dst,
         edge_type_feat=cast(cache.edge_type_feat),
-        edge_vec=cast(cache.edge_vec),
-        edge_len=cast(cache.edge_len),
-        edge_rbf=cast(cache.edge_rbf),
-        edge_env=cast(cache.edge_env),
-        deg=cast(cache.deg),
-        # A sparse neighborhood can have a normalization factor outside
-        # the storage range of a half-precision interaction block.
+        # Keep raw geometry and cutoff weights in compute precision so
+        # half-precision blocks do not truncate directions or underflow norms.
+        edge_vec=cache.edge_vec,
+        edge_len=cache.edge_len,
+        edge_rbf=cache.edge_rbf,
+        edge_env=cache.edge_env,
+        deg=cache.deg,
         inv_sqrt_deg=cache.inv_sqrt_deg,
         D_full=cast(cache.D_full),
         Dt_full=cast(cache.Dt_full),

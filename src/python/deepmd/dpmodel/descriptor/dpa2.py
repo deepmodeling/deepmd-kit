@@ -56,6 +56,10 @@ from deepmd.dpmodel.nn.type_embed import (
 from deepmd.dpmodel.precision import (
     cast_precision,
 )
+from deepmd.dpmodel.stats.env_mat import (
+    ParentNeighborhood,
+    compute_group_env_stats,
+)
 from deepmd.files.paths import (
     DPPath,
 )
@@ -79,6 +83,7 @@ from .features import (
 )
 from .message_passing import (
     BlockArgs,
+    restore_projection,
 )
 from .repformers import (
     DescrptBlockRepformers,
@@ -191,7 +196,7 @@ class RepformerArgs(BlockArgs):
     rcut_smth : float
         Start of polynomial smoothing in Å. The switch vanishes at ``rcut``.
     nsel : int or list[int]
-        Neighbor capacity for normalization and bounded lists.
+        One mixed neighbor capacity. The Python API also accepts a single-element list.
     nlayers : int, optional
         Number of Repformer layers. The last layer updates nodes only.
     g1_dim : int, optional
@@ -526,8 +531,8 @@ class DescrptDPA2(SelectableDescriptor):
         """Return the distance offset in the environment matrix."""
         return self.env_protection
 
-    def supports_graph_lower(self) -> bool:
-        """Check the graph implementation for both descriptor blocks.
+    def supports_full_neighbors(self) -> bool:
+        """Check whether both descriptor blocks can evaluate the full neighborhood.
 
         Three-body RepInit uses a finite selection. Nonzero means require
         vacant slots to contribute -davg / dstd.
@@ -578,14 +583,35 @@ class DescrptDPA2(SelectableDescriptor):
         """Return the number of rotation basis vectors."""
         return self.get_dim_emb()
 
+    def _env_stat_targets(
+        self, selection: ParentNeighborhood
+    ) -> list[tuple[DescriptorBlock, ParentNeighborhood]]:
+        """Bind each block to its cutoff and prefix within the shared graph."""
+        parent_rcut = self.get_rcut()
+        return [
+            (
+                block,
+                selection.child_view(
+                    block.get_nsel(),
+                    prefix=True,
+                    rcut=block.get_rcut() if block.get_rcut() < parent_rcut else None,
+                ),
+            )
+            for block in self._environment_blocks()
+        ]
+
     def compute_input_stats(
         self,
         merged: Callable[[], list[dict]] | list[dict],
         path: DPPath | None = None,
     ) -> None:
-        """Fit the environment statistics of each active block."""
-        for block in self._environment_blocks():
-            block.compute_input_stats(merged, path)
+        """Fit all active blocks from one shared parent bounded neighborhood."""
+        root = ParentNeighborhood(
+            rcut=self.get_rcut(),
+            limit=self.get_nsel(),
+            preserve_holes=not self.need_sorted_nlist_for_lower(),
+        )
+        compute_group_env_stats(self._env_stat_targets(root), merged, path)
 
     def set_stat_mean_and_stddev(
         self,
@@ -701,7 +727,6 @@ class DescrptDPA2(SelectableDescriptor):
         graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
-        static_nnei: int | None = None,
         comm_dict: dict | None = None,
     ) -> GraphFeatures:
         """Evaluate RepInit and Repformer on their respective neighborhoods.
@@ -720,9 +745,6 @@ class DescrptDPA2(SelectableDescriptor):
         type_embedding
             (ntypes_with_padding, tebd_dim) type-embedding table. Defaults
             to ``self.type_embedding()`` when not provided.
-        static_nnei
-            Width of a shape-static, center-major graph from the fixed-width
-            adapter. Compact graphs have no static width.
         comm_dict
             Local owner indices or an inter-rank exchange plan for Repformer.
             Omit when edges address local owners directly.
@@ -750,57 +772,40 @@ class DescrptDPA2(SelectableDescriptor):
 
         def _block_graph(
             block: DescriptorBlock,
-        ) -> tuple[NeighborGraph, int | None, TypeSlots | None]:
+        ) -> tuple[NeighborGraph, TypeSlots | None]:
             """Restrict each block without renumbering the selected slots."""
             rc, ns = block.get_rcut(), block.get_nsel()
             if slots is not None:
                 keep = (slots.slot < ns) & (dist <= rc)
-                return graph, None, subslots(graph, slots, keep)
-            mask = graph.edge_mask & (dist <= rc)
-            if static_nnei is None or ns >= static_nnei:
-                return dataclasses.replace(graph, edge_mask=mask), static_nnei, None
-            n_center = graph.edge_mask.shape[0] // static_nnei
-            ei = xp.reshape(graph.edge_index, (2, n_center, static_nnei))[:, :, :ns]
-            ev = xp.reshape(graph.edge_vec, (n_center, static_nnei, 3))[:, :ns, :]
-            em = xp.reshape(mask, (n_center, static_nnei))[:, :ns]
-            sliced = dataclasses.replace(
-                graph,
-                edge_index=xp.reshape(ei, (2, n_center * ns)),
-                edge_vec=xp.reshape(ev, (n_center * ns, 3)),
-                edge_mask=xp.reshape(em, (n_center * ns,)),
-            )
-            return sliced, ns, None
+                return graph, subslots(graph, slots, keep)
+            return graph.mask_edges(dist <= rc), None
 
         tebd_table = (
             type_embedding if type_embedding is not None else self.type_embedding()
         )
         g1_inp = take_type_embedding(tebd_table, atype)
-        repinit_graph, repinit_width, repinit_slots = _block_graph(self.repinit)
+        repinit_graph, repinit_slots = _block_graph(self.repinit)
         g1, _ = self.repinit(
             repinit_graph,
             atype,
             type_embedding=tebd_table,
-            static_nnei=repinit_width,
             slots=repinit_slots,
             compression=attention_tables(self),
         )
         if self.repinit_three_body is not None:
             three_body = self.repinit_three_body
-            three_graph, _, three_slots = _block_graph(three_body)
+            three_graph, three_slots = _block_graph(three_body)
             if three_slots is None:
                 raise ValueError("Three-body RepInit requires a ranked neighborhood.")
             g1_three = three_body(three_graph, atype, tebd_table, three_slots)
             g1 = xp.concat([g1, g1_three], axis=-1)
         g1 = self._project_repinit(g1, g1_inp)
-        repformer_graph, repformer_width, repformer_slots = _block_graph(
-            self.repformers
-        )
+        repformer_graph, repformer_slots = _block_graph(self.repformers)
         g1, _, _, rot_mat, _ = self.repformers(
             repformer_graph,
             atype,
             g1,
             comm_dict=comm_dict,
-            static_nnei=repformer_width,
             slots=repformer_slots,
         )
         if self.concat_output_tebd:
@@ -849,7 +854,7 @@ class DescrptDPA2(SelectableDescriptor):
                     "env_mat": EnvMat(block.rcut, block.rcut_smth).serialize(),
                 }
         repinit_variable = data["repinit_variable"]
-        if self._graph_lower_disabled:
+        if self._ranked_neighbors:
             repinit_variable["@variables"]["graph_lower_disabled"] = True
         if self.compress:
             repinit_variable["compress"] = serialize_attention_tables(self)
@@ -882,15 +887,19 @@ class DescrptDPA2(SelectableDescriptor):
         compress = repinit_variable.get("compress")
         obj = cls(**data)
         obj.type_embedding = cls._type_embedding_cls.deserialize(type_embedding)
-        linear = layers(cls).NativeLayer
         if obj.add_tebd_to_repinit_out:
-            assert isinstance(tebd_transform, dict)
-            obj.tebd_transform = linear.deserialize(tebd_transform)
+            if tebd_transform is None:
+                raise ValueError("Missing DPA2 tebd_transform weights.")
+            obj.tebd_transform = restore_projection(
+                obj.tebd_transform, tebd_transform, "tebd_transform"
+            )
         if obj.repinit_out_dim != obj.repformers.dim_in:
-            obj.g1_shape_tranform = linear.deserialize(g1_shape_tranform)
+            obj.g1_shape_tranform = restore_projection(
+                obj.g1_shape_tranform, g1_shape_tranform, "g1_shape_tranform"
+            )
 
         if repinit_variable["@variables"].get("graph_lower_disabled", False):
-            obj.disable_graph_lower()
+            obj.select_ranked_neighbors()
         for block, record in (
             (obj.repinit, repinit_variable),
             (obj.repinit_three_body, repinit_three_body_variable),

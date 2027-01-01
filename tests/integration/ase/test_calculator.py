@@ -3,6 +3,7 @@
 
 import copy
 import gc
+import inspect
 import json
 import logging
 import os
@@ -40,9 +41,12 @@ from deepmd.execution.runtime import (
     env,
 )
 from deepmd.infer import (
+    DeepEval,
     DeepPot,
 )
-from deepmd.integrations import ase as calculator_module
+from deepmd.infer.session.base import (
+    ModelEvaluator,
+)
 from deepmd.integrations import (
     single_domain,
 )
@@ -77,28 +81,29 @@ def inference_device(
 @pytest.fixture
 def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
     """Exercise artifact ownership without running threaded compilation."""
+    from deepmd.infer.session.loader import (
+        LiveWeights,
+    )
+
     model = get_model(_config("dpa1"))
 
     class FileEvaluator:
         device = torch.device("cpu")
 
-        def __init__(self, model_file: str, head: str | None) -> None:
+        def __init__(self, model_file: Path) -> None:
             self.model_path = model_file
-            self.head = head
-
-        def _weights(self, feature: str) -> torch.nn.Module:
-            return model
-
-        def eager_record(self) -> dict:
-            return {"head": self.head}
 
         def serialize(self) -> str:
-            return Path(self.model_path).read_text()
+            return self.model_path.read_text()
 
-    def load(model_file: str, head: str | None = None, **kwargs: object) -> mock.Mock:
+    def restore(source: object, head: str | None, device: object) -> LiveWeights:
+        return LiveWeights(model, torch.device("cpu"), {}, {"task": head})
+
+    def load(model_file: Path, **kwargs: object) -> mock.Mock:
+        assert model_file.suffix == ".pt2"
         return mock.Mock(
             model_path=model_file,
-            session=FileEvaluator(model_file, head),
+            session=FileEvaluator(model_file),
             metadata={"bounded_neighbors": False},
             has_spin=False,
             available_outputs=frozenset({"energy", "force", "virial"}),
@@ -107,12 +112,13 @@ def file_freezer(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
         )
 
     def export(output: str, record: dict, *, compress: bool) -> list[str]:
-        Path(output).write_text(record["head"] or "Default")
+        Path(output).write_text(record["model_def_script"]["task"] or "Default")
         return []
 
     freezer = mock.Mock(side_effect=export)
     monkeypatch.setattr(single_domain, "_freeze", freezer)
-    monkeypatch.setattr(calculator_module, "DeepPot", load)
+    monkeypatch.setattr(single_domain, "DeepPot", load)
+    monkeypatch.setattr("deepmd.infer.session.loader.restore_live_model", restore)
     return freezer
 
 
@@ -122,7 +128,7 @@ def test_concurrent_automatic_freeze_loads_each_head(
     barrier = Barrier(2)
 
     def export(output: str, record: dict, *, compress: bool) -> list[str]:
-        Path(output).write_text(record["head"])
+        Path(output).write_text(record["model_def_script"]["task"])
         barrier.wait(timeout=10)
         return []
 
@@ -148,6 +154,42 @@ def test_concurrent_automatic_freeze_loads_each_head(
     assert not private.parent.exists()
 
 
+def test_automatic_freeze_beside_link(tmp_path: Path, file_freezer: mock.Mock) -> None:
+    """The checkpoint link selects the destination without changing its target."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    checkpoint = shared / "original.pt"
+    checkpoint.touch()
+    previous = shared / "original-ase_single.pt2"
+    previous.write_text("shared")
+    job = tmp_path / "job"
+    (job / "sub").mkdir(parents=True)
+    (job / "alias.pt").symlink_to(checkpoint)
+    link = tmp_path / "link"
+    link.symlink_to(job / "sub", target_is_directory=True)
+    DP(link / ".." / "alias", freeze=True)
+    assert (job / "alias-ase_single.pt2").read_text() == "Default"
+    assert previous.read_text() == "shared"
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_automatic_freeze_protects_input(
+    tmp_path: Path, file_freezer: mock.Mock, link: str
+) -> None:
+    """A published name cannot also identify the checkpoint being frozen."""
+    source = tmp_path / "model.pt"
+    output = tmp_path / "model-ase_single.pt2"
+    output.write_text("checkpoint")
+    if link == "symlink":
+        source.symlink_to(output)
+    else:
+        source.hardlink_to(output)
+    with pytest.raises(ValueError, match="conflicts with input"):
+        DP(source, freeze=True)
+    file_freezer.assert_not_called()
+    assert source.read_text() == output.read_text() == "checkpoint"
+
+
 @pytest.mark.parametrize("stage", ["export", "load", "bind", "publish"])
 def test_failed_automatic_freeze_preserves_published_artifact(
     tmp_path: Path,
@@ -163,17 +205,13 @@ def test_failed_automatic_freeze_preserves_published_artifact(
         Path(output).write_text("incomplete")
         raise RuntimeError("export failed")
 
-    load = calculator_module.DeepPot
-
-    def fail_load(model_file: str, **kwargs: object) -> object:
-        if model_file.endswith(".pt2"):
-            raise RuntimeError("load failed")
-        return load(model_file, **kwargs)
+    def fail_load(model_file: Path, **kwargs: object) -> object:
+        raise RuntimeError("load failed")
 
     if stage == "export":
         file_freezer.side_effect = fail_export
     elif stage == "load":
-        monkeypatch.setattr(calculator_module, "DeepPot", fail_load)
+        monkeypatch.setattr(single_domain, "DeepPot", fail_load)
     elif stage == "publish":
         monkeypatch.setattr(
             Path, "replace", mock.Mock(side_effect=RuntimeError("publish failed"))
@@ -223,12 +261,14 @@ def test_cached_neighbors_and_types_match_fresh_evaluation(
     cached = DP(checkpoint, **options)
     fresh = DP(checkpoint, neighbor_skin=0.0, **options)
     positions = np.array([[0.0, 0.0, 0.0], [0.9, 0.0, 0.0], [-0.3, 0.8, 0.0]])
-    previous_energy = None
+    previous = None
     for step in range(5):
         points = positions.copy()
-        points[1, 0] += 0.1 * min(step, 3)
+        points[1, 0] += 0.1 * min(step, 2)
         symbols = "OH2" if step < 2 else "HOH"
-        cell = [8.0, 8.0, 8.0] if step < 3 else [7.5, 8.0, 8.0]
+        # At fixed positions the nearest x image moves from outside the
+        # neighbor skin to within the shortest model cutoff (3 Å).
+        cell = [8.0 if step < 3 else 3.8, 8.0, 8.0]
         if step == 4:
             cached.type_dict.update(O=1, H=0)
             fresh = DP(fresh.dp, type_dict={"O": 1, "H": 0})
@@ -243,14 +283,16 @@ def test_cached_neighbors_and_types_match_fresh_evaluation(
         rtol, atol = (1e-4, 1e-5) if fp32 else (1e-7, 1e-8)
         for actual, expected in zip(*results, strict=True):
             np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+        if step == 3:
+            assert not np.allclose(results[1][1], previous[1][1], rtol=rtol, atol=atol)
         if step == 4:
-            assert not np.isclose(results[0][0], previous_energy, rtol=rtol, atol=atol)
-        previous_energy = results[0][0]
+            assert not np.isclose(results[0][0], previous[0][0], rtol=rtol, atol=atol)
+        previous = results
 
 
 def test_calculator_input_snapshot() -> None:
     """In-place edits invalidate physical inputs and leave unrelated fields alone."""
-    model = get_model(_config("dpa4")).eval()
+    model = get_model(_config("dpa4c")).eval()
     resample_zero_parameters(model, seed=17, scale=0.05)
     model.enable_hessian()
     calc = DP(DeepPot(model, neighbor_skin=1.0, auto_batch_size=False))
@@ -307,10 +349,28 @@ def test_calculator_input_snapshot() -> None:
     assert calc.check_state(other) == ["charge_spin"]
 
 
+def test_charge_spin_cache() -> None:
+    """Equal-valued booleans and complex inputs cannot reuse a valid prediction."""
+    config = _config("dpa4")
+    config["descriptor"].update(add_chg_spin_ebd=True, default_chg_spin=[0, 1])
+    atoms = Atoms("OH", positions=[[0, 0, 0], [1, 0, 0]])
+    with DeepPot(get_model(config)) as dp:
+        atoms.calc = DP(dp)
+        atoms.info["charge_spin"] = [0, 1]
+        energy = atoms.get_potential_energy()
+        for invalid in ([False, 1], [0, 1 + 0j]):
+            atoms.info["charge_spin"] = invalid
+            with pytest.raises(ValueError, match="real integers"):
+                atoms.get_potential_energy()
+        atoms.info["charge_spin"] = [0.0, 1.0]
+        assert not atoms.calc.check_state(atoms)
+        assert atoms.get_potential_energy() == energy
+
+
 @pytest.fixture
 def periodic() -> Atoms:
     """A structure with a mutable physical condition and a live calculator."""
-    config = _config("se_e2_a")
+    config = _config("dpa4c")
     config["fitting_net"]["numb_fparam"] = 1
     return Atoms(
         "OH",
@@ -440,7 +500,7 @@ def test_failed_property_request(periodic: Atoms) -> None:
 def test_checkpoint_default_warns_without_export(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    checkpoint = _write_checkpoint(tmp_path / "model.pt", _config("dpa4"))
+    checkpoint = _write_checkpoint(tmp_path / "model.pt", _config("dpa4c"))
     with caplog.at_level(logging.WARNING, logger="deepmd.integrations.ase"):
         calculator = DP(checkpoint)
 
@@ -543,6 +603,7 @@ def test_freeze_uses_one_snapshot(
 
     with (
         mock.patch("torch.load", side_effect=read_once) as read,
+        mock.patch.object(single_domain, "DeepPot", wraps=DeepPot) as load_potential,
         mock.patch.object(
             single_domain,
             "_freeze",
@@ -552,6 +613,7 @@ def test_freeze_uses_one_snapshot(
     ):
         DP(checkpoint, head=head, freeze=True)
     read.assert_called_once()
+    load_potential.assert_not_called()
     export.assert_called_once()
     record = export.call_args.args[1]
     assert record["model_def_script"] == params
@@ -677,3 +739,58 @@ def test_automatic_freeze_single_artifact_matches_eager(
     assert caplog.text.count("Please cite DeePMD-kit") == 1
     for key in metadata["citation_keys"]:
         assert caplog.text.count("{" + key + ",") == 1
+
+
+def test_predict_signature_and_host_cell_boundaries() -> None:
+    """Public predict omits private version parameters and validates periodic cells."""
+    assert "_input_versions" not in inspect.signature(DeepEval.predict).parameters
+    assert "_input_versions" not in inspect.signature(DeepPot.predict).parameters
+    assert "_input_versions" not in inspect.signature(ModelEvaluator.eval).parameters
+
+    model = get_model(_config("dpa4c")).eval()
+    calc = DP(DeepPot(model, auto_batch_size=False))
+    atoms = Atoms("OH", positions=[[0, 0, 0], [1, 0, 0]], cell=[8] * 3, pbc=True)
+    atoms.calc = calc
+    with mock.patch.object(calc.dp, "predict", wraps=calc.dp.predict) as predict:
+        periodic_energy = atoms.get_potential_energy()
+        assert "_input_versions" not in predict.call_args.kwargs
+
+    # Non-periodic structures ignore a zero cell matrix.
+    isolated = Atoms("OH", positions=[[0, 0, 0], [1, 0, 0]], cell=[0] * 3, pbc=False)
+    isolated.calc = calc
+    isolated_energy = isolated.get_potential_energy()
+    assert np.isfinite(isolated_energy)
+
+    # Valid oblique cells with relative volume below 1e-6 remain accepted.
+    oblique = Atoms(
+        "OH",
+        positions=[[0, 0, 0], [1, 0, 0]],
+        cell=[[15000.0, 0.0, 0.0], [15000.0, 10.0, 0.0], [15000.0, 10.0, 10.0]],
+        pbc=True,
+    )
+    oblique.calc = calc
+    assert oblique.get_potential_energy() == pytest.approx(periodic_energy, rel=1e-6)
+
+    # Return to periodic, then reject singular and nonfinite cells without losing state.
+    assert atoms.get_potential_energy() == periodic_energy
+    bad_cells = (
+        np.zeros((3, 3)),
+        np.array([[2.0, 2.0, 0.0], [2.0, 2.0, 0.0], [0.0, 0.0, 3.0]]),
+        np.diag([np.nan, 8.0, 8.0]),
+        np.diag([np.inf, 8.0, 8.0]),
+    )
+    for bad in bad_cells:
+        candidate = atoms.copy()
+        candidate.set_cell(bad)
+        with pytest.raises(ValueError, match="nonfinite or singular"):
+            calc.calculate(candidate, properties=["energy"], system_changes=["cell"])
+        assert calc.results["energy"] == periodic_energy
+
+    # Empty periodic structures still validate the cell, then recover cleanly.
+    empty_bad = Atoms("", cell=[0] * 3, pbc=True)
+    with pytest.raises(ValueError, match="nonfinite or singular"):
+        calc.calculate(empty_bad, properties=["energy"], system_changes=["cell"])
+    empty_ok = Atoms("", cell=[8] * 3, pbc=True)
+    empty_ok.calc = calc
+    assert empty_ok.get_potential_energy() == 0.0
+    assert atoms.get_potential_energy() == periodic_energy

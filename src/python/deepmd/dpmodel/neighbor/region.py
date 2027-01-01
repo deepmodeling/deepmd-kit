@@ -9,11 +9,22 @@ from deepmd.dpmodel.array_api import (
 
 
 def inverse_cell(cell: Array) -> Array:
-    """Invert row-vector lattices without synchronizing accelerator work."""
+    """Return reciprocal vectors as columns for cells with shape (..., 3, 3).
+
+    A translation parallel to a face has zero projection on its normal.
+    A linear solve can leave a residual even when the two products in
+    the corresponding minor are equal.
+    """
     xp = array_api_compat.array_namespace(cell)
-    if array_api_compat.is_torch_array(cell):
-        return xp.linalg.inv_ex(cell, check_errors=cell.device.type == "cpu").inverse
-    return xp.linalg.inv(cell)
+    left = xp.roll(cell, -1, axis=-2)
+    right = xp.roll(cell, 1, axis=-2)
+    # Antisymmetrization cancels a fused multiply-add residual when the
+    # products agree. The factor of two cancels in the signed volume.
+    normals = xp.linalg.cross(left, right) - xp.linalg.cross(right, left)
+    volume = xp.sum(cell[..., 0, :] * normals[..., 0, :], axis=-1)
+    if str(array_api_compat.device(cell)) == "cpu" and xp.any(volume == 0):
+        raise ValueError("A periodic cell must have nonzero volume.")
+    return xp.matrix_transpose(normals) / volume[..., None, None]
 
 
 def phys2inter(
@@ -41,6 +52,23 @@ def inter2phys(
     return xp.matmul(coord, cell)
 
 
+def image_translations(shifts: Array, cells: Array) -> Array:
+    """Translate lattice shifts by the corresponding row-vector cells.
+
+    Shifts with shape (..., 3) and cells with shape (..., 3, 3) broadcast
+    over their leading dimensions. Ranked searches require the same rounding
+    for an image in a dense table and in a sparse list of candidates. PyTorch
+    matrix products can accumulate differently for these two batch layouts.
+    """
+    xp = array_api_compat.array_namespace(shifts, cells)
+    shifts = xp.astype(shifts, cells.dtype, copy=False)
+    if array_api_compat.is_torch_array(cells):
+        x, y, z = shifts[..., None].unbind(-2)
+        a, b, c = cells.unbind(-2)
+        return xp.addcmul(xp.addcmul(x * a, y, b), z, c)
+    return xp.matmul(shifts[..., None, :], cells)[..., 0, :]
+
+
 def image_order(shifts: Array) -> Array:
     """Order lexicographically listed lattice shifts by integer shell.
 
@@ -54,10 +82,9 @@ def image_order(shifts: Array) -> Array:
 def cell_indices(coord: Array, inverse: Array) -> Array:
     """Return integer cell offsets of Cartesian points in the input precision.
 
-    The coordinates have shape (..., N, 3) and the inverse lattice has
-    shape (..., 3, 3). On a face, roundoff in the fractional dot product
-    must not turn a local atom into an image. Only the cell assignment is
-    rounded. Subtracting the whole translation preserves pair distances.
+    The positions have shape (..., N, 3). The inverse lattice has shape
+    (..., 3, 3). Rounding only the integer translation preserves
+    the input precision of the Cartesian coordinates.
     """
     xp = array_api_compat.array_namespace(coord, inverse)
     # A masked atom may have a nonfinite placeholder coordinate. Its
@@ -69,13 +96,10 @@ def cell_indices(coord: Array, inverse: Array) -> Array:
         coord = xp.where(xp.isfinite(coord), coord, xp.zeros_like(coord))
     fractional = coord @ inverse
     nearest = xp.round(fractional)
-    # Near a face, allow roundoff from the fractional dot product.
-    # Cap the tolerance at half the significant bits in a unit interval
-    # so distant translations cannot snap interior points to a face.
+    # Only the products contributing to this face set its tolerance.
+    # Cap it for points translated many cells from the origin.
     eps = xp.finfo(fractional.dtype).eps
-    scale = xp.sum(xp.abs(coord), axis=-1, keepdims=True) * xp.max(
-        xp.abs(inverse), axis=-2, keepdims=True
-    )
+    scale = xp.abs(coord) @ xp.abs(inverse)
     error = xp.clip(8 * eps * scale, max=eps**0.5)
     return xp.where(
         xp.abs(fractional - nearest) <= error, nearest, xp.floor(fractional)
@@ -158,7 +182,10 @@ def cell_volume(cell: Array) -> Array:
 def image_bounds(cell: Array, rcut: float) -> Array:
     """Bound translations on each lattice axis across all frames of a batch."""
     xp = array_api_compat.array_namespace(cell)
-    heights = to_face_distance(xp.reshape(cell, (-1, 3, 3)))
+    cell = xp.reshape(cell, (-1, 3, 3))
+    if cell.shape[0] == 0:
+        return xp.zeros((3,), dtype=xp.int64, device=array_api_compat.device(cell))
+    heights = to_face_distance(cell)
     return xp.max(xp.astype(xp.ceil(rcut / heights), xp.int64), axis=0)
 
 

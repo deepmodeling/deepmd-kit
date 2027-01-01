@@ -41,14 +41,22 @@ from deepmd.dpmodel.neighbor.region import (
 from deepmd.dpmodel.serialization import (
     CANONICAL_LOWER_KIND,
 )
+from deepmd.execution.runtime.precision import (
+    MatmulPrecisionPolicy,
+)
 from deepmd.execution.runtime.submission import (
     GraphSubmission,
     graph_session_type,
 )
 from deepmd.infer.graph.program import (
     BoxedGraph,
+    GraphProgram,
     GraphRequest,
     LiveGraph,
+    invoke_program,
+    matmul_scope,
+    native_tally,
+    submit_program,
 )
 
 if TYPE_CHECKING:
@@ -61,6 +69,9 @@ if TYPE_CHECKING:
     )
     from deepmd.execution.neighbor.canonical_graph import (
         CanonicalGraph,
+    )
+    from deepmd.execution.programs.layout import (
+        CanonicalInputs,
     )
 
 
@@ -152,15 +163,23 @@ class GraphSession:
 
     def __init__(
         self,
-        runner: LiveGraph | BoxedGraph | torch.nn.Module,
+        runner: GraphProgram,
         metadata: dict[str, Any],
         device: torch.device,
         *,
+        precision: MatmulPrecisionPolicy | None = None,
         device_outputs: bool = False,
+        bind_tally: bool = False,
     ) -> None:
         self.device_outputs = device_outputs
         self.runner = runner
         self.device = device
+        self.precision = (
+            MatmulPrecisionPolicy(False, device=device)
+            if precision is None
+            else precision
+        )
+        self._bind_tally = bind_tally
         self._canonical = metadata["lower_input_kind"] == CANONICAL_LOWER_KIND
         self._profile = metadata.get("canonical_checkpoint", {})
         self._topologies = tuple(metadata.get("topologies", ()))
@@ -178,7 +197,7 @@ class GraphSession:
         self._bindings: tuple[GraphSource, Callable] | None = None
         self._stream: torch.cuda.Stream | None = None
         self._types: np.ndarray | None = None
-        self._types_version: object | None = None
+        self.types: torch.Tensor | None = None
         self._outputs: dict[str, torch.Tensor] = {}
         self._host_outputs: dict[str, tuple[torch.Tensor, np.ndarray]] = {}
         self._condition: np.ndarray | None = None
@@ -194,49 +213,59 @@ class GraphSession:
         if self._engine is not None:
             self.release()
 
-    def stage_device_batch(
-        self, types: torch.Tensor, offsets: torch.Tensor, n_local: int | None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Bind species and per-frame counts before staging the remaining inputs."""
+    def _bind_stream(self) -> torch.cuda.Stream:
+        """Order staged buffers on the active CUDA stream."""
         stream = torch.cuda.current_stream(self.device.index)
         if self._stream is not None and self._stream != stream:
             stream.wait_stream(self._stream)
             # The wait orders writes; the allocator also needs to know which
             # stream may still be using a buffer when the session releases it.
+            if self.types is not None:
+                self.types.record_stream(stream)
             for buffer in self._inputs.values():
                 buffer.record_stream(stream)
             for buffer in flatten_topologies(self._grid_inputs):
                 buffer.record_stream(stream)
         self._stream = stream
+        return stream
+
+    def frame_counts(self, name: str, frames: int) -> torch.Tensor:
+        """Keep a stable address for each count vector read by a captured graph."""
+        counts = self._inputs.get(name)
+        if counts is None or counts.numel() != frames:
+            counts = self._inputs[name] = torch.empty(
+                frames, dtype=torch.int64, device=self.device
+            )
+            self._layout = None
+        return counts
+
+    def stage_device_batch(
+        self, types: torch.Tensor, offsets: torch.Tensor, n_local: int | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Bind species and per-frame counts before staging the remaining inputs."""
+        stream = self._bind_stream()
         self.types = self.upload("types", types)
         # The producer can release its offsets as soon as the call returns.
         # Read them on this stream directly into the graph's fixed count buffer.
         offsets.record_stream(stream)
         frames = offsets.numel() - 1
-        counts = self._inputs.get("n_node")
-        if counts is None or counts.numel() != frames:
-            counts = self._inputs["n_node"] = torch.empty(
-                frames, dtype=torch.int64, device=self.device
-            )
-            self._layout = None
+        counts = self.frame_counts("n_node", frames)
         torch.diff(offsets, out=counts)
-        if n_local is None:
-            return self.types, counts, counts
-        owned = self._inputs.get("n_local")
-        if owned is None or owned.shape != counts.shape:
-            owned = self._inputs["n_local"] = torch.empty_like(counts)
-            self._layout = None
-        return self.types, counts, owned.fill_(n_local)
+        owned = (
+            counts
+            if n_local is None
+            else self.frame_counts("n_local", frames).fill_(n_local)
+        )
+        return self.types, counts, owned
 
-    def stage_types(self, types: np.ndarray, version: object | None) -> torch.Tensor:
+    def stage_types(self, types: np.ndarray) -> torch.Tensor:
         """Refresh the species binding when any node type changes."""
-        if version is not None and version is self._types_version:
-            return self.types
+        self._bind_stream()
         if self._types is None or not np.array_equal(self._types, types):
             self.invalidate()
             self._types = np.array(types, dtype=np.int64, order="C", copy=True)
             self.types = torch.as_tensor(self._types, device=self.device)
-        self._types_version = version
+        assert self.types is not None
         return self.types
 
     def upload(
@@ -271,7 +300,8 @@ class GraphSession:
                 prior = self._borrowed.get(name, address)
                 if not self._replayable or prior[0] != address[0] or prior == address:
                     self._borrowed[name] = address
-                    self._inputs.pop(name, None)
+                    if self._inputs.pop(name, None) is not None:
+                        self._layout = None
                     return value
         if buffer is None:
             self._borrowed.pop(name, None)
@@ -287,6 +317,10 @@ class GraphSession:
 
     def invalidate(self) -> None:
         """Retire captured constants and compact species tables before refolding."""
+        # A direct warmup may still be reading constants on a different stream
+        # even when no graph or workspace needs to be retired.
+        if self._stream is not None:
+            self._bind_stream()
         self._outputs.clear()
         if self._engine is not None:
             # Capture callbacks need the GIL. Retire native storage inside
@@ -305,6 +339,7 @@ class GraphSession:
         if self._canonical and self._cell is not None and self._stream is not None:
             self._stream.synchronize()
         self.invalidate()
+        self._spacing = None
         self._cell = None
         self._mesh = None
         self._grid = None
@@ -314,7 +349,7 @@ class GraphSession:
         self._stream = None
         self._generation = None
         self._capacity = 0
-        self._types_version = None
+        self._stable_steps = 0
         self._types = None
         self.types = None
         self._condition = None
@@ -379,8 +414,12 @@ class GraphSession:
         cells. The all-pairs topology carries guards only.
         """
         if cells is None:
-            self._grid = None
-            self._grid_inputs = {}
+            if self._grid is not None:
+                # The neighbor buffers can keep the same addresses when a
+                # periodic batch switches to a dynamic all-pairs evaluation.
+                self._grid = None
+                self._grid_inputs = {}
+                self._layout = None
             return None
         if coord.dtype != dtype:
             coord = self.upload("mesh_coord", coord, dtype=dtype)
@@ -401,7 +440,11 @@ class GraphSession:
             ):
                 self._mesh = (dims,)
                 grid = None
-        rebind = grid is None or grid.coord.data_ptr() != coord.data_ptr()
+        rebind = (
+            grid is None
+            or grid.coord.shape != coord.shape
+            or grid.coord.data_ptr() != coord.data_ptr()
+        )
         if not changed and not rebind:
             return self._grid_inputs
         box = self.upload("mesh_box", self._cell.view(-1, 3, 3))
@@ -441,19 +484,29 @@ class GraphSession:
 
     def _evaluate(
         self,
-        program: LiveGraph | BoxedGraph | torch.nn.Module,
+        program: GraphProgram,
         graph: CanonicalGraph | NeighborGraph,
-        bind: Callable[[CanonicalGraph | NeighborGraph], tuple],
+        bind: Callable[[CanonicalGraph | NeighborGraph], CanonicalInputs | tuple],
         request: GraphRequest,
     ) -> None:
         inputs = bind(graph)
-        if self._replayable is None and self._stable_inputs:
-            mesh = self._mesh[0] if self._grid is not None else None
-            with _CaptureProbe(mesh) as probe:
-                results = request.evaluate(program, inputs)
-            self._replayable = probe.replayable
+        if self._engine is not None:
+            if self._replayable is None and self._stable_inputs:
+                mesh = self._mesh[0] if self._grid is not None else None
+                with _CaptureProbe(mesh) as probe:
+                    results = invoke_program(program, inputs, request)
+                self._replayable = probe.replayable
+            else:
+                results = invoke_program(program, inputs, request)
         else:
-            results = request.evaluate(program, inputs)
+            assert self.types is not None
+            results = submit_program(
+                program,
+                inputs,
+                request,
+                self.precision,
+                bind_tally=self._bind_tally and len(self.types) > 0,
+            )
         if self.device_outputs:
             self._outputs = {
                 key: results[key].detach()
@@ -486,12 +539,16 @@ class GraphSession:
     def run(
         self,
         pairs: GraphSource,
-        bind: Callable[[CanonicalGraph | NeighborGraph], tuple],
+        bind: Callable[[CanonicalGraph | NeighborGraph], CanonicalInputs | tuple],
         edge_dtype: torch.dtype,
         source_csr: bool,
         request: GraphRequest,
     ) -> dict[str, np.ndarray] | dict[str, torch.Tensor]:
         """Run a packed batch and retire an overflowing speculative result."""
+        stream = self._bind_stream()
+        assert self.types is not None
+        nodes = len(self.types)
+        frames = pairs.n_local.numel()
         if self._generation != pairs.generation:
             self._stable_steps = 0 if self._generation is not None else 1
             self._generation = pairs.generation
@@ -510,6 +567,7 @@ class GraphSession:
         replayable = self._stable_inputs and (
             not self.device_outputs or self._stable_steps >= 1
         )
+        tally = int(native_tally(request.fields))
 
         def submit(checkpoint: bool) -> None:
             # The engine retires the previous graph before invoking this
@@ -529,7 +587,7 @@ class GraphSession:
             program = self.runner
             if checkpoint:
                 assert isinstance(program, BoxedGraph)
-                program = program.checkpoint
+                program = program.recompute_program
             self._evaluate(program, graph, bind, request)
 
         with GraphSubmission(submit) if self._engine is not None else nullcontext():
@@ -543,6 +601,8 @@ class GraphSession:
                         source_csr,
                         request,
                         self._capacity,
+                        nodes,
+                        frames,
                     )
                     changed = layout != self._layout
                     if changed:
@@ -556,20 +616,20 @@ class GraphSession:
                     # native capture lock. Replaying a bound graph invokes no
                     # Python program or host BLAS dispatch.
                     with (
-                        request.matmul_scope(self.runner)
+                        matmul_scope(self.runner, self.precision)
                         if changed or self._bindings is None
                         else nullcontext()
                     ):
                         self._engine.run(
                             pairs.n_local,
-                            len(self.types),
+                            nodes,
                             self._capacity,
                             self._epoch,
-                            int(request.tally),
+                            tally,
                             replayable and self._replayable is not False,
                         )
                 if not self.device_outputs or self._capacity < pairs.capacity:
-                    torch.cuda.current_stream(self.device.index).synchronize()
+                    stream.synchronize()
                 if self._capacity >= pairs.capacity:
                     break
                 live = int(self._live)
@@ -579,7 +639,6 @@ class GraphSession:
         if self.device_outputs:
             # The replay event covers the launch, not subsequent reads of its
             # output storage. Clones can outlive both the layout and the graph.
-            stream = torch.cuda.current_stream(self.device.index)
             for value in self._outputs.values():
                 value.record_stream(stream)
             return {key: value.clone() for key, value in self._outputs.items()}

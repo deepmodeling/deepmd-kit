@@ -5,9 +5,9 @@
 
 A gated layer computes m = 0 first, optionally fusing the scalar gate.
 The |m| = 1 multiplication applies the same gate to both signs. The final
-identity layer adds the residual and writes edge-major local features.
-The stack also returns saved pre-activations and the final layer input.
-The inference-only fp16x3 stack omits the last tensor.
+linear layer uses the identity activation and adds a residual. Its input
+is needed for weight gradients and for the focus-competition derivative.
+The output has edge-major layout.
 
 Forward and first backward have ATen fallbacks. Replaying the training
 backward for second derivatives requires Triton on a supported NVIDIA GPU.
@@ -18,6 +18,7 @@ from __future__ import (
 )
 
 from typing import (
+    Any,
     NamedTuple,
 )
 
@@ -41,6 +42,7 @@ from .gated_activation import (
     _launch_stack_point_backward,
     _point_backward,
     _point_backward_schedule,
+    _sigmoid_workspace,
     _stack_point_bwd_reference,
     gated_activation_second_order,
 )
@@ -73,8 +75,8 @@ if TRITON_AVAILABLE:
     def _stack_gemm_m0_kernel(
         u_ptr,  # (F, E, ROW) layer input
         w0_ptr,  # (NL, F, M0, M0) stacked weights, layer selected by ``layer``
-        alpha_ptr,  # (E, F) competition weight (identity epilogue only)
-        v_ptr,  # z_all stack (gated) or the final output (identity epilogue)
+        alpha_ptr,  # (E, F) competition weight (final epilogue only)
+        v_ptr,  # z_all stack (gated) or the final output (final epilogue)
         n_edge,
         layer,
         L: tl.constexpr,
@@ -325,21 +327,18 @@ if TRITON_AVAILABLE:
     @triton.jit
     def _traversal_block(
         grad_row,
-        input_row,
         weight,
         em,
         offs_n,
         n_mask,
         WIDTH: tl.constexpr,
-        NEED_ALPHA: tl.constexpr,
         BLOCK_E: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        """Multiply one gradient block by W transpose and optionally recover u @ W."""
+        """Multiply one gradient block by W transpose."""
         offs_k = tl.arange(0, BLOCK_K)
         acc = tl.zeros((BLOCK_E, BLOCK_N), dtype=tl.float32)
-        y_acc = tl.zeros((BLOCK_E, BLOCK_N), dtype=tl.float32)
         for k0 in range(0, WIDTH, BLOCK_K):
             k = k0 + offs_k
             k_mask = k < WIDTH
@@ -355,29 +354,13 @@ if TRITON_AVAILABLE:
                 acc = tl.dot(a, w, acc, input_precision="ieee")
             else:
                 acc = tl.dot(a, w, acc)
-            if NEED_ALPHA:
-                # The forward product reads the same transposed weights at mirrored offsets.
-                u = tl.load(
-                    input_row[:, None] + k[None, :],
-                    mask=em & k_mask[None, :],
-                    other=0.0,
-                )
-                wf = tl.load(
-                    weight + offs_n[:, None] * WIDTH + k[None, :],
-                    mask=n_mask[:, None] & k_mask[None, :],
-                    other=0.0,
-                )
-                if u.dtype == tl.float32:
-                    y_acc = tl.dot(u, tl.trans(wf), y_acc, input_precision="ieee")
-                else:
-                    y_acc = tl.dot(u, tl.trans(wf), y_acc)
-        return acc, y_acc
+        return acc
 
     @triton.jit
     def _stack_train_traversal_kernel(
         go_ptr,  # (E, F, ROW) edge-major output cotangent
         z_ptr,  # (NL, F, E, ROW) stacked pre-activations
-        uf_ptr,  # (F, E, ROW) final identity layer input
+        uf_ptr,  # (F, E, ROW) final linear layer input
         alpha_ptr,  # (E, F) focus competition weight
         w0t_ptr,  # (NL+1, F, M0, M0) transposed block weights
         w1t_ptr,  # (NL+1, F, M1, M1) transposed block weights
@@ -448,9 +431,8 @@ if TRITON_AVAILABLE:
                 tl.float32
             )
 
-        # === Final identity layer: g = go + go @ W^T, alpha folded on the
-        # fly; the competition gradient reduces go against the recomputed
-        # unscaled output in the same column sweep. ===
+        # For y = alpha * u (I + W), the unscaled adjoint g = go (I + W)^T
+        # gives both derivatives: grad_alpha = <g, u> and grad_u = alpha * g.
         ga_acc = tl.zeros((BLOCK_E,), dtype=tl.float32)
         w_base0 = w0t_ptr + (NL * n_focus + fid) * M0 * M0
         w_base1 = w1t_ptr + (NL * n_focus + fid) * M1 * M1
@@ -464,29 +446,25 @@ if TRITON_AVAILABLE:
                 n_mask = offs_n < M1
                 col = M0 + offs_n
             if pid_n < NT0:
-                acc, y_acc = _traversal_block(
+                acc = _traversal_block(
                     go_row,
-                    uf_row,
                     w_base0,
                     em,
                     offs_n,
                     n_mask,
                     M0,
-                    NEED_ALPHA,
                     BLOCK_E,
                     BLOCK_N,
                     BLOCK_K,
                 )
             else:
-                acc, y_acc = _traversal_block(
+                acc = _traversal_block(
                     go_row + M0,
-                    uf_row + M0,
                     w_base1,
                     em,
                     offs_n,
                     n_mask,
                     M1,
-                    NEED_ALPHA,
                     BLOCK_E,
                     BLOCK_N,
                     BLOCK_K,
@@ -494,16 +472,14 @@ if TRITON_AVAILABLE:
             go_tile = tl.load(
                 go_row[:, None] + col[None, :], mask=em & n_mask[None, :], other=0.0
             ).to(tl.float32)
+            g_tile = go_tile + acc
             if NEED_ALPHA:
                 u_tile = tl.load(
                     uf_row[:, None] + col[None, :],
                     mask=em & n_mask[None, :],
                     other=0.0,
                 ).to(tl.float32)
-                ga_acc += tl.sum(
-                    tl.where(n_mask[None, :], go_tile * (u_tile + y_acc), 0.0), 1
-                )
-            g_tile = go_tile + acc
+                ga_acc += tl.sum(tl.where(n_mask[None, :], g_tile * u_tile, 0.0), 1)
             if APPLY_ALPHA:
                 g_tile = g_tile * av[:, None]
             if HAS_GUUP:
@@ -670,29 +646,25 @@ if TRITON_AVAILABLE:
                     n_mask = offs_n < M1
                     col = M0 + offs_n
                 if pid_n < NT0:
-                    acc, _ = _traversal_block(
+                    acc = _traversal_block(
                         gz_row,
-                        uf_row,
                         wl_base0,
                         em,
                         offs_n,
                         n_mask,
                         M0,
-                        False,
                         BLOCK_E,
                         BLOCK_N,
                         BLOCK_K,
                     )
                 else:
-                    acc, _ = _traversal_block(
+                    acc = _traversal_block(
                         gz_row + M0,
-                        uf_row,
                         wl_base1,
                         em,
                         offs_n,
                         n_mask,
                         M1,
-                        False,
                         BLOCK_E,
                         BLOCK_N,
                         BLOCK_K,
@@ -712,18 +684,20 @@ if TRITON_AVAILABLE:
 
     @triton.jit
     def _stack_gemm_bwd_kernel(
-        gz_ptr,  # (F, E, ROW), or the raw upstream gradient when FOLD_ALPHA
-        res_ptr,  # (F, E, ROW) residual gradient source; unread if FOLD_ALPHA
+        gz_ptr,  # (F, E, ROW), or (E, F, ROW) on the final layer
+        res_ptr,  # (F, E, ROW) residual gradient source
         w0t_ptr,  # (NL, F, M0, M0) stacked transposed weights
         w1t_ptr,  # (NL, F, M1, M1) stacked transposed weights
         alpha_ptr,
         gu_ptr,  # (F, E, ROW) layer-input gradient
+        u_final_ptr,
+        partial_ptr,
         n_edge,
         layer,
         L: tl.constexpr,
         CF: tl.constexpr,
         FINAL: tl.constexpr,
-        FOLD_ALPHA: tl.constexpr,  # gz = g * alpha on the fly; residual == gz
+        FOLD_ALPHA: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -777,8 +751,6 @@ if TRITON_AVAILABLE:
             for k0 in range(0, M0, BLOCK_K):
                 am, wm = _stack_m0_masks(mm, n_mask, k0, offs_k, M0, BLOCK_K)
                 a = tl.load(a_ptrs, mask=am, other=0.0)
-                if FOLD_ALPHA:
-                    a = a * alpha[:, None]
                 w = tl.load(w_ptrs, mask=wm, other=0.0)
                 acc = tl.dot(a, w, acc, input_precision="ieee")
                 a_ptrs += BLOCK_K
@@ -800,8 +772,6 @@ if TRITON_AVAILABLE:
             for k0 in range(0, M1, BLOCK_K):
                 km = (k0 + offs_k) < M1
                 a = tl.load(a_ptrs, mask=mm & km[None, :], other=0.0)
-                if FOLD_ALPHA:
-                    a = a * alpha[:, None]
                 w = tl.load(w_ptrs, mask=km[:, None] & n_mask[None, :], other=0.0)
                 acc = tl.dot(a, w, acc, input_precision="ieee")
                 a_ptrs += BLOCK_K
@@ -809,66 +779,25 @@ if TRITON_AVAILABLE:
             col0 = M0 + sign * M1 + offs_n
             col_mask = n_mask
 
+        res_row = gz_row if FINAL else res_ptr + fid * n_edge * ROW + offs_m * ROW
+        mask = mm & col_mask[None, :]
+        res = tl.load(res_row[:, None] + col0[None, :], mask=mask, other=0.0)
+        g = acc + res
         if FOLD_ALPHA:
-            res = tl.load(
-                gz_row[:, None] + col0[None, :], mask=mm & col_mask[None, :], other=0.0
-            )
-            res = res * alpha[:, None]
-        elif FINAL:
-            res = tl.load(
-                gz_row[:, None] + col0[None, :], mask=mm & col_mask[None, :], other=0.0
-            )
-        else:
-            res_row = res_ptr + fid * n_edge * ROW + offs_m * ROW
-            res = tl.load(
-                res_row[:, None] + col0[None, :], mask=mm & col_mask[None, :], other=0.0
-            )
-        tl.store(
-            gu_row[:, None] + col0[None, :], acc + res, mask=mm & col_mask[None, :]
-        )
-
-    @triton.jit
-    def _stack_grad_alpha_kernel(
-        g_ptr,  # (E, F, ROW) edge-major upstream gradient
-        out_ptr,  # (E, F, ROW) forward output
-        alpha_ptr,  # (E, F)
-        ga_ptr,  # (E, F)
-        n_edge,
-        L: tl.constexpr,
-        CF: tl.constexpr,
-        BLOCK_M: tl.constexpr,
-    ):
-        """Recover the competition gradient as ``sum(grad * out) / alpha``.
-
-        Label smoothing keeps the final scale strictly positive. Products
-        and partial sums can exceed the input range before cancellation.
-        """
-        ROW: tl.constexpr = (3 * L + 1) * CF
-        CP: tl.constexpr = triton.next_power_of_2(CF)
-
-        pid_m = tl.program_id(0)
-        fid = tl.program_id(1).to(tl.int64)
-        n_focus = tl.num_programs(1)
-
-        offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-        m_mask = offs_m < n_edge
-        mm = m_mask[:, None]
-        nc = tl.arange(0, CP)
-        cm = mm & (nc < CF)[None, :]
-
-        g_row = g_ptr + (offs_m * n_focus + fid) * ROW
-        o_row = out_ptr + (offs_m * n_focus + fid) * ROW
-        ga = tl.zeros((BLOCK_M,), dtype=tl.float32)
-        for r in tl.static_range(3 * L + 1):
-            g_r = tl.load(g_row[:, None] + (r * CF + nc)[None, :], mask=cm, other=0.0)
-            o_r = tl.load(o_row[:, None] + (r * CF + nc)[None, :], mask=cm, other=0.0)
-            ga += tl.sum(g_r.to(tl.float32) * o_r.to(tl.float32), axis=1)
-        alpha = tl.load(alpha_ptr + offs_m * n_focus + fid, mask=m_mask, other=1.0)
-        tl.store(
-            ga_ptr + offs_m * n_focus + fid,
-            ga / alpha,
-            mask=m_mask,
-        )
+            # <go, u (I + W)> = <go (I + W)^T, u>. Contract the unscaled
+            # adjoint in FP32 before multiplying by alpha or rounding to gu.
+            if u_final_ptr is not None:
+                u_row = u_final_ptr + fid * n_edge * ROW + offs_m * ROW
+                u = tl.load(u_row[:, None] + col0[None, :], mask=mask, other=0.0)
+                tl.store(
+                    partial_ptr
+                    + (pid_n.to(tl.int64) * n_edge + offs_m) * n_focus
+                    + fid,
+                    tl.sum(g * u, axis=1),
+                    mask=m_mask,
+                )
+            g = g * alpha[:, None]
+        tl.store(gu_row[:, None] + col0[None, :], g, mask=mask)
 
 
 def _order_bmm(value: Tensor, weight: Tensor) -> Tensor:
@@ -915,7 +844,7 @@ def _mixing_stack_reference(
 
     Returns the edge-major output ``(E, F, ROW)``, the stacked gated-layer
     pre-activations ``(n_gated, F, E, ROW)``, and the input of the final
-    identity layer ``(F, E, ROW)``, from which the backward recovers every
+    linear layer ``(F, E, ROW)``, from which the backward recovers every
     gated layer's input.
     """
     n_focus, n_edge, row = u0.shape
@@ -945,7 +874,6 @@ def _mixing_stack_reference(
 
 def _mixing_stack_backward_reference(
     grad_out: Tensor,
-    x_local: Tensor,
     z_all: Tensor,
     u_final: Tensor | None,
     alpha: Tensor,
@@ -974,12 +902,17 @@ def _mixing_stack_backward_reference(
     grad_gw_layers: list[Tensor] = []
     g_edge = grad_out  # (E, F, ROW)
     if apply_alpha:
-        # The contraction is accumulated before dividing by the positive
-        # competition scale. Only the final gradient uses the input dtype.
+        assert u_final is not None
         accumulator = torch.promote_types(g_edge.dtype, torch.float32)
-        grad_alpha = ((g_edge.to(accumulator) * x_local).sum(dim=-1) / alpha).to(
-            g_edge.dtype
+        final = u_final.to(accumulator)
+        unscaled = final + torch.cat(
+            [
+                torch.bmm(final[:, :, :m0], w0t_all[-1].mT.to(accumulator)),
+                _order_bmm(final[:, :, m0:], w1t_all[-1].mT.to(accumulator)),
+            ],
+            dim=-1,
         )
+        grad_alpha = (g_edge * unscaled.transpose(0, 1)).sum(-1).to(g_edge.dtype)
         g_edge = g_edge * alpha.unsqueeze(-1).to(g_edge.dtype)
     else:
         grad_alpha = torch.zeros_like(alpha)
@@ -1071,9 +1004,8 @@ def _stack_weight_gradients(
     Every gated layer contributes ``u_l^T gz_l`` per block half and
     ``s_l^T gq_l`` for the gate projection; batching the layers into single
     cuBLAS calls keeps the launch count independent of the depth. The final
-    identity layer contracts the stack input against the scaled output
-    cotangent and occupies the last slot. The bottom layer contracts against
-    the original stack input.
+    linear layer contracts its input ``u_final`` against the scaled output
+    cotangent. The first layer uses the saved stack input ``u0``.
 
     Parameters
     ----------
@@ -1082,7 +1014,7 @@ def _stack_weight_gradients(
     z_all : Tensor
         Stacked pre-activations, with shape ``(NL, F, E, ROW)``.
     u_final : Tensor
-        Input of the final identity layer, with shape ``(F, E, ROW)``.
+        Input of the final linear layer, with shape ``(F, E, ROW)``.
     alpha : Tensor
         Focus competition weight, with shape ``(E, F)``.
     state : _StackBackwardState
@@ -1169,7 +1101,6 @@ def _stack_train_traversal(
     focus_dim: int,
     apply_alpha: bool,
     *,
-    need_alpha: bool,
     keep: bool,
 ) -> tuple[Tensor, Tensor, _StackBackwardState]:
     """Run the whole-stack training backward as a single launch.
@@ -1193,7 +1124,7 @@ def _stack_train_traversal(
     up_all = (
         torch.empty((n_gated, n_focus, n_edge, row), device=device, dtype=dtype)
         if keep
-        else gz_all
+        else None
     )
     block_e, block_n, block_k, warps, stages = 32, 64, 64, 8, 2
     wrap_triton(_stack_train_traversal_kernel)[(triton.cdiv(n_edge, block_e), n_focus)](
@@ -1217,7 +1148,7 @@ def _stack_train_traversal(
         L=int(lmax),
         CF=int(focus_dim),
         APPLY_ALPHA=bool(apply_alpha),
-        NEED_ALPHA=bool(apply_alpha and need_alpha),
+        NEED_ALPHA=bool(apply_alpha and not keep),
         HAS_GZUP=grad_z_upstream is not None,
         HAS_GUUP=grad_u_upstream is not None,
         KEEP=bool(keep),
@@ -1261,31 +1192,6 @@ def _launch_m0_gate(
         CF=focus_dim,
         BLOCK_M=bm,
         BLOCK_K=bk,
-        num_warps=warps,
-        num_stages=stages,
-    )
-
-
-def _launch_grad_alpha(
-    grad_out: Tensor,
-    x_local: Tensor,
-    alpha: Tensor,
-    grad_alpha: Tensor,
-    lmax: int,
-    focus_dim: int,
-) -> None:
-    """Recover the gradient of the positive competition scale from the output."""
-    n_edge, n_focus = alpha.shape
-    bm, warps, stages = gate_config(focus_dim, lmax)
-    wrap_triton(_stack_grad_alpha_kernel)[(triton.cdiv(n_edge, bm), n_focus)](
-        grad_out,
-        x_local,
-        alpha,
-        grad_alpha,
-        n_edge,
-        L=lmax,
-        CF=focus_dim,
-        BLOCK_M=bm,
         num_warps=warps,
         num_stages=stages,
     )
@@ -1382,13 +1288,19 @@ def _launch_bwd(
     *,
     final: bool,
     apply_alpha: bool,
-) -> None:
+    u_final: Tensor | None = None,
+) -> Tensor | None:
     bm, bn, bk, warps, stages = config
     n_focus, n_edge = gu.shape[:2]
     width = int(w1t.shape[-1])
     parity = width != 2 * lmax * focus_dim
     tiles = (2 if parity else 1) * triton.cdiv(width, bn)
     tiles += triton.cdiv((lmax + 1) * focus_dim, bn)
+    partial = (
+        gu.new_empty((tiles, n_edge, n_focus), dtype=torch.float32)
+        if u_final is not None
+        else None
+    )
     wrap_triton(_stack_gemm_bwd_kernel)[(triton.cdiv(n_edge, bm) * tiles, n_focus)](
         gz,
         res,
@@ -1396,6 +1308,8 @@ def _launch_bwd(
         w1t,
         alpha,
         gu,
+        u_final,
+        partial,
         n_edge,
         layer,
         L=lmax,
@@ -1409,6 +1323,7 @@ def _launch_bwd(
         num_warps=warps,
         num_stages=stages,
     )
+    return partial
 
 
 def _mixing_stack_impl(
@@ -1438,7 +1353,7 @@ def _mixing_stack_impl(
 
     parity = w1_all.shape[-1] != 2 * lmax * focus_dim
     m0_config, m1_config, _ = stack_fp32_configs(focus_dim, lmax, parity)
-    fused_gate = stack_m0_gate_config(focus_dim, lmax)
+    fused_gate = stack_m0_gate_config(focus_dim, lmax, parity)
     gate = gate_config(focus_dim, lmax)
     sig = torch.empty(
         (n_focus, n_edge, lmax * focus_dim), device=u0.device, dtype=torch.float32
@@ -1519,7 +1434,7 @@ class _StackBackwardState(NamedTuple):
     reads inputs[i - 1], and layer zero uses the saved stack input.
     """
 
-    upstream: Tensor
+    upstream: Tensor | None
     inputs: Tensor
     grad_z: Tensor
     grad_logit: Tensor
@@ -1527,9 +1442,8 @@ class _StackBackwardState(NamedTuple):
 
 def _stack_backward_traversal(
     grad_out: Tensor,
-    x_local: Tensor,
     z_all: Tensor,
-    u_final: Tensor,
+    u_final: Tensor | None,
     alpha: Tensor,
     w0t_all: Tensor,
     w1t_all: Tensor,
@@ -1541,7 +1455,6 @@ def _stack_backward_traversal(
     focus_dim: int,
     apply_alpha: bool,
     *,
-    with_weights: bool,
     keep: bool,
     need_alpha: bool = True,
     need_logit: bool = True,
@@ -1552,8 +1465,8 @@ def _stack_backward_traversal(
     """Walk the stack backwards once, in fused kernels end to end.
 
     The traversal always produces the input and competition-weight gradients.
-    ``with_weights`` additionally contracts the per-layer weight gradients
-    (recovering each layer's input inside the pointwise kernel), and ``keep``
+    Supplying ``u0`` contracts the per-layer weight gradients by recovering
+    intermediate inputs inside the pointwise kernel. The ``keep`` option
     retains the per-layer surfaces the second order linearizes around.
     ``need_alpha`` and ``need_logit`` let a replay skip the competition
     gradient and the gate-logit store when no consumer exists. The bottom
@@ -1569,15 +1482,14 @@ def _stack_backward_traversal(
     focus_dim = int(focus_dim)
     device, dtype = grad_out.device, grad_out.dtype
 
+    with_weights = u0 is not None
     parity = w1t_all.shape[-1] != 2 * lmax * focus_dim
     _, _, bwd_config = stack_fp32_configs(focus_dim, lmax, parity)
     m0 = (lmax + 1) * focus_dim
     point_schedule = _point_backward_schedule(
         focus_dim, lmax, train=with_weights or keep
     )
-    grad_alpha = torch.empty((n_edge, n_focus), device=device, dtype=dtype)
-
-    # === Final layer: g = gz + gz @ W^T with gz = grad [* alpha] on the fly ===
+    # === Final linear layer and competition scale ===
     upstream_all = (
         torch.empty((n_gated, n_focus, n_edge, row), device=device, dtype=dtype)
         if keep
@@ -1600,7 +1512,7 @@ def _stack_backward_traversal(
             if with_weights
             else g_cur
         )
-    _launch_bwd(
+    partial = _launch_bwd(
         grad_out,
         grad_out,
         w0t_all,
@@ -1613,16 +1525,18 @@ def _stack_backward_traversal(
         bwd_config,
         final=True,
         apply_alpha=apply_alpha,
+        u_final=u_final if apply_alpha and need_alpha else None,
     )
-    if apply_alpha and need_alpha:
-        _launch_grad_alpha(grad_out, x_local, alpha, grad_alpha, lmax, focus_dim)
+    grad_alpha = (
+        partial.sum(dim=0).to(dtype) if partial is not None else torch.empty_like(alpha)
+    )
     if grad_u_upstream is not None:
         g_cur += grad_u_upstream
 
     weights: tuple[Tensor, Tensor, Tensor] | None = None
     if with_weights:
         # The weight gradients contract against the scaled cotangent in the
-        # forward orientation ``z = u W``; the final identity layer occupies
+        # forward orientation ``z = u W``; the final linear layer occupies
         # the last slot.
         if apply_alpha:
             scaled = grad_out * alpha.unsqueeze(-1).to(dtype)
@@ -1659,7 +1573,7 @@ def _stack_backward_traversal(
     # Inference and first-order weight gradients consume each surface before
     # advancing to the next layer, so one scratch allocation serves the stack.
     gate_width = lmax * focus_dim
-    sig = torch.empty((n_focus, n_edge, gate_width), device=device, dtype=torch.float32)
+    sig = _sigmoid_workspace(z_all, gate_width, point_schedule)
     grad_z_all = (
         torch.empty((n_gated, n_focus, n_edge, row), device=device, dtype=dtype)
         if keep
@@ -1686,8 +1600,6 @@ def _stack_backward_traversal(
         if store_logit and not keep
         else None
     )
-    if with_weights:
-        assert u0 is not None
     recover = with_weights or keep
     inputs_all = (
         torch.empty(
@@ -1712,7 +1624,7 @@ def _stack_backward_traversal(
                 assert grad_logit_scratch is not None
                 glogit = grad_logit_scratch
         else:
-            glogit = sig
+            glogit = None
         if layer == 0:
             u_layer = None
         elif keep:
@@ -1805,9 +1717,8 @@ def _stack_backward_traversal(
 
 def _mixing_stack_bwd_impl(
     grad_out: Tensor,
-    x_local: Tensor,
     z_all: Tensor,
-    u_final: Tensor,
+    u_final: Tensor | None,
     alpha: Tensor,
     w0t_all: Tensor,
     w1t_all: Tensor,
@@ -1820,9 +1731,8 @@ def _mixing_stack_bwd_impl(
     if not supports_tensor(grad_out):
         return _mixing_stack_backward_reference(
             grad_out,
-            x_local,
             z_all,
-            None,
+            u_final,
             alpha,
             w0t_all,
             w1t_all,
@@ -1846,7 +1756,6 @@ def _mixing_stack_bwd_impl(
         )
     grad_u0, grad_alpha, _, _ = _stack_backward_traversal(
         grad_out,
-        x_local,
         z_all,
         u_final,
         alpha,
@@ -1859,7 +1768,6 @@ def _mixing_stack_bwd_impl(
         lmax,
         focus_dim,
         apply_alpha,
-        with_weights=False,
         keep=False,
     )
     return grad_u0, grad_alpha
@@ -1867,7 +1775,6 @@ def _mixing_stack_bwd_impl(
 
 def _mixing_stack_train_bwd_impl(
     grad_out: Tensor,
-    x_local: Tensor,
     z_all: Tensor,
     u_final: Tensor,
     alpha: Tensor,
@@ -1902,7 +1809,6 @@ def _mixing_stack_train_bwd_impl(
     if not supports_tensor(grad_out):
         return _mixing_stack_backward_reference(
             grad_out,
-            x_local,
             z_all,
             u_final,
             alpha,
@@ -1949,7 +1855,6 @@ def _mixing_stack_train_bwd_impl(
             lmax,
             focus_dim,
             apply_alpha,
-            need_alpha=True,
             keep=False,
         )
         gw0, gw1, ggw = _stack_weight_gradients(
@@ -1958,7 +1863,6 @@ def _mixing_stack_train_bwd_impl(
         return grad_u0, grad_alpha, gw0, gw1, ggw
     grad_u0, grad_alpha, weights, _ = _stack_backward_traversal(
         grad_out,
-        x_local,
         z_all,
         u_final,
         alpha,
@@ -1971,7 +1875,6 @@ def _mixing_stack_train_bwd_impl(
         lmax,
         focus_dim,
         apply_alpha,
-        with_weights=True,
         keep=False,
         u0=u0,
     )
@@ -1995,7 +1898,7 @@ _mixing_stack_train_bwd_op = torch.library.custom_op(
 
 
 @_mixing_stack_op.register_fake
-def _(u0, alpha, w0_all, w1_all, gw_all, lmax, focus_dim, apply_alpha):
+def _stack_fake(u0, alpha, w0_all, w1_all, gw_all, lmax, focus_dim, apply_alpha):
     n_focus, n_edge, row = u0.shape
     return (
         u0.new_empty((n_edge, n_focus, row)),
@@ -2005,9 +1908,8 @@ def _(u0, alpha, w0_all, w1_all, gw_all, lmax, focus_dim, apply_alpha):
 
 
 @_mixing_stack_bwd_op.register_fake
-def _(
+def _stack_backward_fake(
     grad_out,
-    x_local,
     z_all,
     u_final,
     alpha,
@@ -2026,10 +1928,52 @@ def _(
     )
 
 
+def _save_inference(ctx, inputs, output):
+    _, alpha, w0, w1, gate, ctx.lmax, ctx.focus_dim, ctx.apply_alpha = inputs
+    _, z_all, u_final = output
+    ctx.mark_non_differentiable(z_all, u_final)
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(
+        alpha, z_all, u_final if ctx.apply_alpha else None, w0, w1, gate
+    )
+
+
+def _register_inference_stack(forward: Any, backward: Any) -> None:
+    """Bind the first derivative for a fixed-weight SO(2) stack."""
+    forward.register_fake(_stack_fake)
+
+    def adjoint(ctx, grad_out, grad_z_unused, grad_u_unused):
+        alpha, z_all, u_final, w0, w1, gate = ctx.saved_tensors
+        grad_u0, grad_alpha = backward(
+            grad_out.contiguous(),
+            z_all,
+            u_final,
+            alpha,
+            w0.transpose(2, 3).contiguous(),
+            w1.transpose(2, 3).contiguous(),
+            gate,
+            gate.transpose(2, 3).contiguous(),
+            ctx.lmax,
+            ctx.focus_dim,
+            ctx.apply_alpha,
+        )
+        return grad_u0, grad_alpha if ctx.apply_alpha else None, *(None,) * 6
+
+    forward.register_autograd(adjoint, setup_context=_save_inference)
+
+
+# Only the descriptor's evaluation path guarantees a first-order request.
+# Standalone callers may differentiate frozen weights' input gradients.
+_mixing_stack_infer_op = torch.library.triton_op(
+    "sezm_triton::so2_mixing_stack_infer", mutates_args=()
+)(_mixing_stack_impl)
+_register_inference_stack(_mixing_stack_infer_op, _mixing_stack_bwd_op)
+_mixing_stack_infer_op.register_autocast("cuda", torch.bfloat16)
+
+
 @_mixing_stack_train_bwd_op.register_fake
 def _(
     grad_out,
-    x_local,
     z_all,
     u_final,
     alpha,
@@ -2063,7 +2007,6 @@ def _mixing_stack_train_second_order(
     h_w1: Tensor | None,
     h_gw: Tensor | None,
     grad_out: Tensor,
-    x_local: Tensor,
     z_all: Tensor,
     u_final: Tensor,
     alpha: Tensor,
@@ -2114,7 +2057,7 @@ def _mixing_stack_train_second_order(
 
     whose route through the recovery ``u_l = u_{l+1} - act(z_l)`` subtracts the
     activation's own vector-Jacobian product from the pre-activation gradient.
-    The head of the adjoint unwinds the final identity layer and the
+    The head of the adjoint unwinds the final linear layer and the
     competition scale exactly as the first order applied them.
 
     Parameters
@@ -2123,12 +2066,10 @@ def _mixing_stack_train_second_order(
         Cotangents of the operator's five outputs.
     grad_out : Tensor
         Edge-major output cotangent the first order was called with.
-    x_local : Tensor
-        Edge-major stack output (read only through the replayed traversal).
     z_all : Tensor
         Stacked pre-activations, with shape ``(NL, F, E, ROW)``.
     u_final : Tensor
-        Input of the final identity layer, with shape ``(F, E, ROW)``.
+        Input of the final linear layer, with shape ``(F, E, ROW)``.
     alpha : Tensor
         Focus competition weight, with shape ``(E, F)``.
     w0t_all, w1t_all : Tensor
@@ -2158,7 +2099,7 @@ def _mixing_stack_train_second_order(
         the autograd wrapper restores the None semantics.
         The upstream gradients enter the first order additively, so their
         cotangents are exactly the pre-activation cotangent of the matching
-        layer and the head of the adjoint before the identity layer unwinds.
+        layer and the head of the adjoint before the linear layer unwinds.
     """
     n_gated, n_focus, n_edge, row = z_all.shape
     lmax = int(lmax)
@@ -2174,7 +2115,6 @@ def _mixing_stack_train_second_order(
     if not _single_launch_traversal(z_all, w1t_all, lmax, focus_dim):
         _, _, _, state = _stack_backward_traversal(
             grad_out,
-            x_local,
             z_all,
             u_final,
             alpha,
@@ -2187,11 +2127,9 @@ def _mixing_stack_train_second_order(
             lmax,
             focus_dim,
             apply_alpha,
-            with_weights=False,
             keep=True,
             need_alpha=False,
-            need_logit=use_bmm or h_gw is not None,
-            u0=u0,
+            need_logit=h_gw is not None,
         )
     else:
         _, _, state = _stack_train_traversal(
@@ -2207,9 +2145,9 @@ def _mixing_stack_train_second_order(
             lmax,
             focus_dim,
             apply_alpha,
-            need_alpha=False,
             keep=True,
         )
+    assert state is not None and state.upstream is not None
     if apply_alpha:
         scaled = grad_out * alpha.unsqueeze(-1).to(dtype)
     else:
@@ -2337,7 +2275,7 @@ def _mixing_stack_train_second_order(
     # The upstream final-activation gradient joined the head additively.
     grad_gu_up = h.clone() if grad_u_upstream is not None else grad_out.new_empty(0)
 
-    # === Final identity layer and the competition scale ===
+    # === Final linear layer and the competition scale ===
     h_gbar = h + torch.cat(
         [
             torch.bmm(h[:, :, :m0], w0_all[n_gated]),
@@ -2434,7 +2372,6 @@ def _mixing_stack_train_second_order(
 def _mixing_stack_train_bwd_setup_context(ctx, inputs, output):
     (
         grad_out,
-        x_local,
         z_all,
         u_final,
         alpha,
@@ -2451,7 +2388,6 @@ def _mixing_stack_train_bwd_setup_context(ctx, inputs, output):
     ) = inputs
     ctx.save_for_backward(
         grad_out,
-        x_local,
         z_all,
         u_final,
         alpha,
@@ -2489,7 +2425,6 @@ def _(
     h_w1,
     h_gw,
     grad_out,
-    x_local,
     z_all,
     u_final,
     alpha,
@@ -2539,10 +2474,9 @@ def _mixing_stack_train_bwd_backward(ctx, *grads: Tensor | None):
     """
     h_u0, h_alpha, h_w0, h_w1, h_gw = grads
     if all(g is None for g in grads):
-        return (None,) * 15
+        return (None,) * 14
     (
         grad_out,
-        x_local,
         z_all,
         u_final,
         alpha,
@@ -2572,7 +2506,6 @@ def _mixing_stack_train_bwd_backward(ctx, *grads: Tensor | None):
         h_w1,
         h_gw,
         grad_out,
-        x_local,
         z_all,
         u_final,
         alpha,
@@ -2587,13 +2520,12 @@ def _mixing_stack_train_bwd_backward(ctx, *grads: Tensor | None):
         int(ctx.focus_dim),
         bool(ctx.apply_alpha),
     )
-    # inputs: grad_out, x_local, z_all, u_final, alpha, w0t_all, w1t_all,
+    # inputs: grad_out, z_all, u_final, alpha, w0t_all, w1t_all,
     # gw_all, gwt_all, u0, grad_z_upstream, grad_u_upstream, lmax, focus_dim,
     # apply_alpha. The transposed gate projection is a pure layout copy of
     # ``gw_all``, so its gradient is folded into the untransposed channel.
     return (
         grad_grad_out,
-        None,
         grad_z_out,
         grad_u_final,
         grad_alpha_in if bool(ctx.apply_alpha) else None,
@@ -2618,8 +2550,8 @@ _mixing_stack_train_bwd_op.register_autograd(
 
 def _mixing_stack_setup_context(ctx, inputs, output):
     u0, alpha, w0_all, w1_all, gw_all, lmax, focus_dim, apply_alpha = inputs
-    x_local, z_all, u_final = output
-    ctx.save_for_backward(u0, alpha, x_local, z_all, u_final, w0_all, w1_all, gw_all)
+    _, z_all, u_final = output
+    ctx.save_for_backward(u0, alpha, z_all, u_final, w0_all, w1_all, gw_all)
     # The pre-activation and final-activation outputs usually have no
     # consumer; their cotangents must stay ``None`` rather than materialize
     # as zero surfaces the traversal would then add for nothing.
@@ -2630,12 +2562,14 @@ def _mixing_stack_setup_context(ctx, inputs, output):
 
 
 def _mixing_stack_backward(ctx, grad_out, grad_z, grad_u):
-    u0, alpha, x_local, z_all, u_final, w0_all, w1_all, gw_all = ctx.saved_tensors
+    u0, alpha, z_all, u_final, w0_all, w1_all, gw_all = ctx.saved_tensors
     # The second differentiation re-enters this backward through the saved
     # pre-activation and final-activation outputs alone; the result surface
     # has no cotangent on that path, and the traversal is linear in it.
     grad_out = (
-        grad_out.contiguous() if grad_out is not None else torch.zeros_like(x_local)
+        grad_out.contiguous()
+        if grad_out is not None
+        else u0.new_zeros((u0.shape[1], u0.shape[0], u0.shape[2]))
     )
     # Training is distinguished by the parameters asking for gradients, with
     # two fallbacks: gradients arriving on the pre-activation or the
@@ -2654,7 +2588,6 @@ def _mixing_stack_backward(ctx, grad_out, grad_z, grad_u):
         # traversal, so one fused operator serves both differentiations.
         grad_u0, grad_alpha, grad_w0, grad_w1, grad_gw = _mixing_stack_train_bwd_op(
             grad_out,
-            x_local,
             z_all,
             u_final,
             alpha,
@@ -2681,7 +2614,6 @@ def _mixing_stack_backward(ctx, grad_out, grad_z, grad_u):
         )
     grad_u0, grad_alpha = _mixing_stack_bwd_op(
         grad_out,
-        x_local,
         z_all,
         u_final,
         alpha,

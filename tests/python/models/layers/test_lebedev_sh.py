@@ -8,12 +8,10 @@ from deepmd.dpmodel.math.spherical_harmonics import (
 )
 
 
-class TestLebedevRules:
-    @pytest.mark.parametrize("precision", [3, 9, 11, 29])  # quadrature precision order
-    def test_rule_basic(self, precision: int) -> None:
+def test_lebedev_rules() -> None:
+    for precision, count in lebedev_module.LEBEDEV_PRECISION_TO_NPOINTS.items():
         pts, wts = lebedev_module.load_lebedev_rule(precision)
-        assert pts.shape[1] == 3 and wts.shape == (pts.shape[0],)
-        assert pts.shape[0] == lebedev_module.LEBEDEV_PRECISION_TO_NPOINTS[precision]
+        assert pts.shape == (count, 3) and wts.shape == (count,)
         np.testing.assert_allclose(np.linalg.norm(pts, axis=1), 1.0, rtol=1e-12)
         np.testing.assert_allclose(wts.sum(), 1.0, rtol=1e-12)
 

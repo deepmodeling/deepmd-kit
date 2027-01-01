@@ -131,7 +131,6 @@ class VerletCache:
         self,
         positions: np.ndarray,
         cell: np.ndarray | None,
-        cell_version: object | None,
         with_source_csr: bool,
         types: np.ndarray | None = None,
         *,
@@ -146,7 +145,6 @@ class VerletCache:
             ref = self.reference_cell
             if ref is not None and ref.tobytes() == cell.tobytes():
                 cell = ref
-                cell_version = ref
         local = self._reuse_positions(positions, cell)
         self._misses = 0 if local is not None else self._misses + 1
         if self._misses >= 3:
@@ -174,7 +172,7 @@ class VerletCache:
             self.release_pairs()
             local = self._remember(positions, cell)
         frame = positions if reads_positions and self._winding is not None else None
-        pairs.upload(local, cell, cell_version, frame)
+        pairs.upload(local, cell, frame)
         if rebuild and not pairs.rebuild(
             self.skin, self.pair_excl, self._filtered_types
         ):
@@ -218,7 +216,6 @@ class VerletPairs:
             [nodes], device=device, dtype=torch.int64
         )
         self.cell: torch.Tensor | None = None
-        self._cell_version: object | None = None
         self.source_order: torch.Tensor | None = None
         self.capacity = 0
 
@@ -239,7 +236,6 @@ class VerletPairs:
         self,
         positions: np.ndarray,
         cell: np.ndarray | None,
-        cell_version: object | None,
         frame: np.ndarray | None,
     ) -> None:
         """Transfer the shell and physical frame at stable addresses."""
@@ -254,10 +250,7 @@ class VerletPairs:
         self._coordinates.copy_(self._host, non_blocking=True)
         if cell is None:
             return
-        if self.cell is None or (
-            (cell_version is None or cell_version is not self._cell_version)
-            and not np.array_equal(cell, self._last_cell)
-        ):
+        if self.cell is None or not np.array_equal(cell, self._last_cell):
             if self.cell is None:
                 self.cell = torch.empty((3, 3), device=self.device, dtype=torch.float64)
                 self._box = torch.empty(
@@ -269,7 +262,6 @@ class VerletPairs:
                 self._last_cell = self._box.numpy()
             np.copyto(self._last_cell, cell)
             self.cell.copy_(self._box, non_blocking=True)
-        self._cell_version = cell_version
 
     def _search(
         self, radius: float

@@ -69,7 +69,19 @@ _KEY_REMAP.update({f"find_{name}": f"find_{key}" for name, key in _KEY_REMAP.ite
 # a two-component ``fparam``. The registered data requirements carry the
 # authoritative ``atomic`` flag. These fields have one row per atom even
 # when no requirement names them.
-_PER_ATOM_KEYS = frozenset({"coord", "atype", "aparam", "force", "spin", "atom_ener"})
+_PER_ATOM_KEYS = frozenset(
+    {
+        "coord",
+        "atype",
+        "aparam",
+        "force",
+        "spin",
+        "atom_ener",
+        "atom_energy",
+        "atom_force",
+        "atom_virial",
+    }
+)
 
 # Frame-level fields that a decoded frame may carry without a registered
 # requirement. They anchor the shape-based fallback below, which classifies any
@@ -208,17 +220,8 @@ class LmdbDecodeConfig:
             for source in sources:
                 self.source_names[source] = key
                 self.source_names[f"find_{source}"] = f"find_{key}"
-        # Statistics may consume either the global or the atomic label. The
-        # axis of each optional column is independent of its presence on disk.
-        labels = _STANDARD_LABELS | {
-            key.removeprefix("atom_") for key in self.data_requirements
-        }.difference(_MODEL_CONDITIONS)
-        atomic_labels = {f"atom_{key}" for key in labels}
-        self.optional_labels = (labels | atomic_labels).difference(
-            self.data_requirements
-        )
         self.batch_fields = _STRUCTURAL_KEYS.union(self.data_requirements)
-        self.atom_strides = dict.fromkeys(_PER_ATOM_KEYS | atomic_labels, 1)
+        self.atom_strides = dict.fromkeys(_PER_ATOM_KEYS, 1)
         shapes = _SOURCE_SHAPES.copy()
         self.expanded_types = {}
         self.frame_major = {}

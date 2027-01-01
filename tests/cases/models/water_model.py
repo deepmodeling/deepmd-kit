@@ -26,7 +26,9 @@ from .dpa3 import (
 from .dpa4 import (
     dpa4_model_config,
 )
-from .dpa4c import _config as dpa4c_config
+from .dpa4c import (
+    water_model,
+)
 from .parameters import (
     resample_zero_parameters,
 )
@@ -36,15 +38,12 @@ from .se_e2_a import (
 
 
 def _config(kind: str) -> dict:
+    if kind == "dpa4c":
+        return water_model()
     if kind == "dpa4":
         config = dpa4_model_config()
         config["descriptor"].update(channels=4, n_radial=3, lmax=1, n_blocks=1)
         config["fitting_net"]["neuron"] = [8]
-    elif kind == "dpa4c":
-        config = dpa4c_config()
-        config["descriptor"].update(channels=8, lmax=2, precision="float32")
-        config["fitting_net"]["neuron"] = [8]
-        config["fitting_net"]["precision"] = "float32"
     else:
         config = copy.deepcopy(
             {

@@ -79,9 +79,12 @@ class PropertyLoss(Loss):
         Whether the property is intensive.
     """
 
+    output_kind = "property"
+
     @classmethod
     def from_config(cls, model: Any, start_lr: float, **params: Any) -> "PropertyLoss":
         """Read the property shape, field name and reduction from the model."""
+        cls._check_output_kind(model)
         params.update(
             task_dim=model.get_task_dim(),
             var_name=model.get_var_name(),
@@ -133,7 +136,7 @@ class PropertyLoss(Loss):
         """Check normalized MAPE denominators while labels are on the host."""
         if not self._uses_mape:
             return
-        targets = batch[self._label.key].reshape(-1, self.task_dim)
+        targets = work_precision(batch[self._label.key]).reshape(-1, self.task_dim)
         valid = label_frames(batch)
         if not self.intensive:
             types = batch["atype"]
@@ -144,7 +147,9 @@ class PropertyLoss(Loss):
             )
             counts = included.sum(axis=1)
             valid = valid & (counts > 0)
-            targets = targets / np.maximum(counts, 1)[:, None]
+            # Match the label precision used by the loss. Integer counts would
+            # promote float32 targets to float64 before testing the offset.
+            targets = targets / np.maximum(counts, 1).astype(targets.dtype)[:, None]
         singular = valid & np.any(targets == -_MAPE_OFFSET, axis=1)
         if singular.any():
             index = np.flatnonzero(singular)[0]
@@ -172,16 +177,17 @@ class PropertyLoss(Loss):
         pred = work_precision(model_dict[var_name])
         xp = array_api_compat.array_namespace(pred)
         dev = array_api_compat.device(pred)
+        label = work_precision(label_dict[var_name])
         frame_mask = label_frames(label_dict)
         counts = None
         if not self.intensive:
-            counts = frame_atom_counts(model_dict, pred.dtype)
+            counts = frame_atom_counts(
+                model_dict, label.dtype if self._uses_mape else pred.dtype
+            )
             if counts is not None:
                 frame_mask = (counts > 0) & frame_mask
         pred = mask_rows(pred, frame_mask)
-        label = mask_rows(
-            xp.reshape(work_precision(label_dict[var_name]), pred.shape), frame_mask
-        )
+        label = mask_rows(xp.reshape(label, pred.shape), frame_mask)
         # Subtract before dividing to preserve exact fits when prediction
         # and label have different precision.
         residual = label - pred
@@ -232,6 +238,7 @@ class PropertyLoss(Loss):
                     self.task_dim,
                     self.beta if name == "smooth_mae" else None,
                 ),
+                reduction="rms" if name == "rmse" else "mean",
             )
             for name in self.metric
         }

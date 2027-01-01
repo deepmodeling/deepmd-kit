@@ -29,7 +29,7 @@ from deepmd import (
     __version__,
 )
 from deepmd.config.arguments.data import (
-    normalize_training_groups,
+    validate_training_groups,
 )
 from deepmd.config.arguments.loss import (
     loss_args,
@@ -77,9 +77,9 @@ from deepmd.config.presets import (
     MODEL_PRESETS,
 )
 from deepmd.config.schema import (
-    with_data_groups,
     with_loss_schema,
     with_model_presets,
+    with_training_schema,
 )
 from deepmd.config.training import (
     check_task_names,
@@ -162,6 +162,10 @@ def gen_preset_doc() -> str:
         "``type_map``, replace entire lists. Override individual ``descriptor`` and "
         "``fitting_net`` fields by keeping the component type or using an alias "
         "of that type. Changing the type replaces the entire component. "
+        "When a preset sets a per-block schedule such as ``l_schedule``, "
+        "that schedule takes precedence over ``n_blocks`` and ``lmax``; "
+        "override the schedule (and matching per-block lists) or set it to "
+        "``null`` to change depth or degree. "
         "A preset beside ``model_dict`` supplies defaults for all tasks and for "
         "descriptors and fitting networks referenced in ``shared_dict``. "
         "Individual tasks can select their own presets. On restart, "
@@ -205,7 +209,7 @@ def gen_json_schema(multi_task: bool = False) -> str:
         doc=f"DeePMD-kit {__version__}",
     )
     schema = with_loss_schema(
-        with_data_groups(generate_json_schema(arg), multi_task),
+        with_training_schema(generate_json_schema(arg), multi_task),
         multi_task,
     )
     model_schema = (
@@ -251,11 +255,13 @@ def normalize(
     model = data.get("model")
     if isinstance(model, dict) and multi_task:
         validate_tasks(model.get("model_dict"))
-    drop_retired_defaults(data, recorded=recorded)
+    drop_retired_defaults(data)
     if isinstance(model, dict):
-        for task in model["model_dict"].values() if multi_task else (model,):
+        branches = model["model_dict"] if multi_task else {"": model}
+        saved = (recorded or {}).get("model_dict", {"": recorded})
+        for key, task in branches.items():
             resolve_task_options(task)
-            resolve_spin_protection(task)
+            resolve_spin_protection(task, saved.get(key))
     data = base.normalize_value(data, inplace=True, trim_pattern="_*")
     model = data.get("model")
     tasks = model.get("model_dict", {}) if isinstance(model, Mapping) else {}
@@ -287,16 +293,11 @@ def normalize(
             training if isinstance(training, Mapping) else {},
             len(tasks) if multi_task and isinstance(tasks, Mapping) else 1,
         )
-    normalize_training_groups(
-        training,
-        base.sub_fields["training"],
-        multi_task=multi_task,
-        check=check,
-    )
     if check:
         base.check_value(data, strict=True)
         if multi_task:
             task_aliases(tasks)
+    validate_training_groups(training, multi_task=multi_task)
     validate_full_validation_config(data, multi_task=multi_task)
     check_model_config(data, pretrained=pretrained)
     return data

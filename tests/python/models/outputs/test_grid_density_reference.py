@@ -141,23 +141,27 @@ def test_grid_stat_cache(
     with open_stat_file(update) as path:
         model.compute_or_load_stat(lambda: [atoms], path)
     assert "No grid data" in caplog.text
-    atom_std = model.get_descriptor().dstd[:-1].clone()
+    atom_stats = [
+        tensor[:-1].clone()
+        for tensor in model.get_descriptor().get_stat_mean_and_stddev()
+    ]
     original = target.read_bytes()
 
-    def check_stats() -> None:
-        std = model.get_descriptor().dstd
-        torch.testing.assert_close(std[:-1], atom_std)
-        _check(std[-1, 0], RECORD["statistics"]["dstd"][-1])
+    def check_stats(receiver: DPModel) -> None:
+        stats = receiver.get_descriptor().get_stat_mean_and_stddev()
+        for key, value, atom in zip(("davg", "dstd"), stats, atom_stats, strict=True):
+            torch.testing.assert_close(value[:-1], atom)
+            _check(value[-1, 0], RECORD["statistics"][key][-1])
 
     with open_stat_file(read) as path:
         model.compute_or_load_stat(lambda: [inputs], path)
-    check_stats()
+    check_stats(model)
     assert "read-only" in caplog.text
     assert target.read_bytes() == original
 
     with open_stat_file(update) as path:
         model.compute_or_load_stat(lambda: [inputs], path)
-    check_stats()
+    check_stats(model)
     with h5py.File(target, "r+") as cache:
         group = cache[" ".join(model.get_type_map())]
         block = next(item for item in group.values() if isinstance(item, h5py.Group))
@@ -169,9 +173,14 @@ def test_grid_stat_cache(
 
     with open_stat_file(update) as path:
         model.compute_or_load_stat(lambda: [inputs], path)
+    restored = reference_model(RECORD)
+    repaired = target.read_bytes()
     with open_stat_file(read) as path:
-        model.compute_or_load_stat(lambda: pytest.fail("Unexpected resampling"), path)
-    check_stats()
+        restored.compute_or_load_stat(
+            lambda: pytest.fail("Unexpected resampling"), path
+        )
+    check_stats(restored)
+    assert target.read_bytes() == repaired
 
 
 def test_partial_grid_mask() -> None:

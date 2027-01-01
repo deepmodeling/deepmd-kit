@@ -4,6 +4,9 @@
 import argparse
 import json
 import logging
+from pathlib import (
+    Path,
+)
 
 from deepmd.inspection import (
     INSPECTION_FIELDS,
@@ -35,7 +38,7 @@ def add_command(commands: argparse._SubParsersAction) -> None:
     def display(args: argparse.Namespace) -> None:
         if not args.ATTRIBUTES and not args.json:
             parser.error("Provide at least one attribute or use --json.")
-        source = resolve_model_path(args.INPUT) if args.log_path else args.INPUT
+        source = Path(resolve_model_path(args.INPUT))
         configure_logging(args, [source])
         show(
             INPUT=source,
@@ -55,7 +58,7 @@ def add_command(commands: argparse._SubParsersAction) -> None:
         commands,
         "show",
         display,
-        "Inspect model definitions, task names and parameter counts.",
+        "Inspect model definitions, tasks, parameter counts and deployment settings.",
         example="dp show model.ckpt-2.pt type-map size",
     )
     parser.add_argument("INPUT", help="Checkpoint, frozen archive or portable model.")
@@ -65,7 +68,8 @@ def add_command(commands: argparse._SubParsersAction) -> None:
         type=attribute,
         nargs="*",
         help=f"Choose from {available}. "
-        "Use model-branch for multi-task checkpoints. For size, supply a .pt "
+        "Use deployment for .pt2 and .pte archives and model-branch for "
+        "multi-task checkpoints. For size, supply a .pt "
         "checkpoint or a .pte or .pt2 archive containing model weights. "
         "Omit attributes with --json for the recorded model definition.",
     )
@@ -77,7 +81,7 @@ def add_command(commands: argparse._SubParsersAction) -> None:
 
 def show(
     *,
-    INPUT: str,
+    INPUT: str | Path,
     ATTRIBUTES: list[str],
     head: str | None = None,
     as_json: bool = False,
@@ -108,6 +112,11 @@ def show(
                 log.info("%s%s: %s", label, suffix, fields[option])
             elif option in ATTRIBUTES:
                 log.warning("No %s definition was recorded%s.", label.lower(), suffix)
+        if "deployment" in fields:
+            log.info("Deployment:")
+            for key, value in fields["deployment"].items():
+                if value is not None:
+                    log.info("%s=%s", key, value)
         if "size" in fields:
             log.info("Parameter counts%s:", suffix)
             for key, count in sorted(fields["size"].items()):

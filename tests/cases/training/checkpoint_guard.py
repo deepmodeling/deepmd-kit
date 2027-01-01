@@ -7,6 +7,9 @@ from pathlib import (
 
 import torch
 
+from deepmd.metrics.reduction import (
+    MetricTotal,
+)
 from deepmd.train.reporting.selection import (
     FullValidator,
 )
@@ -58,7 +61,12 @@ def validate_candidate(
     """Rank one known error through the trainer and locate a saved candidate."""
     trainer.full_validator = None if ema else validator
     trainer.ema_full_validator = validator if ema else None
-    validator.batches = [{validator.metric_key: (metric, 1.0)}]
+    total = (
+        MetricTotal(metric * metric, 1.0, "rms")
+        if validator.report.selected.kind == "RMSE"
+        else MetricTotal(metric, 1.0, "mean")
+    )
+    validator.batches = [{validator.metric_key: total}]
     trainer.run_full_validation(display_step=step)
     return next(
         validator.store.directory.glob(f"{validator.store.prefix}.*-{step}.t-1.pt"),

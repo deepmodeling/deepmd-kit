@@ -18,6 +18,7 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     xp_take_rows,
+    xp_type_indices,
 )
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
 def virtual_site_types(atype: Array, ntypes: int) -> Array:
     """Map each real type to its paired site type, preserving padding."""
     xp = array_api_compat.array_namespace(atype)
+    atype = xp_type_indices(atype)
     return xp.where(atype >= 0, atype + ntypes, atype)
 
 
@@ -290,7 +292,7 @@ def _candidate_neighbors(
     distance = xp.linalg.vector_norm(source - sites[dst_site], axis=-1)
 
     inside = xp.nonzero(distance <= rcut)[0]
-    if ranks is None:
+    if ranks is None or not n:
         order = inside[xp.argsort(src_site[inside], stable=True)]
         ids = order[nearest_neighbors(dst_site[order], distance[order], 2 * n, limit)]
     else:
@@ -362,12 +364,20 @@ def build_site_graph(
         atype = xp.reshape(atype, (-1,))
     elif candidates is None:
         raise ValueError("Packed site counts require explicit physical candidates.")
+    else:
+        n_node = xp.astype(n_node, xp.int64, copy=False)
+    if n_local is not None:
+        n_local = xp.astype(n_local, xp.int64, copy=False)
+    atype = xp_type_indices(atype)
     n = atype.shape[0]
     nf = n_node.shape[0]
     translations = None
     if candidates is None and box is not None and n:
         wrapped, translations = _periodic_images(
-            xp.reshape(coord, (nf, -1, 3)), xp.reshape(offset, (nf, -1, 3)), box, rcut
+            xp.reshape(coord, (nf, nloc, 3)),
+            xp.reshape(offset, (nf, nloc, 3)),
+            box,
+            rcut,
         )
         coord = xp.reshape(wrapped, (n, 3))
     index = site_indices(n_node, n_local, n)
@@ -376,10 +386,10 @@ def build_site_graph(
     types = index.pack(atype, virtual_site_types(atype, ntypes))
     if candidates is None:
         src, dst, origins, sources = _site_neighbors(
-            xp.reshape(coord, (nf, -1, 3)),
-            xp.reshape(offset, (nf, -1, 3)),
-            xp.reshape(sites, (nf, -1, 3)),
-            xp.reshape(types, (nf, -1)),
+            xp.reshape(coord, (nf, nloc, 3)),
+            xp.reshape(offset, (nf, nloc, 3)),
+            xp.reshape(sites, (nf, 2 * nloc, 3)),
+            xp.reshape(types, (nf, 2 * nloc)),
             translations,
             rcut,
             limit,

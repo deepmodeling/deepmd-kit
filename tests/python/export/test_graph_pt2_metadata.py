@@ -181,12 +181,22 @@ def test_mesh_graph_signature_preserves_static_inputs(tmp_path: Path) -> None:
     ]
     assert lower.metadata["topologies"] == ["all_pairs", "pme_mesh"]
     assert lower.metadata["graph_source_csr"] is True
+    from deepmd.inspection import (
+        inspect_model,
+    )
+
+    path = tmp_path / "mesh.pt2"
+    _write_archive(path, {}, lower.metadata)
+    report = inspect_model(str(path), ["deployment"])
+    deployment = report["tasks"]["Default"]["deployment"]
+    assert deployment["device"] == lower.metadata["program_layout"]["device"]
+    assert deployment["topologies"] == ["all_pairs", "pme_mesh"]
     path = tmp_path / "reordered.pt2"
     _write_archive(
         path, {}, {**lower.metadata, "topologies": ["pme_mesh", "all_pairs"]}
     )
     with pytest.raises(ValueError, match="topology order"):
-        read_archive(str(path), for_inference=True)
+        read_archive(str(path), mode="inference")
 
 
 @pytest.mark.parametrize(
@@ -231,7 +241,7 @@ def test_dpa4_cuda_export_layout(
         ):
             _write_archive(path, {"model": {}}, {**metadata, field: invalid})
             with pytest.raises(ValueError, match=field):
-                read_archive(str(path), for_inference=True)
+                read_archive(str(path), mode="inference")
         monkeypatch.setattr(
             contract, "supports_exchange", lambda device, *, compact: False
         )
@@ -326,11 +336,16 @@ def test_graph_trace_with_small_sel(tmp_path: Path) -> None:
     assert lower.metadata["full_neighbor_list"] is False
     assert "edge_capacity" not in lower.metadata
 
+    path = tmp_path / "graph.pte"
+    _write_archive(path, {}, {**lower.metadata, "dim_chg_spin": 2})
+    with pytest.raises(ValueError, match="chg_spin_table_ranges"):
+        InferenceSession(str(path))
+
     path = tmp_path / "graph.pt2"
     for width in (0, 4):
         _write_archive(path, {}, {**lower.metadata, "dim_aparam": width})
         with pytest.raises(ValueError, match="aparam"):
-            read_archive(str(path), for_inference=True)
+            read_archive(str(path), mode="inference")
 
 
 @pytest.mark.parametrize(

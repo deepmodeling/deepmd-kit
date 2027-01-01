@@ -8,21 +8,12 @@ from __future__ import (
 import pytest
 import torch
 
-from deepmd.execution.kernels.dpa4.gpu.nv.triton import (
-    TRITON_AVAILABLE,
-)
 from deepmd.execution.kernels.dpa4.gpu.nv.triton.segment_softmax import (
     _segment_softmax_reference,
     segment_softmax,
 )
 from deepmd.execution.kernels.dpa4.topology import (
     edge_csr,
-)
-from deepmd.execution.runtime.device import (
-    is_nvidia,
-)
-from deepmd.execution.runtime.target import (
-    backend_device_type,
 )
 
 from .conditioning import (
@@ -31,10 +22,7 @@ from .conditioning import (
     deviations,
 )
 
-pytestmark = [
-    pytest.mark.skipif(not is_nvidia(backend_device_type()), reason="CUDA is required"),
-    pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton is unavailable"),
-]
+pytestmark = pytest.mark.usefixtures("triton_device")
 
 # ``(n_node, n_edge, n_channel)``: the deployed attention widths are one or two
 # focus streams times one to eight heads. The edge counts cover a dense
@@ -210,3 +198,15 @@ def test_envelope_curvature_and_strided_gradients(direction: float) -> None:
     # The null-logit cotangent contributes even at a tiny envelope direction.
     torch.testing.assert_close(actual[5][0], expected[5][0], atol=0, rtol=2e-6)
     assert actual[2][-1] == actual[5][-1] == 0
+
+
+def test_normal_mass_tiny_direction() -> None:
+    """For equal logits the edge weight is e**2 / (1 + e**2)."""
+    dst = torch.zeros(1, dtype=torch.int64, device="cuda")
+    env = torch.tensor([1e-18], device="cuda", requires_grad=True)
+    logits = env.new_zeros(1, 1)
+    alpha = segment_softmax(logits, env, env.new_zeros(1), *edge_csr(dst, 1), dst)
+    (slope,) = torch.autograd.grad(alpha, env, create_graph=True)
+    direction = torch.full_like(env, 1e-30)
+    (response,) = torch.autograd.grad(slope, env, direction)
+    torch.testing.assert_close(response, 2 * direction, atol=0, rtol=1e-5)

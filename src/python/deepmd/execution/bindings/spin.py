@@ -12,6 +12,9 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.conditions import (
+    bind_model_conditions,
+)
 from deepmd.dpmodel.model.atomic_binding import (
     AtomicModelBinding,
 )
@@ -49,6 +52,9 @@ from deepmd.execution.programs.graph import (
 from deepmd.execution.runtime import (
     env,
 )
+from deepmd.execution.runtime.fx import (
+    stop_gradient,
+)
 
 if TYPE_CHECKING:
     from deepmd.execution.runtime.communication import (
@@ -77,6 +83,16 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase, AtomicModelBinding):
         request: frozenset[str] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Evaluate physical frames with one spin vector per input atom."""
+        nframes = atype.shape[0] if n_node is None else n_node.shape[0]
+        fparam, charge_spin = bind_model_conditions(
+            self.atomic_model,
+            atype,
+            nframes,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            spin=spin,
+        )
         return forward_graph(
             self,
             coord,
@@ -244,7 +260,7 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase, AtomicModelBinding):
                 "A virtual-site virial requires physical image displacements."
             )
         if fields.magnetic and not spin.requires_grad:
-            spin = spin.detach().requires_grad_(True)
+            spin = stop_gradient(spin).requires_grad_(True)
         physical_types = atype[index.real]
         offset = self.virtual_displacement(
             spin, physical_types, self.virtual_scale_mask
@@ -264,8 +280,8 @@ class VirtualSiteEnergy(GraphModel, SpinModelBase, AtomicModelBinding):
         if request is None or "mask_mag" in request:
             physical["mask_mag"] = self.magnetic_mask(physical_types)
         projection = None
-        if fields.atom_virial:
+        if multihop:
             projection = CoordinateVirial(
-                graph.selection.centers, multihop, edge_centers=edge_centers
+                graph.selection.centers, True, edge_centers=edge_centers
             )
         return AtomicPrediction(physical, graph, spin.shape[0], spin, projection)

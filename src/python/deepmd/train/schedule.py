@@ -109,8 +109,6 @@ def resolve_step_schedule(
             if multi_task
             else np.asarray([epochs], dtype=np.float64)
         )
-        if not np.isfinite(targets).all() or np.any(targets <= 0.0):
-            raise ValueError(f"training.{field} must be finite and positive.")
         lengths = _epoch_lengths(tasks, world_size, broadcast)
         with np.errstate(over="ignore"):
             weights = targets * lengths

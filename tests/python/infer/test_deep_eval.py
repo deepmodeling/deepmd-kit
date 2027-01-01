@@ -28,6 +28,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.charge_state import (
+    validate_charge_states,
+)
 from deepmd.execution.bindings.models import (
     EnergyModel,
 )
@@ -61,8 +64,6 @@ from deepmd.infer.session import (
     loader,
 )
 from deepmd.infer.session.charge_state import (
-    charge_states,
-    charge_states_per_frame,
     single_charge_state,
 )
 
@@ -176,11 +177,11 @@ class TestChargeStateBoundary(unittest.TestCase):
     def test_an_unaddressable_state_is_rejected_in_any_frame(self) -> None:
         # The check covers every frame, not just the first.
         with self.assertRaisesRegex(ValueError, "charge must be an integer"):
-            charge_states_per_frame([[1.0, 2.0], [0.5, 2.0]], 2, self.WIDTH)
+            validate_charge_states([[1.0, 2.0], [0.5, 2.0]], nframes=2)
 
     def test_addressable_states_pass_through_unchanged(self) -> None:
         np.testing.assert_array_equal(
-            charge_states_per_frame([[-3, 4], [0, 1]], 2, self.WIDTH),
+            validate_charge_states([[-3, 4], [0, 1]], nframes=2),
             [[-3.0, 4.0], [0.0, 1.0]],
         )
         self.assertEqual(
@@ -189,9 +190,9 @@ class TestChargeStateBoundary(unittest.TestCase):
 
     def test_shape_contracts_are_kept(self) -> None:
         with self.assertRaisesRegex(ValueError, "complete .* pairs"):
-            charge_states([1.0], self.WIDTH)
+            validate_charge_states([1.0])
         with self.assertRaisesRegex(ValueError, "one charge state per frame"):
-            charge_states_per_frame([[1, 2]], 2, self.WIDTH)
+            validate_charge_states([[1, 2]], nframes=2)
         with self.assertRaisesRegex(ValueError, "same charge_spin pair"):
             single_charge_state([[1, 2], [3, 4]], self.WIDTH, nframes=2)
 
@@ -889,7 +890,7 @@ def test_nv_embedding_at_a_distance_tie() -> None:
         attn_layer=0,
         seed=GLOBAL_SEED,
     )
-    descriptor.disable_graph_lower()
+    descriptor.select_ranked_neighbors()
     fitting = EnergyFittingNet(
         2,
         descriptor.get_dim_out(),
@@ -919,6 +920,28 @@ def test_nv_embedding_at_a_distance_tie() -> None:
     np.testing.assert_allclose(
         projection, energy.reshape(projection.shape), rtol=1e-10, atol=1e-10
     )
+
+
+def _check_charge_ranges(path: Path) -> None:
+    """Both explicit inputs and table rebuilds need a range for each column."""
+    name = "model/extra/metadata.json"
+    with zipfile.ZipFile(path) as archive:
+        metadata = json.loads(archive.read(name))
+    broken = path.with_name("invalid-ranges.pt2")
+    ranges = metadata.pop("chg_spin_table_ranges")
+    assert ranges == [[-100, 100], [0, 100]]
+    for invalid in (
+        None,
+        ranges[:1],
+        [[-100.0, 100], [0, 100]],
+        [[-100, 100], [0, 101]],
+    ):
+        if invalid is not None:
+            metadata["chg_spin_table_ranges"] = invalid
+        with zipfile.ZipFile(broken, "w") as archive:
+            archive.writestr(name, json.dumps(metadata))
+        with pytest.raises(ValueError, match="chg_spin_table_ranges"):
+            DeepPot(broken)
 
 
 class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
@@ -956,19 +979,21 @@ class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
         self.assertEqual(self.dp.session.get_dim_chg_spin(), 2)
         coords, cells, atom_types = _five_atoms()
         model = EnergyModel.deserialize(self.model_data["model"]).to(DEVICE).eval()
-        states = np.array([[0.0, 0.0], [1.0, 2.0]])
-        coords = coords.repeat(2, axis=0)
-        cells = cells.repeat(2, axis=0)
+        states = np.array([[0.0, 0.0], [1.0, 2.0], [0.0, 3.0]])
+        coords = coords.repeat(len(states), axis=0)
+        cells = cells.repeat(len(states), axis=0)
+        with self.assertRaisesRegex(ValueError, "charge_spin"):
+            self.dp.eval(coords, cells, atom_types, charge_spin=states.T)
         reference = model(
             torch.as_tensor(coords, device=DEVICE),
             torch.as_tensor(
-                np.tile(atom_types, (2, 1)), dtype=torch.long, device=DEVICE
+                np.tile(atom_types, (len(states), 1)), dtype=torch.long, device=DEVICE
             ),
             torch.as_tensor(cells, device=DEVICE),
             charge_spin=torch.as_tensor(states, device=DEVICE),
             do_atomic_virial=True,
         )
-        first, second = reference["energy"]
+        first, second = reference["energy"][:2]
         self.assertFalse(torch.allclose(first, second))
         _check_type_table(self.dp, model)
         with (
@@ -982,7 +1007,7 @@ class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
                 coords, cells, atom_types, charge_spin=states.ravel(), atomic=True
             )
             self.assertEqual(
-                [len(call.args[0]) for call in evaluate.call_args_list], [1, 1]
+                [len(call.args[0]) for call in evaluate.call_args_list], [1, 1, 1]
             )
             _assert_energy_outputs(actual, reference, atomic=True)
         actual = self.dp.eval(
@@ -991,6 +1016,7 @@ class TestDeepEvalEnerChgSpinPt2(unittest.TestCase):
         _assert_energy_outputs(actual, reference, atomic=True)
 
     def test_unaddressable_states_are_rejected(self) -> None:
+        _check_charge_ranges(Path(self.path))
         with self.assertRaisesRegex(ValueError, "multiplicity must be an integer"):
             self.dp.eval(*_five_atoms(), charge_spin=[[0.0, 1.5]])
 
@@ -1035,31 +1061,22 @@ def _charge_state_model(resnet_dt: bool) -> torch.nn.Module:
     return model
 
 
-class TestGraphInputLayout(unittest.TestCase):
-    """A graph archive answers for broadcast inputs as for contiguous ones."""
-
-    def test_broadcast_frames_match_their_copies(self) -> None:
-        """Frames given as zero-stride views evaluate like their copies.
-
-        A batch of identical cells is naturally a broadcast view, whose zero
-        frame stride survives the conversion to a tensor.
-        """
-        model = _charge_state_model(resnet_dt=True)
-        rng = np.random.default_rng(GLOBAL_SEED)
-        nframes = 3
-        coords = np.broadcast_to(rng.random((1, 5, 3)) * 6.0, (nframes, 5, 3))
-        cells = np.broadcast_to(np.eye(3).reshape(1, 9) * 12.0, (nframes, 9))
-        atom_types = np.array([0, 1, 0, 1, 0], dtype=np.int32)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "model.pt2")
-            export_model_record(
-                path, {"model": model.serialize()}, lower_kind="graph", with_comm=False
-            )
-            with DeepPot(path) as dp:
-                actual = dp.eval(coords, cells, atom_types)
-                expected = dp.eval(coords.copy(), cells.copy(), atom_types)
-        for value, reference in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(value, reference, rtol=1e-6, atol=1e-6)
+def test_direct_charge_spin() -> None:
+    """An explicit frame axis and discrete values survive the input cast."""
+    model = _charge_state_model(resnet_dt=False).eval()
+    coords, _, types = _five_atoms()
+    coord = torch.as_tensor(coords, dtype=torch.float32, device=DEVICE).repeat(3, 1, 1)
+    atype = torch.as_tensor(types, dtype=torch.long, device=DEVICE).repeat(3, 1)
+    states = torch.tensor([[-100, 0], [99, 99], [0, 1]], device=DEVICE)
+    expected = model(coord, atype, charge_spin=states)["energy"]
+    actual = model(coord, atype, charge_spin=states.flatten())["energy"]
+    torch.testing.assert_close(actual, expected)
+    with pytest.raises(ValueError, match="charge_spin"):
+        model(coord, atype, charge_spin=states.T)
+    for pair in ([1 + 1e-9, 1], [-101, 1], [0, -1], [False, True], [1j, 2]):
+        state = torch.as_tensor(np.array(pair), device=DEVICE)
+        with pytest.raises(ValueError, match="multiplicity"):
+            model(coord, atype, charge_spin=state)
 
 
 def _charge_outputs(
@@ -1092,6 +1109,8 @@ def _check_folded_batches(path: Path, inputs: tuple[np.ndarray, ...]) -> None:
             with pytest.raises(ValueError, match="or 2 pairs"):
                 evaluate(*batch, charge_spin=state.repeat(3, axis=0))
             actual = evaluate(*batch, charge_spin=state)
+            with pytest.raises(ValueError, match="charge_spin"):
+                evaluate(*batch, charge_spin=state.T)
             expected = evaluate(*inputs, charge_spin=state)
             for value, reference in zip(actual, expected, strict=True):
                 np.testing.assert_allclose(value, reference.repeat(2, axis=0))
@@ -1187,6 +1206,13 @@ def test_compressed_charge_state(
         assert frozen.metadata["lower_input_kind"] == (
             "graph" if route == "portable" else route
         )
+        if route == "portable":
+            assert frozen.metadata["graph_edge_dtype"] == "float32"
+            pair_film, mixing, spin, embedding = frozen.metadata[
+                "charge_state_constants"
+            ]
+            assert pair_film and embedding and pair_film != embedding
+            assert mixing == spin == ""
         with mock.patch.object(
             graph_compress,
             "dpa4c_graph_compress",
@@ -1214,22 +1240,42 @@ def test_compressed_charge_state(
                 restored[name], first[name], rtol=1e-6, err_msg=name
             )
 
-        # Dataset evaluation groups distinct states and restores the original row order.
+        # Consecutive frames with the same charge state retain their input order.
         coords, cells, atom_types = inputs
+        states = [default, default, other, default]
+        frames = np.concatenate([coords, 0.8 * coords, coords, 0.6 * coords])
+        references = [
+            first,
+            frozen.predict(frames[1:2], cells, atom_types, charge_spin=default),
+            second,
+            frozen.predict(frames[3:4], cells, atom_types, charge_spin=default),
+        ]
         data = tmp_path / "dataset" / "set.000"
         data.mkdir(parents=True)
         np.savetxt(data.parent / "type.raw", atom_types, fmt="%d")
-        np.save(data / "coord.npy", coords.reshape(1, -1).repeat(3, axis=0))
-        np.save(data / "box.npy", cells.repeat(3, axis=0))
-        np.save(data / "charge_spin.npy", [default, other, default])
+        np.save(data / "coord.npy", frames.reshape(len(states), -1))
+        np.save(data / "box.npy", cells.repeat(len(states), axis=0))
+        np.save(data / "charge_spin.npy", states)
         for key in ("energy", "force", "virial"):
-            refs = np.concatenate([first[key], second[key], first[key]])
-            np.save(data / f"{key}.npy", refs.reshape(3, -1))
-        result = evaluate_dataset(frozen, str(data.parent))
-        assert result.metrics["mae_e"].weight == 3
+            refs = np.concatenate([frame[key] for frame in references])
+            np.save(data / f"{key}.npy", refs.reshape(len(states), -1))
+        detail = tmp_path / "detail" if route == "portable" else None
+        result = evaluate_dataset(frozen, str(data.parent), detail_file=detail)
+        assert result.metrics["mae_e"].weight == len(states)
         for name in ("mae_e", "mae_f", "mae_v"):
             assert result.metrics[name].value < 1e-6
+        if detail is not None:
+            energies = np.concatenate([frame["energy"] for frame in references])
+            assert np.diff(np.sort(energies.ravel())).min() > 1e-6
+            np.testing.assert_allclose(
+                np.loadtxt(detail.with_suffix(".e.out")),
+                np.column_stack((energies, energies)),
+                rtol=0,
+                atol=1e-6,
+            )
 
     _check_folded_batches(path, inputs)
+    if route == "portable":
+        _check_charge_ranges(path)
     if route == "dpa_canonical":
         _check_canonical_charge_inputs(path, inputs, other, uncompressed)

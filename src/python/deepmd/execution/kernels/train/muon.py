@@ -119,6 +119,11 @@ NS_COEFF_POLISH: tuple[float, float, float] = (2.0, -1.5, 0.5)
 
 NS_SCHEDULE = (NS_COEFF_FAST,) * NS_STEPS_FAST + (NS_COEFF_POLISH,) * NS_STEPS_POLISH
 NS_EPS: float = 1e-7
+# Reserve exponent range for the Frobenius norm. A tensor indexed by
+# signed int64 has fewer than 2**64 elements, hence its norm is at most
+# 2**32 times the maximum magnitude. Binary scaling preserves the rounding
+# of normal values and the normalization thresholds scale with the input.
+NS_SCALE: float = 2.0**-32
 # Polar Express applies safety scaling to the polynomial argument.
 _GRAM_NS_UNMODIFIED_POLAR_EXPRESS_COEFFICIENTS: tuple[
     tuple[float, float, float], ...
@@ -156,11 +161,14 @@ class StandardNewtonSchulz:
 
     def __call__(self, G: torch.Tensor, *, allow_flash: bool) -> torch.Tensor:
         """Normalize updates with shape (batch, m, n) and restore their orientation."""
-        X = G.to(dtype=torch.bfloat16)
+        X = (G.float() * NS_SCALE).to(torch.bfloat16)
         transposed = X.size(-2) > X.size(-1)
         if transposed:
             X = X.mT
-        X = X / X.norm(dim=(-2, -1), keepdim=True).clamp(min=NS_EPS)
+        norm = torch.linalg.vector_norm(
+            X, dim=(-2, -1), keepdim=True, dtype=torch.float64
+        )
+        X = X / norm.clamp_min(NS_EPS * NS_SCALE).to(X.dtype)
         X = self.iterate(X, allow_flash=allow_flash and dense_cuda(G, G.device))
         return X.mT if transposed else X
 
@@ -234,7 +242,7 @@ class GramNewtonSchulz:
 
         # === Step 2. Normalize in float32 before Gram iteration ===
         original_dtype = X.dtype
-        X = X.to(torch.float32)
+        X = X.float() * NS_SCALE
 
         # === Step 3. Work on the wide-matrix orientation ===
         should_transpose = X.size(-2) > X.size(-1)
@@ -242,7 +250,10 @@ class GramNewtonSchulz:
             X = X.mT
 
         # === Step 4. Run Gram Newton-Schulz in float16 ===
-        X = X / (X.norm(dim=(-2, -1), keepdim=True) + NS_EPS)
+        norm = torch.linalg.vector_norm(
+            X, dim=(-2, -1), keepdim=True, dtype=torch.float64
+        )
+        X = X / (norm.float() + NS_EPS * NS_SCALE)
         X = X.to(torch.float16)
         X = self.iterate([X])[0]
 
@@ -372,24 +383,49 @@ def damping(
     """Advance the alignment EMA independently for each matrix slice."""
     dims = _damping_dims(momentum.shape, score.numel())
     if dims is None or grad.shape != momentum.shape:
-        m = momentum.reshape(score.numel(), -1).float()
-        g = grad.reshape_as(m).float()
+        if isinstance(momentum, DTensor):
+            replicated = (Replicate(),) * momentum.device_mesh.ndim
+            if momentum.placements != replicated:
+                momentum = momentum.redistribute(
+                    device_mesh=momentum.device_mesh, placements=replicated
+                )
+        if isinstance(grad, DTensor):
+            replicated = (Replicate(),) * grad.device_mesh.ndim
+            if grad.placements != replicated:
+                grad = grad.redistribute(
+                    device_mesh=grad.device_mesh, placements=replicated
+                )
+        momentum = momentum.reshape(score.numel(), -1)
+        grad = grad.reshape_as(momentum)
         dims = (1,)
-    else:
-        m = momentum.float()
-        g = grad.float()
+    # FP64 covers products and sums of any finite FP32 inputs. Keeping
+    # the dot product and both norms in this range also preserves the
+    # absolute floor when only one of the vectors is small.
+    m, g = momentum.double(), grad.double()
     dot = (m * g).sum(dim=dims)
     denom = (
         torch.linalg.vector_norm(m, dim=dims) * torch.linalg.vector_norm(g, dim=dims)
     ).clamp_min(MAGMA_EPS)
-    cosine = (dot / denom).clamp(-1.0, 1.0)
+    cosine = (dot / denom).float().clamp(-1.0, 1.0)
     raw = (
         (torch.sigmoid(cosine / MAGMA_TAU) - MAGMA_SIGMOID_MIN)
         / (MAGMA_SIGMOID_MAX - MAGMA_SIGMOID_MIN)
     ).clamp(0.0, 1.0)
     if raw.shape != score.shape:
-        if isinstance(raw, DTensor) and any(p.is_shard() for p in raw.placements):
-            raw = raw.redistribute(placements=(Replicate(),) * raw.device_mesh.ndim)
+        if isinstance(raw, DTensor):
+            replicated = (Replicate(),) * raw.device_mesh.ndim
+            if raw.placements != replicated:
+                raw = raw.redistribute(
+                    device_mesh=raw.device_mesh, placements=replicated
+                )
         raw = raw.reshape(score.shape)
+    if (
+        isinstance(score, DTensor)
+        and isinstance(raw, DTensor)
+        and raw.placements != score.placements
+    ):
+        raw = raw.redistribute(
+            device_mesh=score.device_mesh, placements=score.placements
+        )
     score.mul_(MAGMA_EMA_DECAY).add_(raw, alpha=1.0 - MAGMA_EMA_DECAY)
     return MAGMA_MIN_SCALE + (1.0 - MAGMA_MIN_SCALE) * score

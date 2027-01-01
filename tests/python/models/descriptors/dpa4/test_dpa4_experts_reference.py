@@ -176,6 +176,22 @@ class TestExpertModel:
         restored = BaseModelDP.deserialize(traverse_model_dict(record, record_to_array))
         np.testing.assert_array_equal(energy(restored), reference)
 
+    def test_descriptor_requires_declared_increments(self) -> None:
+        model = build_model("descriptor")
+        randomize_experts(model, 2)
+        for name in (
+            "blocks.0.ffns.0.so3_linear_1.expert_weight",
+            "output_ffn.so3_linear_2.element_weight",
+        ):
+            record = model.serialize()
+            assert record["descriptor"]["@variables"].pop(name).any()
+            with pytest.raises(ValueError, match=name.split(".")[-1]):
+                BaseModelDP.deserialize(record)
+        record = model.serialize()
+        del record["descriptor"]["config"]["moe"]
+        with pytest.raises(ValueError, match="Unexpected expert parameter"):
+            BaseModelDP.deserialize(record)
+
     @pytest.mark.parametrize("variant", ["listed", "element", "descriptor", "fitting"])
     def test_merge_keeping_the_elements_is_exact(self, variant: str) -> None:
         model = build_model(variant, jitter=True, vacuum_ref=True)
@@ -201,19 +217,19 @@ class TestExpertModel:
         randomize_experts(model, 8)
         merged = merged_copy(model)
         # The merged model has the structure of the model without `moe`.
-        plain = build_model(vacuum_ref=True)
-        for merged_part, plain_part in zip(
-            components(merged), components(plain), strict=True
-        ):
-            assert not merged_part.has_experts()
-            record = merged_part.serialize()
-            reference = plain_part.serialize()
-            assert set(record) == set(reference)
-        # It is the model on frames that use no element-specific weight.
+        assert not any(part.has_experts() for part in components(merged))
+        record = merged.serialize()
+        plain = build_model(vacuum_ref=True).serialize()
+        assert record["descriptor"]["config"]["moe"] is None
+        for name in ("descriptor", "fitting"):
+            assert record[name].keys() == plain[name].keys()
+            assert record[name]["@variables"].keys() == plain[name]["@variables"].keys()
+        # Frames without element-specific weights have the merged atomic energies.
         expected = mat_energy(model, key="energy")
-        np.testing.assert_allclose(
-            energy(merged, key="energy"), expected, rtol=1e-12, atol=1e-12
-        )
+        for candidate in (merged, BaseModelDP.deserialize(record)):
+            np.testing.assert_allclose(
+                energy(candidate, key="energy"), expected, rtol=1e-12, atol=1e-12
+            )
 
     @pytest.mark.parametrize("variant", ["full", "listed", "task", "element"])
     def test_reference_removes_the_moe_weights_of_isolated_atoms(

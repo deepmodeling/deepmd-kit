@@ -19,6 +19,9 @@ from deepmd.config.compat import (
     drop_retired_window_options,
     migrate_training_input,
 )
+from deepmd.config.factory import (
+    get_model,
+)
 from deepmd.config.input import (
     normalize,
 )
@@ -27,6 +30,12 @@ from deepmd.config.presets import (
 )
 from deepmd.dpmodel.neighbor.short_range import (
     drop_retired_descriptor_options,
+)
+from deepmd.train.progress.checkpoint import (
+    TrainingSource,
+)
+from deepmd.train.workflow import (
+    resolve_training,
 )
 
 
@@ -139,6 +148,38 @@ def test_a_null_clamp_leaves_the_learned_part_unclamped() -> None:
 
 
 @pytest.mark.parametrize(
+    "field,value",
+    [
+        ("support", True),
+        ("truncation", True),
+        ("truncation", float("inf")),
+        ("clamp", 1),
+    ],
+)
+def test_contact_parameters_before_conversion(field: str, value: float) -> None:
+    concise = _flag_config()
+    explicit = expand_bridging_method(concise)
+    concise[f"bridging_{field}"] = value
+    explicit["models"][1][field] = value
+    for model in (concise, explicit):
+        with pytest.raises(ValueError, match=field):
+            normalize(_training_input(model))
+        with pytest.raises(ValueError, match=field):
+            get_model(model)
+
+
+def test_property_contacts_require_a_contact_descriptor() -> None:
+    config = {
+        "type_map": ["Ni", "O"],
+        "descriptor": {"type": "se_e2_a", "sel": [4, 4]},
+        "fitting_net": {"type": "property", "property_name": "gap", "task_dim": 1},
+        "bridging_method": "ZBL",
+    }
+    with pytest.raises(NotImplementedError, match="descriptor"):
+        normalize(_training_input(config))
+
+
+@pytest.mark.parametrize(
     "window",
     [
         {
@@ -219,10 +260,24 @@ def test_explicit_bridge_task_settings() -> None:
             "data_dict": {"task": {"training_data": {"systems": "dataset"}}},
         },
     }
-    tasks = normalize(config, multi_task=True)["model"]["model_dict"]
+    normalized = normalize(config, multi_task=True)
+    tasks = normalized["model"]["model_dict"]
     assert resolve_task(tasks, "alias").name == "task"
     assert tasks["task"]["data_stat_nbatch"] == 20
     assert tasks["task"]["finetune_head"] == "source"
+    assert normalize(normalized, multi_task=True) == normalized
+    source = TrainingSource("", "restart", {"model_dict": tasks}, {})
+    child.update(data_stat_nbatch=17, model_branch_alias=["target"])
+    config["learning_rate"] = {"start_lr": 1e-3}
+    restarted = resolve_training(copy.deepcopy(config), source)[0]["model"][
+        "model_dict"
+    ]
+    assert resolve_task(restarted, "target").name == "task"
+    assert restarted["task"]["data_stat_nbatch"] == 17
+    model["data_stat_nbatch"] = 10
+    with pytest.raises(ValueError, match=r"models\[1\]\.data_stat_nbatch"):
+        normalize(config, multi_task=True)
+    del model["data_stat_nbatch"]
     model["finetune_head"] = "other"
     with pytest.raises(ValueError, match=r"models\[1\]\.finetune_head"):
         normalize(config, multi_task=True)

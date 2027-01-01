@@ -22,6 +22,7 @@ from deepmd.dpmodel.binding import (
 )
 from deepmd.dpmodel.charge_state import (
     CHARGE_STATE_WIDTH,
+    validate_charge_state,
 )
 from deepmd.dpmodel.fitting.latent_charge import (
     LatentChargeFitting,
@@ -31,6 +32,7 @@ from deepmd.dpmodel.neighbor.graph import (
     K_GRID,
     PME_MESH,
     PairGraph,
+    check_periodic_cells,
     frame_id_from_n_node,
     k_grid_bounds_of_cells,
     segment_sum,
@@ -43,6 +45,9 @@ from deepmd.dpmodel.nn.seed import (
 )
 from deepmd.dpmodel.stats import (
     DEFAULT_STAT_PROTECT,
+)
+from deepmd.dpmodel.stats.samples import (
+    StatSampler,
 )
 from deepmd.files.paths import (
     DPPath,
@@ -455,7 +460,9 @@ class LatentChargeLongRange(BaseLongRange):
         """
         # The total charge enters the frame reduction in double precision.
         # The descriptor keeps its own activation-precision conditioning.
-        state = np.asarray(charge_spin, dtype=np.float64).reshape(1, CHARGE_STATE_WIDTH)
+        state = np.asarray(
+            validate_charge_state(charge_spin), dtype=np.float64
+        ).reshape(1, CHARGE_STATE_WIDTH)
         set_buffer(self, "charge_state", state)
 
     def charge_state_constants(self) -> list[Array]:
@@ -605,7 +612,8 @@ class LatentChargeLongRange(BaseLongRange):
         protection: float = DEFAULT_STAT_PROTECT,
         stat_file_path: DPPath | None = None,
     ) -> None:
-        if self.needs_grid_stats():
+        defer_grid = isinstance(merged, StatSampler) and merged.defer_grid
+        if not defer_grid and self.needs_grid_stats():
             # Materialize the samples once for the grid sizing and the
             # networks; a lazy sampler is shared by the callers.
             sampled = merged() if callable(merged) else merged
@@ -646,10 +654,13 @@ class LatentChargeLongRange(BaseLongRange):
             box = frame.get("box")
             if box is None:
                 continue
-            box = np.asarray(to_numpy_array(box), dtype=np.float64)
-            if box.size == 0:
+            # Nonperiodic frames may carry a zero cell in mixed batches.
+            cells = to_numpy_array(box).reshape(-1, 3, 3)
+            cells = cells[cells.any(axis=(1, 2))]
+            if not len(cells):
                 continue
-            frame_max = np.max(k_grid_bounds_of_cells(box, k_max), axis=0)
+            periodic = check_periodic_cells(cells)
+            frame_max = np.max(k_grid_bounds_of_cells(periodic, k_max), axis=0)
             bounds = frame_max if bounds is None else np.maximum(bounds, frame_max)
         if bounds is None:
             raise ValueError(

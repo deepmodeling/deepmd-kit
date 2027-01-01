@@ -56,7 +56,7 @@ def test_low_precision_spin_references_survive_storage() -> None:
         scaled = restored.spin.conditioned_spin(moments, types)
         gain = torch.zeros_like(moments)
         gain[0] = stored[0].float().reciprocal()
-        torch.testing.assert_close(scaled, (moments * gain).to(stored.dtype))
+        torch.testing.assert_close(scaled, moments * gain, atol=0, rtol=0)
         (gradient,) = torch.autograd.grad(scaled.sum(), moments)
         torch.testing.assert_close(gradient, gain)
 
