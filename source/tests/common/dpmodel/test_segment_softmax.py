@@ -1451,12 +1451,8 @@ class TestBlockDenseGraphAttention:
             graph_from_dense_quartet,
         )
 
-        from ...array_api_strict.descriptor.dpa1 import (
-            DescrptDPA1 as StrictDPA1,
-        )
-        from ...array_api_strict.descriptor.dpa2 import (
-            DescrptDPA2 as StrictDPA2,
-        )
+        from ...array_api_strict.descriptor.dpa1 import DescrptDPA1 as StrictDPA1
+        from ...array_api_strict.descriptor.dpa2 import DescrptDPA2 as StrictDPA2
 
         # Standalone BlockDenseGraph chunked gather / scatter_extracted vs scatter_sum.
         dst_s = strict.asarray([0, 0, 1, 1, 2, 2], dtype=strict.int64)
