@@ -1,23 +1,22 @@
 [build-system]
 requires = [
-    "scikit-build-core>=1",
-    "packaging",
-    'tomli >= 1.1.0 ; python_version < "3.11"',
-    "dependency_groups",
+    "scikit-build-core>=1.0.3",
+    "packaging>=26.3",
+    "PyYAML>=6.0.3",
 ]
-build-backend = "backend.dp_backend"
+build-backend = "tools.build.backend"
 backend-path = ["."]
 
 [project]
 name = "deepmd-kit"
-dynamic = ["version", "optional-dependencies", "scripts", "readme"]
+dynamic = ["version", "dependencies", "readme"]
 description = "A deep learning package for many-body potential energy representation and molecular dynamics"
 authors = [
   {name = "DeepModeling"},
   {name = "Han Wang", email = "wang_han@iapcm.ac.cn"},
 ]
 license = "LGPL-3.0-or-later"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "src/cpp/third_party/json.LICENSE"]
 classifiers = [
     "Natural Language :: English",
     "Operating System :: POSIX :: Linux",
@@ -29,9 +28,6 @@ classifiers = [
     "Environment :: GPU :: NVIDIA CUDA :: 12",
     "Environment :: GPU :: NVIDIA CUDA :: 13",
     "Intended Audience :: Science/Research",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
 
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -39,390 +35,169 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Chemistry",
     "Environment :: Console",
 ]
-dependencies = [
-    # array-api-compat requires numpy>=1.21
-    'numpy>=1.21',
-    'scipy',
-    'pyyaml',
-    'dargs >= 0.4.7',
-    'typing_extensions>=4.0.0',
-    'h5py',
-    "h5py>=3.6.0,!=3.11.0; platform_system=='Linux' and platform_machine=='aarch64'",
-    'wcmatch',
-    "einops",
-    'packaging',
-    'ml_dtypes',
-    'mendeleev',
-    'array-api-compat',
-    'lmdb',
-    'msgpack',
-]
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 keywords = ["deepmd"]
 
-[project.entry-points."lammps.plugins"]
-deepmd = "deepmd.lmp_check_build:get_op_dir"
-
-[project.entry-points."dpgui"]
-"DeePMD-kit" = "deepmd.utils.argcheck:gen_args"
-"DeePMD-kit Multi-task" = "deepmd.utils.argcheck:gen_args_multi_task"
+[project.scripts]
+dp = "deepmd.cli.main:main"
+dpa-adapt = "dpa_adapt.cli.main:main"
 
 [project.entry-points."dpdata.plugins"]
-deepmd_driver = "deepmd.driver:DPDriver"
+deepmd_driver = "deepmd.integrations.dpdata.driver"
 
 [project.urls]
 Homepage = "https://github.com/deepmodeling/deepmd-kit"
 documentation = "https://docs.deepmodeling.com/projects/deepmd"
 repository = "https://github.com/deepmodeling/deepmd-kit"
 
-# Shared requirement fragments flattened into optional-dependencies by
-# backend/dynamic_metadata.py so wheel METADATA stays flat PEP 508 with a single
-# source of truth.
-[tool.deepmd_build_backend.shared]
-nvalchemi-toolkit = [
-    'nvalchemi-toolkit>=0.3.0; python_version >= "3.11" and python_version < "3.15" and (platform_system == "Linux" or (platform_system == "Darwin" and platform_machine != "x86_64"))',
+[project.optional-dependencies]
+tensorboard = ["tensorboard>=2.22.0"]
+ase = ["ase>=3.29.0"]
+nvalchemi = [
+    'nvalchemi-toolkit>=0.3.0; python_version < "3.15" and (platform_system == "Linux" or (platform_system == "Darwin" and platform_machine == "arm64"))',
 ]
-nvalchemi-ops = [
-    'nvalchemi-toolkit-ops>=0.6.0; python_version >= "3.11" and python_version < "3.15" and (platform_system == "Linux" or (platform_system == "Darwin" and platform_machine != "x86_64"))',
-]
-
-[tool.deepmd_build_backend.extra-includes]
-torch = ["nvalchemi-ops"]
-nvalchemi = ["nvalchemi-toolkit", "nvalchemi-ops"]
-test = ["nvalchemi-ops"]
-
-# Optional dependencies organized along three orthogonal axes:
-#   1. ML backends: cpu, gpu (TensorFlow), torch, jax
-#   2. CUDA runtime libraries (mutually exclusive): cu12, cu13
-#   3. Ecosystem and development features: nvalchemi, lmp, ipi, mpi, dpa-adapt, gui, docs, test
-[tool.deepmd_build_backend.optional-dependencies]
-# --- ML backends ---
-cpu = [
-    "tensorflow-cpu; platform_machine!='aarch64' and (platform_machine!='arm64' or platform_system != 'Darwin')",
-    "tensorflow; platform_machine=='aarch64' or (platform_machine=='arm64' and platform_system == 'Darwin')",
-    # https://github.com/tensorflow/tensorflow/issues/61830
-    # Since TF 2.20, not all symbols are exported to the public API on Windows.
-    "tensorflow-cpu!=2.15.*,<2.20; platform_system=='Windows'",
-]
-gpu = [
-    "tensorflow",
-    "tensorflow-metal; platform_machine=='arm64' and platform_system == 'Darwin'",
-]
-torch = [
-    # https://github.com/pytorch/pytorch/commit/7e0c26d4d80d6602aed95cb680dfc09c9ce533bc
-    "torch>=2.1.0",
-    "e3nn>=0.5.9",
-    # Vesin's torch bindings require PyTorch >= 2.3 and exclude macOS x86_64.
-    "vesin[torch]>=0.6; platform_system != 'Darwin' or platform_machine != 'x86_64'",
-    "vesin-torch>=0.6; platform_system != 'Darwin' or platform_machine != 'x86_64'",
-]
-jax = [
-    "jax>=0.4.33",
-    "flax>=0.10.0",
-    "orbax-checkpoint",
-    "vesin>=0.6",
-    "flatbuffers>=24.3.25",
+dpa-adapt = ["scikit-learn>=1.9.0"]
+rdkit = ["rdkit>=2026.9.3"]
+xlsx = ["openpyxl>=3.1.5"]
+ipi = ["ipi>=3.3.0"]
+test = [
+    "pytest>=9.1.1",
+    "pytest-cov",
+    "pytest-timeout>=2.4.0",
+    "jsonschema>=4.26.0",
+    "array-api-strict>=2.6.1",
+    "e3nn>=0.6.0",
+    "scikit-build-core>=1.0.3",
+    "PyYAML>=6.0.3",
 ]
 
-# --- CUDA runtime libraries (mutually exclusive) ---
-cu12 = [
-    "nvidia-cuda-runtime-cu12",
-    "nvidia-cublas-cu12",
-    "nvidia-cufft-cu12",
-    "nvidia-curand-cu12",
-    "nvidia-cusolver-cu12",
-    "nvidia-cusparse-cu12",
-    "nvidia-nvjitlink-cu12",
-    "nvidia-cudnn-cu12",
-    "nvidia-cuda-nvcc-cu12",
-]
-cu13 = [
-    "nvidia-cuda-runtime",
-    "nvidia-cublas",
-    "nvidia-cufft",
-    "nvidia-curand",
-    "nvidia-cusolver",
-    "nvidia-cusparse",
-    "nvidia-nvjitlink",
-    "nvidia-cuda-nvcc",
-    "nvidia-cudnn-cu13",
+[tool.deepmd]
+dependencies = [
+    "torch>=2.13,<2.15",
+    "numpy>=2.3.5",
+    "scipy>=1.18.0",
+    "array-api-compat>=1.15.0",
+    "ml-dtypes>=0.5.4",
+    "dargs>=0.5.0.post0",
+    "packaging>=26.3",
+    "dpdata>=1.0.2",
+    "lmdb>=2.3.0",
+    "msgpack>=1.2.1",
+    "h5py>=3.16.0",
+    'vesin-torch>=0.7.0; platform_system == "Linux" or platform_system == "Windows" or (platform_system == "Darwin" and platform_machine == "arm64")',
+    'vesin[torch]>=0.7.0; platform_system == "Linux" or platform_system == "Windows" or (platform_system == "Darwin" and platform_machine == "arm64")',
+    'nvalchemi-toolkit-ops>=0.6.0; python_version < "3.15" and (platform_system == "Linux" or (platform_system == "Darwin" and platform_machine == "arm64"))',
 ]
 
-# --- Ecosystem and development features ---
-nvalchemi = []
-lmp = [
-    "lammps[mpi]~=2025.7.22.2.0",
-]
-ipi = [
-    "ipi",
-]
-mpi = [
-    "horovod",
-    "mpi4py",
-]
-dpa-adapt = [
-    "scikit-learn",
-    "dpdata",
-    "torch",
-    "ase",
-    "rdkit",
-    "e3nn",
-]
-gui = [
-    "dpgui",
-]
+[dependency-groups]
+mpi = ["mpi4py>=4.1.2"]
 docs = [
-    "sphinx>=8",
+    "scikit-build-core>=1.0.3",
+    "PyYAML>=6.0.3",
+    "sphinx>=9.2.0",
     "sphinx-book-theme",
-    "myst-nb>=1.4.0",
     "myst-parser>=5.1.0",
     "sphinx-design",
     "breathe",
-    "exhale>=0.3.7",
-    "numpydoc",
-    "ase",
+    "ase>=3.29.0",
     "deepmodeling-sphinx>=0.3.0",
-    "dargs>=0.3.4",
     "sphinx-argparse<0.5.0",
     "pygments-lammps",
     "sphinxcontrib-bibtex",
-    "sphinx-autoapi>=3.0.0,<4",
-    "sphinxcontrib-programoutput",
-    "sphinxcontrib-moderncmakedomain",
-    "sphinx-remove-toctrees",
 ]
-test = [
-    # Build-option tests import the backend outside its isolated build environment.
-    "scikit-build-core>=1",
-    "dependency_groups",
-    'tomli >= 1.1.0 ; python_version < "3.11"',
-    "dpdata>=0.2.7",
-    # ASE issue: https://gitlab.com/ase/ase/-/merge_requests/2843
-    # fixed in 3.23.0
-    "ase>=3.23.0",
-    "pytest",
-    "pytest-cov",
-    "pytest-sugar",
-    "pytest-split",
-    "pytest-timeout",
-    "jsonschema>=4.18",
-    "dpgui",
-    # DPA-ADAPT tests import sklearn via dpa_adapt.cv at module load time.
-    "scikit-learn",
-    # Array API 2024.12 test harness.
-    "array-api-strict>=2.2",
-]
-
-[tool.deepmd_build_backend.scripts]
-dp = "deepmd.main:main"
-dpa-adapt = "dpa_adapt.main:main"
-dpaad = "dpa_adapt.main:main"
-
-[dependency-groups]
 dev = [
-  "prek",
-  "cmake",
-  "mpich",
+    "prek",
+    "build",
+    "cmake>=3.25.2",
 ]
-pin_tensorflow_cpu = [
-  # TensorFlow 2.21 sets attributes on np.issubdtype, a built-in in NumPy 2.6.
-  "numpy<2.6; platform_machine=='x86_64' and platform_system == 'Linux'",
-  # https://github.com/tensorflow/tensorflow/issues/75279
-  # macos x86 has been deprecated
-  "tensorflow-cpu==2.21.0; platform_machine=='x86_64' and platform_system == 'Linux'",
-  "tensorflow~=2.18.0; (platform_machine!='x86_64' or platform_system != 'Linux') and (platform_machine!='x86_64' or platform_system != 'Darwin')",
-  "tensorflow; platform_machine=='x86_64' and platform_system == 'Darwin'",
-]
-pin_tensorflow_gpu = [
-  "tensorflow==2.18.0",
-  # TODO: unpin protobuf after TF is upgraded to 2.21
-  # See: https://github.com/tensorflow/tensorflow/pull/103382
-  "protobuf<7.34.0",
-]
-pin_pytorch_cpu = [
-  # https://github.com/pytorch/pytorch/issues/114602
-  # macos x86 has been deprecated
-  "torch==2.11.0; platform_machine!='x86_64' or platform_system != 'Darwin'",
-  "torch; platform_machine=='x86_64' and platform_system == 'Darwin'",
-]
-pin_pytorch_gpu = [
-  "torch==2.10.0",
-  # CUDA 12 GPU CI runners use drivers older than R580; PyPI warp-lang>=1.18
-  # targets CUDA 13.4. Keeping this pin in the CI group leaves published extras
-  # unpinned for CUDA 13 users.
-  "warp-lang<1.18; python_version >= '3.11' and platform_system == 'Linux'",
-]
-pin_jax_cpu = [
-  "jax==0.6.2; python_version=='3.10'",
-  "jax==0.10.0; python_version>='3.11'",
-]
-pin_jax_gpu = [
-  "jax[cuda12]==0.5.0;python_version>='3.10'",
-  # Orbax 0.11.24 saves arrays using jax.monitoring.record_scalar, absent in 0.5.0.
-  "orbax-checkpoint==0.11.23;python_version>='3.10'",
-]
-
-[tool.setuptools_scm]
 
 [tool.scikit-build]
-minimum-version = "1.0"
-cmake.source-dir = "source"
+minimum-version = "1.0.3"
+cmake.version = ">=3.25.2"
+wheel.cmake = false
+wheel.reproducible = true
+wheel.packages = {deepmd = "src/python/deepmd", dpa_adapt = "src/python/dpa_adapt"}
+install.components = ["python"]
+sdist.inclusion-mode = "explicit"
 sdist.include = [
-    "/deepmd/_version.py",
-    "/skills/**",
+    "/pyproject.toml",
+    "/VERSION",
+    "/README.md",
+    "/LICENSE",
+    "/CMakeLists.txt",
+    "/cmake/*.cmake",
+    "/cmake/*.cmake.in",
+    "/src/cpp/CMakeLists.txt",
+    "/src/cpp/cmake/*.cmake",
+    "/src/cpp/api/exports.map",
+    "/src/cpp/include/deepmd/c_api.h",
+    "/src/cpp/include/deepmd/deepmd.hpp",
+    "/src/cpp/api/*.cc",
+    "/src/cpp/api/*.h",
+    "/src/cpp/runtime/**/*.cc",
+    "/src/cpp/runtime/**/*.h",
+    "/src/cpp/ops/CMakeLists.txt",
+    "/src/cpp/ops/**/*.cc",
+    "/src/cpp/ops/**/*.h",
+    "/src/cpp/ops/**/*.h.in",
+    "/src/cpp/ops/**/cmake/*.cmake",
+    "/src/cpp/ops/**/*.cu",
+    "/src/cpp/ops/**/*.cuh",
+    "/src/cpp/ops/**/*.cu.in",
+    "/src/cpp/ops/**/*.def",
+    "/src/cpp/ops/**/*.inc",
+    "/src/cpp/ops/**/*.ld",
+    "/src/cpp/third_party/json.hpp",
+    "/src/cpp/third_party/json.LICENSE",
+    "/src/cpp/third_party/README.md",
+    "/src/integrations/ipi/CMakeLists.txt",
+    "/src/integrations/ipi/*.c",
+    "/src/integrations/ipi/*.cc",
+    "/src/integrations/ipi/*.cpp",
+    "/src/integrations/ipi/*.h",
+    "/src/integrations/ipi/socket.LICENSE",
+    "/src/integrations/lammps/**/CMakeLists.txt",
+    "/src/integrations/lammps/**/*.cmake",
+    "/src/integrations/lammps/**/*.cpp",
+    "/src/integrations/lammps/**/*.h",
+    "/src/integrations/lammps/**/*.h.in",
+    "/src/integrations/lammps/citations/generate.py",
+    "/tools/build/backend.py",
+    "/tools/build/metadata.py",
+    "/tools/build/resources.py",
+    "/tools/release/targets.toml",
+    "/src/python/deepmd/**/*.py",
+    "/src/python/dpa_adapt/**/*.py",
+    "/src/python/deepmd/dpmodel/elements/preset_out_bias_tables.json",
+    "/src/python/deepmd/dpmodel/math/lebedev_rules.npz",
+    "/src/python/deepmd/dpmodel/math/sphere_product_rules.npz",
+    "/src/python/deepmd/dpmodel/composition/terms/nlh_coefficients.npz",
 ]
 sdist.exclude = [
-    "/source/tests",
-    "/source/api_c/tests",
-    "/source/api_cc/tests",
-    "/source/lib/tests",
-    "/source/lmp/tests",
-    "/doc",
-    "/examples",
-    "/.github",
+    "/src/python/deepmd/files/_version.py",
+    "__pycache__/", "*.pyc", "*.log", "build/", "!/tools/build/",
+    "CMakeCache.txt", "CMakeFiles/", "cmake_install.cmake", "compile_commands.json",
+    "*.o", "*.obj", "*.so", "*.so.*", "*.a", "*.dylib", "*.dll", "*.exe",
 ]
-wheel.packages = ["deepmd", "dpa_adapt"]
-wheel.py-api = "py37"
-build-dir = "build/{wheel_tag}"
-
-[tool.scikit-build.wheel.force-include]
-"skills" = "deepmd/_skills"
-"CITATIONS.bib" = "deepmd/CITATIONS.bib"
 
 [[tool.dynamic-metadata]]
-provider = "scikit_build_core.metadata.setuptools_scm"
-
-[[tool.dynamic-metadata]]
-provider = {path = ".", module = "backend.dynamic_metadata"}
-field = "optional-dependencies"
-
-[[tool.dynamic-metadata]]
-provider = {path = ".", module = "backend.dynamic_metadata"}
-field = "scripts"
-
-[[tool.dynamic-metadata]]
-provider = "scikit_build_core.metadata.fancy_pypi_readme"
+provider = {path = ".", module = "tools.build.metadata"}
 
 [[tool.scikit-build.generate]]
-path = "deepmd/_version.py"
+path = "deepmd/files/_version.py"
 template = '''
 version = "${version}"
 '''
 
-[tool.hatch.metadata.hooks.fancy-pypi-readme]
-content-type = "text/markdown"
-
-[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
-path = "README.md"
-
-[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
-# links
-pattern = '\[(.+?)\]\(((?!https?://)\S+?)\)'
-replacement = '[\1](https://github.com/deepmodeling/deepmd-kit/tree/master/\g<2>)'
-
-[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
-# image
-pattern = '(srcset|src)="((?!https?://)\S+?)"'
-replacement = '\1="https://github.com/deepmodeling/deepmd-kit/raw/master/\g<2>"'
-
-[tool.cibuildwheel]
-test-command = [
-    "python -m deepmd -h",
-    """python -c "import deepmd.tf;import deepmd.pt;import deepmd.pd" """,
-    "dp -h",
-    # Wheel tests run in an installed environment: validate forced-in guide files.
-    "dp skills list",
-    "dp skills read deepmd-train",
-    "dp_ipi",
-    "pytest {project}/source/tests/common/test_lammps.py"
-]
-test-extras = ["cpu", "test", "lmp", "ipi", "torch"]
-build = ["cp311-*"]
-skip = ["*-win32", "*-manylinux_i686", "*-musllinux*"]
-manylinux-x86_64-image = "manylinux_2_28"
-manylinux-aarch64-image = "manylinux_2_28"
-
-[tool.cibuildwheel.macos]
-repair-wheel-command = """delocate-wheel --require-archs {delocate_archs} -w {dest_dir} -v {wheel} --ignore-missing-dependencies"""
-
-[tool.cibuildwheel.macos.environment]
-PIP_PREFER_BINARY = "1"
-DP_LAMMPS_VERSION = "stable_22Jul2025_update2"
-DP_ENABLE_IPI = "1"
-DP_ENABLE_PYTORCH = "1"
-# for unclear reason, when enabling PyTorch, OpenMP is found accidentally
-CMAKE_ARGS = "-DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=1"
-
-[[tool.cibuildwheel.overrides]]
-select = "*-macosx_x86_64"
-inherit.environment = "append"
-environment.MACOSX_DEPLOYMENT_TARGET = "11.0"
-
-[tool.cibuildwheel.linux]
-repair-wheel-command = "auditwheel repair --exclude libtensorflow_framework.so.2 --exclude libtensorflow_framework.so.1 --exclude libtensorflow_framework.so --exclude _pywrap_tensorflow_internal.so --exclude libtensorflow_cc.so.2 --exclude libc10.so --exclude libtorch.so --exclude libtorch_cpu.so --exclude libmpi.so.12 -w {dest_dir} {wheel}"
-environment-pass = [
-    "CMAKE_BUILD_PARALLEL_LEVEL",
-    "CIBW_BUILD",
-    "DP_VARIANT",
-    "CUDA_VERSION",
-    "SETUPTOOLS_SCM_PRETEND_VERSION",
-]
-before-all = [
-    """{ if [ -n "${CUDA_VERSION}" ] && [ "$(uname -m)" = "x86_64" ] ; then yum config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo && yum install -y cuda-nvcc-${CUDA_VERSION/./-} cuda-cudart-devel-${CUDA_VERSION/./-}; fi }""",
-]
-before-build = [
-]
-[tool.cibuildwheel.linux.environment]
-PIP_PREFER_BINARY = "1"
-DP_LAMMPS_VERSION = "stable_22Jul2025_update2"
-DP_ENABLE_IPI = "1"
-DP_ENABLE_PYTORCH = "1"
-# use CPU version of torch for building, which should also work for GPU
-# https://docs.astral.sh/uv/guides/integration/pytorch/#automatic-backend-selection
-UV_TORCH_BACKEND = "cpu"
-
-[tool.cibuildwheel.windows]
-test-extras = ["cpu", "torch"]
-test-command = [
-    "python -m deepmd -h",
-    "dp -h",
-    "dp skills list",
-    "dp skills read deepmd-train",
-]
-[tool.cibuildwheel.windows.environment]
-PIP_PREFER_BINARY = "1"
-DP_ENABLE_PYTORCH = "1"
-
-# selectively turn of lintner warnings, always include reasoning why any warning should
-# be silenced
-
-# W504 - line break after binary operator - there is conflict between W503 and W504 in
-# some lintners. One recommends line bread after and one before binary operator so we
-# switch W504 off and recommend this coding style:
-# a = (b +     -> instead of -> a = (b
-#      c)                            + c)
-[tool.autopep8]
-ignore = "W504"
-
-# D413 - Missing blank line after last section - makes no sense only adds empty lines in
-# docstrings
-# D416 - Section name should end with a colon - only applicable to RST type docstrings,
-# we are using numpy style
-# D203 - 1 blank line required before class docstring - only adds unnecessary empty space
-# D107 - Missing docstring in __init__ - Nupmy style documents __init__ parameters in
-# class docstring
-# D213 - Multi-line docstring summary should start at the second line - unnecessary waste
-# of space, start on the first line
-[tool.pydocstyle]
-ignore = "D413, D416, D203, D107, D213"
-
 [tool.isort]
 profile = "black"
 force_grid_wrap = 1
+src_paths = ["src/python", "."]
 
 [tool.ruff]
+src = ["src/python", "."]
 extend-exclude = [
-    "source/3rdparty/**",
+    "src/cpp/third_party/**",
 ]
 
 [tool.ruff.format]
@@ -462,20 +237,19 @@ select = [
 ignore = [
     "ANN401", # Allow Any due to too many violations
     "E501", # line too long
-    "F722", # syntax error in type annotation for jaxtyping
     "F841", # local variable is assigned to but never used
     "RUF059", # unused-unpacked-variable
     "E741", # ambiguous variable name
     "E402", # module level import not at top of file
-    "D100", # TODO: missing docstring in public module
-    "D101", # TODO: missing docstring in public class
-    "D102", # TODO: missing docstring in public method
-    "D103", # TODO: missing docstring in public function
-    "D104", # TODO: missing docstring in public package
-    "D105", # TODO: missing docstring in magic method
+    "D100", # missing docstring in public module
+    "D101", # missing docstring in public class
+    "D102", # missing docstring in public method
+    "D103", # missing docstring in public function
+    "D104", # missing docstring in public package
+    "D105", # missing docstring in magic method
     "D205", # 1 blank line required between summary line and description
-    "D401", # TODO: first line should be in imperative mood
-    "D404", # TODO: first word of the docstring should not be This
+    "D401", # first line should be in imperative mood
+    "D404", # first word of the docstring should not be This
 ]
 
 [tool.ruff.lint.pydocstyle]
@@ -483,15 +257,8 @@ convention = "numpy"
 
 [tool.ruff.lint.flake8-tidy-imports]
 banned-module-level-imports = [
-    "deepmd.tf",
-    "deepmd.pt",
-    "deepmd.pt_expt",
-    "deepmd.pd",
-    "deepmd.jax",
-    "tensorflow",
+    "deepmd.dpmodel.composition.evaluation.selection",
     "torch",
-    "jax",
-    "paddle",
 ]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
@@ -501,75 +268,71 @@ banned-module-level-imports = [
 runtime-evaluated-base-classes = ["torch.nn.Module"]
 
 [tool.ruff.lint.extend-per-file-ignores]
-# Also ignore `E402` in all `__init__.py` files.
-"source/3rdparty/**" = ["ALL"]
-"backend/**" = ["ANN"]
-"deepmd/_vendors/**" = ["ALL"]
-"deepmd/tf/**" = ["TID253"]
-"deepmd/tf2/**" = ["TID253"]
-"deepmd/nvalchemi/**" = ["TID253"]
-"deepmd/pt/**" = ["TID253", "B905"]
-"deepmd/pt_expt/**" = ["TID253", "B905"]
-"deepmd/jax/**" = ["TID253"]
-"deepmd/pd/**" = ["TID253", "B905"]
-"source/**" = ["ANN"]
-"source/tests/tf/**" = ["TID253", "ANN"]
-"source/tests/pt/**" = ["TID253", "ANN"]
-"source/tests/pt_expt/**" = ["TID253", "ANN"]
-"source/tests/jax/**" = ["TID253", "ANN"]
-"source/tests/pd/**" = ["TID253", "ANN"]
-"source/tests/universal/pt/**" = ["TID253", "ANN"]
-"source/tests/universal/pd/**" = ["TID253", "ANN"]
-"source/tests/**" = ["ANN"]
-"source/jax2tf_tests/**" = ["TID253", "ANN"]
-"source/ipi/tests/**" = ["TID253", "ANN"]
-"source/lmp/tests/**" = ["TID253", "ANN"]
-"**/tests/**/test_*.py" = ["ANN"]
-"**/tests/**/*_test.py" = ["ANN"]
+"src/python/deepmd/{dpmodel/assembly/build,dpmodel/assembly/tasks,dpmodel/composition/evaluation/selection}.py" = ["TID253"]
+"src/python/deepmd/dpmodel/{nn,descriptor,fitting,composition,long_range}/**" = ["TID253"]
+"src/python/deepmd/{dpmodel/neighbor/environment/contact_clamp,dpmodel/neighbor/local/exclusions,dpmodel/neighbor/environment/cutoff}.py" = ["TID253"]
+"src/python/deepmd/integrations/nvalchemi/**" = ["TID253"]
+"src/python/deepmd/execution/**" = ["TID253", "B905"]
+"src/python/deepmd/train/**" = ["TID253", "B905"]
+# Tests import the implementations they exercise directly.
+"tests/**" = ["ANN", "TID253"]
 "**/*.ipynb" = ["T20"]  # printing in a nb file is expected
-# Example / demo scripts are run directly: top-level imports and prints are fine.
+# Standalone examples and kernel tools import the runtime and print results.
+"tools/kernels/*.py" = ["T20", "TID253"]
 "examples/**/*.py" = ["T20", "TID253"]
 
-[tool.pytest.ini_options]
-markers = "run"
-timeout = 1800
+[tool.coverage.paths]
+deepmd = ["src/python/deepmd", "*/site-packages/deepmd"]
+dpa_adapt = ["src/python/dpa_adapt", "*/site-packages/dpa_adapt"]
 
-[tool.coverage.run]
-plugins = ["source.3rdparty.coverage_plugins.jit_plugin"]
+[tool.pytest.ini_options]
+testpaths = ["tests/python", "tests/integration"]
+markers = [
+    "shard_group(name): schedule this case independently or with the named group in its file",
+    "cpu_ci: cover this device-independent case in CPU CI only",
+    "cuda_ci: requires the CUDA test environment",
+    "cuda_default_ci: checks the default CUDA build without development-only shapes",
+    "windows_ci: requires Windows filesystem semantics",
+    "native_cpu_ci: requires the CPU extension build",
+    "native_ci: requires native operators on CPU or CUDA",
+    "kokkos: requires a Kokkos-enabled LAMMPS build",
+    "mpi: requires multiple MPI ranks",
+    "mpi_cpu: run this MPI case on CPU",
+    "mpi_cuda: run this MPI case on one CUDA device per local rank",
+]
+timeout = 1800
 
 [tool.pylint.'MESSAGES CONTROL']
 load-plugins = "deepmd_checker"
 disable = "all"
 enable = "E8001,E8002"
 
-[tool.flake8]
-select = [
-    "TOR0",
-    "TOR1",
-    "TOR2",
-]
-
 [tool.uv]
-conflicts = [
-    [{ extra = "cu12" }, { extra = "cu13" }],
-]
 cache-keys = [
     { file = "pyproject.toml" },
-    { file = "backend/**/*.py" },
+    { file = "VERSION" },
+    { file = "README.md" },
+    { file = "LICENSE" },
+    { file = "tools/build/*.py" },
+    { file = "tools/release/targets.toml" },
+    { file = "CMakeLists.txt" },
+    { file = "cmake/**/*" },
+    { file = "src/cpp/**/*" },
+    { file = "src/integrations/**/*" },
+    { file = "src/python/**/*.py" },
+    { file = "src/python/**/*.npz" },
+    { file = "src/python/**/*.json" },
+    { file = "CITATIONS.bib" },
+    { file = "skills/**/*" },
+    { file = "examples/quickstart/*" },
+    { file = "examples/datasets/water/tiny/**/*" },
+    { file = "examples/deployment/*/*" },
     { env = "CMAKE_ARGS" },
-    { env = "DP_VARIANT" },
-    { env = "DP_ENABLE_TENSORFLOW" },
-    { env = "DP_ENABLE_PYTORCH" },
-    { env = "DP_ENABLE_IPI" },
-    { env = "DP_ENABLE_NATIVE_OPTIMIZATION" },
-    { env = "DP_BUILD_TESTING" },
-    { env = "DP_LAMMPS_VERSION" },
-    { env = "DP_ENABLE_LAMMPS_KOKKOS" },
-    { env = "CIBUILDWHEEL" },
-    { env = "CUDA_VERSION" },
+    { env = "SKBUILD_CMAKE_ARGS" },
+    { env = "SKBUILD_CMAKE_DEFINE" },
     { env = "CUDAToolkit_ROOT" },
-    { env = "TENSORFLOW_VERSION" },
-    { env = "PYTORCH_VERSION" },
-    { env = "TENSORFLOW_ROOT" },
-    { env = "PYTORCH_ROOT" },
+    { env = "CUDA_HOME" },
+    { env = "CUDACXX" },
+    { env = "CUDAHOSTCXX" },
+    { env = "CUDAARCHS" },
 ]

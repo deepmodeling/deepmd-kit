@@ -1,0 +1,1130 @@
+{
+  "model": {
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "atom_exclude_types": [
+      1
+    ],
+    "pair_exclude_types": [],
+    "rcond": null,
+    "preset_out_bias": null,
+    "@variables": {
+      "out_bias": {
+        "@class": "np.ndarray",
+        "@is_variable": true,
+        "@version": 1,
+        "dtype": "float64",
+        "shape": [
+          1,
+          2,
+          9
+        ],
+        "value": [
+          [
+            [
+              0.5,
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              0.0,
+              0.0,
+              0.0,
+              1.5
+            ],
+            [
+              0.125,
+              0.0,
+              0.0,
+              0.0,
+              0.25,
+              0.0,
+              0.0,
+              0.0,
+              0.375
+            ]
+          ]
+        ]
+      },
+      "out_std": {
+        "@class": "np.ndarray",
+        "@is_variable": true,
+        "@version": 1,
+        "dtype": "float64",
+        "shape": [
+          1,
+          2,
+          9
+        ],
+        "value": [
+          [
+            [
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            [
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ]
+          ]
+        ]
+      }
+    },
+    "@class": "Model",
+    "@version": 2,
+    "type": "standard",
+    "descriptor": {
+      "@class": "Descriptor",
+      "type": "se_e2_a",
+      "@version": 2,
+      "rcut": 4.0,
+      "rcut_smth": 3.8,
+      "sel": [
+        2,
+        4
+      ],
+      "neuron": [
+        2,
+        4
+      ],
+      "axis_neuron": 2,
+      "resnet_dt": false,
+      "set_davg_zero": false,
+      "activation_function": "tanh",
+      "precision": "float64",
+      "embeddings": {
+        "@class": "NetworkCollection",
+        "@version": 1,
+        "ndim": 1,
+        "ntypes": 2,
+        "network_type": "embedding_network",
+        "networks": [
+          {
+            "@class": "EmbeddingNetwork",
+            "@version": 2,
+            "in_dim": 1,
+            "neuron": [
+              2,
+              4
+            ],
+            "activation_function": "tanh",
+            "resnet_dt": false,
+            "bias": true,
+            "precision": "float64",
+            "layers": [
+              {
+                "@class": "Layer",
+                "@version": 2,
+                "bias": true,
+                "use_timestep": false,
+                "activation_function": "tanh",
+                "resnet": true,
+                "precision": "float64",
+                "trainable": true,
+                "@variables": {
+                  "w": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      1,
+                      2
+                    ],
+                    "value": [
+                      [
+                        0.10849982409855354,
+                        0.5620171976105717
+                      ]
+                    ]
+                  },
+                  "b": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      2
+                    ],
+                    "value": [
+                      0.9959022087121636,
+                      -0.6832592469774791
+                    ]
+                  },
+                  "idt": null
+                }
+              },
+              {
+                "@class": "Layer",
+                "@version": 2,
+                "bias": true,
+                "use_timestep": false,
+                "activation_function": "tanh",
+                "resnet": true,
+                "precision": "float64",
+                "trainable": true,
+                "@variables": {
+                  "w": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      2,
+                      4
+                    ],
+                    "value": [
+                      [
+                        0.11283447696770994,
+                        0.13755714547261985,
+                        -0.552376861262985,
+                        0.18887706671494262
+                      ],
+                      [
+                        -0.5577720452728205,
+                        0.1119224718280427,
+                        -0.28441017181606953,
+                        -0.3990698604237591
+                      ]
+                    ]
+                  },
+                  "b": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      4
+                    ],
+                    "value": [
+                      0.17819805419169116,
+                      0.9754883782489583,
+                      -0.4630036248089706,
+                      0.12417102942749195
+                    ]
+                  },
+                  "idt": null
+                }
+              }
+            ]
+          },
+          {
+            "@class": "EmbeddingNetwork",
+            "@version": 2,
+            "in_dim": 1,
+            "neuron": [
+              2,
+              4
+            ],
+            "activation_function": "tanh",
+            "resnet_dt": false,
+            "bias": true,
+            "precision": "float64",
+            "layers": [
+              {
+                "@class": "Layer",
+                "@version": 2,
+                "bias": true,
+                "use_timestep": false,
+                "activation_function": "tanh",
+                "resnet": true,
+                "precision": "float64",
+                "trainable": true,
+                "@variables": {
+                  "w": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      1,
+                      2
+                    ],
+                    "value": [
+                      [
+                        -0.20244000577700227,
+                        -0.801079312868952
+                      ]
+                    ]
+                  },
+                  "b": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      2
+                    ],
+                    "value": [
+                      -0.13446683021071548,
+                      0.22591555695334087
+                    ]
+                  },
+                  "idt": null
+                }
+              },
+              {
+                "@class": "Layer",
+                "@version": 2,
+                "bias": true,
+                "use_timestep": false,
+                "activation_function": "tanh",
+                "resnet": true,
+                "precision": "float64",
+                "trainable": true,
+                "@variables": {
+                  "w": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      2,
+                      4
+                    ],
+                    "value": [
+                      [
+                        0.28396774040920986,
+                        0.2639635677822185,
+                        -0.3914042416565019,
+                        -0.2538460763767053
+                      ],
+                      [
+                        -0.21133826979071868,
+                        0.028415059044624467,
+                        0.0699792166012517,
+                        0.22117039852776374
+                      ]
+                    ]
+                  },
+                  "b": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      4
+                    ],
+                    "value": [
+                      -0.2882113776140726,
+                      -1.4723181175692472,
+                      1.913637578438292,
+                      -1.082415987903685
+                    ]
+                  },
+                  "idt": null
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "env_mat": {
+        "rcut": 4.0,
+        "rcut_smth": 3.8,
+        "protection": 0.0,
+        "use_exp_switch": false
+      },
+      "exclude_types": [],
+      "env_protection": 0.0,
+      "@variables": {
+        "davg": {
+          "@class": "np.ndarray",
+          "@is_variable": true,
+          "@version": 1,
+          "dtype": "float64",
+          "shape": [
+            2,
+            6,
+            4
+          ],
+          "value": [
+            [
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ]
+            ],
+            [
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ]
+            ]
+          ]
+        },
+        "dstd": {
+          "@class": "np.ndarray",
+          "@is_variable": true,
+          "@version": 1,
+          "dtype": "float64",
+          "shape": [
+            2,
+            6,
+            4
+          ],
+          "value": [
+            [
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ]
+            ],
+            [
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ],
+              [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+              ]
+            ]
+          ]
+        }
+      },
+      "type_map": [
+        "O",
+        "H"
+      ],
+      "trainable": true,
+      "type_one_side": true,
+      "spin": null
+    },
+    "fitting": {
+      "@class": "Fitting",
+      "@version": 6,
+      "var_name": "polar",
+      "ntypes": 2,
+      "dim_descrpt": 8,
+      "neuron": [
+        3
+      ],
+      "resnet_dt": false,
+      "numb_fparam": 0,
+      "numb_aparam": 0,
+      "dim_case_embd": 0,
+      "default_fparam": null,
+      "activation_function": "tanh",
+      "precision": "float64",
+      "mixed_types": false,
+      "nets": {
+        "@class": "NetworkCollection",
+        "@version": 1,
+        "ndim": 1,
+        "ntypes": 2,
+        "network_type": "fitting_network",
+        "networks": [
+          {
+            "@class": "FittingNetwork",
+            "@version": 1,
+            "in_dim": 8,
+            "out_dim": 16,
+            "neuron": [
+              3
+            ],
+            "activation_function": "tanh",
+            "resnet_dt": false,
+            "precision": "float64",
+            "bias_out": true,
+            "layers": [
+              {
+                "@class": "Layer",
+                "@version": 2,
+                "bias": true,
+                "use_timestep": false,
+                "activation_function": "tanh",
+                "resnet": true,
+                "precision": "float64",
+                "trainable": true,
+                "@variables": {
+                  "w": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      8,
+                      3
+                    ],
+                    "value": [
+                      [
+                        0.13729157529603533,
+                        0.2933543589462806,
+                        -0.5039122693589476
+                      ],
+                      [
+                        -0.24826076385892684,
+                        -0.6426876488310682,
+                        0.2858126905117174
+                      ],
+                      [
+                        0.4735672650978622,
+                        -0.06407180459211781,
+                        -0.4409535824722698
+                      ],
+                      [
+                        -0.26988934738108367,
+                        -0.3595363429078397,
+                        -0.015391705697710568
+                      ],
+                      [
+                        0.6890829041281867,
+                        -0.11279694315056402,
+                        -0.5206927545640473
+                      ],
+                      [
+                        -0.1155564060085862,
+                        0.4076302886118933,
+                        -0.13487395544310934
+                      ],
+                      [
+                        0.27933990544619114,
+                        -0.11917221298791811,
+                        -0.24891065100711965
+                      ],
+                      [
+                        -0.03918199224531241,
+                        -0.21197347696561897,
+                        0.1361702860211595
+                      ]
+                    ]
+                  },
+                  "b": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      3
+                    ],
+                    "value": [
+                      -0.5312206544764334,
+                      1.3299926713660404,
+                      -0.8986744898976687
+                    ]
+                  },
+                  "idt": null
+                }
+              },
+              {
+                "@class": "Layer",
+                "@version": 2,
+                "bias": true,
+                "use_timestep": false,
+                "activation_function": "none",
+                "resnet": false,
+                "precision": "float64",
+                "trainable": true,
+                "@variables": {
+                  "w": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      3,
+                      16
+                    ],
+                    "value": [
+                      [
+                        0.022700380686258296,
+                        -0.07638818936620323,
+                        -0.2413991708878765,
+                        0.2546767050726481,
+                        -0.06500302216880033,
+                        -0.23507959685431934,
+                        0.2122666570646288,
+                        0.22063939650956102,
+                        0.12426598955705426,
+                        0.0645035987411479,
+                        0.06473984639851985,
+                        0.2067829018065203,
+                        0.24960558728473337,
+                        -0.21665299016981887,
+                        -0.25668745550792366,
+                        -0.16478411290255304
+                      ],
+                      [
+                        0.13239151603516733,
+                        0.3879545807202042,
+                        0.18136388679404436,
+                        -0.0802232548939641,
+                        0.017074279093837883,
+                        -0.0043526093972568475,
+                        -0.2619803169570081,
+                        0.10357475625958168,
+                        0.0884531794372806,
+                        -0.056035155994361985,
+                        0.25272453782301396,
+                        0.009371549921743723,
+                        0.15368635687255502,
+                        0.08006055045026121,
+                        0.19875841022057314,
+                        -0.04894033588312041
+                      ],
+                      [
+                        -0.3961186110517369,
+                        0.8553395210581756,
+                        0.2453783039618113,
+                        0.08764527662044096,
+                        -0.11846148151410338,
+                        -0.009120565164423762,
+                        -0.07659696977248848,
+                        0.0028998493399844155,
+                        -0.19969534243501585,
+                        0.11107292241779947,
+                        -0.26631582236778495,
+                        -0.17146239843614974,
+                        0.26485463562527595,
+                        0.05149919268780153,
+                        -0.05400809869107236,
+                        0.38357125759693295
+                      ]
+                    ]
+                  },
+                  "b": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      16
+                    ],
+                    "value": [
+                      0.3471372206853913,
+                      0.45550650733967296,
+                      -0.8761095640029681,
+                      -1.4542680001281594,
+                      0.7564534809887147,
+                      -0.43000784998006886,
+                      0.2168164131337164,
+                      -0.4649620768384266,
+                      1.5477923775486133,
+                      0.7173681993076161,
+                      -0.8444094676551844,
+                      -0.03707146108559273,
+                      -0.6134090295409312,
+                      2.1671281047959985,
+                      -0.13280989304593108,
+                      0.6015864067622712
+                    ]
+                  },
+                  "idt": null
+                }
+              }
+            ]
+          },
+          {
+            "@class": "FittingNetwork",
+            "@version": 1,
+            "in_dim": 8,
+            "out_dim": 16,
+            "neuron": [
+              3
+            ],
+            "activation_function": "tanh",
+            "resnet_dt": false,
+            "precision": "float64",
+            "bias_out": true,
+            "layers": [
+              {
+                "@class": "Layer",
+                "@version": 2,
+                "bias": true,
+                "use_timestep": false,
+                "activation_function": "tanh",
+                "resnet": true,
+                "precision": "float64",
+                "trainable": true,
+                "@variables": {
+                  "w": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      8,
+                      3
+                    ],
+                    "value": [
+                      [
+                        -0.3654520772013002,
+                        0.2557060190316548,
+                        0.25640348190500906
+                      ],
+                      [
+                        -0.04721255327941852,
+                        -0.05204369836033686,
+                        -0.09335505958020998
+                      ],
+                      [
+                        -0.3981991526709523,
+                        -0.1261991977162046,
+                        -0.02181489902964842
+                      ],
+                      [
+                        0.3830337378258078,
+                        0.007188014391709532,
+                        0.2083173845588467
+                      ],
+                      [
+                        0.13288551379974003,
+                        -0.01901896086834222,
+                        0.2374002943624139
+                      ],
+                      [
+                        -0.33355124551544346,
+                        0.05619755871559443,
+                        -0.17408868908987743
+                      ],
+                      [
+                        0.4278074254487512,
+                        -0.10764544781784824,
+                        -0.0846722920437101
+                      ],
+                      [
+                        0.7615835432649274,
+                        0.14297563551840278,
+                        0.01658236935402553
+                      ]
+                    ]
+                  },
+                  "b": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      3
+                    ],
+                    "value": [
+                      -0.2591725168259498,
+                      -0.003689287519668177,
+                      0.6895599162446023
+                    ]
+                  },
+                  "idt": null
+                }
+              },
+              {
+                "@class": "Layer",
+                "@version": 2,
+                "bias": true,
+                "use_timestep": false,
+                "activation_function": "none",
+                "resnet": false,
+                "precision": "float64",
+                "trainable": true,
+                "@variables": {
+                  "w": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      3,
+                      16
+                    ],
+                    "value": [
+                      [
+                        -0.022204439863794435,
+                        -0.09833129766437865,
+                        0.26722588942713543,
+                        0.222046199904245,
+                        -0.22703838754375386,
+                        -0.11853631269348067,
+                        0.15358486860792678,
+                        -0.05109841093573622,
+                        -0.11343063335173867,
+                        -0.19441881248990733,
+                        -0.15115170101005673,
+                        -0.13936413537071138,
+                        -0.13050250398782184,
+                        -0.017564000322877263,
+                        -0.007893614116563816,
+                        0.11992776581262272
+                      ],
+                      [
+                        -0.02949041978206152,
+                        0.44758731555806,
+                        0.07043891613862853,
+                        -0.28500772120747647,
+                        0.010438968975464709,
+                        -0.09707817142232933,
+                        0.5744606116789673,
+                        0.004227072336894464,
+                        -0.06743501636842768,
+                        0.13635682099152002,
+                        -0.035416230896522564,
+                        -0.2900880096348486,
+                        -0.2709424352199493,
+                        0.2655927652467433,
+                        0.0017658803432414347,
+                        -0.4384717590761452
+                      ],
+                      [
+                        -0.24001223689893927,
+                        -0.24665086756836047,
+                        0.34818138609086224,
+                        0.009465455860251337,
+                        -0.1527582475418967,
+                        0.10671676613415212,
+                        -0.5558269401295013,
+                        -0.16827288881460806,
+                        -0.19693222361874946,
+                        -0.18252651254246088,
+                        -0.1317102735733298,
+                        -0.38029920261438155,
+                        -0.13440756788951974,
+                        0.030612410847837324,
+                        -0.035686294132159506,
+                        0.18976530654209592
+                      ]
+                    ]
+                  },
+                  "b": {
+                    "@class": "np.ndarray",
+                    "@is_variable": true,
+                    "@version": 1,
+                    "dtype": "float64",
+                    "shape": [
+                      16
+                    ],
+                    "value": [
+                      -0.002107325020819728,
+                      -0.09791065384130618,
+                      -0.08371560497499832,
+                      -0.29665440539541443,
+                      -0.11522572079370955,
+                      -0.5460138853833243,
+                      1.2534209667254288,
+                      0.7240378519901618,
+                      0.5022228577141942,
+                      1.6499373724252595,
+                      -0.3628846735220159,
+                      0.3986987458921398,
+                      1.1104814312556621,
+                      0.7800682452897079,
+                      -1.2095681579330415,
+                      0.7497566843917515
+                    ]
+                  },
+                  "idt": null
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "rcond": null,
+      "exclude_types": [
+        1
+      ],
+      "vacuum_ref": false,
+      "@variables": {
+        "bias_atom_e": {
+          "@class": "np.ndarray",
+          "@is_variable": true,
+          "@version": 1,
+          "dtype": "float64",
+          "shape": [
+            2,
+            16
+          ],
+          "value": [
+            [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          ]
+        },
+        "case_embd": null,
+        "fparam_avg": null,
+        "fparam_inv_std": null,
+        "aparam_avg": null,
+        "aparam_inv_std": null,
+        "scale": {
+          "@class": "np.ndarray",
+          "@is_variable": true,
+          "@version": 1,
+          "dtype": "float64",
+          "shape": [
+            2,
+            1
+          ],
+          "value": [
+            [
+              1.5
+            ],
+            [
+              0.5
+            ]
+          ]
+        },
+        "constant_matrix": {
+          "@class": "np.ndarray",
+          "@is_variable": true,
+          "@version": 1,
+          "dtype": "float64",
+          "shape": [
+            2
+          ],
+          "value": [
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "type_map": [
+        "O",
+        "H"
+      ],
+      "tot_ener_zero": false,
+      "trainable": [
+        true,
+        true
+      ],
+      "layer_name": null,
+      "use_aparam_as_mask": false,
+      "spin": null,
+      "type": "polar",
+      "embedding_width": 4,
+      "fit_diag": false,
+      "shift_diag": true
+    }
+  },
+  "model_def_script": {
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "atom_exclude_types": [
+      1
+    ],
+    "descriptor": {
+      "type": "se_e2_a",
+      "sel": [
+        2,
+        4
+      ],
+      "rcut_smth": 3.8,
+      "rcut": 4.0,
+      "neuron": [
+        2,
+        4
+      ],
+      "resnet_dt": false,
+      "axis_neuron": 2,
+      "type_one_side": true,
+      "precision": "float64",
+      "seed": 1,
+      "activation_function": "tanh",
+      "trainable": true,
+      "exclude_types": [],
+      "env_protection": 0.0,
+      "set_davg_zero": false
+    },
+    "fitting_net": {
+      "type": "polar",
+      "neuron": [
+        3
+      ],
+      "resnet_dt": false,
+      "precision": "float64",
+      "seed": 1,
+      "numb_fparam": 0,
+      "numb_aparam": 0,
+      "dim_case_embd": 0,
+      "activation_function": "tanh",
+      "fit_diag": false,
+      "shift_diag": true,
+      "scale": [
+        1.5,
+        0.5
+      ]
+    },
+    "data_stat_nbatch": 10,
+    "data_stat_protect": 0.01,
+    "data_bias_nsample": 10,
+    "pair_exclude_types": [],
+    "preset_out_bias": null,
+    "srtab_add_bias": true,
+    "type": "standard",
+    "model_branch_alias": [],
+    "info": {}
+  },
+  "bounded_neighbors": true
+}

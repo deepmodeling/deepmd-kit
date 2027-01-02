@@ -1,0 +1,85 @@
+{
+  "model": {
+    "type": "linear_ener",
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "weights": "sum",
+    "models": [
+      {
+        "descriptor": {
+          "type": "se_atten_v2",
+          "rcut": 4.0,
+          "rcut_smth": 3.5,
+          "sel": 48,
+          "neuron": [
+            8,
+            16
+          ],
+          "axis_neuron": 4,
+          "attn_layer": 0,
+          "set_davg_zero": true,
+          "seed": 1
+        },
+        "fitting_net": {
+          "neuron": [
+            16,
+            16
+          ],
+          "seed": 2
+        }
+      },
+      {
+        "descriptor": {
+          "type": "se_atten_v2",
+          "rcut": 6.0,
+          "rcut_smth": 5.5,
+          "sel": 120,
+          "axis_neuron": 4,
+          "neuron": [
+            8,
+            16
+          ],
+          "attn_layer": 0,
+          "set_davg_zero": true,
+          "seed": 3
+        },
+        "fitting_net": {
+          "neuron": [
+            16,
+            16
+          ],
+          "seed": 4
+        }
+      }
+    ]
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "ener",
+    "start_pref_e": 1,
+    "limit_pref_e": 1,
+    "start_pref_f": 1,
+    "limit_pref_f": 1
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/water/tiny"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_file": "linear.out",
+    "disp_freq": 1,
+    "save_ckpt": "linear/model.ckpt",
+    "save_freq": 2,
+    "seed": 3
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "model": {
+    "type_map": [
+      "H",
+      "C",
+      "N",
+      "O"
+    ],
+    "descriptor": {
+      "type": "unimol",
+      "encoder_layers": 2,
+      "encoder_embed_dim": 64,
+      "encoder_ffn_embed_dim": 128,
+      "encoder_attention_heads": 8,
+      "max_atoms": 24,
+      "virtual_token_position": "centroid",
+      "seed": 4
+    },
+    "fitting_net": {
+      "type": "property",
+      "property_name": "band_prop",
+      "task_dim": 3,
+      "intensive": true,
+      "seed": 2
+    },
+    "finetune_head": "RANDOM"
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "property"
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/qm9/bands/train/0"
+      ],
+      "batch_size": 1
+    },
+    "validation_data": {
+      "systems": [
+        "datasets/qm9/bands/validation"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 2,
+    "seed": 3,
+    "disp_file": "unimol_property.out",
+    "save_ckpt": "unimol_property/model.ckpt"
+  }
+}

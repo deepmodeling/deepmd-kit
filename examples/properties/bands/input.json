@@ -1,0 +1,52 @@
+{
+  "model": {
+    "preset": "dpa4.5-nano-v20261111",
+    "type_map": [
+      "H",
+      "C",
+      "N",
+      "O"
+    ],
+    "descriptor": {
+      "seed": 1
+    },
+    "fitting_net": {
+      "type": "property",
+      "property_name": "band_prop",
+      "task_dim": 3,
+      "intensive": true,
+      "seed": 2,
+      "precision": "float32"
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "property"
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/qm9/bands/train/0",
+        "datasets/qm9/bands/train/1"
+      ],
+      "batch_size": 1
+    },
+    "validation_data": {
+      "systems": [
+        "datasets/qm9/bands/validation"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 2,
+    "seed": 3,
+    "disp_file": "bands.out",
+    "save_ckpt": "bands/model.ckpt"
+  }
+}

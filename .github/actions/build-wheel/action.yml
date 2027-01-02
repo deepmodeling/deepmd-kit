@@ -1,0 +1,61 @@
+name: Wheel
+description: Build a checked wheel and publish its target obligations.
+inputs:
+  target:
+    description: Selected wheel
+    required: true
+  plan_artifact:
+    description: Validation plan
+    required: true
+  sdist_artifact:
+    description: Checked source archive for the portable wheel
+    default: ""
+outputs:
+  spec:
+    description: Selected consumers and test suites
+    value: ${{ steps.spec.outputs.value }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+    - uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.plan_artifact }}
+    - name: Read the target obligations
+      shell: bash
+      id: spec
+      run: echo "value=$(jq -ce --arg target "$TARGET" '.targets[$target] | .suites |= keys' plan.json)" >> "$GITHUB_OUTPUT"
+    - uses: actions/download-artifact@v8
+      if: inputs.target == 'portable'
+      with:
+        name: ${{ inputs.sdist_artifact }}
+        path: source
+    - uses: ./.github/actions/setup-cuda
+      if: env.DEVICE == 'cuda'
+      with:
+        target: ${{ inputs.target }}
+    - name: Select the development architecture set
+      shell: bash
+      if: inputs.target == 'cuda-wide'
+      run: echo "CUDAARCHS=$(jq -r '.targets.cu130.build.architectures | join(";")' plan.json)" >> "$GITHUB_ENV"
+    - name: Build from the planned source and verify the final bytes
+      shell: bash
+      env:
+        CI_CHECK_ID: ${{ job.check_run_id }}
+      run: |
+        . tools/build/build_parallel.sh
+        python -m tools.ci.packages.build "$TARGET"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ${{ (inputs.target == 'native-cpu' || inputs.target == 'cuda-wide') && 'build' || 'package' }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+        path: dist
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v7
+      if: inputs.target == 'cu126' || inputs.target == 'cu130'
+      with:
+        name: torch-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+        path: torch-wheel
+        compression-level: 0
+        if-no-files-found: error

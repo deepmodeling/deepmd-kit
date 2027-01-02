@@ -1,0 +1,84 @@
+{
+  "model": {
+    "preset": "dpa4.5-nano-v20261111",
+    "shared_dict": {
+      "type_map": [
+        "O",
+        "H"
+      ],
+      "descriptor": {
+        "moe": {},
+        "seed": 1
+      },
+      "fitting": {
+        "moe": {},
+        "seed": 2
+      }
+    },
+    "model_dict": {
+      "water_1": {
+        "type_map": "type_map",
+        "descriptor": "descriptor",
+        "fitting_net": "fitting"
+      },
+      "water_2": {
+        "type_map": "type_map",
+        "descriptor": "descriptor",
+        "fitting_net": "fitting"
+      }
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss_dict": {
+    "water_1": {
+      "type": "ener",
+      "start_pref_e": 1,
+      "limit_pref_e": 1,
+      "start_pref_f": 1,
+      "limit_pref_f": 1
+    },
+    "water_2": {
+      "type": "ener",
+      "start_pref_e": 1,
+      "limit_pref_e": 1,
+      "start_pref_f": 1,
+      "limit_pref_f": 1
+    }
+  },
+  "training": {
+    "model_prob": {
+      "water_1": 0.5,
+      "water_2": 0.5
+    },
+    "data_dict": {
+      "water_1": {
+        "training_data": {
+          "systems": [
+            "datasets/water/train/0",
+            "datasets/water/train/1"
+          ],
+          "batch_size": 1
+        }
+      },
+      "water_2": {
+        "training_data": {
+          "systems": [
+            "datasets/water/train/2"
+          ],
+          "batch_size": 1
+        }
+      }
+    },
+    "numb_steps": 4,
+    "disp_file": "experts.out",
+    "disp_freq": 1,
+    "save_ckpt": "experts/model.ckpt",
+    "save_freq": 4,
+    "seed": 42
+  }
+}

@@ -1,12 +1,15 @@
-Inference
-=========
+Predict with a trained model
+============================
 
-Note that the model for inference is required to be compatible with the DeePMD-kit package. See `Model compatibility <../troubleshooting/model-compatability.html>`_ for details.
+Use a training checkpoint directly in Python. For a native application,
+:doc:`freeze the selected task <../freeze/freeze>` to a ``.pt2`` package for the
+target device. Check the element order and boundary conditions before
+comparing predictions across programs.
+
+See :doc:`Python prediction </skills/deepmd-predict/references/model-artifacts>`
+and :doc:`feature extraction </skills/deepmd-predict/references/features>`.
 
 .. toctree::
    :maxdepth: 1
 
-   python
-   embedding
    cxx
-   nodejs

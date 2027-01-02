@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.25)
+project(deepmd_mpi_consumer LANGUAGES CXX)
+find_package(DeePMD CONFIG REQUIRED)
+find_package(MPI REQUIRED COMPONENTS CXX)
+add_executable(deepmd_mpi_consumer check.cpp)
+target_compile_features(deepmd_mpi_consumer PRIVATE cxx_std_17)
+target_link_libraries(deepmd_mpi_consumer PRIVATE DeePMD::c MPI::MPI_CXX)

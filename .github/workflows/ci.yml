@@ -1,0 +1,288 @@
+name: CI
+
+on:
+  push:
+    branches-ignore:
+      - "gh-readonly-queue/**"
+      - "copilot/**"
+      - "dependabot/**"
+      - "pre-commit-ci-update-config"
+  workflow_call:
+    outputs:
+      approval:
+        description: Qualified distributions and file digests for this release
+        value: ${{ jobs.verify.outputs.approval }}
+  pull_request:
+  merge_group:
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}-${{ github.event.action == 'labeled' && 'cuda' || 'changes' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    outputs:
+      checks: ${{ steps.select.outputs.checks }}
+      digest: ${{ steps.select.outputs.digest }}
+      release: ${{ steps.select.outputs.release }}
+      timing_scope: ${{ steps.select.outputs.timing_scope }}
+      portable_sdk: ${{ steps.select.outputs.portable_sdk }}
+      plan_artifact: plan-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 64
+          persist-credentials: false
+      - &python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Select consumers and record the source tree
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          REQUEST_LABEL: ${{ github.event.label.name }}
+          CPU_TEST_SLOTS: ${{ vars.CPU_TEST_SLOTS }}
+          GPU_TEST_SLOTS: ${{ vars.GPU_TEST_SLOTS }}
+          NCCL_RUNNERS: ${{ vars.NCCL_RUNNERS }}
+          MPI_GPU_RUNNERS: ${{ vars.MPI_GPU_RUNNERS }}
+          CU126_RUNNER_LABEL: ${{ vars.CU126_RUNNER_LABEL }}
+          CU130_RUNNER_LABEL: ${{ vars.CU130_RUNNER_LABEL }}
+          CUDA_WIDE_RUNNER_LABEL: ${{ vars.CUDA_WIDE_RUNNER_LABEL }}
+        run: python -m tools.ci.scheduling.plan "$BASE" --output plan.json
+      - name: Share one timing snapshot across all scientific workers
+        if: fromJSON(steps.select.outputs.checks).validate_portable
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: history
+          key: ${{ steps.select.outputs.timing_scope }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.select.outputs.timing_scope }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            plan.json
+            history
+          if-no-files-found: error
+
+  build_docs:
+    name: Docs
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).build_docs
+    runs-on: ubuntu-24.04
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - *python
+      - run: sudo apt-get update && sudo apt-get install -y doxygen
+      - run: python -m pip install --group docs -e .
+      - run: python -m sphinx -c doc/sphinx -E -W --keep-going -b html doc build/html
+      - run: python -m sphinx -c doc/sphinx -E -W --keep-going -b linkcheck doc build/links
+
+  build_sdist:
+    name: Source
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).build_sdist
+    runs-on: ubuntu-24.04
+    outputs:
+      sdist_artifact: package-${{ github.run_id }}-${{ github.run_attempt }}-sdist
+    steps:
+      - *checkout
+      - *python
+      - name: Metadata
+        run: |
+          python -X pycache_prefix="$RUNNER_TEMP/bytecode" -m compileall -q src/python tests tools
+          python -m venv "$RUNNER_TEMP/metadata"
+          "$RUNNER_TEMP/metadata/bin/python" -m pip install validate-pyproject
+          "$RUNNER_TEMP/metadata/bin/validate-pyproject" pyproject.toml
+      - run: python -m tools.ci.packages.build sdist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ github.run_id }}-${{ github.run_attempt }}-sdist
+          path: dist
+          if-no-files-found: error
+
+  test_source:
+    name: Linux ARM64
+    needs: [plan, build_sdist]
+    if: fromJSON(needs.plan.outputs.checks).test_source
+    runs-on: ubuntu-24.04-arm
+    env:
+      TARGET: portable
+      DEVICE: cpu
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      DP_INTRA_OP_PARALLELISM_THREADS: "1"
+      DP_INTER_OP_PARALLELISM_THREADS: "1"
+    steps:
+      - *checkout
+      - *python
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.plan.outputs.plan_artifact }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build_sdist.outputs.sdist_artifact }}
+          path: source
+      - run: python -m pip install --no-cache-dir source/*.tar.gz
+      - run: mkdir evidence && python -I tools/ci/packages/verify_runtime.py portable evidence/source.json
+      - run: python tests/integration/packaging/wheel/check_water.py
+      - uses: ./.github/actions/record
+        with:
+          consumer: source-arm64
+
+  test_leaks:
+    name: LeakSanitizer
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).test_leaks
+    runs-on: ubuntu-22.04
+    steps:
+      - *checkout
+      - *python
+      - name: Compile an instrumented CPU runtime
+        env:
+          CFLAGS: -fsanitize=leak
+          CXXFLAGS: -fsanitize=leak
+        run: |
+          . tools/build/build_parallel.sh
+          python -m pip install "cmake>=3.25.2"
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.13,<2.15"
+          torch=$(python -c 'import torch; print(torch.__path__[0])')
+          cmake -S . -B build/native -DTorch_DIR="$torch/share/cmake/Torch" -DDEEPMD_NATIVE=cpu -DBUILD_TESTING=ON
+          cmake --build build/native
+      - run: tools/ci/testing/check_ctest.sh build/native
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: leaks-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/native/reports
+          if-no-files-found: error
+
+  validate_portable:
+    name: Portable
+    needs: [plan, build_sdist]
+    if: fromJSON(needs.plan.outputs.checks).validate_portable
+    uses: ./.github/workflows/target.yml
+    with:
+      target: portable
+      build_sdk: ${{ fromJSON(needs.plan.outputs.portable_sdk) }}
+      plan_artifact: ${{ needs.plan.outputs.plan_artifact }}
+      sdist_artifact: ${{ needs.build_sdist.outputs.sdist_artifact }}
+
+  validate_native_cpu:
+    name: Native CPU
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).validate_native_cpu
+    uses: ./.github/workflows/development.yml
+    with:
+      target: native-cpu
+      plan_artifact: ${{ needs.plan.outputs.plan_artifact }}
+
+  validate_cuda_wide:
+    name: CUDA wide
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).validate_cuda_wide
+    uses: ./.github/workflows/development.yml
+    with:
+      target: cuda-wide
+      plan_artifact: ${{ needs.plan.outputs.plan_artifact }}
+
+  validate_cu126:
+    name: cu126
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).validate_cu126
+    uses: ./.github/workflows/target.yml
+    with:
+      target: cu126
+      plan_artifact: ${{ needs.plan.outputs.plan_artifact }}
+
+  validate_cu130:
+    name: cu130
+    needs: plan
+    if: fromJSON(needs.plan.outputs.checks).validate_cu130
+    uses: ./.github/workflows/target.yml
+    with:
+      target: cu130
+      plan_artifact: ${{ needs.plan.outputs.plan_artifact }}
+
+  verify:
+    name: ${{ (github.event.action == 'labeled' || github.event_name == 'workflow_dispatch') && 'CUDA checks' || 'Verify' }}
+    if: always()
+    needs:
+      [
+        plan,
+        build_docs,
+        build_sdist,
+        test_source,
+        test_leaks,
+        validate_portable,
+        validate_native_cpu,
+        validate_cuda_wide,
+        validate_cu126,
+        validate_cu130,
+      ]
+    runs-on: ubuntu-24.04
+    outputs:
+      approval: ${{ steps.audit.outputs.approval }}
+    steps:
+      - *checkout
+      - *python
+      - uses: actions/download-artifact@v8
+        if: needs.plan.result == 'success'
+        with:
+          name: ${{ needs.plan.outputs.plan_artifact }}
+          path: selection
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: packages
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: build-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: builds
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: evidence-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: evidence
+      - name: Read job and queue timings for this attempt
+        if: needs.plan.result == 'success' && fromJSON(needs.plan.outputs.checks).validate_portable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        continue-on-error: true
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > jobs.tmp
+          mv jobs.tmp jobs.json
+      - name: Reconcile each assignment with completed cases
+        id: audit
+        if: always()
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          PLAN_DIGEST: ${{ needs.plan.outputs.digest }}
+        run: python -m tools.ci.results.gate --plan selection/plan.json
+      - name: Map installed coverage to source files by target
+        if: fromJSON(needs.plan.outputs.checks).validate_portable
+        run: |
+          python -m pip install coverage
+          tools/ci/results/coverage.sh selection/plan.json
+      - uses: actions/upload-artifact@v7
+        if: fromJSON(needs.plan.outputs.checks).validate_portable
+        with:
+          name: analysis-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            coverage
+            history
+            jobs.json
+          if-no-files-found: error
+      - uses: actions/cache/save@v6.1.0
+        if: steps.audit.outputs.timings == 'true' && needs.plan.outputs.release != 'true' && fromJSON(needs.plan.outputs.checks).validate_portable
+        with:
+          path: history
+          key: ${{ needs.plan.outputs.timing_scope }}${{ github.run_id }}-${{ github.run_attempt }}

@@ -1,0 +1,85 @@
+{
+  "model": {
+    "preset": "dpa4c-nano-v20261111",
+    "shared_dict": {
+      "types": [
+        "C",
+        "H",
+        "N",
+        "O"
+      ],
+      "features": {
+        "precision": "float64",
+        "seed": 1
+      }
+    },
+    "model_dict": {
+      "H10C5N2O": {
+        "type_map": "types",
+        "descriptor": "features",
+        "fitting_net": {
+          "precision": "float64",
+          "seed": 2
+        }
+      },
+      "H8C4N2O": {
+        "type_map": "types",
+        "descriptor": "features",
+        "fitting_net": {
+          "precision": "float64",
+          "seed": 2
+        }
+      }
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss_dict": {
+    "H10C5N2O": {
+      "type": "ener",
+      "start_pref_e": 1,
+      "limit_pref_e": 1,
+      "start_pref_f": 1,
+      "limit_pref_f": 1
+    },
+    "H8C4N2O": {
+      "type": "ener",
+      "start_pref_e": 1,
+      "limit_pref_e": 1,
+      "start_pref_f": 1,
+      "limit_pref_f": 1,
+      "start_pref_h": 1,
+      "limit_pref_h": 1
+    }
+  },
+  "training": {
+    "data_dict": {
+      "H10C5N2O": {
+        "training_data": {
+          "systems": [
+            "datasets/hessian-rhf/H10C5N2O"
+          ],
+          "batch_size": 1
+        }
+      },
+      "H8C4N2O": {
+        "training_data": {
+          "systems": [
+            "datasets/hessian-rhf/H8C4N2O"
+          ],
+          "batch_size": 1
+        }
+      }
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 2,
+    "seed": 8,
+    "disp_file": "hessian-multitask.out",
+    "save_ckpt": "hessian-multitask/model.ckpt"
+  }
+}

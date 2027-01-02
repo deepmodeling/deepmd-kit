@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Magnetic element masks, virtual sites and type mappings."""
+
+from collections.abc import (
+    Sequence,
+)
+from dataclasses import (
+    dataclass,
+    field,
+)
+from numbers import (
+    Real,
+)
+
+import numpy as np
+
+from deepmd.dpmodel.definition.names import (
+    DESCRIPTOR_TYPE_ALIASES,
+)
+from deepmd.dpmodel.definition.precision import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
+
+
+def validate_spin_mode(mode: str) -> str:
+    """Validate the internal native interaction mode used in model records."""
+    if mode not in {"exchange", "orbit"}:
+        raise ValueError(f"spin_mode must be exchange or orbit, got {mode!r}.")
+    return mode
+
+
+def virtual_type_map(type_map: list[str]) -> list[str]:
+    """List physical types followed by their DeepSpin partners in the same order."""
+    return type_map + [name + "_spin" for name in type_map]
+
+
+def virtual_neighbor_slots(kind: str, sel: list[int], ntypes: int) -> list[int]:
+    """Expand a real-species SE-A quota to include the corresponding virtual types."""
+    if kind in ("se_e2_a", *DESCRIPTOR_TYPE_ALIASES["se_e2_a"]) and len(sel) == ntypes:
+        return sel * 2
+    return sel
+
+
+@dataclass(frozen=True)
+class SpinSelection:
+    """Configuration-derived spin state that is independent of learned weights."""
+
+    mode: str | None
+    elements: frozenset[str]
+    virtual_scale: tuple[float, ...] | None
+    # Restart compares effective offsets. The model retains the supplied
+    # values for nonmagnetic elements in its portable record.
+    spin: "Spin" = field(compare=False, repr=False)
+
+    def mask(self, type_map: list[str]) -> list[bool]:
+        """Select magnetic elements in a component's own type order."""
+        return [name in self.elements for name in type_map]
+
+
+def _expand_virtual_scale(
+    use_spin: list[bool], virtual_scale: list[float] | float
+) -> np.ndarray:
+    """Expand scalar, per-type or magnetic-only scales in physical type order."""
+    ntypes = len(use_spin)
+    values = virtual_scale if isinstance(virtual_scale, list) else [virtual_scale]
+    if not all(
+        isinstance(value, Real) and not isinstance(value, bool) and np.isfinite(value)
+        for value in values
+    ):
+        raise ValueError(f"Expected finite real virtual scales, got {virtual_scale!r}.")
+    if not isinstance(virtual_scale, list):
+        return np.full(ntypes, virtual_scale, dtype=GLOBAL_NP_FLOAT_PRECISION)
+    if len(virtual_scale) == ntypes:
+        return np.asarray(virtual_scale, dtype=GLOBAL_NP_FLOAT_PRECISION)
+    magnetic = sum(use_spin)
+    if len(virtual_scale) != magnetic:
+        raise ValueError(
+            f"Expected {ntypes} physical or {magnetic} magnetic virtual scales, "
+            f"got {len(virtual_scale)}."
+        )
+    expanded = np.zeros(ntypes, dtype=GLOBAL_NP_FLOAT_PRECISION)
+    expanded[use_spin] = virtual_scale
+    return expanded
+
+
+class Spin:
+    """Magnetic types and optional DeepSpin displacement scales.
+
+    Native spin uses only real atom types. DeepSpin assigns virtual type
+    t + ntypes to each real type t and excludes the placeholder sites of
+    nonmagnetic types.
+
+    Parameters
+    ----------
+    use_spin
+        One magnetic activity flag per physical type.
+    virtual_scale
+        Multiply the spin vector by this scale to obtain the virtual-site
+        displacement in Å. Supply a scalar, one value per physical type,
+        or one per magnetic type in type-map order. Model records retain
+        all supplied values, including those on nonmagnetic types.
+    """
+
+    def __init__(
+        self,
+        use_spin: list[bool],
+        virtual_scale: list[float] | float | None = None,
+    ) -> None:
+        self.ntypes_real = len(use_spin)
+        self.ntypes_spin = use_spin.count(True)
+        self.use_spin = np.array(use_spin, dtype=bool)
+        self.spin_mask = self.use_spin.astype(np.int64)
+        if virtual_scale is None:
+            self.virtual_scale = None
+            self.virtual_scale_mask = None
+        else:
+            self.virtual_scale = _expand_virtual_scale(use_spin, virtual_scale)
+            self.virtual_scale_mask = self.virtual_scale * self.use_spin
+
+    def remap(self, source: list[str], target: list[str]) -> "Spin":
+        """Keep magnetic activity and displacement scales attached to elements."""
+        indices = [source.index(name) for name in target]
+        scale = self.virtual_scale
+        return Spin(
+            use_spin=self.use_spin[indices].tolist(),
+            virtual_scale=None if scale is None else scale[indices].tolist(),
+        )
+
+    @staticmethod
+    def _require_virtual_scale(value: np.ndarray | None) -> np.ndarray:
+        if value is None:
+            raise ValueError("DeepSpin requires spin.virtual_scale.")
+        return value
+
+    def get_ntypes_real(self) -> int:
+        """Returns the number of real atom types."""
+        return self.ntypes_real
+
+    def get_ntypes_spin(self) -> int:
+        """Returns the number of atom types which contain spin."""
+        return self.ntypes_spin
+
+    def get_ntypes_real_and_spin(self) -> int:
+        """Count real types and magnetic partners, excluding placeholders."""
+        return self.ntypes_real + self.ntypes_spin
+
+    def get_ntypes_input(self) -> int:
+        """Count DeepSpin input types, including nonmagnetic placeholders."""
+        return 2 * self.ntypes_real
+
+    def get_use_spin(self) -> np.ndarray:
+        """Return the boolean magnetic mask in physical type order."""
+        return self.use_spin
+
+    def get_virtual_scale(self) -> np.ndarray:
+        """Return the displacement scale for each physical type."""
+        return self._require_virtual_scale(self.virtual_scale)
+
+    def _placeholder_types(self) -> list[int]:
+        """Return virtual type IDs paired with nonmagnetic atoms."""
+        return (np.flatnonzero(~self.use_spin) + self.ntypes_real).tolist()
+
+    def get_pair_exclude_types(
+        self, exclude_types: Sequence[Sequence[int]] | None = None
+    ) -> list[list[int]]:
+        """Exclude every pair involving a placeholder, then append user pairs."""
+        pairs = [
+            [site, other]
+            for site in self._placeholder_types()
+            for other in range(self.get_ntypes_input())
+        ]
+        if exclude_types is not None:
+            pairs.extend([first, second] for first, second in exclude_types)
+        return pairs
+
+    def get_atom_exclude_types(
+        self, exclude_types: list[int] | None = None
+    ) -> list[int]:
+        """Omit all virtual sites and any excluded physical types from fitting."""
+        virtual = range(self.ntypes_real, self.get_ntypes_input())
+        return list(dict.fromkeys([*virtual, *(exclude_types or [])]))
+
+    def get_atom_exclude_types_placeholder(
+        self, exclude_types: list[int] | None = None
+    ) -> list[int]:
+        """Exclude placeholders and any additional types from atomic outputs."""
+        return list(dict.fromkeys([*self._placeholder_types(), *(exclude_types or [])]))
+
+    def get_spin_mask(self) -> np.ndarray:
+        """
+        Return the spin mask of shape [ntypes],
+        with spin types being 1, and non-spin types being 0.
+        """
+        return self.spin_mask
+
+    def get_virtual_scale_mask(self) -> np.ndarray:
+        """
+        Return the virtual scale mask of shape [ntypes],
+        with spin types being its virtual scale, and non-spin types being 0.
+        """
+        return self._require_virtual_scale(self.virtual_scale_mask)
+
+    def serialize(
+        self,
+    ) -> dict:
+        return {
+            "use_spin": self.use_spin.tolist(),
+            "virtual_scale": (
+                None if self.virtual_scale is None else self.virtual_scale.tolist()
+            ),
+        }
+
+    @classmethod
+    def deserialize(
+        cls,
+        data: dict,
+    ) -> "Spin":
+        return cls(**data)

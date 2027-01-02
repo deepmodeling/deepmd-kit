@@ -1,15 +1,18 @@
-# Install i-PI
+# Install the i-PI client and server
 
-The i-PI works in a client-server model. The i-PI provides the server for integrating the replica positions of atoms, while the DeePMD-kit provides a client named `dp_ipi` that computes the interactions (including energy, forces and virials). The server and client communicate via the Unix domain socket or the Internet socket. Full documentation for i-PI can be found [here](http://ipi-code.org/). The source code and a complete installation guide for i-PI can be found [here](https://github.com/i-pi/i-pi).
-To use i-PI with already existing drivers, install and update using Pip:
-
-```bash
-pip install -U ipi
-```
-
-Test with Pytest:
+The [i-PI server](https://ipi-code.org/) advances the nuclei. The
+DeePMD-kit client `dp_ipi` returns energies, forces and virials over a
+socket. Install the server in its Python environment.
 
 ```bash
-pip install pytest
-pytest --pyargs ipi.tests
+python -m pip install 'ipi>=3.3.0'
+command -v i-pi
 ```
+
+## Build the client
+
+Follow the [client build instructions](/skills/deepmd-install/references/native.md)
+for `dp_ipi`. Keep the matching SDK and LibTorch libraries available at runtime.
+
+To verify communication, follow [Run i-PI](../third-party/ipi.md).
+Start the server first and use the same socket address in both inputs.

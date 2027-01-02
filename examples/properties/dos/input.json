@@ -1,0 +1,44 @@
+{
+  "model": {
+    "preset": "dpa4c-nano-v20261111",
+    "type_map": [
+      "Si"
+    ],
+    "descriptor": {
+      "seed": 1
+    },
+    "fitting_net": {
+      "type": "dos",
+      "numb_dos": 250,
+      "seed": 2,
+      "precision": "float32"
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "dos",
+    "start_pref_dos": 1,
+    "limit_pref_dos": 1,
+    "start_pref_ados": 1,
+    "limit_pref_ados": 1
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/silicon"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 2,
+    "seed": 3,
+    "disp_file": "dos.out",
+    "save_ckpt": "dos/model.ckpt"
+  }
+}

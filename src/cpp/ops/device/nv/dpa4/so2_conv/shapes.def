@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// Spherical-harmonic degree and channels per focus, widest kernels first.
+DPA4_CONV(6, 64)
+DPA4_CONV(5, 64)
+DPA4_CONV(4, 64)
+DPA4_CONV(3, 64)
+DPA4_CONV(2, 64)
+DPA4_CONV(1, 64)
+DPA4_CONV(6, 32)
+DPA4_CONV(5, 32)
+DPA4_CONV(4, 32)
+DPA4_CONV(3, 32)
+DPA4_CONV(2, 32)
+DPA4_CONV(1, 32)

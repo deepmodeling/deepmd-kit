@@ -1,3 +1,17 @@
-Building the documentation requires Python 3.11 or newer because the `docs`
-extra uses MyST-Parser 5.1 and Sphinx 8. Doxygen must also be installed to build
-the HTML documentation.
+Build the documentation
+
+Use a separate environment with Python 3.13 and pip 25.1+. Make sure
+Doxygen is on PATH. Run these commands from the repository root.
+
+    python -m pip install --group docs -e .
+    python -m sphinx -E -W --keep-going -c doc/sphinx -b html doc build/doc/html
+
+Open build/doc/html/index.html. To check external links, run
+
+    python -m sphinx -E -W --keep-going -c doc/sphinx -b linkcheck doc build/doc/links
+
+Sphinx reads commands, training options and Python API documentation from
+the installed package. Doxygen reads the headers in src/cpp/include.
+An editable installation picks up Python edits in a new process. Reinstall
+after changing dependencies, entry points or packaged resources. Run examples
+separately in a training environment to verify the commands and predictions.

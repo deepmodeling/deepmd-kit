@@ -1,66 +1,63 @@
-# Run path-integral MD with i-PI
+# Supply forces to i-PI
 
-> [!NOTE]
-> See [Environment variables](../env.md) for the runtime environment variables.
+[i-PI](https://ipi-code.org/) integrates the nuclei. The
+[`dp_ipi` client](../install/install-ipi.md) supplies energy, forces and
+virial at the positions and cell requested by the server.
 
-The i-PI works in a client-server model. The i-PI provides the server for integrating the replica positions of atoms, while the DeePMD-kit provides a client named `dp_ipi` that computes the interactions (including energy, forces and virials). The server and client communicate via the Unix domain socket or the Internet socket. Installation instructions for i-PI can be found [here](../install/install-ipi.md). The client can be started by
+Follow the [i-PI guide](/skills/deepmd-simulation/references/ipi.md) to
+start the server and client. Choose a periodic CPU entry that accepts positions and cell in `float64`
+and atom types in `int64`. The entry must return energy, forces and virial
+in `float64`. The model weights can use a different precision. For any
+additional condition, the program must declare a default or fixed value
+appropriate for every frame.
 
-```bash
-i-pi input.xml &
-dp_ipi water.json
+## Run two steps with water
+
+Run both commands on the same host from the extracted `water/` directory
+of the {doc}`water example </examples/quickstart/README>` or a copy of `examples/` from
+a source checkout. Keep the [frozen CPU model](../freeze/freeze.md)
+`model.pt2` beside `deployment/`. The example includes these three files.
+
+- {download}`input.xml <../../examples/deployment/ipi/input.xml>` defines a one-bead NVE run with a 0.5 fs time step.
+- {download}`conf.xyz <../../examples/deployment/ipi/conf.xyz>` contains the starting cell, atom names and positions in Å.
+- {download}`water.json <../../examples/deployment/ipi/water.json>` connects the client to this simulation.
+
+Run the [two-terminal example](/examples/deployment/ipi/README.md).
+Compare the first potential energy with the [Python prediction](/skills/deepmd-predict/references/model-artifacts.md#predict-one-periodic-frame)
+for the same 192-atom cell. Use a validated potential for physical sampling.
+
+## Match the client to your simulation
+
+```{literalinclude} ../../examples/deployment/ipi/water.json
+---
+language: json
+---
 ```
 
-It is noted that multiple instances of the client allow for computing, in parallel, the interactions of multiple replicas of the path-integral MD.
+`graph_file` names the model compiled for the client device. `coord_file`
+supplies the real atom count and names in server order. Check the
+selected entry’s slot capacity separately. Keep padding out of the XYZ
+file. Put only the positive
+integer atom count on the first line of the XYZ file and a comment on
+the second line. Each atom record contains the name followed by 3, 6 or 9
+fields. The client maps each name through `atom_type`, whose values are
+zero-based indices into the model's type map. For `["O", "H"]`, oxygen maps to 0 and hydrogen to 1.
+The server sends coordinates on every force request. A difference in atom
+order can silently assign a force to the wrong element.
 
-`water.json` is the parameter file for the client `dp_ipi`, and an example is provided:
+Set `verbose` to `true` to trace requests and energies. It defaults to
+`false`. For Unix sockets, set `use_unix` to `true` and `host` to the XML
+`<address>`. Choose a distinct name for each concurrent simulation. The
+client connects to `/tmp/ipi_deepmd-water` for `host` equal to `deepmd-water`.
+Unix sockets ignore `port` and allow it to be omitted. For TCP, use
+`mode="inet"` in `<ffsocket>`, set `use_unix` to `false` and supply the
+reachable server hostname and matching port as an integer from 1 to 65535.
 
-```json
-{
-  "verbose": false,
-  "use_unix": true,
-  "port": 31415,
-  "host": "localhost",
-  "graph_file": "graph.pb",
-  "coord_file": "conf.xyz",
-  "atom_type": {
-    "OW": 0,
-    "HW1": 1,
-    "HW2": 1
-  }
-}
-```
+The socket protocol uses bohr, Hartree and Hartree/bohr for lengths,
+energies and forces. The client converts to and from Å, eV and eV/Å
+and returns all nine virial components in Hartree. Set output units in
+the XML.
 
-The option **`use_unix`** is set to `true` to activate the Unix domain socket, otherwise, the Internet socket is used.
-
-The option **`port`** should be the same as that in input.xml:
-
-```xml
-<port>31415</port>
-```
-
-The option **`graph_file`** provides the file name of the frozen model. The model can have either double or single float precision interface.
-
-The `dp_ipi` gets the atom names from an [XYZ file](https://en.wikipedia.org/wiki/XYZ_file_format) provided by **`coord_file`** (meanwhile ignores all coordinates in it) and translates the names to atom types by rules provided by **`atom_type`**.
-
-The JSON input configures the model and atom types before the client connects.
-The client therefore answers the first `STATUS` with `READY`. In a normal run,
-i-PI sends `INIT` only after `NEEDINIT`, so it skips initialization here.
-
-If a peer explicitly sends `INIT`, the client reads the replica ID, payload
-length, and payload without changing the model or atom types. The
-initialization payloads are read in chunks with no additional size cap beyond
-the signed 32-bit protocol length limit. Negative payload lengths are rejected
-with an error.
-
-Socket reads assemble each requested protocol field completely, including when
-its bytes arrive in separate packets. Interrupted reads are retried. If the
-server closes the connection before a field is complete, the client rejects the
-incomplete read and exits with an error. Bytes received before EOF have already
-been read from the socket, and verbose mode may have printed earlier complete
-INIT chunks. To request a successful client shutdown, send the standard `EXIT`
-message rather than closing the socket without it.
-
-The socket protocol uses atomic units: bohr for positions and cell vectors,
-Hartree for energy and virial, and Hartree/bohr for forces. The driver converts
-these to the model units internally. Forces are returned in the atom order
-defined by the coordinate file, including when the model groups atoms by type.
+For path-integral sampling, choose the bead count and ensemble in i-PI.
+Start several clients on the same socket to evaluate beads concurrently.
+Use identical models and atom ordering across clients.

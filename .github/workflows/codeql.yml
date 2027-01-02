@@ -15,9 +15,9 @@ concurrency:
   cancel-in-progress: true
 jobs:
   analyze:
-    name: Analyze
-    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-22.04' }}
-    timeout-minutes: ${{ (matrix.language == 'swift' && 120) || 360 }}
+    name: ${{ matrix.language == 'python' && 'Python' || 'C++' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
     permissions:
       actions: read
       contents: read
@@ -26,40 +26,33 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: ["c-cpp", "javascript-typescript", "python"]
+        language: ["c-cpp", "python"]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
-          cache: "pip"
-        if: matrix.language == 'c-cpp'
-      - name: "Setup dependencies"
+          python-version: "3.13"
+      - name: Prepare the CPU compiler and LibTorch
         if: matrix.language == 'c-cpp'
         run: |
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.0-1_all.deb \
-           && sudo dpkg -i cuda-keyring_1.0-1_all.deb \
-           && sudo apt-get update \
-           && sudo apt-get -y install cuda-cudart-dev-12-2 cuda-nvcc-12-2
-          python -m pip install uv
-          uv pip install --system --group pin_tensorflow_cpu --group pin_pytorch_cpu --torch-backend cpu
-        env:
-          DEBIAN_FRONTEND: noninteractive
-      # Initializes the CodeQL tools for scanning.
+          python -m pip install "cmake>=3.25.2"
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.13,<2.15"
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           queries: security-extended,security-and-quality
-      - name: "Run, Build Application using script"
-        run: |
-          source/install/build_cc.sh
-        env:
-          DP_VARIANT: cuda
-          DOWNLOAD_TENSORFLOW: "FALSE"
+      - name: Compile the public API and CPU operators
         if: matrix.language == 'c-cpp'
+        run: |
+          . tools/build/build_parallel.sh
+          torch=$(python -c 'import torch; print(torch.__path__[0])')
+          cmake -S . -B build -DDEEPMD_NATIVE=cpu -DTorch_DIR="$torch/share/cmake/Torch"
+          cmake --build build --target deepmd
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4

@@ -1,93 +1,123 @@
-# System
+# Check a system before training
 
-DeePMD-kit takes a **system** as the data structure. A snapshot of a system is called a **frame**. A system may contain multiple frames with the same atom types and numbers, i.e. the same formula (like `H2O`). To contains data with different formulas, one usually needs to divide data into multiple systems, which may sometimes result in sparse-frame systems.
+Start from one frame whose atom types, simulation cell and reference values
+you know. Compare those values with the files that will enter training.
+A standard system stores the same ordered list of atom types for every frame.
+Use separate systems for different atom counts or a [mixed type](#mixed-type)
+layout for variable compositions.
 
-A system should contain system properties, input frame properties, and labeled frame properties. The system property contains the following property:
+## Atom types and boundaries
 
-| ID       | Property            | Raw file     | Required/Optional | Shape  | Description                                                                                                                                                                                                                                                                                                                                                                                             |
-| -------- | ------------------- | ------------ | ----------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| type     | Atom type indexes   | type.raw     | Required          | Natoms | Integers that start with 0. If both the training parameter {ref}`type_map <model/type_map>` is set and `type_map.raw` is provided, the system atom type should be mapped to `type_map.raw` in `type.raw` and will be mapped to the model atom type when training; otherwise, the system atom type will be always mapped to the model atom type (whether {ref}`type_map <model/type_map>` is set or not) |
-| type_map | Atom type names     | type_map.raw | Optional          | Ntypes | Atom names that map to atom type, which is unnecessary to be contained in the periodic table. Only works when the training parameter {ref}`type_map <model/type_map>` is set                                                                                                                                                                                                                            |
-| nopbc    | Non-periodic system | nopbc        | Optional          | 1      | If True, this system is non-periodic; otherwise it's periodic                                                                                                                                                                                                                                                                                                                                           |
+In a NumPy directory, `type.raw` contains one zero-based integer per atom.
+For example, `0 1 1` with `O H` in `type_map.raw` describes one oxygen followed
+by two hydrogens. Keep this order in coordinates, forces and every other
+atomic array. If the model's `type_map` is `["H", "O"]`, the reader uses the
+names to map those atoms to `1 0 0`. Keep the complete source table in
+`type_map.raw`, including entries unused by this system. The model must
+cover the elements in the selected frames.
 
-The input frame properties contain the following property, the first axis of which is the number of frames:
+When `type_map.raw` is absent, `dp test --train-data` and `dp test --valid-data`
+use the selected data task's element order if declared. Without a source
+or data task table, the integers must already follow the model's order.
 
-| ID        | Property                                            | Raw file   | Unit | Required/Optional    | Shape                  | Description                               |
-| --------- | --------------------------------------------------- | ---------- | ---- | -------------------- | ---------------------- | ----------------------------------------- |
-| coord     | Atomic coordinates                                  | coord.raw  | Å    | Required             | Nframes * Natoms * 3   |                                           |
-| box       | Boxes                                               | box.raw    | Å    | Required if periodic | Nframes * 3 * 3        | in the order `XX XY XZ YX YY YZ ZX ZY ZZ` |
-| fparam    | Extra frame parameters                              | fparam.raw | Any  | Optional             | Nframes * Any          |                                           |
-| aparam    | Extra atomic parameters                             | aparam.raw | Any  | Optional             | Nframes * aparam * Any |                                           |
-| numb_copy | Each frame is copied by the `numb_copy` (int) times | prob.raw   | 1    | Optional             | Nframes                | Integer; Default is 1 for all frames      |
+For a periodic system, store a nonsingular cell in `box.npy` for every
+frame. The three rows give the cell vectors in Å. Use Cartesian coordinates
+in Å, including in a tilted cell. For isolated molecules, put an empty
+`nopbc` file beside `type.raw` and omit `box.npy`. Store periodic and isolated
+frames in separate systems.
 
-The labeled frame properties are listed as follows, all of which will be used for training if and only if the loss function contains such property:
+## Inputs and labels
 
-| ID                    | Property                                                                         | Raw file                  | Unit   | Shape                              | Description                               |
-| --------------------- | -------------------------------------------------------------------------------- | ------------------------- | ------ | ---------------------------------- | ----------------------------------------- |
-| energy                | Frame energies                                                                   | energy.raw                | eV     | Nframes                            |                                           |
-| force                 | Atomic forces                                                                    | force.raw                 | eV/Å   | Nframes * Natoms * 3               |                                           |
-| virial                | Frame virial                                                                     | virial.raw                | eV     | Nframes * 9                        | in the order `XX XY XZ YX YY YZ ZX ZY ZZ` |
-| hessian               | Frame energy Hessian matrices                                                    | hessian.raw               | eV/Å^2 | Nframes * Natoms * 3 * Natoms * 3  | full Hessian matrices                     |
-| atom_ener             | Atomic energies                                                                  | atom_ener.raw             | eV     | Nframes * Natoms                   |                                           |
-| atom_pref             | Weights of atomic forces                                                         | atom_pref.raw             | 1      | Nframes * Natoms                   |                                           |
-| dipole                | Frame dipole                                                                     | dipole.raw                | Any    | Nframes * 3                        |                                           |
-| atomic_dipole         | Atomic dipole                                                                    | atomic_dipole.raw         | Any    | Nframes * Natoms * 3               |                                           |
-| polarizability        | Frame polarizability                                                             | polarizability.raw        | Any    | Nframes * 9                        | in the order `XX XY XZ YX YY YZ ZX ZY ZZ` |
-| atomic_polarizability | Atomic polarizability                                                            | atomic_polarizability.raw | Any    | Nframes * Natoms * 9               | in the order `XX XY XZ YX YY YZ ZX ZY ZZ` |
-| drdq                  | Partial derivative of atomic coordinates with respect to generalized coordinates | drdq.raw                  | 1      | Nframes * Natoms * 3 * Ngen_coords |                                           |
+A NumPy set contains one array for each field. Let `F` be the frame count
+in that set and `N` the atom count per frame. The table gives a common
+on-disk shape with the axes after the frame axis flattened in row-major
+order. Within a Cartesian vector, store x, y, z consecutively. Within a
+matrix, store xx, xy, xz, yx, yy, yz, zx, zy, zz.
 
-In general, we always use the following convention of units:
+| Input             | Shape      | Meaning                                                                     |
+| ----------------- | ---------- | --------------------------------------------------------------------------- |
+| `coord.npy`       | `(F, 3*N)` | Atomic positions in Å, required                                             |
+| `box.npy`         | `(F, 9)`   | Cell vectors in Å, required for periodic frames                             |
+| `fparam.npy`      | `(F, P)`   | `P = numb_fparam` model inputs per frame                                    |
+| `aparam.npy`      | `(F, N*A)` | `A = numb_aparam` inputs per atom, with the parameter index varying fastest |
+| `charge_spin.npy` | `(F, 2)`   | Total charge in elementary charge units, followed by spin multiplicity      |
+| `numb_copy.npy`   | `(F,)`     | Optional nonnegative integer copy count per frame, default 1                |
 
-| Property | Unit   |
-| -------- | ------ |
-| Time     | ps     |
-| Length   | Å      |
-| Energy   | eV     |
-| Force    | eV/Å   |
-| Virial   | eV     |
-| Hessian  | eV/Å^2 |
-| Pressure | Bar    |
+NPY training and full validation apply `numb_copy` before selecting
+frames. With `[2, 0]`, the first frame appears twice and the second is
+omitted. Independent `dp test` visits both stored frames once in their
+original order. Omit `numb_copy` for equal weighting in full validation.
 
-## LMDB datasets
+For [charge and spin conditioning](../model/outputs/spin.md#frame-charge-and-spin-multiplicity),
+check the row for each frame against the electronic state of its labels.
+If `charge_spin.npy` is missing, the [DPA4.5 presets](../model/representations/dpa4.md#frame-state-and-energy-reference)
+use a neutral singlet even for charged or open-shell molecules.
 
-The JAX, PyTorch and PyTorch Exportable training loaders accept DeePMD LMDB datasets in `training_data.systems` and `validation_data.systems`. For JAX, set the model’s `type_map` when using LMDB. Point each entry at the dataset itself, for example `"systems": ["water_training.lmdb"]`. The loader recognizes a `.lmdb` path or a directory containing `data.mdb`. Frames are MessagePack records, with a `__metadata__` record describing the frame count and key format. See the [runnable water example](../../examples/lmdb_downsample_data/README.md) for matching training and validation inputs.
+Keep the units of any extra parameters consistent between training and
+prediction. For example, `examples/training/parameters` uses the electronic temperature
+multiplied by the Boltzmann constant in eV. Each 100-frame set represents
+this quantity with 100 scalars in the frame model or a `(100, 54)` array
+in the atomic model.
+
+| Energy-model label | Shape        | Meaning                                                                                                  |
+| ------------------ | ------------ | -------------------------------------------------------------------------------------------------------- |
+| `energy.npy`       | `(F,)`       | Total energy per frame in eV                                                                             |
+| `force.npy`        | `(F, 3*N)`   | Negative coordinate derivatives in eV/Å                                                                  |
+| `virial.npy`       | `(F, 9)`     | Total virial in eV                                                                                       |
+| `atom_ener.npy`    | `(F, N)`     | Atomic energies in eV                                                                                    |
+| `atom_pref.npy`    | `(F, N)`     | One weight per atom for the weighted force term                                                          |
+| `drdq.npy`         | `(F, 3*N*Q)` | Coordinate derivatives with respect to `Q` generalized coordinates, in Å per generalized coordinate unit |
+| `hessian.npy`      | `(F, 9*N*N)` | Full energy Hessian in eV/Å², with both Cartesian axes in the same atom order                            |
+
+Choose labels to match the [energy loss](../model/outputs/energy.md).
+Keep the frame order identical in every array. A zero label is a measured
+value. For optional labels missing from some frames, group the frames by
+available fields into separate sets and omit the missing arrays, or use
+[LMDB](#lmdb-datasets) with per-frame availability. Check the requirements
+for [Hessian supervision](../model/outputs/hessian.md) and
+[spin models](../model/outputs/spin.md) before omitting their labels.
+
+Other targets have their own units, output axes and selection rules. See
+[dipoles and polarizabilities](../model/outputs/tensor.md),
+[properties](../model/outputs/property.md),
+[density of states](../model/outputs/dos.md),
+[grid densities](../model/outputs/density.md) and
+[electron populations](../model/outputs/population.md).
+
+For an atomic label with two spellings, each set uses `atom_x.npy` first
+and `atomic_x.npy` if the first file is absent. A name declared for
+another quantity keeps its literal meaning. For example, a frame property
+named `atomic_volume` cannot supply the atomic label `atom_volume`.
 
 ## Mixed type
 
-> [!NOTE]
-> Only the [DPA-1](../model/train-se-atten.md) and [DPA-2](../model/dpa2.md) descriptors support this format.
+Use a descriptor that accepts different atom types across frames, such as
+[DPA4.5](../model/representations/dpa4.md), [DPA-1](../model/representations/dpa1.md),
+[DPA-2](../model/representations/dpa2.md) or [DPA-3](../model/representations/dpa3.md). For a system with
+`N` slots per frame, write
+`N` zeros in `type.raw` and list all type names in `type_map.raw`. Put a
+`real_atom_types.npy` array of shape `(F, N)` in every set. Each row gives
+the type indices for the atoms in that frame, in coordinate order.
 
-In the standard data format, only those frames with the same fingerprint (i.e. the number of atoms of different elements) can be put together as a unified system.
-This may lead to sparse frame numbers in those rare systems.
+For example, with names `O H`, the rows `[0, 1, 1]` and `[1, 1, -1]` store
+water and a hydrogen molecule in three slots. The `-1` slot is padding.
+Use zeros in its coordinates and atomic labels. Only real atoms contribute
+to the energy and force errors. A force loss averaged over all real force
+components gives a frame with more atoms proportionally more weight.
 
-An ideal way is to put systems with the same total number of atoms together, which is the way we trained DPA-1 on [OC2M](https://github.com/Open-Catalyst-Project/ocp/blob/main/DATASET.md).
-This system format, which is called `mixed_type`, is proper to put frame-sparse systems together and is slightly different from the standard one.
-Take an example, a `mixed_type` may contain the following files:
+In each training or validation group, NPY systems must
+either all use `real_atom_types.npy` in every set or all omit it.
+To draw four frames in one batch, choosing a system independently for
+each frame, set [the batch size](../train/sampling.md#choose-batches)
+to `"mixed:4"` as in `examples/training/nonperiodic/input.json`. This works
+with either storage layout.
 
-```
-type.raw
-type_map.raw
-set.*/box.npy
-set.*/coord.npy
-set.*/energy.npy
-set.*/force.npy
-set.*/real_atom_types.npy
-```
+## LMDB datasets
 
-This system contains `Nframes` frames with the same atom number `Natoms`, the total number of element types contained in all frames is `Ntypes`. Most files are the same as those in [standard formats](../data/system.md), here we only list the distinct ones:
-
-| ID       | Property                         | File                | Required/Optional | Shape            | Description                                                                                                              |
-| -------- | -------------------------------- | ------------------- | ----------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| /        | Atom type indexes (place holder) | type.raw            | Required          | Natoms           | All zeros to fake the type input                                                                                         |
-| type_map | Atom type names                  | type_map.raw        | Required          | Ntypes           | Atom names that map to atom type contained in all the frames, which is unnecessart to be contained in the periodic table |
-| type     | Atom type indexes of each frame  | real_atom_types.npy | Required          | Nframes * Natoms | Integers that describe atom types in each frame, corresponding to indexes in type_map. `-1` means virtual atoms.         |
-
-With these edited files, one can put together frames with the same `Natoms`, instead of the same formula (like `H2O`).
-
-To put frames with different `Natoms` into the same system, one can pad systems by adding virtual atoms whose type is `-1`. Virtual atoms do not contribute to any fitting property, so the atomic property of virtual atoms (e.g. forces) should be given zero.
-
-:::{note}
-Per-atom loss terms (force, atomic energy, dos, tensor) sum over a batch's real labels and divide by their total count, so a frame counts in proportion to its real atom number. This differs from averaging each frame's own per-label mean only when the frames of one batch pad a *different* number of virtual atoms; where the padding is uniform — including the case of no padding at all — the two are identical. Writing `real_atom_types.npy` with a per-frame varying number of `-1` is therefore the one configuration whose loss values, and hence training trajectory, differ from a per-frame average. This applies to the PyTorch backend; the TensorFlow backend normalizes by the padded width regardless.
-:::
-
-The API to generate or transfer to `mixed_type` format is available on [dpdata](https://github.com/deepmodeling/dpdata) for a more convenient experience.
+Set `training_data.systems` or `validation_data.systems` to the directory
+containing `data.mdb`, for example `datasets/water/lmdb/train.lmdb`.
+Each record carries its own atom types and coordinates, so frames can
+differ in length.
+The example in `examples/training/lmdb` uses two separate databases.
+See [storage formats](storage.md#lmdb) for metadata, arrays and missing
+labels.

@@ -1,35 +1,73 @@
+# Public workflows and the resources that they ship.
 Python:
   - changed-files:
       - any-glob-to-any-file:
-          - deepmd/**/*
-          - source/tests/**/*
+          - src/python/**/*
+          - tests/**/*.py
+          - tools/kernels/**/*.py
 Docs:
   - changed-files:
-      - any-glob-to-any-file: doc/**/*
+      - any-glob-to-any-file:
+          - "{README,CONTRIBUTING,AGENTS}.md"
+          - "{doc,skills,.agents/skills}/**/*"
 Examples:
   - changed-files:
       - any-glob-to-any-file: examples/**/*
-Core:
+build:
   - changed-files:
-      - any-glob-to-any-file: source/lib/**/*
-CUDA:
-  - changed-files:
-      - any-glob-to-any-file: source/lib/src/gpu/**/*
-ROCM:
-  - changed-files:
-      - any-glob-to-any-file: source/lib/src/gpu/**/*
-OP:
-  - changed-files:
-      - any-glob-to-any-file: source/op/**/*
-C++:
-  - changed-files:
-      - any-glob-to-any-file: source/api_cc/**/*
+      - any-glob-to-any-file:
+          - CMakeLists.txt
+          - cmake/**/*
+          - "{src/cpp,src/integrations,tests}/**/{CMakeLists.txt,*.cmake,*.cmake.in}"
+          - pyproject.toml
+          - tools/{build,ci,release,docker}/**/*
+          - .devcontainer/**/*
+          - .github/actions/{setup-cuda,install-wheel,record,build-wheel,python-suite}/action.yml
+          - .github/workflows/{ci,target,development,cuda_request,publish}.yml
+
 C:
   - changed-files:
-      - any-glob-to-any-file: source/api_c/**/*
+      - any-glob-to-any-file:
+          - src/cpp/api/**/*
+          - src/cpp/include/deepmd/c_api.h
+          - tests/cpp/api/**/*
+          - tests/integration/packaging/c_consumer/**/*
+C++:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/cpp/{include,runtime}/**/*
+          - tests/cpp/**/*
+Core:
+  - changed-files:
+      - any-glob-to-any-file: src/cpp/ops/**/*
+OP:
+  - changed-files:
+      - any-glob-to-any-file: src/cpp/ops/device/**/*
+
+CUDA:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/cpp/ops/device/nv/**/*
+          - src/python/deepmd/execution/kernels/**/*
+          - src/python/deepmd/integrations/nvalchemi/**/*
+          - tests/python/execution/kernels/**/*.py
+          - tests/python/geometry/search/test_periodic_backends.py
+          - tests/integration/packaging/wheel/{test_cuda_execution,check_cuda}.py
+          - tests/integration/workflows/test_cuda_checkpoint.py
+          - tests/integration/distributed/test_{nvalchemi,vesin}.py
+          - tests/integration/nvalchemi/**/*.py
+          - tests/integration/mpi/**/*.py
+          - tools/kernels/**/*.py
+          - .github/actions/setup-cuda/action.yml
+          - .github/workflows/{target,development,cuda_request}.yml
+
 LAMMPS:
   - changed-files:
-      - any-glob-to-any-file: source/lmp/**/*
+      - any-glob-to-any-file:
+          - src/integrations/lammps/**/*
+          - tests/integration/lammps/**/*
 i-PI:
   - changed-files:
-      - any-glob-to-any-file: source/ipi/**/*
+      - any-glob-to-any-file:
+          - src/integrations/ipi/**/*
+          - tests/integration/ipi/**/*

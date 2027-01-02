@@ -1,0 +1,29 @@
+[build-system]
+requires = ["scikit-build-core"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "sample-model"
+version = "1.0"
+
+[project.entry-points."deepmd.components.descriptor"]
+external = "sample_model.descriptor:declaration"
+external_alias = "sample_model.descriptor:declaration"
+se_r = "sample_model.unused:conflict"
+call_only = "sample_model.descriptor:incomplete"
+
+[project.entry-points."deepmd.components.fitting"]
+paired = "sample_model.readout:declaration"
+paired_kernel = "sample_model.kernel:declaration"
+external_alias = "sample_model.readout:declaration"
+
+[project.entry-points."deepmd.components.model"]
+paired_model = "sample_model.model:declaration"
+unused = "sample_model.unused:declaration"
+native_spin = "sample_model.unused:conflict"
+
+[project.entry-points."deepmd.components.interaction_kernel"]
+mislabeled = "sample_model.readout:declaration"
+
+[tool.scikit-build]
+wheel.cmake = false

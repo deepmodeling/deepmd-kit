@@ -1,0 +1,57 @@
+{
+  "model": {
+    "type_map": [
+      "H",
+      "C",
+      "N",
+      "O",
+      "[MASK]"
+    ],
+    "descriptor": {
+      "type": "unimol",
+      "encoder_layers": 2,
+      "encoder_embed_dim": 64,
+      "encoder_ffn_embed_dim": 128,
+      "encoder_attention_heads": 8,
+      "max_atoms": 24,
+      "virtual_token_position": "origin",
+      "seed": 1
+    },
+    "fitting_net": {
+      "type": "unimol_pretrain",
+      "attention_heads": 8,
+      "max_atoms": 24,
+      "seed": 2
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "unimol",
+    "mask_prob": 0.15
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/qm9/unimol/train.lmdb"
+      ],
+      "batch_size": 1
+    },
+    "validation_data": {
+      "systems": [
+        "datasets/qm9/unimol/validation.lmdb"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 2,
+    "seed": 3,
+    "disp_file": "unimol.out",
+    "save_ckpt": "unimol/model.ckpt"
+  }
+}

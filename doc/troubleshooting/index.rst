@@ -1,14 +1,18 @@
-FAQs
-====
-As a consequence of differences in computers or systems, problems may occur. Some common circumstances are listed as follows.
-In addition, some frequently asked questions are listed as follows.
-If other unexpected problems occur, you're welcome to contact us for help.
-
 .. _trouble:
+
+Troubleshooting
+===============
+
+Start with the smallest operation that fails. Check an installation in a
+fresh shell, a model on one labeled frame, or a simulation at step zero.
+
+Start with :doc:`installation diagnostics </skills/deepmd-install/references/diagnostics>`
+and the :doc:`water example </examples/quickstart/README>`.
 
 .. toctree::
    :maxdepth: 1
-   :caption: Troubleshooting
-   :glob:
 
-   ./*
+   model-compatibility
+   processes-and-threads
+   precision
+   md-energy-undulation

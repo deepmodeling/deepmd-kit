@@ -1,0 +1,14 @@
+# Evaluate the first e3000_i2000 frame at k_B T_e in eV.
+units           metal
+atom_style      atomic
+atom_modify     map yes
+boundary        p p p
+read_data       deployment/lammps/electronic_temperature/conf.lmp
+
+# A static evaluation uses no inertial masses.
+mass            1 1.0
+pair_style      deepmd frame.pt2 fparam 0.25852028
+pair_coeff      * * Be
+
+thermo_style    custom step atoms pe
+run             0

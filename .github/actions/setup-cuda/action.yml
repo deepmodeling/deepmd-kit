@@ -1,30 +1,26 @@
-name: Set up CUDA tests
-description: Install the CUDA toolkit and pinned Python backends for a native CUDA build.
+name: Prepare the target CUDA compiler
+description: Install the toolkit selected by the release manifest on an Ubuntu builder.
+inputs:
+  target:
+    description: NVIDIA distribution name
+    required: true
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v7
-      with:
-        python-version: "3.11"
-    - name: Install build prerequisites
+    - name: Install the specified CUDA toolkit
       shell: bash
-      run: sudo apt-get update && sudo apt-get install -y wget unzip
-    - uses: lukka/get-cmake@latest
-      with:
-        useLocalCache: true
-        useCloudCache: false
-    - name: Install the CUDA toolkit
-      shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+        TARGET: ${{ inputs.target == 'cuda-wide' && 'cu130' || inputs.target }}
       run: |
-        os_name="ubuntu$(lsb_release -rs | tr -d '.')"
-        wget "https://developer.download.nvidia.com/compute/cuda/repos/${os_name}/x86_64/cuda-keyring_1.1-1_all.deb"
-        sudo dpkg -i cuda-keyring_1.1-1_all.deb
+        toolkit=$(python -c 'import os, tomllib; print(tomllib.load(open("tools/release/targets.toml", "rb"))[os.environ["TARGET"]]["cuda"])')
+        platform="ubuntu$(lsb_release -rs | tr -d '.')"
+        keyring="$RUNNER_TEMP/cuda-keyring.deb"
+        curl -fLsS --retry 3 -o "$keyring" "https://developer.download.nvidia.com/compute/cuda/repos/$platform/x86_64/cuda-keyring_1.1-1_all.deb"
+        sudo dpkg -i "$keyring"
         sudo apt-get update
-        sudo apt-get -y install cuda-toolkit-12-9 cudnn9-cuda-12
-        echo "CUDA_PATH=/usr/local/cuda-12.9" >> "$GITHUB_ENV"
-        echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
-    - name: Install Python backends
-      shell: bash
-      run: |
-        python -m pip install -U uv
-        source/install/uv_with_retry.sh pip install --system --group pin_tensorflow_gpu --group pin_pytorch_gpu --group pin_jax_gpu
+        sudo apt-get -y install "cuda-toolkit-${toolkit/./-}"
+        cuda="/usr/local/cuda-$toolkit"
+        "$cuda/bin/nvcc" --version
+        echo "CUDA_HOME=$cuda" >> "$GITHUB_ENV"
+        echo "$cuda/bin" >> "$GITHUB_PATH"

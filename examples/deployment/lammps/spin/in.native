@@ -1,0 +1,16 @@
+# Run from examples/ after freezing the native spin model.
+units           metal
+atom_style      spin
+atom_modify     map array
+read_data       deployment/lammps/spin/native.data
+
+pair_style      dpa4spin spin-native.pt2
+pair_coeff      * * Ni O
+
+compute         spin all property/atom sp spx spy spz fmx fmy fmz
+thermo_style    custom step pe
+thermo_modify   format float %.15e
+dump            forces all custom 1 nio.dump id type c_spin[1] c_spin[2] c_spin[3] c_spin[4] &
+                fx fy fz c_spin[5] c_spin[6] c_spin[7]
+dump_modify     forces sort id format float %.12e
+run             0

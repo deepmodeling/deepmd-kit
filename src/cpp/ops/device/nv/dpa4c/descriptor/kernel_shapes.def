@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+#
+# Stage, scalar channels, maximum degree, build tier.
+FIRST 8 2 preset
+FIRST 32 2 preset
+FIRST 64 2 preset
+FIRST 64 3 preset
+FIRST 128 3 preset
+BLOCK 32 2 preset
+BLOCK 64 2 preset
+BLOCK 64 3 preset
+BLOCK 128 3 preset
+FIRST 8 3 extended
+FIRST 8 4 extended
+FIRST 16 2 extended
+FIRST 16 3 extended
+FIRST 16 4 extended
+FIRST 32 3 extended
+FIRST 32 4 extended
+FIRST 64 4 extended
+FIRST 128 2 extended
+FIRST 128 4 extended
+BLOCK 8 2 extended
+BLOCK 8 3 extended
+BLOCK 8 4 extended
+BLOCK 16 2 extended
+BLOCK 16 3 extended
+BLOCK 16 4 extended
+BLOCK 32 3 extended
+BLOCK 32 4 extended
+BLOCK 64 4 extended
+BLOCK 128 2 extended
+BLOCK 128 4 extended

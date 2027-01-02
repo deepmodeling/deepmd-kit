@@ -1,9 +1,0 @@
-tests/
-build/
-binding.gyp.in
-binding.cmake.in
-libdeepmd_c.tar.gz
-libdeepmd_c/
-CMakeLists.txt
-binding.gyp.pack
-prepublish.py

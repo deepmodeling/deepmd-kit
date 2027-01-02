@@ -1,384 +1,99 @@
-# Finetune the pre-trained model {{ tensorflow_icon }} {{ pytorch_icon }} {{ paddle_icon }}
+# Fine-tune a pretrained model
 
-> [!NOTE]
-> **Supported backends**: TensorFlow {{ tensorflow_icon }}, TensorFlow 2
-> {{ tensorflow_icon }}, PyTorch {{ pytorch_icon }}, Paddle {{ paddle_icon }}
+Start from a v4 or supported v3 `pt-expt` source checkpoint (`.pt`). Use its saved model definition, statistics and weights directly for [prediction](/skills/deepmd-predict/references/model-artifacts.md) or fine-tuning. Only a full v4 training checkpoint can restore the original optimization.
 
-Pretraining-and-finetuning is a widely used approach in other fields such as Computer Vision (CV) or Natural Language Processing (NLP)
-to vastly reduce the training cost, while it's not trivial in potential models.
-Compositions and configurations of data samples or even computational parameters in upstream software (such as VASP)
-may be different between the pre-trained and target datasets, leading to energy shifts or other diversities of training data.
+| Goal                                                        | Option                                                                                 | Input                                              |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Continue the original run, including its optimizer and step | [`--restart`](/skills/deepmd-train/references/restart.md#resume-with-the-same-samples) | Full training checkpoint (`.pt`)                   |
+| Start a new run with the same model weights                 | `--init-model`                                                                         | Compatible `.pt` weights, including EMA weights    |
+| Transfer weights to another dataset or task                 | `--finetune`                                                                           | A `.pt` file with its model definition and weights |
 
-Recently the emerging of methods such as [DPA-1](https://www.nature.com/articles/s41524-024-01278-7) has brought us to a new stage where we can
-perform similar pretraining-finetuning approaches.
-They can hopefully learn the common knowledge in the pre-trained dataset (especially the `force` information)
-and thus reduce the computational cost in downstream training tasks.
+Use one option per run. Initialization and fine-tuning start with a fresh optimizer, schedule and sampling sequence.
 
-## TensorFlow Implementation {{ tensorflow_icon }}
+For `--init-model` or `--finetune`, start in a separate run directory. Check that the [checkpoint paths](/skills/deepmd-train/references/restart.md#keep-the-right-files) chosen by `save_ckpt` and `save_dir`, including numbered files, the latest link and the `checkpoint` pointer, cannot replace the source weights. Keep logs and the resolved input separate as well. Use `--restart` to continue writing the original run's checkpoints.
 
-If you have a pre-trained model `pretrained.pb`
-(here we support models using [`se_atten`](../model/train-se-atten.md) descriptor and [`ener`](../model/train-energy.md) fitting net)
-on a large dataset (for example, [OC2M](https://github.com/Open-Catalyst-Project/ocp/blob/main/DATASET.md) in
-DPA-1 [paper](https://www.nature.com/articles/s41524-024-01278-7)), a finetuning strategy can be performed by simply running:
+## Single-task fine-tuning
+
+First [train the water example](training.md). Run the following commands from `water/`.
 
 ```bash
-$ dp train input.json --finetune pretrained.pb
+mkdir finetune &&
+cp -R quickstart datasets finetune/ &&
+cd finetune &&
+dp train quickstart/dpa4c.json --finetune ../model.ckpt-2.pt
 ```
 
-The command above will change the energy bias in the last layer of the fitting net in `pretrained.pb`,
-according to the training dataset in input.json.
+The log should report the energy bias adjustment and start at batch 1. Check for `finetune/model.ckpt-2.pt` under the original water directory. Reusing two training frames demonstrates weight transfer only.
 
-> [!WARNING]
-> Note that in TensorFlow, model parameters including the `type_map` will be overwritten based on those in the pre-trained model.
-> Please ensure you are familiar with the configurations in the pre-trained model, especially `type_map`, before starting the fine-tuning process.
-> The elements in the training dataset must be contained in the pre-trained dataset.
+For a target dataset, set the system paths relative to the target directory. Supply the target `type_map` and verify each element name. A transferred energy head adjusts its per-element output biases using prediction errors on the target data.
 
-The finetune procedure will inherit the model structures in `pretrained.pb`,
-and thus it will ignore the model parameters in `input.json`,
-such as {ref}`descriptor <model[standard]/descriptor>`, {ref}`fitting_net <model[standard]/fitting_net>`,
-{ref}`type_embedding <model/type_embedding>` and {ref}`type_map <model/type_map>`.
-However, you can still set the `trainable` parameters in each part of `input.json` to control the training procedure.
+The descriptor and fitting network must support the requested element mapping. DPA4, DPA4.5 and DPA4C descriptors can reorder the source elements or select a subset. They cannot add elements missing from the source `type_map`. Check the resolved model in `out.json`.
 
-To obtain a more simplified script, for example, you can change the {ref}`model <model>` part in `input.json` to perform finetuning:
+- To inherit the pretrained descriptor and fitting settings, add `--use-pretrain-script`. An inherited fitting also carries its `long_range` settings. The target supplies the data, loss and training schedule.
+- To train a fresh conventional fitting network on the transferred descriptor, add `--task RANDOM`. Configure the target fitting network in the input. Its energy bias is estimated from target labels.
+- To keep the original bias with a matching architecture, use `--init-model ../model.ckpt-2.pt` in place of `--finetune ../model.ckpt-2.pt`. With `--init-model`, the optional `--use-pretrain-script` takes the model definition from the checkpoint.
 
-```json
-    "model": {
-        "type_map":     ["O", "H"],
-        "type_embedding": {"trainable":  true},
-        "descriptor" :  {},
-        "fitting_net" : {}
-    }
-```
+For a [pair table](../model/interactions/pairtab.md), supply the table for the target potential and check its element order. To change `default_fparam`, the polarizability fitting's `scale` or explicit [fixed grid bounds](../model/interactions/long-range.md#periodic-systems), specify the target architecture and omit `--use-pretrain-script`. A fixed grid with no explicit bounds can inherit the source bounds. Check the largest target cells for truncation.
 
-## PyTorch Implementation {{ pytorch_icon }}
+For a descriptor with `add_chg_spin_ebd`, check `default_chg_spin` in `out.json`. A target value takes precedence over the pretrained default. Omitting this field in a DPA4.5 preset selects `[0, 1]`. Set it to `null` to inherit the source default when available.
 
-In PyTorch version, we have introduced an updated, more adaptable approach to fine-tuning. This methodology encompasses two primary variations:
+## Fine-tuning from a multi-task pre-trained model
 
-### Single-task fine-tuning
+For a single target, list the available heads, then select one with `--task`. A task name or its recorded alias selects the corresponding source weights. Without a selection, a multi-task source supplies its first descriptor and initializes a fresh conventional fitting network.
 
-#### Fine-tuning from a single-task pre-trained model
-
-By saying "single-task pre-trained", we refer to a model pre-trained on one single dataset.
-This fine-tuning method is similar to the fine-tune approach supported by TensorFlow.
-It utilizes a single-task pre-trained model (`pretrained.pt`) and modifies the energy bias within its fitting net before continuing with training.
-The command for this operation is:
+Start at the source example root after [training the two water tasks](multi-task-training.md). Copy the offline example to a fresh `water/` directory as the target. This run takes the DPA4C weights and task code from `water_2`.
 
 ```bash
-$ dp --pt train input.json --finetune pretrained.pt
+dp show multitask/model.ckpt-4.pt model-branch --json
+dp skills example water &&
+cd water &&
+dp train quickstart/dpa4c.json --finetune ../multitask/model.ckpt-4.pt --task water_2 --use-pretrain-script
 ```
 
-In this case, it is important to note that the fitting net weights, except the energy bias, will be automatically set to those in the pre-trained model. This default setting is consistent with the implementations in TensorFlow.
-If you wish to conduct fine-tuning using a randomly initialized fitting net in this scenario, you can manually adjust the `--task` parameter (aliases: `--head`, `--model-branch`) to "RANDOM":
+Check the log for the selected task and the first training batch. The inherited fitting network uses `dim_case_embd` equal to 2 in `out.json`.
 
-```bash
-$ dp --pt train input.json --finetune pretrained.pt --task RANDOM
-```
+## Multi-task fine-tuning
 
-The model section in input.json **must be the same as that in the pretrained model**,
-apart from the native-spin initialization described below.
-If you do not know the model params in the pretrained model, you can add `--use-pretrain-script` in the fine-tuning command:
+For a target using `model.model_dict`, even with one named task, omit the command-line `--task` and choose a source in each `model.model_dict` entry. Keep matching entries in `loss_dict` and `training.data_dict`.
 
-```bash
-$ dp --pt train input.json --finetune pretrained.pt --use-pretrain-script
-```
+| Target branch                                                            | Initial weights and energy bias                                      |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| Exact source task name, no `finetune_head`                               | Keep the bias of shared elements unless the target adds native spin. |
+| Explicit `finetune_head`, such as `"water_2"` or its alias `"Water2"`    | Transfer the selected head and adjust its bias to this task's data.  |
+| `"finetune_head": "RANDOM"` or an unmatched name without `finetune_head` | Initialize an ordinary fitting network without a source head.        |
 
-The model section will be overwritten (except the `type_map` subsection) by that in the pretrained model and then the input.json can be simplified as follows:
+When tasks share the entire descriptor, a fresh head uses the descriptor inherited by a retained task in that group. Without such a source, use the first source descriptor. Joining an inherited fitting network keeps its shared weights and allocates a task code and calibration for the new task. To train an independent head, give the task a separate `fitting_net` object.
 
-```json
-    "model": {
-        "type_map":     ["O", "H"],
-        "descriptor" :  {},
-        "fitting_net" : {}
-    }
-```
+For models that allow new elements, check each new element's [energy reference](../model/outputs/energy.md#isolated-atom-energy-reference). Verify each new task's code and energy bias. When assigning one-hot codes, reserve enough columns in `fitting_net.dim_case_embd` for the inherited and new codes on each shared network. The energy fitting and charge network can serve different groups of tasks.
 
-With or without `--use-pretrain-script`, a descriptor with `add_chg_spin_ebd`
-uses the `default_chg_spin` set in input.json; an unset one takes the value of
-the pretrained model.
+To select a source by alias, set `finetune_head` explicitly. A single-task source offers `Default` as its name. If its input specified `model.task`, that name also identifies the source. The target can name the branch differently and select the source with `finetune_head`. Task names and aliases reserve `RANDOM` in every capitalization. If an older checkpoint uses that alias, select the source by its task name.
 
-#### Initializing native spin from a spin-free checkpoint
+Choose [task probabilities](multi-task-training.md#allocate-the-training-steps) to control how often each target contributes. To keep the original optimizer and training progress, resume the complete multi-task run.
 
-PyTorch DPA4/SeZM and PyTorch Exportable DPA4/DPA4C models support spin-free
-pretraining with a native-spin target. The source and target must use the same
-descriptor family and identical ordered `type_map` values. Set the target's
-`spin.scheme` to `native` and configure `use_spin`; these settings are retained
-even with `--use-pretrain-script`. The same rule applies to each selected branch
-in multi-task fine-tuning.
+## New tasks of an MoE model
 
-For DPA4C with `dpa4_ener` or `sezm_ener`, automatic hidden widths
-(an omitted `neuron` or zero entries) inherit the pretrained widths.
-Explicit widths must match the pretrained network.
+A [mixture-of-experts model](../model/representations/dpa4.md#mixture-of-experts-moe) shares some weights across tasks. A new task inherits those weights and starts without pretrained task-specific increments. With `fitting_net.moe` the fitting network is also shared and inherited. Keep the expert count, `moe.element` order, router layout and conditioning inputs of each inherited expert network. With `--use-pretrain-script`, the source network supplies its `moe` settings.
 
-Adding spin channels widens the input to the first fitting layer. Transferring
-the fitting weights requires that this layer have no residual connection in
-either model. For a layer with residuals enabled, the output width must differ
-from both the input width and twice the input width, before and after widening.
-Otherwise, use `--task RANDOM` or set `"finetune_head": "RANDOM"` on the
-target branch to initialize a fresh fitting network.
+To transfer ordinary weights from an expert network, run [`dp moe-merge`](../model/representations/dpa4.md#mixture-of-experts-moe) for the intended task and state without `--elements`. If `mat_prob` is zero and the model has element weights, you must retain element weights. The merged component then has `n_experts=0` and needs a matching target layout.
 
-Fine-tuning preserves geometric statistics. DPA4C calibrates magnetic inputs
-from the fine-tuning data before adjusting each task's energy bias. Tasks that
-share a descriptor use a common calibration. When restarting, keep the same
-magnetic elements in `use_spin`.
+A plain network can initialize a compatible model with `moe` enabled on the descriptor or fitting network. The added task, element and expert contributions start at zero.
 
-#### Fine-tuning from a multi-task pre-trained model
+## Initializing native spin from a spin-free checkpoint
 
-Additionally, within the PyTorch implementation and leveraging the flexibility offered by the framework and the multi-task training process proposed in DPA2 [paper](https://doi.org/10.1038/s41524-024-01493-2),
-we also support more general multitask pre-trained models, which includes multiple datasets for pre-training. These pre-training datasets share a common descriptor while maintaining their individual fitting nets,
-as detailed in the paper above.
+For a [DPA4 or DPA4.5](../model/representations/dpa4.md#spin) or [DPA4C](../model/representations/dpa4c.md#native-spin) native-spin target, use a spin-free model of the same descriptor family and an identical ordered `type_map`. Set `model.spin.use_spin` for the magnetic elements.
 
-For fine-tuning using this multitask pre-trained model (`multitask_pretrained.pt`),
-one can select a specific branch (e.g., `CHOOSEN_BRANCH`) included in `multitask_pretrained.pt` for fine-tuning with the following command:
+Match the [spin representation](../model/outputs/spin.md#choose-the-spin-representation) to the reference calculations. Set `model.spin.scheme` to `"native:soc"` with spin–orbit coupling or `"native:nonsoc"` without it. These target settings also apply with `--use-pretrain-script`. In a multi-task input, check each source and target pair.
 
-```bash
-$ dp --pt train input.json --finetune multitask_pretrained.pt --task CHOOSEN_BRANCH
-```
+For DPA4 and DPA4.5 (`dpa4`), keep `descriptor.use_env_seed` enabled and match the source geometry settings, including the block count, activation and per-block mixing schedule. The fitting network transfers directly because its input width stays the same. Native spin always uses spatial inversion symmetry (`parity: true`). A DPA4.5 source already uses this symmetry, preserving its spin-free geometric weights at zero magnetic moments. For a DPA4 source with `parity: false`, conversion removes reflection-odd couplings from the SO(2) weights and applies the target parity constants. This can change the geometric energy.
 
-> [!NOTE]
-> One can check the available model branches in multi-task pre-trained model by referring to the documentation of the pre-trained model or by using the following command:
->
-> ```bash
-> dp --pt show multitask_pretrained.pt model-branch
-> ```
+For DPA4C (`dpa4c`), magnetic channels widen the first fitting layer's input. If that layer supports a skip connection, avoid output widths equal to either model's input width or twice that width. Check `ener` layers even when `resnet_dt` is `false`.
 
-This command will start fine-tuning based on the pre-trained model's descriptor and the selected branch's fitting net.
-If `--task` is not set or set to "RANDOM", a randomly initialized fitting net will be used.
+If the widths are incompatible, configure a fresh fitting network without `fitting_net.moe` and select `--task RANDOM` or set `finetune_head` to `"RANDOM"` for that task. With an expert fitting, `RANDOM` retains the shared weights, so the same width restrictions apply.
 
-### Multi-task fine-tuning
+With `dpa4_ener` or `sezm_ener`, automatic hidden widths (omitted `neuron` or zero entries) inherit the pretrained widths. Explicit widths and layer counts must match.
 
-In typical scenarios, relying solely on single-task fine-tuning might gradually lead to the forgetting of information from the pre-trained datasets.
-In more advanced scenarios, it is desirable for the model to explicitly retain information from the pre-trained data during fine-tuning to prevent forgetting,
-which could be more beneficial for fine-tuning.
+Fine-tuning retains geometric statistics. DPA4C calibrates magnetic inputs from target data before adjusting each task's energy bias. Tasks sharing a descriptor use a common calibration.
 
-To achieve this, it is first necessary to clearly identify the datasets from which the pre-trained model originates and to download the corresponding datasets
-that need to be retained for subsequent multitask fine-tuning.
-Then, prepare a suitable input script for multitask fine-tuning `multi_input.json` as the following steps.
+## Fine-tuning a native-spin checkpoint
 
-- Suppose the new dataset for fine-tuning is named `DOWNSTREAM_DATA`, and the datasets to be retained from multitask pre-trained model are `PRE_DATA1` and `PRE_DATA2`. One can:
-
-1. Refer to the [`multi-task-training`](./multi-task-training) document to prepare a multitask training script for two systems,
-   ideally extracting parts (i.e. {ref}`model_dict <model/model_dict>`, {ref}`loss_dict <loss_dict>`, {ref}`data_dict <training/data_dict>` and {ref}`model_prob <training/model_prob>` parts) corresponding to `PRE_DATA1` and `PRE_DATA2` directly from the training script of the pre-trained model.
-1. For `DOWNSTREAM_DATA`, select a desired branch to fine-tune from (e.g., `PRE_DATA1`), copy the configurations of `PRE_DATA1` as the configuration for `DOWNSTREAM_DATA` and insert the corresponding data path into the {ref}`data_dict <training/data_dict>`,
-   thereby generating a three-system multitask training script.
-1. In the {ref}`model_dict <model/model_dict>` for `DOWNSTREAM_DATA`, specify the branch from which `DOWNSTREAM_DATA` is to fine-tune using:
-   `"finetune_head": "PRE_DATA1"`.
-
-The complete `multi_input.json` should appear as follows ("..." means copied from input script of pre-trained model):
-
-```json
-  "model": {
-    "shared_dict": {
-      ...
-    },
-    "model_dict": {
-      "PRE_DATA1": {
-        "type_map": ...,
-        "descriptor": ...,
-        "fitting_net": ...
-      },
-      "PRE_DATA2": {
-        "type_map": ...,
-        "descriptor": ...,
-        "fitting_net": ...
-      },
-      "DOWNSTREAM_DATA": {
-        "finetune_head": "PRE_DATA1",
-        "type_map": ...,
-        "descriptor": ...,
-        "fitting_net": ...
-      },
-    }
-  },
-  "learning_rate": ...,
-  "loss_dict": {
-      "PRE_DATA1": ...,
-      "PRE_DATA2": ...,
-      "DOWNSTREAM_DATA": ...
-  },
-  "training": {
-    "model_prob": {
-      "PRE_DATA1": 0.5,
-      "PRE_DATA2": 0.5,
-      "DOWNSTREAM_DATA": 1.0
-    },
-    "data_dict": {
-      "PRE_DATA1": ...,
-      "PRE_DATA2": ...,
-      "DOWNSTREAM_DATA": {
-        "training_data": "training_data_config_for_DOWNSTREAM_DATA",
-        "validation_data": "validation_data_config_for_DOWNSTREAM_DATA"
-      }
-    },
-    ...
-  }
-```
-
-Subsequently, run the command:
-
-```bash
-dp --pt train multi_input.json --finetune multitask_pretrained.pt
-```
-
-This will initiate multitask fine-tuning, where for branches `PRE_DATA1` and `PRE_DATA2`,
-it is akin to continuing training in `init-model` mode, whereas for `DOWNSTREAM_DATA`,
-fine-tuning will be based on the fitting net from `PRE_DATA1`.
-You can set `model_prob` for each dataset just the same as that in normal multitask training.
-
-## Paddle Implementation {{ paddle_icon }}
-
-In Paddle version, we have introduced an updated, more adaptable approach to fine-tuning. This methodology encompasses two primary variations:
-
-### Single-task fine-tuning
-
-#### Fine-tuning from a single-task pre-trained model
-
-By saying "single-task pre-trained", we refer to a model pre-trained on one single dataset.
-This fine-tuning method is similar to the fine-tune approach supported by TensorFlow.
-It utilizes a single-task pre-trained model (`pretrained.pd`) and modifies the energy bias within its fitting net before continuing with training.
-The command for this operation is:
-
-```bash
-$ dp --pd train input.json --finetune pretrained.pd
-```
-
-In this case, it is important to note that the fitting net weights, except the energy bias, will be automatically set to those in the pre-trained model. This default setting is consistent with the implementations in TensorFlow.
-If you wish to conduct fine-tuning using a randomly initialized fitting net in this scenario, you can manually adjust the `--task` parameter (aliases: `--head`, `--model-branch`) to "RANDOM":
-
-```bash
-$ dp --pd train input.json --finetune pretrained.pd --task RANDOM
-```
-
-The model section in input.json **must be the same as that in the pretrained model**.
-If you do not know the model params in the pretrained model, you can add `--use-pretrain-script` in the fine-tuning command:
-
-```bash
-$ dp --pd train input.json --finetune pretrained.pd --use-pretrain-script
-```
-
-The model section will be overwritten (except the `type_map` subsection) by that in the pretrained model and then the input.json can be simplified as follows:
-
-```json
-    "model": {
-        "type_map":     ["O", "H"],
-        "descriptor" :  {},
-        "fitting_net" : {}
-    }
-```
-
-#### Fine-tuning from a multi-task pre-trained model
-
-Additionally, within the Paddle implementation and leveraging the flexibility offered by the framework and the multi-task training process proposed in DPA2 [paper](https://arxiv.org/abs/2312.15492),
-we also support more general multitask pre-trained models, which includes multiple datasets for pre-training. These pre-training datasets share a common descriptor while maintaining their individual fitting nets,
-as detailed in the paper above.
-
-For fine-tuning using this multitask pre-trained model (`multitask_pretrained.pd`),
-one can select a specific branch (e.g., `CHOOSEN_BRANCH`) included in `multitask_pretrained.pd` for fine-tuning with the following command:
-
-```bash
-$ dp --pd train input.json --finetune multitask_pretrained.pd --task CHOOSEN_BRANCH
-```
-
-> [!NOTE]
-> One can check the available model branches in multi-task pre-trained model by referring to the documentation of the pre-trained model or by using the following command:
->
-> ```bash
-> dp --pd show multitask_pretrained.pd model-branch
-> ```
-
-This command will start fine-tuning based on the pre-trained model's descriptor and the selected branch's fitting net.
-If `--task` is not set or set to "RANDOM", a randomly initialized fitting net will be used.
-
-## TensorFlow 2 Implementation {{ tensorflow_icon }}
-
-TensorFlow 2 fine-tuning reuses the same `--finetune` flag as the legacy
-TensorFlow backend:
-
-```bash
-dp --tf2 train input.json --finetune pretrained.tf2
-```
-
-The pre-trained model is a `.tf2` training checkpoint directory (or its
-checkpoint prefix). A frozen `.savedmodeltf` export cannot be fine-tuned,
-because it does not carry the structured variable metadata required to restore
-the model. The same command-line options as the legacy TensorFlow backend apply:
-`--task` (aliases: `--head`, `--model-branch`) selects a branch in a multi-task pre-trained model, and
-`--use-pretrain-script` copies the descriptor/fitting parameters from the
-pre-trained model.
-
-## PyTorch-Exportable Implementation {{ pytorch_icon }}
-
-The PyTorch-Exportable backend implements fine-tuning with `--finetune`, and a
-pre-trained model can be either a `.pt` training checkpoint or a frozen `.pte`
-/ `.pt2` model:
-
-```bash
-dp --pt-expt train input.json --finetune pretrained.pt
-dp --pt-expt train input.json --finetune frozen_model.pte
-```
-
-Both single-task and multi-task fine-tuning are supported; multi-task
-fine-tuning uses the `finetune_head` field in each {ref}`model_dict <model/model_dict>` branch. Distributed fine-tuning works under
-[`torchrun`](parallel-training.md#pytorch-exportable-implementation) like
-regular PyTorch-Exportable training. `--use-pretrain-script` requires the
-pre-trained model to embed full model parameters: a `.pte` file frozen with
-older code that lacks `model_def_script` must be re-frozen before it can be
-used with that option.
-
-### Continuing a single-task model in a multi-task fine-tuning
-
-Set `model.task` in the input of a single-task model to name its task. When
-that model is the pretrained model of a multi-task fine-tuning, the branch of
-`model_dict` whose key is that name continues it, and every other branch can
-start from it by setting `finetune_head` to the name. The new model does not
-need a branch with that name. Without `model.task` the task is named
-`Default`.
-
-### New tasks of an MoE model
-
-A branch whose key is no pretrained task and that sets no `finetune_head`, or
-sets it to `RANDOM`, is a new task. In an
-[MoE model](../model/dpa4.md#mixture-of-experts-moe), a new task starts from
-the weights shared by the pretrained tasks, with no weights of a task of its
-own yet. An MoE fitting network (`fitting_net.moe`) is shared by the tasks, so
-the new task takes it from the pretrained model; a fitting network without MoE
-is initialized anew, as for any new branch.
-
-The elements with weights of their own are those of the pretrained model, so
-`moe.element` of the fine-tuned model names the same elements in the same
-order.
-
-### Adding MoE to a model trained without it
-
-A model trained without MoE, or a model merged from an MoE model, has no
-weights of a task or of an element. Writing a `moe` section in the input of a
-fine-tuning or an initialization adds them, and every one of them starts at
-zero, so the training begins at the model it started from:
-
-```json
-{
-  "model": {
-    "preset": "dpa4.5-mini-v20261111",
-    "type_map": [
-      "O",
-      "H"
-    ],
-    "descriptor": {
-      "moe": {}
-    },
-    "fitting_net": {
-      "moe": {}
-    }
-  }
-}
-```
-
-The same holds for a model that already has MoE: adding `element` or more
-experts gives the new weights the same zero start. Wherever both models have a
-weight of the same name, the expert count and the elements have to agree,
-since MoE adds weights to a model and never removes them.
-
-`--init-model` takes a checkpoint without MoE as the start of an MoE model,
-which keeps the function of the checkpoint at the first step. `--finetune`
-does the same and adjusts the output bias to the new data. With
-`--use-pretrain-script`, a `moe` section written in the input is kept when the
-pretrained model has none; a pretrained model that has MoE keeps its own.
+If the source already specifies a nonempty set of magnetic elements, keep that set unchanged. To continue the original task with its optimizer and training progress, use [`--restart`](/skills/deepmd-train/references/restart.md#resume-with-the-same-samples).

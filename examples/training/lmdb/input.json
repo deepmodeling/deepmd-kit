@@ -1,0 +1,43 @@
+{
+  "model": {
+    "preset": "dpa4.5-nano-v20261111",
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "descriptor": {
+      "seed": 1
+    },
+    "fitting_net": {
+      "seed": 2
+    }
+  },
+  "learning_rate": {
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "ener",
+    "start_pref_e": 1,
+    "limit_pref_e": 1,
+    "start_pref_f": 1,
+    "limit_pref_f": 1
+  },
+  "training": {
+    "training_data": {
+      "systems": "datasets/water/lmdb/train.lmdb",
+      "batch_size": 1
+    },
+    "validation_data": {
+      "systems": "datasets/water/lmdb/validation.lmdb",
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_file": "lmdb.out",
+    "disp_freq": 1,
+    "save_ckpt": "lmdb/model.ckpt",
+    "save_freq": 2,
+    "seed": 3
+  }
+}

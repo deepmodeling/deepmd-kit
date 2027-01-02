@@ -1,0 +1,18 @@
+name: CUDA
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    name: Request
+    if: >-
+      github.repository == 'deepmodeling/deepmd-kit' &&
+      (github.event_name == 'workflow_dispatch' || github.event.label.name == 'Test CUDA')
+    uses: ./.github/workflows/ci.yml

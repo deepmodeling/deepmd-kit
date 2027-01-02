@@ -1,0 +1,57 @@
+{
+  "model": {
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "descriptor": {
+      "type": "dpa4c",
+      "rcut": 6.0,
+      "channels": 8,
+      "lmax": 2,
+      "radial_modes": 0,
+      "basis_type": "gaussian/fix",
+      "density_floor": 8.0,
+      "precision": "float32",
+      "seed": 1
+    },
+    "fitting_net": {
+      "type": "ener",
+      "neuron": [
+        96,
+        96,
+        96
+      ],
+      "resnet_dt": false,
+      "activation_function": "silu",
+      "vacuum_ref": true,
+      "precision": "float32",
+      "seed": 2
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "ener",
+    "start_pref_e": 1,
+    "limit_pref_e": 1,
+    "start_pref_f": 1,
+    "limit_pref_f": 1
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/water/tiny"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 1,
+    "seed": 3
+  }
+}

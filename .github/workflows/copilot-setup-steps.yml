@@ -1,7 +1,5 @@
-name: "Copilot Setup Steps"
+name: Copilot
 
-# Automatically run the setup steps when they are changed to allow for easy validation, and
-# allow manual testing through the repository's "Actions" tab
 on:
   workflow_dispatch:
   push:
@@ -16,51 +14,26 @@ on:
       - .github/workflows/copilot-setup-steps.yml
 
 jobs:
-  # The job MUST be called `copilot-setup-steps` or it will not be picked up by Copilot.
+  # Copilot requires this job ID.
   copilot-setup-steps:
+    name: Setup
     runs-on: ubuntu-latest
 
-    # Set the permissions to the lowest permissions possible needed for your steps.
-    # Copilot will be given its own token for its operations.
     permissions:
-      # If you want to clone the repository as part of your setup steps, for example to install dependencies, you'll need the `contents: read` permission. If you don't clone the repository in your setup steps, Copilot will do this for you automatically after the steps complete.
       contents: read
 
-    # You can define any steps you want, and they will run before the agent starts.
-    # If you do not check out your code, Copilot will do this for you.
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
+          persist-credentials: false
+      - uses: actions/setup-python@v7
         with:
-          enable-cache: true
-
-      - name: Create virtual environment
-        run: uv venv venv
-
-      - name: Activate virtual environment
-        run: echo "VIRTUAL_ENV=$PWD/venv" >> $GITHUB_ENV && echo "$PWD/venv/bin" >> $GITHUB_PATH
-
-      - name: Install base dependencies
-        run: uv pip install --group pin_tensorflow_cpu --group pin_pytorch_cpu --torch-backend cpu
-
-      - name: Build Python package
-        run: uv pip install -e .[cpu,test,torch]
-
-      - name: Install prek tools
-        run: uv tool install prek
-
-      - name: Install prek hooks
-        run: prek install --install-hooks
-
-      - name: Verify installation
+          python-version: "3.13"
+      - name: Install the portable development environment
         run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.13,<2.15"
+          python -m pip install --group dev -e '.[test]'
+          python -m pip check
           dp --version
-          python -c "import deepmd; import deepmd.tf; print('DeePMD-kit installation verified')"
+          prek install --install-hooks

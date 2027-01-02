@@ -1,0 +1,41 @@
+{
+  "model": {
+    "preset": "dpa4c-nano-v20261111",
+    "type_map": [
+      "C",
+      "H",
+      "O"
+    ],
+    "descriptor": {
+      "seed": 1
+    },
+    "fitting_net": {
+      "seed": 2
+    }
+  },
+  "learning_rate": {
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "ener",
+    "start_pref_e": 1,
+    "limit_pref_e": 1,
+    "start_pref_f": 1,
+    "limit_pref_f": 1
+  },
+  "training": {
+    "training_data": {
+      "systems": "datasets/combustion",
+      "batch_size": "mixed:4",
+      "auto_prob": "prob_uniform"
+    },
+    "numb_steps": 2,
+    "disp_file": "nonperiodic.out",
+    "disp_freq": 1,
+    "save_ckpt": "nonperiodic/model.ckpt",
+    "save_freq": 2,
+    "seed": 3
+  }
+}

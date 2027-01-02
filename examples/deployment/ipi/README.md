@@ -1,0 +1,34 @@
+# Run two water dynamics steps with i-PI
+
+Use the CPU `model.pt2` from the [DPA4C quickstart](../../quickstart/README.md).
+Install i-PI separately and follow
+`dp skills read deepmd-install references/native.md` to build `dp_ipi`. Run both commands on the same host
+from the directory containing `model.pt2` and `deployment/`, either the
+extracted `water/` or a copy of `examples/`. The example includes the
+[server input](input.xml), [initial structure](conf.xyz) and
+[driver configuration](water.json).
+
+Start the server in the first terminal.
+
+```bash
+i-pi deployment/ipi/input.xml
+```
+
+The XML address and JSON `host` are both `deepmd-water`. The client
+ignores `port` for Unix sockets.
+When i-PI creates `/tmp/ipi_deepmd-water`, start the driver in a second
+terminal with the same working directory and environment.
+
+```bash
+dp_ipi deployment/ipi/water.json
+```
+
+[The XYZ file](conf.xyz) gives the first frame of the tiny water dataset
+in Å. The driver reads the atom order and maps O to 0 and H to 1.
+i-PI initializes the velocities at 300 K and takes two 0.5 fs steps at
+constant volume and energy.
+
+Check `simulation.out` for steps 0, 1 and 2, with potential energy in eV
+and temperature in K. The initial potential energy should be near
+−29888.07 eV. Use this value as a scale check only. Small differences from the Python value are expected from
+the conversion between eV and atomic units.

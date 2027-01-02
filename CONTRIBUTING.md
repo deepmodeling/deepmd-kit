@@ -1,107 +1,103 @@
 # Contributing to DeePMD-kit
 
-We welcome bug reports, code, documentation, examples and reviews. You can
-also help by answering questions or reproducing a reported problem.
+For help running a calculation, start with the [workflow guides](AGENTS.md#use-deepmd-kit).
+Before changing the project, preparing a pull request or reviewing one,
+read the [development instructions](AGENTS.md#develop-deepmd-kit) and
+all three standards in full. They cover [design](.agents/skills/design-principles/SKILL.md),
+[scientific and compatibility requirements](.agents/skills/project-goals/SKILL.md)
+and [verification](.agents/skills/empirical-research/SKILL.md).
 
-## Choose a starting point
+## Report a problem or propose a change
 
 Search [issues](https://github.com/deepmodeling/deepmd-kit/issues) and
-[discussions](https://github.com/deepmodeling/deepmd-kit/discussions) for
-related work. Add new evidence to an existing thread when possible.
+[discussions](https://github.com/deepmodeling/deepmd-kit/discussions)
+for related work. Ask usage questions in
+[Q&A](https://github.com/deepmodeling/deepmd-kit/discussions/new?category=q-a).
+For a [bug report](https://github.com/deepmodeling/deepmd-kit/issues/new?template=bug-report.yml),
+include the smallest shareable input, command, version and environment.
+For a numerical discrepancy, give the reference, measured values and units.
+Remove private data and credentials.
 
-- Ask how to install, configure or use DeePMD-kit in [Q&A](https://github.com/deepmodeling/deepmd-kit/discussions/new?category=q-a).
-- [Report a bug](https://github.com/deepmodeling/deepmd-kit/issues/new?template=bug-report.yml)
-  when a command fails or a result differs from what you expect. Include the
-  smallest input and command you can share. For a numerical discrepancy, give
-  the reference, measured values and units.
-- [Request a feature](https://github.com/deepmodeling/deepmd-kit/issues/new?template=feature-request.yml)
-  to propose a capability, input parameter or output.
-- [Report a documentation or project issue](https://github.com/deepmodeling/deepmd-kit/issues/new?template=generic-issue.yml)
-  for a broken link, missing explanation or maintenance task.
+Use a [feature request](https://github.com/deepmodeling/deepmd-kit/issues/new?template=feature-request.yml)
+to discuss changes to public behavior, input formats or physical definitions.
+A concrete example helps others assess the effects on existing models.
 
-Remove credentials and private data from logs and examples. For a change that
-affects several backends or a public interface, discuss the intended behavior
-with maintainers before investing in a large implementation.
+## Work from a checkout
 
-## Set up a development branch
-
-[Fork the repository](https://github.com/deepmodeling/deepmd-kit/fork).
-Replace `YOUR-USERNAME` with your GitHub username and choose a branch name
-that describes the change.
-
-```bash
-git clone https://github.com/YOUR-USERNAME/deepmd-kit.git
-cd deepmd-kit
-git remote add upstream https://github.com/deepmodeling/deepmd-kit.git
-git fetch upstream
-git switch --no-track -c fix-model-loading upstream/master
-```
-
-If you already have a checkout, check your remotes with `git remote -v` and
-start from the fetch step.
-
-Follow the [source installation guide](doc/install/install-from-source.md)
-for your backend and build options. For Python development, install the
-checkout in an isolated environment with the test dependencies. Use the
-[Python CI workflow](.github/workflows/test_python.yml) for working examples
-of backend-specific environments.
-
-## Make and verify the change
-
-Keep each pull request focused on one behavior or design change. Follow the
-[coding conventions](doc/development/coding-conventions.rst) and update
-affected documentation and examples. For a bug fix, include a regression case
-that fails on the original behavior.
-
-Choose tests that exercise the changed code. For example, from the repository
-root, run the argument parser tests after changing CLI options.
+Create a branch from the current `master` of
+[deepmodeling/deepmd-kit](https://github.com/deepmodeling/deepmd-kit).
+Follow the [source installation guide](skills/deepmd-install/references/source.md)
+to prepare an isolated Python environment and compiler. For a specific
+device, follow the [PyTorch setup](skills/deepmd-install/references/source.md#select-a-pytorch-build)
+and apply the indicated build options to the following editable install.
+Run it from the repository root to include the test dependencies.
 
 ```bash
-python -m pytest -q -rs source/tests/common/test_argument_parser.py
+python -m pip install -e '.[test]'
 ```
 
-Use the [repository guide](AGENTS.md) to locate related tests. Check that
-the relevant cases ran. For native and GPU changes, consult the
-[C++](.github/workflows/test_cc.yml) and [CUDA](.github/workflows/test_cuda.yml)
-workflows.
+Python edits take effect in a fresh process. Repeat the installation after
+changing native code or build settings. Use a clean build directory when
+changing toolchains. To check the package users receive, install the built
+wheel in a separate environment and run the same operation outside the
+checkout.
 
-To preview the documentation, check the [build prerequisites](doc/README),
-install the [documentation dependencies](doc/requirements.txt) and run
-`make -C doc html` from the repository root.
+## Exercise the changed behavior
 
-The [pre-commit hooks](.pre-commit-config.yaml) check several languages and
-can rewrite files. You can install them with `prek install`. Review any fixes
-before committing.
+Start with the smallest case that could expose the failure. Use a temporary
+working directory for commands that save models or logs. For example, from
+the checkout root, verify the active installation and test CLI parsing.
 
-When using a coding agent, give it the expected behavior, a small example and
-any constraints the change must respect. Review the entire diff, including
-generated tests. Check that the tests would detect the original problem.
-Be ready to explain the change and reproduce the results you report.
+```bash
+root="$PWD"
+work=$(mktemp -d)
+cd "$work"
+dp --version
+python -c 'import deepmd; print(deepmd.__file__)'
+python -m pytest -q -rs "$root/tests/python/cli/test_argument_parser.py"
+```
 
-## Open a pull request
+For an editable installation, the module path should point into
+`src/python/deepmd/` in your checkout. Check the selected tests and
+skip reasons.
+
+- For [model components](doc/development/create-a-model.md), compare the
+  physical outputs and the gradients the task uses. To run the
+  [water input](examples/quickstart/dpa4c.json) with its data, run
+  `dp skills example water` from the temporary directory. Change to
+  `water/` and run `dp train quickstart/dpa4c.json`.
+- For [native changes](doc/development/cmake.md), build the affected
+  target and run CTest in the build directory. Exercise the installed
+  client. Native tests live under `tests/cpp/`, host tests under
+  `tests/integration/` and shared fixtures under `tests/cases/`.
+- For [CI and packaging](doc/development/cicd.md), check which tests,
+  artifacts and devices were used. Reproduce the affected selection locally
+  when possible.
+- For [documentation](doc/README), run the strict Sphinx build and check links.
+  Preview the site and run edited
+  commands and code samples in the documented working directory.
+
+Return to the repository root and remove your temporary files after
+inspecting the results.
+
+## Submit and review
+
+The [pre-commit checks](.pre-commit-config.yaml) cover Python, native code,
+documentation and build files. To enable the hooks locally, install `prek`
+with `python -m pip install prek`, then run `prek install`.
+Some hooks rewrite files. Review the staged changes, including any
+generated edits, and exclude local data and build products.
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) for commit
-messages and pull request titles. The scope is optional. Examples include
-`fix(infer): preserve atom order across batches` and `docs: clarify model loading`.
+messages and pull request titles, for example
+`fix(infer): preserve atom order across batches`. Push the topic branch to
+[your fork](https://github.com/deepmodeling/deepmd-kit/fork) and open a
+[pull request](https://github.com/deepmodeling/deepmd-kit/compare)
+against `deepmodeling/deepmd-kit:master`. Explain what changes for the user
+and how you verified it. Link related issues and identify any remaining
+gaps.
 
-Stage the intended files, review the staged diff and push your branch to your
-fork. For the example branch above, replace the paths and message as needed.
-
-```bash
-git add -- path/to/implementation path/to/test
-git diff --cached
-git commit -m "fix(infer): preserve atom order across batches"
-git push -u origin fix-model-loading
-```
-
-Open a [pull request](https://github.com/deepmodeling/deepmd-kit/compare)
-against `deepmodeling/deepmd-kit:master`. Describe the problem, the change
-and any compatibility impact. Link related issues. List the commands you ran,
-the results and any checks you could not run. For performance claims, include
-the workload, hardware, precision and comparable before-and-after measurements.
-
-Respond to review comments and push follow-up commits to the same branch.
-For GPU coverage, a maintainer with labeling permission can trigger the
-`Test CUDA` workflow on the pull request.
-
-For project correspondence, contact [DeepModeling](mailto:deepmodeling@deepmodeling.com).
+When reviewing, trace a real input through the affected code. Give a
+reproducer or the specific condition and consequence of each defect.
+Distinguish required corrections from optional improvements. Check that
+the results refer to the revision under review.

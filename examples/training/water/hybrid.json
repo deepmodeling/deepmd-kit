@@ -1,0 +1,78 @@
+{
+  "model": {
+    "type_map": [
+      "O",
+      "H"
+    ],
+    "descriptor": {
+      "type": "hybrid",
+      "list": [
+        {
+          "type": "se_e2_a",
+          "rcut": 4.0,
+          "rcut_smth": 3.5,
+          "sel": [
+            20,
+            40
+          ],
+          "neuron": [
+            8,
+            16
+          ],
+          "axis_neuron": 4,
+          "type_one_side": true,
+          "seed": 1
+        },
+        {
+          "type": "se_e2_r",
+          "rcut": 6.0,
+          "rcut_smth": 5.5,
+          "sel": [
+            46,
+            92
+          ],
+          "neuron": [
+            8,
+            16
+          ],
+          "type_one_side": true,
+          "seed": 3
+        }
+      ]
+    },
+    "fitting_net": {
+      "neuron": [
+        16,
+        16
+      ],
+      "seed": 2
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "ener",
+    "start_pref_e": 1,
+    "limit_pref_e": 1,
+    "start_pref_f": 1,
+    "limit_pref_f": 1
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/water/tiny"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_file": "hybrid.out",
+    "disp_freq": 1,
+    "save_ckpt": "hybrid/model.ckpt",
+    "save_freq": 2,
+    "seed": 3
+  }
+}

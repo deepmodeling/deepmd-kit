@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+from typing import (
+    ClassVar,
+)
+
+import array_api_compat
+
+from deepmd.atomistic.frames import (
+    AtomicFrames,
+)
+from deepmd.atomistic.quantities import (
+    QuantitySpec,
+)
+from deepmd.dpmodel.composition.evaluation.computation import (
+    DirectValues,
+    Response,
+)
+from deepmd.dpmodel.composition.evaluation.reduction import (
+    reduce_atomic_outputs,
+)
+from deepmd.dpmodel.fitting.projection.invariant import (
+    InvarFitting,
+)
+from deepmd.dpmodel.fitting.projection.site_outputs import (
+    ENERGY_COLUMNS,
+    ENERGY_OUTPUTS,
+    MAGNETIC_COLUMNS,
+    MAGNETIC_OUTPUTS,
+    ModelOutputDef,
+)
+from deepmd.dpmodel.neighbor.local.neighborhood import (
+    restore_model_output,
+)
+from deepmd.tensors.array_api import (
+    Array,
+    xp_take_rows,
+    xp_type_indices,
+)
+
+
+class EnergyOutput:
+    """Energy derivatives requested from an instance of a model."""
+
+    output_kind: ClassVar[str] = "ener"
+    full_graph_head: ClassVar[bool] = True
+    fitting_type = InvarFitting
+
+    output_specs: ClassVar[dict[str, QuantitySpec]] = ENERGY_OUTPUTS
+    reference_columns: ClassVar[dict[str, str]] = ENERGY_COLUMNS
+    responses: ClassVar[dict[str, Response]] = {
+        "force": Response("energy", "force"),
+        "virial": Response("energy", "virial"),
+        "atom_virial": Response("energy", "atom_virial", "atom_energy"),
+        "hessian": Response("energy", "hessian"),
+        "hvp": Response("energy", "hvp"),
+    }
+
+    def _reduce_outputs(
+        self,
+        outputs: tuple[str, ...],
+        site: dict[str, Array],
+        counts: Array,
+        index: Array,
+        frames: AtomicFrames,
+        values: DirectValues,
+    ) -> None:
+        """Sum calibrated site energies and restore requested atomic rows."""
+        if "energy" in outputs:
+            totals, _ = reduce_atomic_outputs(
+                site, self.atomic_output_def(), counts, node_capacity=index.shape[0]
+            )
+            values.outputs["energy"] = totals["energy_redu"][:, 0]
+        if "atom_energy" in outputs:
+            nf, width = frames.atom_types.shape
+            restored = restore_model_output(
+                site, {}, index, nf, width, extra_nodes=("energy", "mask")
+            )
+            values.outputs["atom_energy"] = restored["energy"][..., 0]
+            values.output_validity["atom_energy"] = restored["mask"] != 0
+
+
+class MagneticEnergyOutput:
+    """Report magnetic activity on physical atoms for either spin geometry."""
+
+    output_specs: ClassVar[dict[str, QuantitySpec]] = MAGNETIC_OUTPUTS
+    reference_columns: ClassVar[dict[str, str]] = MAGNETIC_COLUMNS
+    responses: ClassVar[dict[str, Response]] = {
+        **EnergyOutput.responses,
+        "force_mag": Response("energy", "force_mag"),
+    }
+
+    @staticmethod
+    def has_spin() -> bool:
+        """Return whether the energy depends on per-atom magnetic moments."""
+        return True
+
+    def model_output_def(self) -> ModelOutputDef:
+        """Request magnetic derivatives without modifying the backbone definition."""
+        definition = self.atomic_output_def().copy()
+        definition["energy"].magnetic = True
+        return ModelOutputDef(definition)
+
+    def magnetic_mask(self, atype: Array) -> Array:
+        """Look up magnetic species on flat or batched sites, excluding padding.
+
+        Activity is independent of the sign or magnitude of virtual displacements.
+        The result has shape ``atype.shape + (1,)``.
+        """
+        xp = array_api_compat.array_namespace(atype)
+        atype = xp_type_indices(atype)
+        real = atype >= 0
+        indices = xp.reshape(xp.where(real, atype, 0), (-1,))
+        mask = xp.asarray(self.spin_mask, device=atype.device)
+        active = xp.reshape(xp_take_rows(mask, indices), atype.shape)
+        return (real & (active != 0))[..., None]

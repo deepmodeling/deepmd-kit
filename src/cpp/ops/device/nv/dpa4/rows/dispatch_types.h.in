@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+#pragma once
+
+#include <ATen/Dispatch.h>
+
+// Every case has a matching set of training shards.
+#define DPA4_SEZM_DISPATCH_TYPES(TYPE, NAME, ...) \
+  AT_DISPATCH_SWITCH(TYPE, NAME, @_dispatch_cases@)

@@ -1,125 +1,74 @@
-# Freeze a model
+# Freeze a model for deployment
 
-The trained neural network is extracted from a checkpoint and dumped into a model file. This process is called "freezing" a model.
-When freezing with PyTorch or PyTorch-Exportable, the log includes BibTeX entries for DeePMD-kit and the methods used by the selected model. LAMMPS reports the available references when it loads the frozen model. Use `-nocite` to suppress LAMMPS citations.
+Use `dp freeze` to export one task from a training checkpoint. Keep the original `.pt` for [restart](/skills/deepmd-train/references/restart.md), [fine-tuning](../train/finetuning.md) and future exports. For [Python inference](/skills/deepmd-predict/references/model-artifacts.md) or [testing](/skills/deepmd-predict/references/held-out-evaluation.md) you can also load the checkpoint directly.
 
-To freeze a model, typically one does
+## Choose the output
 
-::::{tab-set}
+Use `.pt2` for inference in Python, [C and C++](../inference/cxx.md)
+or [LAMMPS](../third-party/lammps-command.md). Prepare the program for
+the intended device and supply the matching runtime. When changing
+the deployment environment, check
+[model compatibility](../troubleshooting/model-compatibility.md) and
+rebuild the package from the checkpoint as needed.
 
-:::{tab-item} TensorFlow {{ tensorflow_icon }}
+Freezing preserves the summation method used by a periodic
+[latent-charge model](../model/interactions/long-range.md).
+If you explicitly switch to particle-mesh Ewald (PME), check mesh
+convergence on representative frames. Evaluate the effect of
+[compression](/skills/deepmd-freeze/references/compression.md) separately.
 
-```bash
-dp freeze -o model.pb
-```
+## Export the water checkpoint
 
-in the folder where the model is trained. The output model is called `model.pb`.
-The idea and part of our code are from [Morgan](https://blog.metaflow.fr/tensorflow-how-to-freeze-a-model-and-serve-it-with-a-python-api-d4f3596b3adc).
-:::
-
-:::{tab-item} TensorFlow 2 {{ tensorflow_icon }}
-
-```bash
-dp --tf2 freeze -c model.ckpt -o model.savedmodeltf
-```
-
-When `-c` names a checkpoint prefix, the backend also checks the corresponding
-path with `.tf2` appended, so the example reads `model.ckpt.tf2` and writes the
-TensorFlow SavedModel to `model.savedmodeltf`. If `-c` is omitted, it defaults
-to the current directory. For a multi-task checkpoint, select a branch with
-`--task CHOSEN_BRANCH` (aliases: `--head`, `--model-branch`). SavedModel export requires graph-traceable model code;
-descriptor-specific export requirements are documented on the corresponding
-model pages.
-:::
-
-:::{tab-item} PyTorch-TorchScript {{ pytorch_icon }}
+Run in `water/` after training the DPA4C Nano model in the {doc}`water example </examples/quickstart/README>`. Run `export DEVICE=cpu` if you opened a fresh shell. If the example already produced `model.pt2`, reuse it and proceed to the checks.
 
 ```bash
-dp --pt freeze -o model
+dp freeze -c model.ckpt-2.pt -o model.pt2 &&
+dp test -m model.pt2 -s datasets/water/tiny
 ```
 
-Run the command in the training directory. It normally writes a TorchScript
-file named `model.pth`. For a single-precision [DPA4/SeZM energy model](../model/dpa4.md#freeze-to-pt2)
-without spin, zone bridging or a denoising head, it automatically uses
-PyTorch-Exportable to write `model.pt2`.
+The first command writes the compiled package and logs the model's citations. If `-c` names a directory, it reads `model.ckpt.pt` in that directory. Pass a numbered checkpoint to reproduce a specific training step.
 
-In [multi-task mode](../train/multi-task-training.md), use `--task` (aliases
-`--head` and `--model-branch`) to select the branch to freeze.
+## Check the package
 
-```bash
-dp --pt freeze -o model_branch1 --task CHOSEN_BRANCH
-```
-:::
+Run `dp show model.pt2 type-map deployment` to confirm that O precedes H and the target device is `cpu`. The [deployment report](../model/selection/inspect.md) reads the archive without running the model.
 
-:::{tab-item} PyTorch-Exportable {{ pytorch_icon }}
+Check the reported energy and force errors on both training frames.
+To verify the export, use the [Python comparison](/skills/deepmd-predict/references/model-artifacts.md#check-the-export)
+on the same two frames. It includes all nine predicted virial components
+per frame, even though the example has no virial labels.
 
-```bash
-dp --pt-expt freeze -c model.ckpt.pt -o model
-```
+Check the entry's output names before requesting per-atom virials.
+Compare total virials first. Models can distribute the same total
+differently among atoms.
 
-On both CPU and CUDA, the default `--lower-kind auto` uses a graph when
-the model supports it. With `-o model`, a graph gives `model.pt2` and a
-fixed-size neighbor list gives `model.pte`. In multi-task mode, select a branch
-with `--task CHOSEN_BRANCH` (aliases `--head` and `--model-branch`).
+## Select a task
 
-Use `--lower-kind graph` to require all neighbors within the cutoff.
-[DPA-1](../model/train-se-atten.md) and [DPA-2](../model/dpa2.md) also
-accept `--lower-kind nlist` to limit the neighbor count.
-DPA4/SeZM, DPA4.5 and DPA4C require a graph. Native-spin models use a
-graph and virtual-atom spin models require a fixed-size list.
+For a [multi-task checkpoint](../train/multi-task-training.md), [inspect the task names](../model/selection/inspect.md) with `dp show` and its `model-branch` attribute. Pass one name or alias to `--task` when freezing, even if a default task exists. Use a separate output file for each task. Load each export without a task argument.
 
-For C++ or LAMMPS, specify `.pt2` and freeze on the device type used for
-inference. Set `DEVICE=cpu` to target the CPU on a machine with GPUs.
+For a model with an active mixture-of-experts router, [merge the experts](../model/representations/dpa4.md#merging-an-moe-model) for the intended task and state before exporting.
 
-```bash
-dp --pt-expt freeze -c model.ckpt.pt -o model.pt2
-```
+## Choose the neighborhood
 
-For single-rank inference, `--single-rank` (alias `--no-comm-artifact`)
-omits the separate MPI communication program when the model uses one.
-Leave this option off for multi-rank runs.
-:::
+Freezing preserves the trained neighborhood. A bounded model keeps
+its limits on neighbor counts, such as `sel` for
+[SE-A](../model/representations/se-e2-a.md). [DPA4 and DPA4.5](../model/representations/dpa4.md)
+and [DPA4C](../model/representations/dpa4c.md) use all eligible
+neighbors within the cutoff. A [Uni-Mol](../model/representations/unimol.md)
+task needs a complete nonperiodic molecule.
 
-:::{tab-item} Paddle {{ paddle_icon }}
+## Prepare for a simulation
 
-```bash
-dp --pd freeze -o model
-```
+Check the device, boundary conditions, inputs and outputs of each
+entry with `dp show model.pt2 deployment --json`. Use `padded` for
+internal search. For a host that already assigns
+physical neighbor columns, explicitly freeze a `selected` entry with
+Python and retain empty columns. See the [SDK example](/skills/deepmd-simulation/references/sdk.md#freeze-and-call-selected-rows-from-python)
+for the matching load and session calls. LAMMPS uses `candidates` or
+`domain`. A client using external candidates must provide every
+neighbor required by the model, including periodic
+images. A multi-rank calculation also needs support for the actual
+domain exchanges. Check the [LAMMPS guide](../third-party/lammps-command.md)
+and test a static structure at the intended rank count.
 
-in the folder where the model is trained. The output model is called `model.json` and `model.pdiparams`.
-
-In [multi-task mode](../train/multi-task-training.md), you need to choose one available heads (e.g. `CHOSEN_BRANCH`) by `--task` (aliases: `--head`, `--model-branch`)
-to specify which model branch you want to freeze:
-
-```bash
-dp --pd freeze -o model_branch1 --task CHOSEN_BRANCH
-```
-
-The output model is called `model_branch1.json`, which is the specifically frozen model with the `CHOSEN_BRANCH` head.
-:::
-
-:::{tab-item} JAX {{ jax_icon }}
-
-```bash
-dp --jax freeze -c model.ckpt.jax -o model.hlo
-```
-
-The JAX backend can write a StableHLO `.hlo` model, a lossless `.jax`
-serialization, or a JAX2TF `.savedmodel` model. You can use all three
-formats with `dp test` or `DeepPot`. For C++ inference, use `.savedmodel`,
-which requires TensorFlow and a model compatible with JAX2TF.
-:::
-
-::::
-
-## Freeze a JAX model with Hessian output {{ jax_icon }}
-
-Use `--hessian` to add coordinate-Hessian output to a frozen JAX energy model:
-
-```bash
-dp --jax freeze -c model.ckpt.jax -o model-hessian.hlo --hessian
-```
-
-The option applies to JAX `.hlo`, `.jax`, and `.savedmodel` outputs. A model
-whose serialized definition already enables Hessian mode retains that mode even
-when `--hessian` is omitted.
+For tabulation during export, see [Compress a model](/skills/deepmd-freeze/references/compression.md).
+For all flags, see the [command reference](../cli.rst).

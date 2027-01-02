@@ -1,40 +1,33 @@
-# DeePMD-kit devcontainer environment
+# Develop in a container
 
-This [devcontainer](https://vscode.js.cn/docs/devcontainers/devcontainer-cli) environment setups Python and C++ environment to develop DeePMD-kit.
-One can setup locally or use [GitHub Codespaces](https://docs.github.com/en/codespaces) by clicking the Code button on the DeePMD-kit repository page.
-The whole setup process requires about 10 minutes, so one needs to be patient.
+Open the repository in a [development container](https://code.visualstudio.com/docs/devcontainers/containers)
+or [GitHub Codespaces](https://docs.github.com/en/codespaces).
+Setup creates a Python 3.13 environment with CPU PyTorch, MPICH, CMake,
+prek and the test and documentation dependencies. It builds the native CPU
+library once for the editable package and the SDK. The environment, debug
+build and SDK installations live under `$DEEPMD_DEV`.
 
-## Python environment
+From the repository root, check that the CLI runs, that Python resolves
+the editable package to `src/python/deepmd/` and that the installed guides
+are available.
 
-The following packages are installed into the Python environment `.venv`:
+```bash
+dp --version
+python -c 'import deepmd; print(deepmd.__file__)'
+dp skills list
+python -m pytest tests/integration/packaging/wheel/test_build_backend.py
+```
 
-- DeePMD-kit (in edit mode)
-- Backends including TensorFlow, PyTorch, JAX
-- LAMMPS
-- MPICH
-- CMake
-- prek (including hooks)
-- Test packages including pytest
-- Doc packages including sphinx
+Use the SDK prefix printed by setup as `CMAKE_PREFIX_PATH` when configuring
+a native client. Each linked build has its own installation prefix.
+For an external LAMMPS plugin or the i-PI client, start with
+`dp skills read deepmd-install`.
 
-## C++ interface
+Run `.devcontainer/setup.sh` after changing native code, dependencies,
+entry points or packaged resources. Python source edits take effect in a
+fresh process.
 
-The C++ interface with TensorFlow and PyTorch support is installed into `dp` directory.
-
-When calling and debuging LAMMPS with DeePMD-kit, use the following scripts instead of the regular `lmp`:
-
-- `.devcontainer/lmp`
-- `.devcontainer/gdb_lmp`
-
-Use the following scripts for `pytest` with LAMMPS:
-
-- `.devcontainer/pytest_lmp`
-- `.devcontainer/gdb_pytest_lmp`
-
-## Rebuild
-
-Usually the Python package does not need to reinstall.
-But when one wants to recompile the C++ code, the following scripts can be executed.
-
-- `.devcontainer/build_cxx.sh`
-- `.devcontainer/build_py.sh`
+Run `prek run` to check staged files. To enable automatic checks, run
+`prek install --install-hooks` where you commit. A bind-mounted checkout
+shares Git hooks with the host. Installing hooks inside the container
+requires `prek` on the host for commits made there.

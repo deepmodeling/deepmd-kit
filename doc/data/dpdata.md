@@ -1,30 +1,37 @@
-# Prepare data with dpdata
+# Convert a labeled calculation with dpdata
 
-One can use a convenient tool [`dpdata`](https://github.com/deepmodeling/dpdata) to convert data directly from the output of first principle packages to the DeePMD-kit format.
+Use [dpdata](https://github.com/deepmodeling/dpdata) to read a reference
+calculation. A `LabeledSystem` retains labels such as energy and forces
+along with the geometry. Select the reader for the code that produced
+your data.
 
-To install one can execute
+## Inspect one VASP frame
 
-```bash
-pip install dpdata
+Run the [VASP conversion example](/examples/vasp_to_npy/README.md) from a fresh copy of `examples/`.
+
+```{literalinclude} ../../examples/vasp_to_npy/convert.py
+---
+language: python
+---
 ```
 
-An example of converting data [VASP](https://www.vasp.at/) data in `OUTCAR` format to DeePMD-kit data can be found at
+If the counts change order, compare `type_map.raw` with the order after
+`-t`. If the minimum distance is implausible, check coordinate units,
+duplicate atoms and the cell before training.
 
-```
-$deepmd_source_dir/examples/data_conv
-```
+## Split a trajectory
 
-Switch to that directory, then one can convert data by using the following python script
+Collect enough configurations to cover the conditions in which you will use
+the model. Reserve independent trajectories for validation. If only one
+trajectory is available, split it into contiguous blocks and leave a gap
+long enough to reduce correlation between the training and validation
+frames. Randomly assigning adjacent frames to different sets can make the
+error look too small.
 
-```python
-import dpdata
-
-dsys = dpdata.LabeledSystem("OUTCAR")
-dsys.to("deepmd/npy", "deepmd_data", set_size=dsys.get_nframes())
-```
-
-`get_nframes()` method gets the number of frames in the `OUTCAR`, and the argument `set_size` enforces that the set size is equal to the number of frames in the system, viz. only one `set` is created in the `system`.
-
-The data in DeePMD-kit format is stored in the folder `deepmd_data`.
-
-A list of all [supported data format](https://github.com/deepmodeling/dpdata#load-data) and more nice features of `dpdata` can be found on the [official website](https://github.com/deepmodeling/dpdata).
+Convert each partition to its own [system](system.md). Set
+`training.training_data.systems` and `training.validation_data.systems`
+to the corresponding paths. The `set_size` argument of
+`system.to("deepmd/npy", path, set_size=2000)` limits the number of frames
+in each on-disk set. Splitting one system into sets alone does not create
+an independent validation sample. Check [storage and paths](storage.md)
+before [starting training](../train/training.md).

@@ -1,10 +1,11 @@
-DPA-ADAPT command line interface
-================================
+DPA-ADAPT command reference
+===========================
 
-The ``dpaad`` command is a short alias for ``dpa-adapt`` and exposes the same
-subcommands and options.
+Specify the ``dpa-adapt`` subcommand
+before its options. Quote patterns such as ``'datasets/qm9/gap/test/*'`` to expand
+system directories in sorted order.
 
 .. argparse::
-   :module: dpa_adapt.cli
+   :module: dpa_adapt.cli.arguments
    :func: get_parser
    :prog: dpa-adapt

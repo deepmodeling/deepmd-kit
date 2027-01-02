@@ -1,0 +1,247 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  qualify:
+    if: github.repository == 'deepmodeling/deepmd-kit' && github.ref_protected
+    name: CI
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/ci.yml
+
+  inspect:
+    needs: qualify
+    env:
+      APPROVAL: ${{ needs.qualify.outputs.approval }}
+    name: Inspect
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Require a protected project tag
+        if: >-
+          github.repository != 'deepmodeling/deepmd-kit' || github.event_name != 'push' ||
+          !startsWith(github.ref, 'refs/tags/v') || !github.ref_protected
+        run: exit 1
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/release
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-${{ fromJSON(needs.qualify.outputs.approval).batch }}-*
+          path: packages
+      - run: python3 tools/release/check_batch.py
+      - &lookup
+        name: Check published bytes before each upload attempt
+        id: lookup
+        shell: python3 {0}
+        run: &remote |
+          import hashlib
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+
+          def _published_files(channel: str, version: str) -> tuple[dict[str, str], str]:
+              if channel == "pypi":
+                  url = f"https://pypi.org/pypi/deepmd-kit/{version}/json"
+              else:
+                  url = f"https://api.github.com/repos/deepmodeling/deepmd-kit/releases/tags/v{version}"
+              try:
+                  with urllib.request.urlopen(url, timeout=30) as response:
+                      data = json.load(response)
+              except urllib.error.HTTPError as error:
+                  if error.code == 404:
+                      return {}, ""
+                  raise
+              if channel == "pypi":
+                  return {item["filename"]: item["url"] for item in data["urls"]}, ""
+              return {item["name"]: item["browser_download_url"] for item in data["assets"]}, data["body"] or ""
+
+
+          def check_channel(channel: str) -> tuple[list[str], bool]:
+              """Check both public files and their installation instructions on every retry."""
+              published, body = _published_files(channel, version)
+              needs_notes = channel == "github" and marker not in body
+              if channel == "github" and not needs_notes:
+                  lines = body.splitlines()
+                  if lines.count(marker) != 1:
+                      raise ValueError("The release notes contain an invalid checksum marker")
+                  start = lines.index(marker)
+                  if lines[start:start + len(checksums)] != checksums:
+                      raise ValueError("The release notes differ from the approved wheels")
+              missing = []
+              for target, record in approved.items():
+                  if record["channel"] != channel:
+                      continue
+                  filename = record["filename"]
+                  if filename not in published:
+                      missing.append(target)
+                      continue
+                  with urllib.request.urlopen(published[filename], timeout=180) as response:
+                      digest = hashlib.file_digest(response, "sha256").hexdigest()
+                  if digest != record["sha256"]:
+                      raise ValueError(f"{channel} already serves different bytes for {filename}")
+                  sys.stdout.write(f"{channel} verified {filename} {digest}\n")
+              return missing, needs_notes
+
+
+          channel = os.environ.get("CHANNEL")
+          batch = json.loads(os.environ["APPROVAL"])
+          approved = batch["files"]
+          version = approved["portable"]["version"]
+          marker = "<!-- deepmd-wheel-checksums -->"
+          checksums = [marker]
+          for target, record in sorted(approved.items()):
+              if record["channel"] == "github":
+                  checksums.append(
+                      f"- [PyTorch for {target}]({batch['torch'][target]}) · {record['filename']} · SHA-256 {record['sha256']}"
+                  )
+          if channel is None:
+              for destination in ("pypi", "github"):
+                  check_channel(destination)
+          elif os.environ.get("CHECK_DOWNLOADS"):
+              for delay in (0, 5, 15, 30, 60):
+                  time.sleep(delay)
+                  missing, needs_notes = check_channel(channel)
+                  if not missing and not needs_notes:
+                      break
+              if missing or needs_notes:
+                  raise SystemExit(f"Incomplete {channel} release: missing files {missing}, missing notes {needs_notes}")
+          else:
+              missing, needs_notes = check_channel(channel)
+              if needs_notes:
+                  Path("checksums.md").write_text("\n".join(checksums) + "\n", encoding="utf-8")
+              with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+                  stream.write(f"notes={json.dumps(needs_notes)}\n")
+                  stream.write(f"missing={json.dumps(missing)}\n")
+
+  publish_pypi:
+    name: PyPI
+    needs: [qualify, inspect]
+    environment: pypi
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    env:
+      APPROVAL: ${{ needs.qualify.outputs.approval }}
+      CHANNEL: pypi
+    steps:
+      - *lookup
+      - uses: actions/download-artifact@v8
+        if: contains(fromJSON(steps.lookup.outputs.missing), 'sdist')
+        with:
+          name: package-${{ fromJSON(needs.qualify.outputs.approval).batch }}-sdist
+          path: packages/sdist
+      - uses: actions/download-artifact@v8
+        if: contains(fromJSON(steps.lookup.outputs.missing), 'portable')
+        with:
+          name: package-${{ fromJSON(needs.qualify.outputs.approval).batch }}-portable
+          path: packages/portable
+      - &stage
+        name: Verify the original bytes before upload
+        env:
+          MISSING: ${{ steps.lookup.outputs.missing }}
+        shell: python3 {0}
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          files = json.loads(os.environ["APPROVAL"])["files"]
+          Path("dist").mkdir()
+          for target in json.loads(os.environ["MISSING"]):
+              record = files[target]
+              source = Path("packages", target, record["filename"])
+              with source.open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != record["sha256"]:
+                      raise SystemExit(f"Content mismatch for {source}")
+              source.rename(Path("dist", source.name))
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        if: steps.lookup.outputs.missing != '[]'
+
+  publish_cuda:
+    name: GitHub
+    needs: [qualify, inspect]
+    environment: github-release
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    env:
+      APPROVAL: ${{ needs.qualify.outputs.approval }}
+      CHANNEL: github
+    steps:
+      - *lookup
+      - uses: actions/download-artifact@v8
+        if: contains(fromJSON(steps.lookup.outputs.missing), 'cu126')
+        with:
+          name: package-${{ fromJSON(needs.qualify.outputs.approval).batch }}-cu126
+          path: packages/cu126
+      - uses: actions/download-artifact@v8
+        if: contains(fromJSON(steps.lookup.outputs.missing), 'cu130')
+        with:
+          name: package-${{ fromJSON(needs.qualify.outputs.approval).batch }}-cu130
+          path: packages/cu130
+      - *stage
+      - name: Attach missing wheels and installation notes
+        if: steps.lookup.outputs.missing != '[]' || steps.lookup.outputs.notes == 'true'
+        env:
+          MISSING: ${{ steps.lookup.outputs.missing }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          if [[ -f checksums.md ]]; then
+            if gh release view "$GITHUB_REF_NAME" --json body --jq .body > notes.md; then
+              if grep -Fq '<!-- deepmd-wheel-checksums -->' notes.md; then
+                echo "The release notes changed during publication." >&2
+                exit 1
+              fi
+              printf '\n' >> notes.md
+              cat checksums.md >> notes.md
+              gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+            else
+              gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file checksums.md
+            fi
+          fi
+          for target in $(jq -r '.[]' <<< "$MISSING"); do
+            filename=$(jq -r --arg name "$target" '.files[$name].filename' <<< "$APPROVAL")
+            gh release upload "$GITHUB_REF_NAME" "dist/$filename"
+          done
+
+  check_pypi:
+    name: Verify PyPI
+    needs: [qualify, publish_pypi]
+    runs-on: ubuntu-24.04
+    env:
+      CHECK_DOWNLOADS: "1"
+      APPROVAL: ${{ needs.qualify.outputs.approval }}
+      CHANNEL: pypi
+    steps:
+      - shell: python3 {0}
+        run: *remote
+
+  check_cuda:
+    name: Verify GitHub
+    needs: [qualify, publish_cuda]
+    runs-on: ubuntu-24.04
+    env:
+      CHECK_DOWNLOADS: "1"
+      APPROVAL: ${{ needs.qualify.outputs.approval }}
+      CHANNEL: github
+    steps:
+      - shell: python3 {0}
+        run: *remote

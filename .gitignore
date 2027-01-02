@@ -1,76 +1,22 @@
-*~
-*.d
-*.o
-*.aux
-*.dvi
-*.pdf
-*.so
-*.bin
-*.intbin
-*.meta
-*.log
-*.gz
-*.bz2
-*.pyc
-*.pb
-*.DS_Store
-tmp*
-CMakeCache.txt
-CMakeFiles
-*.bk
-build
-_skbuild
-deepmd_kit.egg-info/
-dist
-.eggs
-/deepmd/_version.py
-venv*
-.vscode/**
-_build
-_templates
-doc/API_CC/
-doc/api_py/
-doc/api_core/
-doc/api_c/
-dp/
-dp_test/
-dp_test_cc/
-dp_test_c/
-dp_c/
-build_lammps/
-.idea/
-build_tests/
-build_cc_tests
-build_c_tests
-build_c/
-libdeepmd_c/
-.uv/
-libtorch/
-uv.lock
-buildcxx/
-node_modules/
-*.bib.original
+# CMake, documentation and Python distributions
+/build/
+/dist/
+/wheelhouse/
 
-# Coverage files
-.coverage
-.coverage.*
+# Python environments and test caches
+/.venv/
+/venv/
+__pycache__/
+/.pytest_cache/
+/.coverage
 
-# Test output files (temporary)
-test_dp_test/
-test_dp_test_*.out
-*_detail.out
+# Lint and formatting tools
+/.ruff_cache/
+/node_modules/.cache/
+/CITATIONS.bib.original
 
-# Training and model output files
-*.pth
-*.pte
-*.pt2
-*.ckpt*
-checkpoint
-lcurve.out
-out.json
-input_v2_compat.json
-frozen_model.*
-
-# Test system directories
-system/
-*.expected
+# Local workspace settings
+/.claude/
+/.vscode/
+/.idea/
+.DS_Store

@@ -1,7 +1,0 @@
-if(BUILD_CPP_IF)
-  find_package(TensorFlowC REQUIRED MODULE)
-  if(NOT ENABLE_TENSORFLOW)
-    list(APPEND BACKEND_LIBRARY_PATH ${TensorFlowC_LIBRARY_PATH})
-    list(APPEND BACKEND_INCLUDE_DIRS ${TensorFlowC_INCLUDE_DIRS})
-  endif()
-endif()

@@ -1,0 +1,15 @@
+# Run from examples/ after freezing the virtual spin model.
+units           metal
+atom_style      spin
+atom_modify     map array
+read_data       deployment/lammps/spin/virtual.data
+
+pair_style      deepspin spin-virtual.pt2
+pair_coeff      * * Ni O
+
+compute         magnetic all property/atom fmx fmy fmz
+thermo_style    custom step pe
+thermo_modify   format float %.15e
+dump            forces all custom 1 spin.dump id type fx fy fz c_magnetic[1] c_magnetic[2] c_magnetic[3]
+dump_modify     forces sort id format float %.12e
+run             0

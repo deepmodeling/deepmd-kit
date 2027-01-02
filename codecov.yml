@@ -1,50 +1,46 @@
 ignore:
-  - "source/**/tests"
-  - "source/3rdparty"
+  - "tests/**"
+  - "src/cpp/third_party/**"
 coverage:
   status:
     project:
       default:
-        threshold: 100%
+        informational: true
     patch:
       default:
-        threshold: 100%
+        informational: true
 component_management:
   default_rules:
     statuses:
       - type: project
         target: auto
-        threshold: 100%
+        informational: true
   individual_components:
     - component_id: module_python
       name: Python
       paths:
-        - deepmd/**
+        - src/python/**
     - component_id: module_op
-      name: OP
+      name: Native operators
       paths:
-        - source/op/**
-    - component_id: module_core
-      name: Core
+        - src/cpp/ops/**
+    - component_id: module_runtime
+      name: Runtime
       paths:
-        - source/lib/**
-    - component_id: module_cpp
-      name: C++ API
+        - src/cpp/runtime/**
+    - component_id: module_headers
+      name: SDK headers
       paths:
-        - source/api_cc/**
+        - src/cpp/include/deepmd/**
     - component_id: module_c
       name: C API
       paths:
-        - source/api_c/**
+        - src/cpp/api/**
     - component_id: module_lammps
       name: LAMMPS
       paths:
-        - source/lmp/**
+        - src/integrations/lammps/**
     - component_id: module_ipi
       name: i-PI
       paths:
-        - source/ipi/**
-codecov:
-  notify:
-    # 12 Python + 2 C++
-    after_n_builds: 14
+        - src/integrations/ipi/**

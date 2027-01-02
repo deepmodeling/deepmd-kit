@@ -1,0 +1,61 @@
+{
+  "model": {
+    "preset": "dpa4c-nano-v20261111",
+    "type_map": [
+      "H",
+      "C",
+      "N",
+      "O",
+      "F"
+    ],
+    "preset_out_bias": {
+      "gap": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "descriptor": {
+      "seed": 1
+    },
+    "fitting_net": {
+      "type": "property",
+      "property_name": "gap",
+      "task_dim": 1,
+      "intensive": true,
+      "neuron": [
+        16,
+        16
+      ],
+      "precision": "float32",
+      "seed": 2
+    }
+  },
+  "learning_rate": {
+    "type": "exp",
+    "start_lr": 0.001,
+    "stop_lr": 0.0001,
+    "decay_steps": 1
+  },
+  "loss": {
+    "type": "property",
+    "loss_func": "mse"
+  },
+  "training": {
+    "training_data": {
+      "systems": [
+        "datasets/qm9/gap/train/sys_0000",
+        "datasets/qm9/gap/train/sys_0001"
+      ],
+      "batch_size": 1
+    },
+    "numb_steps": 2,
+    "disp_freq": 1,
+    "save_freq": 2,
+    "save_ckpt": "adapt-source",
+    "disp_file": "adapt-source.out",
+    "seed": 3
+  }
+}

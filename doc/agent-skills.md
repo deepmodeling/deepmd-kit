@@ -1,125 +1,84 @@
-# Agent Skills
+# Find a workflow online or offline
 
-DeePMD-kit provides official [Agent Skills](https://agentskills.io/what-are-skills) that help AI agents run
-DeePMD-kit workflows in a reproducible way. These skills capture
-project-specific operating knowledge—such as installation, training inputs, model
-selection, deployment, LAMMPS integration, and Python inference patterns—so an
-agent can turn a high-level request into concrete files, commands, and
-validation steps.
+The operating guides and
+[worked examples](/examples/README.md) cover common DeePMD-kit tasks.
+Use the installed guides for instructions matching your version.
+You can read them directly or have an agent read them via
+[Agent Skills](https://agentskills.io/what-are-skills).
 
-The DeePMD-kit skills were initially developed in the
-[Computational Chemistry Agent Skills](https://github.com/jinzhezenggroup/computational-chemistry-agent-skills)
-project as part of the work described below. They are now maintained directly
-in the DeePMD-kit repository under `skills/`.
+## Find a guide
 
-## List of skills
-
-- `deepmd-install`: Select a pip, conda, `dp1s`, offline, Docker, or source
-  installation path, load the official documentation matching the requested
-  version, and verify the requested Python, C/C++, or LAMMPS interface. A
-  compact failure-mode reference covers issues not resolved by the install
-  pages.
-- `deepmd-train`: Choose a DeePMD-kit model family, then train from scratch.
-  The skill uses progressive disclosure: the top-level workflow handles common
-  training steps and model selection, while model-specific configuration lives
-  under `skills/deepmd-train/models/` and is read only after a model is chosen.
-  Current references include DPA3, DPA4/SeZM, DPA4C, and se_e2_a.
-- `deepmd-finetune-dpa3`: Fine-tune DPA3 models from self-trained checkpoints,
-  multi-task pretrained models, or built-in models downloaded by `dp pretrained download`.
-- `deepmd-finetune-dpa4`: Fine-tune DPA4/SeZM checkpoints with the PyTorch
-  backend using standard or LoRA fine-tuning, then validate and export to `.pt2`.
-- `deepmd-python-inference`: Run Python and CLI inference with trained or
-  frozen DeePMD-kit models, including DPA4/SeZM `.pt2` archives and energy,
-  force, virial, descriptor, embedding, and model-deviation workflows.
-- `lammps-deepmd`: Prepare, explain, and run LAMMPS simulations with DeePMD-kit
-  potentials, including DPA4/SeZM and DPA4C `.pt2` deployment and common NVE,
-  NVT, and NPT setups.
-
-## Related reference
-
-The DeePMD-kit skills were originally developed as part of the following
-paper:
-
-- Mingwei Ding, Chen Huang, Yibo Hu, Yifan Li, Zitian Lu, Xingtai Yu, Duo
-  Zhang, Wenxi Zhai, Tong Zhu, Qiangqiang Gu, and Jinzhe Zeng. [Automating
-  Computational Chemistry Workflows via OpenClaw and Domain-Specific
-  Skills](https://doi.org/10.1021/acs.jctc.6c00622). *Journal
-  of Chemical Theory and Computation*, 2026.
-
-## Read bundled guides offline
-
-Installed DeePMD-kit releases include a version-matched copy of the public
-workflow guides. Use the `dp` CLI to read them locally:
-
-```sh
+```bash
 dp skills list
 dp skills read deepmd-train
+dp skills read deepmd-predict references/model-artifacts.md
 ```
 
-`dp skills read <name> [relative-path]` reads the named guide's `SKILL.md`
-by default, or a referenced text file when a relative path is supplied.
-These commands only display documentation; they do not load model backends,
-execute examples, or register skills with an AI agent. To install the skills
-into an agent, follow the instructions below.
+The last argument selects a text file relative to the named guide.
+Without it, `read` prints the guide's `SKILL.md`. Reading a guide leaves
+the environment and agent configuration unchanged.
 
-## Install skills
+| Task                                                                         | Guide                                                     |
+| ---------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Install and check the package, device and libraries                          | [`deepmd-install`](/skills/deepmd-install/SKILL.md)       |
+| Prepare data, units and molecular charge and multiplicity                    | [`deepmd-data`](/skills/deepmd-data/SKILL.md)             |
+| Set a preset, descriptor, energy reference, spin, long-range term or Hessian | [`deepmd-model`](/skills/deepmd-model/SKILL.md)           |
+| Train, distribute work and resume from checkpoints                           | [`deepmd-train`](/skills/deepmd-train/SKILL.md)           |
+| Adapt weights, transfer elements and select task heads                       | [`deepmd-finetune`](/skills/deepmd-finetune/SKILL.md)     |
+| Train property, tensor and electronic models or use DPA-ADAPT                | [`deepmd-properties`](/skills/deepmd-properties/SKILL.md) |
+| Predict, evaluate, extract features and compare models                       | [`deepmd-predict`](/skills/deepmd-predict/SKILL.md)       |
+| Freeze and compress for a target device                                      | [`deepmd-freeze`](/skills/deepmd-freeze/SKILL.md)         |
+| Load the LAMMPS plugin, check units and run dynamics                         | [`deepmd-lammps`](/skills/deepmd-lammps/SKILL.md)         |
+| Use ASE, dpdata, NVALCHEMI, native clients or i-PI                           | [`deepmd-simulation`](/skills/deepmd-simulation/SKILL.md) |
 
-To have an agent install DeePMD-kit itself, send
-[Install with an AI agent](install/install-with-agent.md) and ask it to load
-`deepmd-install`.
-
-### If you are a user
-
-The easiest way is to send this page to your agent and ask it to install the
-skills for you. Users usually do not need to perform manual installation.
-
-### If you are an agent
-
-If you already have a DeePMD-kit checkout, run this command from the repository
-root:
+Each guide lists its detailed topics with commands to read them. For
+example, to prepare isolated molecules or check an exported GPU model, run
 
 ```bash
-npx -y skills add ./skills --skill '*' -y
+dp skills read deepmd-data references/molecules.md
+dp skills read deepmd-freeze references/gpu.md
 ```
 
-If you do not have a checkout, the same skills can also be installed directly
-from GitHub:
+## Try the water workflow
+
+From a writable directory, copy the DPA4C and DPA4.5 Nano training
+inputs, shared periodic frames and the LAMMPS, native and i-PI
+examples.
 
 ```bash
-npx -y skills add https://github.com/deepmodeling/deepmd-kit/tree/master/skills \
-    --skill '*' -y
+dp skills example water
 ```
 
-If direct GitHub access fails, clone the official Gitee mirror and install from
-that checkout:
+This creates `./water` and stops if that path already exists. The copy is
+independent of the installation. Use `water/quickstart/README.md` to run
+the example yourself, or give an agent this task.
 
-```bash
-git clone --depth 1 \
-    https://gitee.com/deepmodeling/deepmd-kit.git \
-    deepmd-kit-skill-source
-npx -y skills add ./deepmd-kit-skill-source/skills --skill '*' -y
-```
+> Read the installed `deepmd-train` guide. In the fresh `water/` directory
+> I just copied, train DPA4C Nano for two steps on the CPU. Test both
+> training frames and use `quickstart/check_predictions.py` to check
+> the predictions and errors. Stop if the commands fail or the counts
+> differ from two energies and 1,152 force components. Report the files,
+> completed steps and errors with units.
 
-The examples require Node.js/npm so that `npx` is available. The Skills CLI
-installs every official skill for the detected agent. To target one product,
-add its agent name, for example `--agent cursor` or `--agent claude-code`. The
-GitHub command lets the CLI fetch the repository; installing from an existing
-checkout avoids that download. Refresh or restart the session afterward so the
-installed skills are reloaded.
+Follow the {doc}`water example </examples/quickstart/README>` to replay an update in a separate
+output directory or compare an export with the source checkpoint. Assess predictive
+accuracy on independent data.
 
-## Minimal verification
+## Make guides discoverable
 
-Ask the agent to perform a small task that exercises the installed skill
-without launching an expensive calculation. For example:
+An agent with shell access can use `dp skills read` directly. For automatic
+discovery, add the desired directories from a matching checkout's
+`skills/` to the agent's skill directory, keeping each `SKILL.md` with its
+references and assets. Follow the agent's instructions for reloading
+skills. To set up DeePMD-kit from scratch, see
+[Install with an agent](install/install-with-agent.md).
 
-- “Use the `deepmd-python-inference` skill to write a minimal Python snippet
-  for loading a frozen DeePMD-kit model and evaluating one frame.”
-- “Use the `deepmd-train` skill to choose between DPA3 and se_e2_a for a small
-  water dataset and draft a training input, but do not start training.”
-- “Use the `deepmd-finetune-dpa4` skill to inspect a DPA4 checkpoint and draft
-  a LoRA fine-tuning input, but do not start training.”
-- “Use the `lammps-deepmd` skill to prepare an NVT LAMMPS input file for a
-  DeePMD-kit model, and explain each command.”
-- “Use the `deepmd-install` skill to install the current stable release with
-  PyTorch and CUDA. Read the matching official documentation before choosing
-  packages, then verify a tensor operation on the GPU.”
+## Attribution
+
+The workflows originated in
+[Computational Chemistry Agent Skills](https://github.com/jinzhezenggroup/computational-chemistry-agent-skills).
+Mingwei Ding, Chen Huang, Yibo Hu, Yifan Li, Zitian Lu, Xingtai Yu, Duo
+Zhang, Wenxi Zhai, Tong Zhu, Qiangqiang Gu and Jinzhe Zeng describe
+the project in [Automating Computational Chemistry Workflows via OpenClaw
+and Domain-Specific Skills](https://doi.org/10.1021/acs.jctc.6c00622),
+*Journal of Chemical Theory and Computation* (2026).

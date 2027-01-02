@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Distributed checkpoint validation and transaction rollback under Gloo."""
+
+from contextlib import (
+    closing,
+)
+from copy import (
+    deepcopy,
+)
+from pathlib import (
+    Path,
+)
+from unittest.mock import (
+    patch,
+)
+
+import pytest
+import torch
+import torch.distributed as dist
+
+from deepmd.train.progress.sampling import (
+    DATA_PROGRESS_CHECKPOINT_KEY,
+)
+from deepmd.train.reporting.selection import (
+    TOPK_RECORDS_INFO_KEY,
+)
+from deepmd.train.session.loop import (
+    Trainer,
+)
+from tests.integration.distributed.two_ranks import (
+    spawn_two_ranks,
+)
+from tests.support.training.publication import (
+    checkpoint_trainer,
+    validate_candidate,
+)
+
+
+def _distributed_checkpoint_worker(rank: int) -> None:
+    """Run regular DDP and ZeRO-1 collection after a rank-local failure."""
+    for stage in (0, 1):
+        for boundary in ("live_best", "ema_best", "regular"):
+            directory = Path.cwd() / f"{stage}-{boundary}"
+            with closing(checkpoint_trainer(directory, stage=stage)) as trainer:
+                assert trainer.rank == rank
+                _check_publication(trainer, directory, boundary)
+            dist.barrier()
+
+
+def _check_publication(trainer: Trainer, path: Path, boundary: str) -> None:
+    rank = trainer.rank
+    # Distinct reader positions detect missing or swapped rank records.
+    for _ in range(rank + 1):
+        trainer.next_batch()
+    ema = boundary == "ema_best"
+    if boundary != "regular":
+        validator = trainer.ema_full_validator if ema else trainer.full_validator
+        old_state = deepcopy(validator.state_store)
+
+    def save(step: int) -> None:
+        if boundary == "regular":
+            trainer.save_checkpoint(step)
+        else:
+            validate_candidate(trainer, validator, step=step, metric=0.5, ema=ema)
+
+    # A bad EMA shadow on the writer must abort publication on all ranks.
+    shadow = next(iter(trainer.model_ema.shadow_params.values()))
+    if rank == 0:
+        shadow.fill_(float("nan"))
+    with (
+        patch("deepmd.train.progress.checkpoint.write_snapshot") as serialize,
+        pytest.raises(
+            RuntimeError, match="Non-finite" if rank == 0 else "checkpoint publication"
+        ),
+    ):
+        save(1)
+    shadow.fill_(2.0)
+    serialize.assert_not_called()
+    if boundary != "regular":
+        assert validator.state_store == old_state
+        assert not validator.topk_records
+    assert not list(path.glob("*.pt"))
+
+    # Materialize Adam state so live saves exercise actual ZeRO consolidation.
+    for parameter in trainer.wrapper.parameters():
+        parameter.grad = torch.ones_like(parameter)
+    trainer.optimizer.step()
+    with patch.object(
+        trainer.checkpoints,
+        "collect",
+        wraps=trainer.checkpoints.collect,
+    ) as collect:
+        save(2)
+    if boundary != "regular":
+        # Each rank records the identity of the file published by the chief.
+        file_ids = [None] * dist.get_world_size()
+        (record,) = validator.state_store[TOPK_RECORDS_INFO_KEY]
+        dist.all_gather_object(file_ids, record["file_id"])
+        assert len(set(file_ids)) == 1
+    # Every rank participates in a sharded restart save. EMA weights
+    # are complete on the chief and require no model or optimizer gather.
+    expected = not ema and (rank == 0 or trainer.shard_optimizer)
+    assert collect.call_count == int(expected)
+    if boundary != "regular":
+        # A tie at a later step cannot displace the earlier model.
+        with patch.object(
+            dist, "all_gather_object", wraps=dist.all_gather_object
+        ) as gather:
+            save(3)
+        gather.assert_not_called()
+    if rank == 0:
+        checkpoint_path = (
+            trainer.ckpt_store.path_for(2)
+            if boundary == "regular"
+            else path / f"{validator.store.prefix}.{record['file_id']}-2.t-1.pt"
+        )
+        checkpoint = torch.load(checkpoint_path, weights_only=True)
+        if ema:
+            assert "optimizer" not in checkpoint
+        else:
+            assert len(checkpoint["optimizer"]["state"]) == len(
+                trainer.checkpoints.parameters
+            )
+            progress = checkpoint[DATA_PROGRESS_CHECKPOINT_KEY]
+            assert progress["world_size"] == 2
+            assert [
+                local["tasks"]["Default"]["systems"][0]["next_position"]
+                for local in progress["ranks"]
+            ] == [1, 2]
+        if boundary != "regular":
+            assert validator.state_store[TOPK_RECORDS_INFO_KEY] == [record]
+            assert (record["metric"], record["step"]) == (0.5, 2)
+    if boundary == "regular":
+        previous = {p: p.read_bytes() for p in path.glob("*.pt")}
+
+        def fail_ema(state: dict, target: Path, **kwargs: object) -> None:
+            if isinstance(state, dict) and set(state) == {"model"}:
+                target.write_bytes(b"partial")
+                raise OSError("incomplete EMA checkpoint")
+            original_save(state, target, **kwargs)
+
+        original_save = torch.save
+        with (
+            patch("torch.save", fail_ema),
+            pytest.raises(OSError if rank == 0 else RuntimeError),
+        ):
+            save(2)
+        assert {p: p.read_bytes() for p in path.glob("*.pt")} == previous
+
+
+@pytest.mark.cpu_ci
+@pytest.mark.skipif(
+    not dist.is_available() or not dist.is_gloo_available(), reason="Gloo is required"
+)
+def test_distributed_checkpoint_publication_and_rollback(
+    tmp_path: Path,
+) -> None:
+    spawn_two_ranks(_distributed_checkpoint_worker, tmp_path, timeout=20)

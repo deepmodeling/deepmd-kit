@@ -1,0 +1,50 @@
+name: Install the selected distribution
+description: Use the checked wheel and record its dependencies in an isolated environment.
+inputs:
+  target:
+    description: Distribution name from the validation plan
+    required: true
+  consumer:
+    description: Workload selecting the test dependencies
+    required: true
+  plan:
+    description: Immutable plan artifact
+    required: true
+  reuse:
+    description: Use the plan and wheel already downloaded for this job
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: echo "CI_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+    - uses: actions/download-artifact@v8
+      if: inputs.reuse != 'true'
+      with:
+        name: ${{ inputs.plan }}
+    - uses: actions/download-artifact@v8
+      if: inputs.reuse != 'true'
+      with:
+        name: ${{ (inputs.target == 'native-cpu' || inputs.target == 'cuda-wide') && 'build' || 'package' }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+        path: dist
+    - uses: actions/download-artifact@v8
+      if: inputs.reuse != 'true' && (inputs.target == 'cu126' || inputs.target == 'cu130')
+      with:
+        name: torch-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.target }}
+        path: torch-wheel
+    - name: Create the isolated test environment
+      if: inputs.consumer != 'default'
+      shell: bash
+      run: |
+        python -m venv "$RUNNER_TEMP/tests"
+        echo "$RUNNER_TEMP/tests/bin" >> "$GITHUB_PATH"
+        echo "VIRTUAL_ENV=$RUNNER_TEMP/tests" >> "$GITHUB_ENV"
+    - name: Install the planned wheel
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        CONSUMER: ${{ inputs.consumer }}
+      run: python -m tools.ci.packages.install "$TARGET" "$CONSUMER"

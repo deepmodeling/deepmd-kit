@@ -1,79 +1,44 @@
-# Calculate Model Deviation
+# Interpret model deviation
 
-## Theory
+Follow the [ensemble workflow](/skills/deepmd-predict/references/model-deviation.md)
+to calculate deviations or compare predictions with labels.
 
-Model deviation $\epsilon_y$ is the standard deviation of properties $\boldsymbol y$ inferred by an ensemble of models $\mathcal{M}_ 1, \dots, \mathcal{M}_{n_m}$ that are trained by the same dataset(s) with the model parameters initialized independently.
-The DeePMD-kit supports $\boldsymbol y$ to be the atomic force $\boldsymbol F_i$ and the virial tensor $\boldsymbol \Xi$.
-The model deviation is used to estimate the error of a model at a certain data frame, denoted by $\boldsymbol x$, containing the coordinates and chemical species of all atoms.
-We present the model deviation of the atomic force and the virial tensor
+Use an ensemble to identify structures for labeling
+{cite:p}`Zhang_PhysRevMater_2019_v3_p23804,Zhang_ComputPhysCommun_2020_v253_p107206`.
 
-```math
-    \epsilon_{\boldsymbol{F},i} (\boldsymbol x)=
-    \sqrt{\langle \lVert \boldsymbol F_i(\boldsymbol x; \boldsymbol \theta_k)-\langle \boldsymbol F_i(\boldsymbol x; \boldsymbol \theta_k) \rangle \rVert^2 \rangle},
-```
+## Interpret the statistics
 
-```math
-    \epsilon_{\boldsymbol{\Xi},{\alpha \beta}} (\boldsymbol x)=
-    \frac{1}{N} \sqrt{\langle ( {\Xi}_{\alpha \beta}(\boldsymbol x; \boldsymbol \theta_k)-\langle {\Xi}_{\alpha \beta}(\boldsymbol x; \boldsymbol \theta_k) \rangle )^2 \rangle},
-```
-
-where $\boldsymbol \theta_k$ is the parameters of the model $\mathcal M_k$, and the ensemble average $\langle\cdot\rangle$ is estimated by
+For a frame with $N$ real atoms, compare each model's total energy per
+atom $E/N$, force vector $\mathbf F_i$ on atom $i$ or full virial per
+atom $\Xi/N$. Denote the chosen quantity from model $m$ by $X_m$.
+For $M$ models, the default center $c$ and absolute deviation $d$ are
 
 ```math
-    \langle \boldsymbol y(\boldsymbol x; \boldsymbol \theta_k) \rangle
-    =
-    \frac{1}{n_m} \sum_{k=1}^{n_m} \boldsymbol y(\boldsymbol x; \boldsymbol \theta_k).
+c = \frac{1}{M}\sum_{m=1}^M X_m,\qquad
+d = \sqrt{\frac{1}{M}\sum_{m=1}^M \|X_m-c\|^2}.
 ```
 
-Small $\epsilon_{\boldsymbol{F},i}$ means the model has learned the given data; otherwise, it is not covered, and the training data needs to be expanded.
-If the magnitude of $\boldsymbol F_i$ or $\boldsymbol \Xi$ is quite large,
-a relative model deviation $\epsilon_{\boldsymbol{F},i,\text{rel}}$ or $\epsilon_{\boldsymbol{\Xi},\alpha\beta,\text{rel}}$ can be used instead of the absolute model deviation:
-
-```math
-    \epsilon_{\boldsymbol{F},i,\text{rel}}  (\boldsymbol x)
-    =
-    \frac{\lvert \epsilon_{\boldsymbol{F},i} (\boldsymbol x) \lvert}
-    {\lvert \langle \boldsymbol F_i (\boldsymbol x; \boldsymbol \theta_k) \rangle \lvert + \nu},
-```
-
-```math
-    \epsilon_{\boldsymbol{\Xi},\alpha\beta,\text{rel}}  (\boldsymbol x)
-    =
-    \frac{ \epsilon_{\boldsymbol{\Xi},\alpha\beta} (\boldsymbol x) }
-    {\lvert \langle \boldsymbol \Xi (\boldsymbol x; \boldsymbol \theta_k) \rangle \lvert + \nu},
-```
-
-where $\nu$ is a small constant used to protect
-an atom where the magnitude of $\boldsymbol{F}_i$ or $\boldsymbol{\Xi}$ is small from having a large model deviation.
-
-Statistics of $\epsilon_{\boldsymbol{F},i}$ and $\epsilon_{\boldsymbol{\Xi},{\alpha \beta}}$ can be provided, including the maximum, average, and minimal model deviation over the atom index $i$ and over the component index $\alpha,\beta$, respectively.
-The maximum model deviation of forces $\epsilon_{\boldsymbol F,\text{max}}$ in a frame was found to be the best error indicator in a concurrent or active learning algorithm.[^1]
-
-## Instructions
-
-One can also use a subcommand to calculate the deviation of predicted forces or virials for a bunch of models in the following way:
-
-```bash
-dp model-devi -m graph.000.pb graph.001.pb graph.002.pb graph.003.pb -s ./data -o model_devi.out
-```
-
-where `-m` specifies model files to be calculated, `-s` gives the data to be evaluated, `-o` the file to which model deviation results are dumped. Here is more information on this sub-command:
-
-```{program-output} dp model-devi -h
-
-```
-
-For more details concerning the definition of model deviation and its application, please refer to [Yuzhi Zhang, Haidi Wang, Weijie Chen, Jinzhe Zeng, Linfeng Zhang, Han Wang, and Weinan E, DP-GEN: A concurrent learning platform for the generation of reliable deep learning based potential energy models, Computer Physics Communications, 2020, 253, 107206.](https://doi.org/10.1016/j.cpc.2020.107206)
+Use the absolute value for energy, the Euclidean norm for each force
+and the Frobenius norm for the virial. The squared Frobenius norm
+sums the squares of all nine tensor entries, including both entries
+of each off-diagonal pair.
 
 ## Relative model deviation
 
-By default, the model deviation is output in absolute value. If the argument `--relative` is passed, then the relative model deviation of the force will be output, including values output by the argument `--atomic`. The relative model deviation of the force on atom $i$ is defined by
+For a trajectory spanning a wide range of forces and virials, choose
+reference levels suited to the application {cite:p}`Zeng_EnergyFuels_2021_v35_p762`.
 
-$$E_{f_i}=\frac{\left|D_{f_i}\right|}{\left|f_i\right|+l}$$
+For example, consider two models with per-atom virials of 3 and 1 eV/atom
+in the $xx$ entry and zero elsewhere. Their absolute deviation is 1 eV/atom.
+For a level of 0.5 eV/atom the relative deviation is $1/(2+0.5)=0.4$.
+Rotating the frame by 45 degrees about the $z$ axis changes the individual
+components and leaves the ratio at 0.4. See the
+[LAMMPS monitor](../third-party/lammps-command.md#monitor-model-deviation)
+for unit conversion and atom selection.
 
-where $D_{f_i}$ is the absolute model deviation of the force on atom $i$, $f_i$ is the norm of the force and $l$ is provided as the parameter of the keyword `relative`.
-If the argument `--relative_v` is set, then the relative model deviation of the virial will be output instead of the absolute value, with the same definition of that of the force:
+## Compare with labels
 
-$$E_{v_i}=\frac{\left|D_{v_i}\right|}{\left|v_i\right|+l}$$
-
-[^1]: This section is built upon Jinzhe Zeng, Duo Zhang, Denghui Lu, Pinghui Mo, Zeyu Li, Yixiao Chen, Marián Rynik, Li'ang Huang, Ziyao Li, Shaochen Shi, Yingze Wang, Haotian Ye, Ping Tuo, Jiabin Yang, Ye Ding, Yifan Li, Davide Tisi, Qiyu Zeng, Han Bao, Yu Xia, Jiameng Huang, Koki Muraoka, Yibo Wang, Junhan Chang, Fengbo Yuan, Sigbjørn Løland Bore, Chun Cai, Yinnian Lin, Bo Wang, Jiayan Xu, Jia-Xin Zhu, Chenxing Luo, Yuzhi Zhang, Rhys E. A. Goodall, Wenshuo Liang, Anurag Kumar Singh, Sikai Yao, Jingchao Zhang, Renata Wentzcovitch, Jiequn Han, Jie Liu, Weile Jia, Darrin M. York, Weinan E, Roberto Car, Linfeng Zhang, Han Wang, [J. Chem. Phys. 159, 054801 (2023)](https://doi.org/10.1063/5.0155600) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).
+With `--real_error`, each available reference label replaces $c$.
+For the preceding example a measured value of 1 eV/atom in the $xx$
+entry gives a relative RMS error of $\sqrt{2}/1.5$. Use
+[`dp test`](/skills/deepmd-predict/references/held-out-evaluation.md) to evaluate one model's accuracy.

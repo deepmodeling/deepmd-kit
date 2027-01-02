@@ -1,7 +1,6 @@
-The proposed feature of each article is described in the "annote" field.
-Please cite a article if any feature is used
+Use each entry's annote field to identify the software, methods and data to cite.
 @article{Wang_ComputPhysCommun_2018_v228_p178,
-  annote       = {general purpose},
+  annote       = {DeePMD-kit},
   author       = {Wang, Han and Zhang, Linfeng and Han, Jiequn and E, Weinan},
   doi          = {10.1016/j.cpc.2018.03.016},
   year         = 2018,
@@ -17,7 +16,7 @@ Please cite a article if any feature is used
 }
 
 @article{Zeng_JChemPhys_2023_v159_p054801,
-  annote       = {general purpose},
+  annote       = {DeePMD-kit v2},
   title        = {{DeePMD-kit v2: A software package for deep potential models}},
   author       = {
     Jinzhe Zeng and Duo Zhang and Denghui Lu and Pinghui Mo and Zeyu Li and
@@ -34,14 +33,14 @@ Please cite a article if any feature is used
   },
   journal      = {J. Chem. Phys.},
   volume       = 159,
-  issue        = 5,
+  number       = 5,
   year         = 2023,
   pages        = 054801,
   doi          = {10.1063/5.0155600},
 }
 
 @article{Zeng_JChemTheoryComput_2025_v21_p4375,
-  annote       = {general purpose},
+  annote       = {DeePMD-kit v3},
   author       = {
     Jinzhe Zeng and Duo Zhang and Anyang Peng and Xiangyu Zhang and Sensen He
     and Yan Wang and Xinzijian Liu and Hangrui Bi and Yifan Li and Chun Cai and
@@ -65,25 +64,6 @@ Please cite a article if any feature is used
   number       = 9,
   pages        = {4375--4385},
   doi          = {10.1021/acs.jctc.5c00340},
-  abstract     = {
-    In recent years, machine learning potentials (MLPs) have become
-    indispensable tools in physics, chemistry, and materials science, driving
-    the development of software packages for molecular dynamics (MD)
-    simulations and related applications. These packages, typically built on
-    specific machine learning frameworks, such as TensorFlow, PyTorch, or JAX,
-    face integration challenges when advanced applications demand communication
-    across different frameworks. The previous TensorFlow-based implementation
-    of the DeePMD-kit exemplified these limitations. In this work, we introduce
-    DeePMD-kit version 3, a significant update featuring a multibackend
-    framework that supports TensorFlow, PyTorch, JAX, and PaddlePaddle
-    backends, and demonstrate the versatility of this architecture through the
-    integration of other MLP packages and of differentiable molecular force
-    fields. This architecture allows seamless back-end switching with minimal
-    modifications, enabling users and developers to integrate DeePMD-kit with
-    other packages using different machine learning frameworks. This innovation
-    facilitates the development of more complex and interoperable workflows,
-    paving the way for broader applications of MLPs in scientific research.
-  },
 }
 
 @article{Han_CommunComputPhys_2018_v23_p629,
@@ -182,7 +162,7 @@ Please cite a article if any feature is used
   journal      = {Nucl. Fusion},
   year         = 2022,
   volume       = 62,
-  issue        = 12,
+  number       = 12,
   pages        = 126013,
   doi          = {10.1088/1741-4326/ac888b},
 }
@@ -197,10 +177,10 @@ Please cite a article if any feature is used
     {Pretraining of attention-based deep learning potential model for molecular
     simulation}
   },
-  journal      = {Npj Comput. Mater},
+  journal      = {npj Comput. Mater.},
   year         = 2024,
   volume       = 10,
-  issue        = 1,
+  number       = 1,
   pages        = 94,
   doi          = {10.1038/s41524-024-01278-7},
 }
@@ -219,7 +199,7 @@ Please cite a article if any feature is used
     and Mohan Chen and Guolin Ke and Weinan E and Linfeng Zhang and Han Wang
   },
   title        = {{DPA-2: a large atomic model as a multi-task learner}},
-  journal      = {npj Comput. Mater},
+  journal      = {npj Comput. Mater.},
   year         = 2024,
   volume       = 10,
   number       = 1,
@@ -244,7 +224,7 @@ Please cite a article if any feature is used
 }
 
 @misc{Li_2026_DPA4,
-  annote       = {DPA-4 descriptor (dpa4, sezm)},
+  annote       = {DPA4 descriptor (dpa4, sezm)},
   author       = {
     Tiancheng Li and Wentao Li and Anyang Peng and Jianming Xue and Linfeng
     Zhang and Duo Zhang and Han Wang
@@ -307,7 +287,7 @@ Please cite a article if any feature is used
 }
 
 @article{Zhang_PhysRevB_2020_v102_p41121,
-  annote       = {fit dipole},
+  annote       = {Dipole prediction},
   title        = {{Deep neural network for the dielectric response of insulators}},
   author       = {
     Zhang, Linfeng and Chen, Mohan and Wu, Xifan and Wang, Han and E, Weinan
@@ -323,7 +303,7 @@ Please cite a article if any feature is used
 }
 
 @article{Sommers_PhysChemChemPhys_2020_v22_p10592,
-  annote       = {fit polarizability},
+  annote       = {Polarizability prediction},
   title        = {
     {Raman spectrum and polarizability of liquid water from deep neural
     networks}
@@ -353,19 +333,19 @@ Please cite a article if any feature is used
 }
 
 @article{Zeng_JChemTheoryComput_2023_v19_p1261,
-  annote       = {fit relative energies},
+  annote       = {Relative energy fitting},
   author       = {Jinzhe Zeng and Yujun Tao and Timothy J Giese and Darrin M York},
-  title        = {{QD{\pi}: A Quantum Deep Potential Interaction Model for Drug Discovery}},
+  title        = {{QD{$\pi$}: A Quantum Deep Potential Interaction Model for Drug Discovery}},
   journal      = {J. Chem. Theory Comput.},
   year         = 2023,
   volume       = 19,
-  issue        = 4,
+  number       = 4,
   pages        = {1261--1275},
   doi          = {10.1021/acs.jctc.2c01172},
 }
 
 @article{Zeng_PhysRevB_2022_v105_p174109,
-  annote       = {fit density of states},
+  annote       = {Density of states prediction},
   author       = {
     Qiyu Zeng and Bo Chen and Xiaoxiang Yu and Shen Zhang and Dongdong Kang and
     Han Wang and Jiayu Dai
@@ -377,13 +357,13 @@ Please cite a article if any feature is used
   journal      = {Phys. Rev. B},
   year         = 2022,
   volume       = 105,
-  issue        = 17,
+  number       = 17,
   pages        = 174109,
   doi          = {10.1103/PhysRevB.105.174109},
 }
 
 @article{Zhang_JChemPhys_2022_v156_p124107,
-  annote       = {DPLR, se\_e2\_r, hybrid descriptor},
+  annote       = {se\_e2\_r, hybrid descriptor},
   author       = {
     Linfeng Zhang and Han Wang and Maria Carolina Muniz and Athanassios Z
     Panagiotopoulos and Roberto Car and Weinan E
@@ -392,7 +372,7 @@ Please cite a article if any feature is used
   journal      = {J. Chem. Phys.},
   year         = 2022,
   volume       = 156,
-  issue        = 12,
+  number       = 12,
   pages        = 124107,
   doi          = {10.1063/5.0083669},
 }
@@ -411,7 +391,7 @@ Please cite a article if any feature is used
   journal      = {J. Chem. Theory Comput.},
   year         = 2021,
   volume       = 17,
-  issue        = 11,
+  number       = 11,
   pages        = {6993--7009},
   doi          = {10.1021/acs.jctc.1c00201},
 }
@@ -441,7 +421,7 @@ Please cite a article if any feature is used
   author       = {Linfeng Zhang and De-Ye Lin and Han Wang and Roberto Car and Weinan E},
   journal      = {Phys. Rev. Mater.},
   volume       = 3,
-  issue        = 2,
+  number       = 2,
   pages        = 023804,
   year         = 2019,
   publisher    = {American Physical Society},
@@ -461,27 +441,9 @@ Please cite a article if any feature is used
   journal      = {J. Chem. Theory Comput.},
   year         = 2022,
   volume       = 18,
-  issue        = 9,
+  number       = 9,
   pages        = {5559--5567},
   doi          = {10.1021/acs.jctc.2c00102},
-}
-
-@article{Mo_npjComputMater_2022_v8_p107,
-  annote       = {NVNMD},
-  author       = {
-    Pinghui Mo and Chang Li and Dan Zhao and Yujia Zhang and Mengchao Shi and
-    Junhua Li and Jie Liu
-  },
-  title        = {
-    {Accurate and efficient molecular dynamics based on machine learning and
-    non von Neumann architecture}
-  },
-  journal      = {npj Comput. Mater.},
-  year         = 2022,
-  volume       = 8,
-  issue        = 1,
-  pages        = 107,
-  doi          = {10.1038/s41524-022-00773-z},
 }
 
 @article{Zeng_EnergyFuels_2021_v35_p762,
@@ -500,7 +462,7 @@ Please cite a article if any feature is used
 }
 
 @misc{Zhang_2026_multitaskfinetuning,
-  annote       = {fit properties and multi-task fine-tuning},
+  annote       = {Property prediction and multi-task fine-tuning},
   author       = {
     Chengqian Zhang and Duo Zhang and Anyang Peng and Mingyu Guo and Yuzhi
     Zhang and Lei Wang and Guolin Ke and Linfeng Zhang and Tiejun Li and Han
@@ -514,4 +476,111 @@ Please cite a article if any feature is used
   year         = 2026,
   doi          = {10.48550/arXiv.2601.08486},
   url          = {https://arxiv.org/abs/2601.08486},
+}
+
+@article{Zhang_ComputPhysCommun_2020_v253_p107206,
+  annote       = {DP-GEN},
+  title        = {
+    {DP-GEN: A concurrent learning platform for the generation of reliable deep
+    learning based potential energy models}
+  },
+  author       = {
+    Yuzhi Zhang and Haidi Wang and Weijie Chen and Jinzhe Zeng and Linfeng
+    Zhang and Han Wang and Weinan E
+  },
+  journal      = {Comput. Phys. Commun.},
+  volume       = 253,
+  pages        = 107206,
+  year         = 2020,
+  doi          = {10.1016/j.cpc.2020.107206},
+}
+
+@article{Tisi_PhysRevB_2021_v104_p224202,
+  annote       = {heat flux},
+  title        = {
+    {Heat transport in liquid water from first-principles and deep neural
+    network simulations}
+  },
+  author       = {
+    Davide Tisi and Linfeng Zhang and Riccardo Bertossa and Han Wang and
+    Roberto Car and Stefano Baroni
+  },
+  journal      = {Phys. Rev. B},
+  volume       = 104,
+  number       = 22,
+  pages        = 224202,
+  year         = 2021,
+  doi          = {10.1103/PhysRevB.104.224202},
+  url          = {https://arxiv.org/abs/2108.10850},
+}
+
+@article{Yang_PhysRevB_2024_v110_p64427,
+  annote       = {DeepSPIN},
+  title        = {
+    {Deep learning illuminates spin and lattice interaction in magnetic
+    materials}
+  },
+  author       = {
+    Teng Yang and Zefeng Cai and Zhengtao Huang and Wenlong Tang and Ruosong
+    Shi and Andy Godfrey and Hanxing Liu and Yuanhua Lin and Ce-Wen Nan and
+    Meng Ye and LinFeng Zhang and Ke Wang and Han Wang and Ben Xu
+  },
+  journal      = {Phys. Rev. B},
+  volume       = 110,
+  number       = 6,
+  pages        = 064427,
+  year         = 2024,
+  doi          = {10.1103/PhysRevB.110.064427},
+}
+
+@misc{Nordlund_Zenodo_2024_v1,
+  annote       = {NLH screening reference data},
+  title        = {
+    {Data sets for the publication "Repulsive interatomic potentials calculated
+    at three levels of theory" by K. Nordlund, S. Lehtola and G. Hobler.}
+  },
+  author       = {Kai Nordlund and Gerhard Hobler and Susi Lehtola},
+  publisher    = {Zenodo},
+  version      = {1.0},
+  year         = 2024,
+  doi          = {10.5281/zenodo.14172633},
+}
+
+@article{Nordlund_PhysRevA_2025_v111_p32818,
+  annote       = {NLH screening function},
+  title        = {Repulsive interatomic potentials calculated at three levels of theory},
+  author       = {Kai Nordlund and Susi Lehtola and Gerhard Hobler},
+  journal      = {Phys. Rev. A},
+  volume       = 111,
+  number       = 3,
+  pages        = 032818,
+  year         = 2025,
+  doi          = {10.1103/PhysRevA.111.032818},
+}
+
+@article{Nordlund_PhysRevA_2025_v112_p59901,
+  annote       = {NLH screening function erratum},
+  title        = {
+    {Erratum: Repulsive interatomic potentials calculated at three levels of
+    theory [Phys. Rev. A 111, 032818 (2025)]}
+  },
+  author       = {Kai Nordlund and Susi Lehtola and Gerhard Hobler},
+  journal      = {Phys. Rev. A},
+  volume       = 112,
+  number       = 5,
+  pages        = 059901,
+  year         = 2025,
+  doi          = {10.1103/cdrk-x7my},
+}
+
+@inproceedings{Zhou_ICLR_2023_UniMol,
+  annote       = {Uni-Mol},
+  title        = {{Uni-Mol: A Universal 3D Molecular Representation Learning Framework}},
+  author       = {
+    Gengmo Zhou and Zhifeng Gao and Qiankun Ding and Hang Zheng and Hongteng Xu
+    and Zhewei Wei and Linfeng Zhang and Guolin Ke
+  },
+  booktitle    = {International Conference on Learning Representations},
+  year         = 2023,
+  url          = {https://openreview.net/pdf?id=6K2RM6wVqKu},
 }

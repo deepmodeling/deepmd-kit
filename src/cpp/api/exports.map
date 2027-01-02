@@ -1,0 +1,6 @@
+{
+  global:
+    dp_*;
+  local:
+    *;
+};

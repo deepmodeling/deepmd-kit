@@ -1,4 +1,3 @@
-# do not show up detailed difference on GitHub
-source/3rdparty/* linguist-generated=true
-source/3rdparty/README.md linguist-generated=false
-.git_archival.txt  export-subst
+src/cpp/third_party/** linguist-generated=true
+src/cpp/third_party/README.md linguist-generated=false
+.git_archival.txt export-subst

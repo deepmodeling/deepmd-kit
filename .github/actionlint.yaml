@@ -1,0 +1,2 @@
+self-hosted-runner:
+  labels: [gpu, linux-x64]

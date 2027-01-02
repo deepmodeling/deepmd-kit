@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Offline references shared by model export, training and LAMMPS."""
+
+from __future__ import (
+    annotations,
+)
+
+import re
+from functools import (
+    cache,
+)
+from typing import (
+    TYPE_CHECKING,
+)
+
+if TYPE_CHECKING:
+    from pathlib import (
+        Path,
+    )
+
+SOFTWARE_KEY = "Zeng_JChemTheoryComput_2025_v21_p4375"
+
+
+@cache
+def bibliography(path: Path | None = None) -> dict[str, str]:
+    """Index the project's bibtex-tidy records without rewriting their contents.
+
+    Each unindented entry header names a key. Only the annotation and its
+    link supply the short citation. TeX, nested braces and author lists in
+    the BibTeX body pass through verbatim.
+    """
+    if path is None:
+        from deepmd.files.resources import (
+            resource,
+        )
+
+        path = resource("CITATIONS.bib")
+    records = {}
+    for entry in re.split(r"(?m)(?=^@)", path.read_text(encoding="utf-8"))[1:]:
+        key = entry.partition("{")[2].partition(",")[0].strip()
+        fields = dict(re.findall(r"(?m)^\s*(annote|doi|url)\s*=\s*\{([^{}]+)\}", entry))
+        if (
+            not key
+            or key in records
+            or "annote" not in fields
+            or not ("doi" in fields or "url" in fields)
+        ):
+            raise ValueError(f"Invalid or duplicate citation {key!r} in {path}")
+        label = fields["annote"].replace(r"\_", "_")
+        link = "https://doi.org/" + fields["doi"] if "doi" in fields else fields["url"]
+        link = link.strip().replace(r"\%", "%")
+        records[key] = f"{' '.join(label.split())} ({link})\n\n{entry.rstrip()}\n\n"
+    return records

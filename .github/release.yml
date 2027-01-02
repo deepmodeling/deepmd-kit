@@ -10,7 +10,7 @@ changelog:
     - title: New Features
       labels:
         - "new feature"
-    - title: Enhancement
+    - title: Enhancements
       labels:
         - enhancement
     - title: Documentation
@@ -26,7 +26,7 @@ changelog:
     - title: Build and release
       labels:
         - build
-    - title: Bug fixings
+    - title: Bug Fixes
       labels:
         - bug
     - title: Other Changes

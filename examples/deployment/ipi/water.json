@@ -1,0 +1,12 @@
+{
+  "verbose": false,
+  "use_unix": true,
+  "port": 31415,
+  "host": "deepmd-water",
+  "graph_file": "model.pt2",
+  "coord_file": "deployment/ipi/conf.xyz",
+  "atom_type": {
+    "O": 0,
+    "H": 1
+  }
+}

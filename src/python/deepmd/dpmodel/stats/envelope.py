@@ -1,0 +1,363 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Neighborhood envelope mass for DPA4 and DPA4C training."""
+
+from __future__ import (
+    annotations,
+)
+
+import logging
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
+import array_api_compat
+import numpy as np
+
+from deepmd.dpmodel.neighbor.environment.cutoff import (
+    C3CutoffEnvelope,
+)
+from deepmd.dpmodel.neighbor.local.exclusions import (
+    pair_keep_table,
+)
+from deepmd.dpmodel.stats.moments import (
+    merge_statistic,
+)
+from deepmd.tensors.array_api import (
+    to_numpy_array,
+    xp_asarray_nodetach,
+)
+from deepmd.tensors.dtypes import (
+    numpy_dtype,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
+    from deepmd.dpmodel.stats.samples import (
+        StatCache,
+    )
+
+log = logging.getLogger(__name__)
+
+
+def _edge_distances(
+    coord: np.ndarray,
+    atype: np.ndarray,
+    box: np.ndarray | None,
+    rcut: float,
+    allowed: np.ndarray,
+) -> np.ndarray:
+    """Return the lengths of the neighbor-graph edges of one frame.
+
+    Parameters
+    ----------
+    coord : np.ndarray
+        Atom coordinates with shape (nloc, 3), in Å.
+    atype : np.ndarray
+        Atom types with shape (nloc,); a negative type marks a padding atom.
+    box : np.ndarray or None
+        Cell with shape (9,) in Å, or ``None`` for a non-periodic frame.
+    rcut : float
+        Cutoff radius in Å.
+    allowed : np.ndarray
+        Boolean matrix with shape (ntypes, ntypes); false for an excluded
+        type pair.
+
+    Returns
+    -------
+    np.ndarray
+        Lengths in Å of the edges from every real atom to every real neighbor
+        within ``rcut``, periodic images included and the atom itself left
+        out, with shape (nedges,).
+    """
+    from scipy.spatial import (
+        cKDTree,
+    )
+
+    from deepmd.atomistic.cell import (
+        normalize_coord,
+    )
+    from deepmd.dpmodel.neighbor.local.dense import (
+        extend_coord_with_ghosts,
+    )
+
+    real = atype >= 0
+    if not real.all():
+        coord = coord[real]
+        atype = atype[real]
+    if box is not None:
+        coord = normalize_coord(coord[None], box.reshape(1, 3, 3))[0]
+    # The images are ordered by shift length, so the first nloc extended
+    # atoms are the local atoms themselves.
+    ext_coord, ext_type, _ = extend_coord_with_ghosts(
+        coord[None], atype[None], None if box is None else box[None], rcut
+    )
+    ext_coord = ext_coord.reshape(-1, 3)
+    ext_type = ext_type[0]
+    pairs = cKDTree(coord).sparse_distance_matrix(
+        cKDTree(ext_coord), rcut, output_type="ndarray"
+    )
+    first, second = pairs["i"], pairs["j"]
+    keep = (second != first) & allowed[atype[first], ext_type[second]]
+    return pairs["v"][keep]
+
+
+def mean_envelope_mass(
+    sampled: list[dict[str, Any]],
+    radii: list[float],
+    *,
+    exponent: int,
+    ntypes: int,
+    exclude_types: list[tuple[int, int]],
+) -> tuple[np.ndarray, int]:
+    """Mean envelope mass of the sampled neighborhoods at every cutoff.
+
+    The reference mass of atom ``i`` at cutoff ``r_c`` is
+    ``m_i = sum_j E(r_ij; r_c)^2``, where ``E`` is the C^3 edge envelope and
+    ``r_ij`` is the unclamped distance. The neighbors are those of the neighbor
+    graph the descriptor reads: every atom within the largest cutoff, with no
+    capacity limit, after the model-level and descriptor-level pair
+    exclusions. The mean runs over the real atoms; padding atoms (negative
+    type) are skipped.
+
+    All selected frames contribute in proportion to their real atom counts.
+
+    Parameters
+    ----------
+    sampled : list[dict[str, Any]]
+        Sampled systems carrying ``coord`` with shape (nf, nloc * 3),
+        ``atype`` with shape (nf, nloc), an optional ``box`` with shape
+        (nf, 9) and optional model-level ``pair_exclude_types``.
+    radii : list[float]
+        Cutoff radii in Å at which the mass is measured.
+    exponent : int
+        Exponent of the C^3 edge envelope.
+    ntypes : int
+        Number of atom types.
+    exclude_types : list[tuple[int, int]]
+        Descriptor-level excluded type pairs.
+
+    Returns
+    -------
+    np.ndarray
+        Mean envelope mass per atom at every radius, with shape
+        (len(radii),), in float64.
+    int
+        Number of atoms averaged, the weight of the mean when the
+        measurements of several datasets are merged.
+
+    Raises
+    ------
+    ValueError
+        If the sample holds no atom, or if the mean mass is not positive (no
+        sampled atom has a neighbor inside a cutoff).
+    """
+    rcut = max(radii)
+    envelope = C3CutoffEnvelope(rcut=rcut, exponent=exponent)
+    cutoffs, inverse = np.unique(radii, return_inverse=True)
+    mass_sum = np.zeros(len(cutoffs), dtype=np.float64)
+    atom_count = 0
+    for system in sampled:
+        atype = to_numpy_array(system["atype"]).astype(np.int64)
+        counts = np.count_nonzero(atype >= 0, axis=1)
+        nonempty = np.flatnonzero(counts)
+        if nonempty.size == 0:
+            continue
+        nloc = atype.shape[1]
+        coord = to_numpy_array(system["coord"])
+        box = to_numpy_array(system.get("box"))
+        allowed = pair_keep_table(
+            ntypes, [*exclude_types, *system.get("pair_exclude_types", [])]
+        )
+        # A frame's edge distances serve every cutoff. Reduce immediately
+        # so the edge workspace never spans the entire calibration sample.
+        atom_count += int(counts.sum())
+        for frame in nonempty:
+            distance = _edge_distances(
+                coord[frame].astype(np.float64, copy=False).reshape(nloc, 3),
+                atype[frame],
+                None if box is None else box[frame].astype(np.float64, copy=False),
+                rcut,
+                allowed,
+            )
+            for index, radius in enumerate(cutoffs):
+                mass_sum[index] += np.sum(envelope.call(distance, rcut=radius) ** 2)
+    if atom_count == 0:
+        raise ValueError(
+            "The statistics sample contains no real atoms. "
+            "Check the atom types in the sampled frames."
+        )
+    mass = mass_sum[inverse] / atom_count
+    failed = ~_finite_positive(mass)
+    if failed.any():
+        raise ValueError(
+            f"Mean envelope mass must be positive at cutoffs "
+            f"{np.asarray(radii)[failed].tolist()} Å, got {mass[failed].tolist()}. "
+            "Check neighbor distances and excluded type pairs."
+        )
+    return mass, atom_count
+
+
+def _finite_positive(values: np.ndarray) -> np.ndarray:
+    return np.isfinite(values) & (values > 0.0)
+
+
+def load_or_measure_envelope_mass(
+    merged: Callable[[], list[dict[str, Any]]] | list[dict[str, Any]],
+    path: StatCache | None,
+    *,
+    radii: list[float],
+    exponent: int,
+    ntypes: int,
+    exclude_types: list[tuple[int, int]],
+) -> tuple[np.ndarray, int]:
+    """Read the mean envelope mass from a statistics file or measure it.
+
+    The record is keyed by the descriptor settings the measurement depends on
+    (cutoffs, envelope exponent and descriptor-level exclusions), so a
+    statistics file shared by differently configured descriptors never
+    returns another descriptor's mass. Model-level pair exclusions act on the
+    sampled data, like the data themselves, so a statistics file belongs to
+    one data and model configuration, as for the other statistics it holds.
+
+    Parameters
+    ----------
+    merged : Callable[[], list[dict]] or list[dict]
+        Sampled systems (see :func:`mean_envelope_mass`), or a lazy callable
+        that returns them; it is called only when no record exists.
+    path : StatCache or None
+        Statistics file directory, or None to measure without a record.
+    radii, exponent, ntypes, exclude_types
+        As in :func:`mean_envelope_mass`.
+
+    Returns
+    -------
+    np.ndarray
+        Mean envelope mass at every radius, with shape (len(radii),).
+    int
+        Number of atoms averaged.
+    """
+    if path is not None:
+        pairs = sorted({(min(i, j), max(i, j)) for i, j in exclude_types})
+        key = path.item_key(
+            "dpa4_envelope_mass",
+            {"radii": radii, "exponent": exponent, "pairs": pairs, "ntypes": ntypes},
+        )
+        items = path.load_required_items([key])
+        if items is not None:
+            stored = items[key]
+            if (
+                stored.shape == (1 + len(radii),)
+                and stored.dtype.kind in "fiu"
+                and _finite_positive(stored).all()
+                and float(stored[0]).is_integer()
+            ):
+                return stored[1:], int(stored[0])
+            if path.mode == "r":
+                raise ValueError(
+                    f"Invalid envelope statistics {path / key}: expected a positive "
+                    f"atom count and {len(radii)} finite positive masses."
+                )
+    mass, count = mean_envelope_mass(
+        merged() if callable(merged) else merged,
+        radii,
+        exponent=exponent,
+        ntypes=ntypes,
+        exclude_types=exclude_types,
+    )
+    if path is not None:
+        path.save_items({key: np.concatenate(([count], mass))})
+    log.info(
+        "Mean envelope mass of %d training atoms at cutoffs %s Å: %s",
+        count,
+        [float(radius) for radius in radii],
+        [round(float(value), 4) for value in mass],
+    )
+    return mass, count
+
+
+def checked_envelope_mass(
+    mass: np.ndarray,
+    density_floor: float,
+    *,
+    dtype: Any,
+    size: int,
+) -> np.ndarray:
+    """Return the stored mass if it gives a finite positive normalization floor."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        stored = np.asarray(mass, dtype=dtype)
+        scale = np.asarray(density_floor, dtype=dtype)
+        floor = np.asarray(scale * stored, dtype=dtype)
+    if stored.shape != (size,):
+        raise ValueError(
+            f"Expected envelope_mass with shape ({size},), got {stored.shape}."
+        )
+    if not np.all(np.isfinite(floor) & (floor > 0)):
+        raise ValueError(
+            f"density_floor * envelope_mass must be positive and finite in "
+            f"{stored.dtype}, got {density_floor} * {stored}."
+        )
+    return stored
+
+
+def store_envelope_mass(descriptor: Any, mass: np.ndarray, count: float) -> None:
+    """Write a measured mean envelope mass into a descriptor's buffer.
+
+    The buffer is a backend array, so the stored value takes its dtype and
+    device; the atom count is kept beside it as the weight of the mean when
+    the measurements of several replicas are merged.
+
+    Parameters
+    ----------
+    descriptor
+        DPA4-family descriptor carrying ``envelope_mass`` and
+        ``envelope_count``.
+    mass
+        Mean envelope mass at every radius the descriptor reads, with shape
+        ``(len(radii),)``.
+    count
+        Number of atoms averaged.
+    """
+    buffer = descriptor.envelope_mass
+    mass = checked_envelope_mass(
+        mass, descriptor.density_floor, dtype=numpy_dtype(buffer), size=buffer.shape[0]
+    )
+    xp = array_api_compat.array_namespace(buffer)
+    buffer[...] = xp_asarray_nodetach(
+        xp, mass, dtype=buffer.dtype, device=array_api_compat.device(buffer)
+    )
+    descriptor.envelope_count = float(count)
+
+
+def merge_envelope_mass(descriptor: Any, replica: Any, weight: float | None) -> None:
+    """Merge the envelope mass measured by a sharing replica into a descriptor.
+
+    The masses average over the atoms each descriptor measured, the atoms of
+    the replica weighted by its sampling probability relative to this
+    descriptor, as the shared statistics of other descriptors.
+
+    Parameters
+    ----------
+    descriptor
+        Descriptor that owns the shared parameters and receives the merge.
+    replica
+        Descriptor whose measurement is merged in.
+    weight
+        Sampling probability relative to the first sampled task, or
+        ``None`` when this replica supplies the first weighted observation.
+    """
+    total = merge_statistic(descriptor.envelope_count, replica.envelope_count, weight)
+    if total == 0.0:
+        return
+    # The weighted sum can exceed the range of the stored mean.
+    mass = merge_statistic(
+        descriptor.envelope_count
+        * to_numpy_array(descriptor.envelope_mass).astype(np.float64),
+        replica.envelope_count
+        * to_numpy_array(replica.envelope_mass).astype(np.float64),
+        weight,
+    )
+    store_envelope_mass(descriptor, mass / total, total)
