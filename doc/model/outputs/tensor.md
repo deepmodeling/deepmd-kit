@@ -19,6 +19,10 @@ The model returns values in the units of the labels.
 | `dipole`     | `dipole.npy`         | `atomic_dipole.npy`         | 3                     |
 | `polar`      | `polarizability.npy` | `atomic_polarizability.npy` | 9                     |
 
+The names `atom_dipole.npy` and `atom_polarizability.npy` take precedence
+over their `atomic_` equivalents in each set. Training, validation and
+`dp test` use the same order. In LMDB use a single key for each label.
+
 In each `set.*` directory store one tensor per frame or one per atom in
 coordinate order. Use `x y z` for a vector and row-major order
 `xx xy xz yx yy yz zx zy zz` for a matrix, including both triangles.
@@ -27,6 +31,12 @@ Use `model.atom_exclude_types` to set contributions of selected types to
 zero. For water with `type_map` set to `["O", "H"]`, `[1]` assigns a tensor
 to each oxygen site. Hydrogens still enter the local environment. Keep
 the full atom axis in the atomic label file and use zeros at hydrogen sites.
+
+For `dp test -a` on compact labels, use `--train-data` or `--valid-data`
+with the original data task. The reader assigns rows to that task's
+selected elements in coordinate order. Only observed sites valid for
+the model enter the error. Without a selection, supply all real atoms
+or the full slot array.
 
 ## Fit frame and atomic labels together
 
@@ -42,7 +52,8 @@ Systems with frame labels and systems with atomic labels can share a
 training run. An absent label contributes no error. A diagnostic for a
 batch with no corresponding labels can therefore be `nan`. To weight
 individual sites, set `loss.enable_atomic_weight` to `true` and supply
-one value per atom in `atomic_weight.npy`. The weight multiplies the
+one value per atom in `atom_weight.npy` or `atomic_weight.npy`. The
+first file takes precedence. The weight multiplies the
 residual **before squaring**. Missing weights default to one. Supply
 finite values for all components of a labeled tensor, even at zero weight.
 

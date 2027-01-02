@@ -14,6 +14,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.atomistic.quantities import (
+    QuantitySpec,
+)
 from deepmd.dpmodel.conditions.charge_state import (
     bind_model_charge_spin,
 )
@@ -30,6 +33,34 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.composition.terms.site import (
         BaseAtomicModel,
     )
+
+
+def condition_specs(
+    fparam: int, aparam: int, *, charge_spin: bool, spin: bool
+) -> dict[str, QuantitySpec]:
+    """Describe fitting and spin inputs independently of network construction."""
+    conditions = {}
+    if fparam:
+        conditions["fparam"] = QuantitySpec((fparam,))
+    if aparam:
+        conditions["aparam"] = QuantitySpec(("atom", aparam))
+    if charge_spin:
+        conditions["charge_spin"] = QuantitySpec((2,), "1", value_kind="index")
+    if spin:
+        conditions["spin"] = QuantitySpec(("atom", "xyz"), "μB")
+    return conditions
+
+
+def shared_condition_width(name: str, widths: Iterable[tuple[str, int]]) -> int:
+    """Only terms consuming a shared parameter constrain its channel count."""
+    consumers = [(term, width) for term, width in widths if width]
+    dimensions = {width for _, width in consumers}
+    if len(dimensions) > 1:
+        raise ValueError(
+            f"LinearAtomicModel sub-models disagree on the {name} dimension: "
+            + ", ".join(f"{term}={width}" for term, width in consumers)
+        )
+    return next(iter(dimensions), 0)
 
 
 def frame_default_values(default: Array | list[float] | None) -> list[float] | None:

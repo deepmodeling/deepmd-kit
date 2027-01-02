@@ -167,6 +167,60 @@ class DataRequirementItem:
         )
 
 
+ATOM_ENER_COEFF = DataRequirementItem(
+    "atom_ener_coeff",
+    1,
+    atomic=True,
+    default=1.0,
+    source_policy="default",
+    quantity=QuantitySpec(("atom",), "1"),
+)
+ATOMIC_WEIGHT = DataRequirementItem(
+    "atomic_weight",
+    1,
+    atomic=True,
+    default=1.0,
+    source_policy="default",
+    quantity=QuantitySpec(("atom",), "1"),
+)
+FORCE_WEIGHT = QuantitySpec(("atom",), "1")
+
+
+def energy_auxiliaries(
+    *,
+    weighted_force: bool,
+    default_weight: bool,
+    generalized: int,
+    weighted_energy: bool,
+) -> list[DataRequirementItem]:
+    """Declare source columns for the active projections of energy and force."""
+    fields = []
+    if weighted_force:
+        fields.append(
+            DataRequirementItem(
+                "atom_pref",
+                1,
+                atomic=True,
+                repeat=3,
+                default=1.0,
+                source_policy="default" if default_weight else "tracked",
+                quantity=FORCE_WEIGHT,
+            )
+        )
+    if generalized:
+        fields.append(
+            DataRequirementItem(
+                "drdq",
+                3 * generalized,
+                atomic=True,
+                quantity=QuantitySpec(("atom", "xyz", generalized)),
+            )
+        )
+    if weighted_energy:
+        fields.append(ATOM_ENER_COEFF)
+    return fields
+
+
 def frame_point_count(shape: tuple[int, ...], ndof: int, source: DPPath | str) -> int:
     """Read one frame's point axis without reinterpreting component order."""
     if len(shape) not in (1, 2):

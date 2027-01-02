@@ -57,6 +57,12 @@ def get_property_var_name(model: Any) -> str | None:
         return None
 
 
+def property_intensive(model: Any) -> bool | None:
+    """Read a property reduction when the model declares one."""
+    getter = getattr(model, "get_intensive", None)
+    return getter() if getter is not None else None
+
+
 def model_output_kind(model: Any) -> str:
     """Identify the physical quantity declared by a model.
 

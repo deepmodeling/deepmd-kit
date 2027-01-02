@@ -15,6 +15,7 @@ from deepmd.data.reading.columns import (
     canonical_data_key,
 )
 from deepmd.data.reading.fields import (
+    ATOMIC_WEIGHT,
     DataRequirementItem,
 )
 from deepmd.dpmodel.composition.evaluation.model import (
@@ -105,9 +106,7 @@ class _TensorLoss(Loss):
                 reduction="rms",
             )
         if self.weighted:
-            self._labels["atom_weight"] = DataRequirementItem(
-                "atomic_weight", 1, atomic=True, default=1.0, source_policy="default"
-            )
+            self._labels["atom_weight"] = ATOMIC_WEIGHT
 
     @property
     def label_requirement(self) -> list[DataRequirementItem]:

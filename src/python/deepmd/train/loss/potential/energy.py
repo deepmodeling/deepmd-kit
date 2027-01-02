@@ -25,6 +25,7 @@ from deepmd.atomistic.virial import (
 )
 from deepmd.data.reading.fields import (
     DataRequirementItem,
+    energy_auxiliaries,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     frame_id_from_n_node,
@@ -69,7 +70,6 @@ from deepmd.train.options.loss import (
     check_relative_f,
 )
 from deepmd.train.sampling.delivery.fields import (
-    ATOM_ENER_COEFF,
     ENERGY_LABEL,
     FORCE_LABEL,
     MAGNETIC_FORCE_LABEL,
@@ -971,25 +971,14 @@ class EnergyLoss(ScheduledLoss):
             requirements.append(VIRIAL_LABEL)
         if self.has_ae:
             requirements.append(DataRequirementItem("atom_ener", 1, atomic=True))
-        if self.has_pf:
-            requirements.append(
-                DataRequirementItem(
-                    "atom_pref",
-                    1,
-                    atomic=True,
-                    repeat=3,
-                    default=1.0,
-                    source_policy="default" if self.use_default_pf else "tracked",
-                )
+        requirements.extend(
+            energy_auxiliaries(
+                weighted_force=self.has_pf,
+                default_weight=self.use_default_pf,
+                generalized=self.numb_generalized_coord if self.has_gf else 0,
+                weighted_energy=self.has_e and self.enable_atom_ener_coeff,
             )
-        if self.has_gf:
-            requirements.append(
-                DataRequirementItem(
-                    "drdq", 3 * self.numb_generalized_coord, atomic=True
-                )
-            )
-        if self.has_e and self.enable_atom_ener_coeff:
-            requirements.append(ATOM_ENER_COEFF)
+        )
         if self.hvp is not None:
             requirements.extend(
                 DataRequirementItem(

@@ -18,13 +18,16 @@ import numpy as np
 from deepmd.atomistic.quantities import (
     VIRIAL,
     ObservedValues,
-    QuantitySpec,
 )
 from deepmd.data.reading.batch import (
     SampleBatch,
 )
 from deepmd.data.reading.windows import (
     windows,
+)
+from deepmd.infer.analysis.references import (
+    References,
+    bind_references,
 )
 from deepmd.metrics.errors import (
     comparable,
@@ -87,29 +90,15 @@ def prediction_batches(
     requirements: FrameRequirements,
     outputs: Sequence[str],
     *,
-    references: bool,
-    weighted_force: bool = False,
+    references: References | None,
     by_observation: bool = False,
 ) -> Iterator[SampleBatch]:
     """Resolve aliases against the full declaration before selecting columns."""
-    columns = {}
     selected = []
-    compact = {}
-    if references:
-        for name, column in session.reference_columns.items():
-            spec = session.output_specs[name]
-            columns[column] = spec
-            if name in outputs:
-                selected.append(column)
-                if (
-                    spec.row_axis == 0
-                    and spec.axes[0] == "atom"
-                    and session.output_kind in ("dipole", "polar")
-                ):
-                    compact[column] = session.selected_types or None
-        if weighted_force:
-            columns["atom_pref"] = QuantitySpec(("atom",))
-            selected.append("atom_pref")
+    if references is not None:
+        selected = [references.names[k] for k in outputs if k in references.names]
+        if references.weight is not None:
+            selected.append(references.weight)
     # Retain source slots and point counts when widths change in a window.
     if (
         any("point" in field.axes for field in requirements.conditions.values())
@@ -120,10 +109,11 @@ def prediction_batches(
     read = dataset.reader(
         type_map=session.type_map,
         frames=requirements,
-        columns=columns,
-        selected_types=compact,
+        columns=references.columns if references else None,
+        source_type_map=references.type_map if references else None,
+        selected_types=references.selected_types if references else None,
     )
-    if len(selected) != len(columns):
+    if len(selected) != len(read.references):
         read = read.subset(selected)
     matrix = next(
         (
@@ -144,8 +134,8 @@ def prediction_batches(
         dataset.index,
         read,
         hessian=matrix is not None and not by_observation,
-        hessian_column=session.reference_columns[matrix]
-        if by_observation and matrix is not None
+        hessian_column=references.names[matrix]
+        if by_observation and matrix is not None and references is not None
         else None,
         fixed_frames=fixed or None,
     ):
@@ -157,6 +147,10 @@ def prediction_batches(
                 f"Deployment requires {fixed} frames in {path}, "
                 f"got {remainder} starting at frame {frame}"
             )
+        if references is not None:
+            for key, error in references.unknown.items():
+                if batch.columns[key] is not None:
+                    raise ValueError(error)
         yield batch
 
 
@@ -215,7 +209,11 @@ def _check_values(
 
 
 def interval_batch(
-    session: Session, batch: SampleBatch, outputs: Sequence[str], rows: slice
+    session: Session,
+    batch: SampleBatch,
+    outputs: Sequence[str],
+    rows: slice,
+    references: References,
 ) -> SampleBatch:
     """Slice geometry and observed columns along the same physical frame interval."""
     if rows.start == 0 and rows.stop == len(batch.selection):
@@ -225,15 +223,15 @@ def interval_batch(
     columns = {}
     offsets = {"atom": frames.slot_offsets, "point": frames.point_offsets}
     for name in outputs:
-        key = session.reference_columns[name]
+        key = references.names[name]
         spec = session.output_specs[name]
         axis = spec.axes[spec.row_axis] if spec.row_axis is not None else None
         columns[key] = _source_slice(
             batch.columns[key], rows, offsets.get(axis), spec.row_axis
         )
-    if "atom_pref" in batch.columns:
-        columns["atom_pref"] = _source_slice(
-            batch.columns["atom_pref"], rows, frames.slot_offsets
+    if references.weight is not None:
+        columns[references.weight] = _source_slice(
+            batch.columns[references.weight], rows, frames.slot_offsets
         )
     eligible = batch.eligible_frames
     return SampleBatch(
@@ -250,7 +248,7 @@ def predict_batch(
     outputs: Sequence[str],
     source: Path,
     *,
-    references: bool,
+    references: References | None,
 ) -> PredictionBatch:
     """Predict one interval and match observations by their declared source names."""
     assert batch.frames is not None
@@ -258,10 +256,7 @@ def predict_batch(
     before = evaluate.forward_calls
     result = session.predict(batch.frames, outputs=outputs)
     observations = (
-        {
-            name: batch.columns.get(session.reference_columns.get(name))
-            for name in result
-        }
+        {name: batch.columns.get(references.names.get(name)) for name in result}
         if references
         else {}
     )
@@ -311,8 +306,9 @@ def iter_predictions(
         The arrays remain valid after advancing the iterator.
     """
     evaluate = session.prepare(outputs=outputs)
+    binding = bind_references(session, outputs, dataset.paths) if references else None
     for batch in prediction_batches(
-        session, dataset, evaluate.frame_requirements, outputs, references=references
+        session, dataset, evaluate.frame_requirements, outputs, references=binding
     ):
         path = dataset.paths[batch.selection.source_index]
-        yield predict_batch(session, batch, outputs, path, references=references)
+        yield predict_batch(session, batch, outputs, path, references=binding)

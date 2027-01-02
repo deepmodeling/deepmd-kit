@@ -190,6 +190,7 @@ class Manifest:
     spin_scheme: str | None = None
     virtual_scale: tuple[float, ...] | None = None
     independent_points: bool = False
+    intensive: bool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "compression", _immutable(self.compression))
@@ -691,6 +692,10 @@ def decode(data: bytes, members: dict[str, int]) -> Manifest:
     kind = record.get("output_kind")
     if kind is not None and not _name(kind):
         raise ValueError("Invalid output kind")
+    if "intensive" in record and (
+        kind != "property" or not isinstance(record["intensive"], bool)
+    ):
+        raise ValueError("Expected a boolean intensive flag for a property output")
     selected = record.get("selected_types", [])
     if (
         not isinstance(selected, list)

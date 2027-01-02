@@ -12,10 +12,13 @@ In a NumPy directory, `type.raw` contains one zero-based integer per atom.
 For example, `0 1 1` with `O H` in `type_map.raw` describes one oxygen followed
 by two hydrogens. Keep this order in coordinates, forces and every other
 atomic array. If the model's `type_map` is `["H", "O"]`, the reader uses the
-names to map those atoms to `1 0 0`. Without `type_map.raw` the integers
-must already index the model's type map. Keep the complete source table in
-`type_map.raw`, including entries unused by this system. Check that the
-model covers the elements in the selected frames.
+names to map those atoms to `1 0 0`. Keep the complete source table in
+`type_map.raw`, including entries unused by this system. The model must
+cover the elements in the selected frames.
+
+When `type_map.raw` is absent, `dp test --train-data` and `dp test --valid-data`
+use the selected data task's element order if declared. Without a source
+or data task table, the integers must already follow the model's order.
 
 For a periodic system, store a nonsingular cell in `box.npy` for every
 frame. The three rows give the cell vectors in Å. Use Cartesian coordinates
@@ -80,6 +83,11 @@ Other targets have their own units, output axes and selection rules. See
 [density of states](../model/outputs/dos.md),
 [grid densities](../model/outputs/density.md) and
 [electron populations](../model/outputs/population.md).
+
+For an atomic label with two spellings, each set uses `atom_x.npy` first
+and `atomic_x.npy` if the first file is absent. A name declared for
+another quantity keeps its literal meaning. For example, a frame property
+named `atomic_volume` cannot supply the atomic label `atom_volume`.
 
 ## Mixed type
 

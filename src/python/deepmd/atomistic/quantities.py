@@ -72,6 +72,9 @@ ENERGY = QuantitySpec((), "eV")
 FORCE = QuantitySpec(("atom", "xyz"), "eV/Å")
 VIRIAL = QuantitySpec(("xyz", "xyz"), "eV")
 MAGNETIC_FORCE = QuantitySpec(("atom", "xyz"), "eV/μB")
+POPULATION = QuantitySpec(("atom", ("alpha", "beta")), "1")
+DENSITY = QuantitySpec(("point",))
+GRID = QuantitySpec(("point", "xyz"), "Å")
 
 
 def as_array(value: Array) -> Array:

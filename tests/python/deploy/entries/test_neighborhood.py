@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Frame order, normalized vacancies and full neighborhoods in deployed models."""
 
+import json
 from copy import (
     deepcopy,
 )
@@ -305,7 +306,8 @@ def test_property_neighborhood(tmp_path: Path, family: str, width: int) -> None:
     names = ("gap", "atom_gap")
     for name in names:
         assert not torch.allclose(expected[name], isolated[name])
-    deployed = freeze_frames(source, tmp_path / "property.pt2", names)
+    path = tmp_path / "property.pt2"
+    deployed = freeze_frames(source, path, names)
     assert set(deployed.entry(False).output_specs) == set(names)
     result = deployed(AtomicFrames(positions, types))
     assert result["gap"].shape == (1, width)
@@ -319,3 +321,38 @@ def test_property_neighborhood(tmp_path: Path, family: str, width: int) -> None:
         np.testing.assert_allclose(
             actual[name], expected[name].numpy(force=True), rtol=1e-10, atol=1e-10
         )
+
+    if family == "dpa1":
+        _check_property_reduction(tmp_path, path, coord, atype, actual["gap"])
+
+
+def _check_property_reduction(
+    root: Path, path: Path, coord: np.ndarray, types: np.ndarray, labels: np.ndarray
+) -> None:
+    """Require a reduction declaration only for a matching frame property."""
+    folder = root / "set.000"
+    folder.mkdir()
+    np.savetxt(root / "type.raw", types.ravel(), fmt="%d")
+    (root / "nopbc").touch()
+    np.save(folder / "coord.npy", coord)
+    np.save(folder / "gap.npy", labels)
+    fitting = {"type": "property", "property_name": "gap", "task_dim": 2}
+    config = {
+        "model": {"fitting_net": fitting},
+        "training": {"validation_data": {"systems": [str(root)]}},
+    }
+    script = root / "input.json"
+    script.write_text(json.dumps(config))
+    split = infer.DatasetSplit(script, "validation")
+    report = infer.evaluate_dataset(path, split)
+    assert report.metrics["rmse_property"].value == pytest.approx(0.0, abs=1e-10)
+    fitting["intensive"] = True
+    script.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match=r"gap.*intensive=True.*intensive=False"):
+        infer.evaluate_dataset(path, split)
+    legacy = rewrite_manifest(
+        path, root / "legacy.pt2", lambda record: record.pop("intensive")
+    )
+    with pytest.raises(ValueError, match=r"gap.*Missing property reduction"):
+        infer.evaluate_dataset(legacy, split)
+    assert infer.evaluate_dataset(legacy, root).metrics == report.metrics

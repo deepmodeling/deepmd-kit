@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import json
 from pathlib import (
     Path,
 )
@@ -19,6 +20,7 @@ from deepmd.dpmodel import (
     build,
 )
 from deepmd.infer import (
+    DatasetSplit,
     evaluate_dataset,
     open_session,
 )
@@ -32,6 +34,9 @@ from tests.cases.data.paths import (
 from tests.cases.sources.lmdb import (
     _array,
     write_lmdb,
+)
+from tests.cases.sources.npy import (
+    write_system,
 )
 from tests.support.checkpoint.writing import (
     _save_pt_checkpoint,
@@ -99,6 +104,206 @@ def test_property_with_tensor_name(tmp_path: Path) -> None:
     assert report.sources[0].metrics["mae_aproperty"].weight == 4.0
     assert report.metrics["mae_property"].weight == 2.0
     assert all(m.unit is None for m in report.sources[0].metrics.values())
+
+
+def test_data_task_definitions(tmp_path: Path) -> None:
+    """The same name and storage width do not establish physical equivalence."""
+    path = tmp_path / "property.pt"
+    fitting = {"type": "property", "property_name": "dipole", "task_dim": 3}
+    _save_readout(path, fitting)
+    source = write_system(
+        tmp_path,
+        np.array([0, 1]),
+        [{"coord": np.array([[0, 0, 0, 1, 0, 0]]), "dipole": np.zeros((1, 3))}],
+    )
+    (tmp_path / "nopbc").touch()
+    script = tmp_path / "input.json"
+    split = DatasetSplit(script, "validation")
+    config = {"training": {"validation_data": {"systems": [source]}}}
+    script.write_text(json.dumps(config))
+    with open_session(path, device="cpu") as session:
+        expected = evaluate_dataset(session, split)
+        assert expected.metrics["rmse_property"].weight == 3
+        for options, reason in (
+            ({"type": "dipole"}, "xyz"),
+            ({**fitting, "intensive": True}, "intensive=True"),
+            ({**fitting, "task_dim": 2}, "axes=(2,)"),
+        ):
+            config["model"] = {"fitting_net": options}
+            script.write_text(json.dumps(config))
+            with pytest.raises(
+                ValueError, match=r"dipole.*input.json.*Model task"
+            ) as exc:
+                evaluate_dataset(session, split, detail_file=tmp_path / "test")
+            assert reason in str(exc.value)
+            assert not (tmp_path / "test.property.out").exists()
+        config["model"] = {"fitting_net": {**fitting, "property_name": "gap"}}
+        script.write_text(json.dumps(config))
+        assert evaluate_dataset(session, split).metrics == expected.metrics
+        config["model"] = {"preset": "dpa4.5-nano-v20261111", "fitting_net": fitting}
+        np.save(tmp_path / "set.000" / "real_atom_types.npy", [[0, 7]])
+        script.write_text(json.dumps(config))
+        assert evaluate_dataset(session, split).metrics == expected.metrics
+
+
+@pytest.mark.parametrize(
+    "key,kind,options",
+    [
+        ("atom_pref", "ener", {"limit_pref_pf": 1}),
+        ("drdq", "ener", {"start_pref_gf": 1, "numb_generalized_coord": 1}),
+        (
+            "atom_ener_coeff",
+            "ener",
+            {"enable_atom_ener_coeff": True, "start_pref_e": 0, "limit_pref_e": 0},
+        ),
+        ("atomic_weight", "dipole", {"pref_atomic": 1, "enable_atomic_weight": True}),
+    ],
+)
+def test_auxiliary_column_ownership(
+    tmp_path: Path, key: str, kind: str, options: dict
+) -> None:
+    """Training and validation auxiliary fields cannot supply frame properties."""
+    width = 6 if key == "drdq" else 2
+    path = tmp_path / "property.pt"
+    _save_readout(path, {"type": "property", "property_name": key, "task_dim": width})
+    source = write_system(
+        tmp_path,
+        np.array([0, 1]),
+        [{"coord": np.array([[0, 0, 0, 1, 0, 0]]), key: np.zeros((1, width))}],
+    )
+    (tmp_path / "nopbc").touch()
+    config = {
+        "model": {"fitting_net": {"type": kind}},
+        "training": {"validation_data": {"systems": [source]}},
+        "loss": options,
+    }
+    script = tmp_path / "input.json"
+    script.write_text(json.dumps(config))
+    split = DatasetSplit(script, "validation")
+    with open_session(path, device="cpu") as session:
+        with pytest.raises(ValueError, match=key):
+            evaluate_dataset(session, split)
+        config["loss"] = {}
+        script.write_text(json.dumps(config))
+        assert evaluate_dataset(session, split).metrics["mae_property"].weight == width
+
+
+def test_shared_condition_width(tmp_path: Path) -> None:
+    """A parameter-free analytical term does not constrain the shared width."""
+    path = tmp_path / "energy.pt"
+    _save_readout(path, {"type": "ener", "numb_fparam": 1})
+    source = write_system(
+        tmp_path,
+        np.array([0, 1]),
+        [
+            {
+                "coord": np.array([[0, 0, 0, 1, 0, 0]]),
+                "fparam": np.zeros((1, 1)),
+                "force": np.zeros((1, 6)),
+                "atom_pref": np.array([[3.0, 0.0]]),
+            }
+        ],
+    )
+    (tmp_path / "nopbc").touch()
+    fitting = {"type": "ener", "numb_fparam": 1}
+    terms = [{"type": "pairtab", "tab_file": "unused"}, {"fitting_net": fitting}]
+    config = {
+        "model": {"type": "linear_ener", "models": terms},
+        "loss": {"start_pref_pf": 1, "limit_pref_pf": 0},
+        "training": {"validation_data": {"systems": [source]}},
+    }
+    script = tmp_path / "input.json"
+    script.write_text(json.dumps(config))
+    split = DatasetSplit(script, "validation")
+    with open_session(path, device="cpu") as session:
+        report = evaluate_dataset(session, split)
+        assert report.metrics["mae_f"].weight == 6
+        assert report.metrics["mae_fw"].weight == 9
+        fitting["numb_fparam"] = 3
+        script.write_text(json.dumps(config))
+        with pytest.raises(ValueError, match=r"fparam.*condition.*Model task"):
+            evaluate_dataset(session, split)
+        terms.append({"fitting_net": {"numb_fparam": 1}})
+        script.write_text(json.dumps(config))
+        with pytest.raises(ValueError, match="disagree on the fparam dimension"):
+            evaluate_dataset(session, split)
+
+
+@pytest.mark.parametrize(
+    "kind,label,width", [("dipole", "dipole", 3), ("polar", "polarizability", 9)]
+)
+def test_compact_tensor_data_task(
+    tmp_path: Path, kind: str, label: str, width: int
+) -> None:
+    """The data task selects observed elements independently of the model."""
+    path = tmp_path / "model.pt"
+    _save_readout(path, {"type": kind})
+    coord = np.array([[0.0, 0, 0], [1, 0, 0]])
+    types = np.array([0, 1])
+    values = np.arange(width, dtype=float)
+    array = write_system(
+        tmp_path / "npy",
+        types,
+        [
+            {
+                "coord": coord[None],
+                f"atom_{label}": values[None],
+                f"atomic_{label}": values[None] + 10,
+            }
+        ],
+    )
+    (Path(array) / "nopbc").touch()
+    db = write_lmdb(
+        tmp_path / "test.lmdb",
+        {"nframes": 1, "frame_idx_fmt": "012d", "system_info": {"natoms": [1, 1]}},
+        [
+            {
+                "coords": _array(coord),
+                "atom_types": _array(types),
+                f"atomic_{label}": _array(values),
+            }
+        ],
+    )
+    script = tmp_path / "input.json"
+    branches = {
+        "oxygen": {"atom_exclude_types": [1], "model_branch_alias": ["O"]},
+        "hydrogen": {"atom_exclude_types": [0]},
+        "unused": {"preset": "unknown"},
+    }
+    config = {
+        "model": {
+            "shared_dict": {"elements": ["O", "H"], "head": {"type": kind}},
+            "type_map": "elements",
+            "fitting_net": "head:0",
+            "model_dict": branches,
+        },
+        "training": {
+            "data_dict": {
+                name: {"training_data": {"systems": [array, db]}} for name in branches
+            }
+        },
+    }
+    script.write_text(json.dumps(config))
+    split = DatasetSplit(script, "training")
+    with open_session(path, device="cpu") as session:
+        with pytest.raises(ValueError, match="selected elements"):
+            evaluate_dataset(session, array, atomic=True)
+        prefix = tmp_path / "details"
+        for task, slot in (("O", 0), ("hydrogen", 1)):
+            report = evaluate_dataset(
+                session, split, data_task=task, atomic=True, detail_file=prefix
+            )
+            rows = np.loadtxt(f"{prefix}.{kind}.out")
+            np.testing.assert_array_equal(rows[:, 3], rows[:, 2] == slot)
+            np.testing.assert_array_equal(rows[:, 4], [0, 1, 0, 1])
+            np.testing.assert_array_equal(rows[:, 5], rows[:, 3] * rows[:, 4])
+            np.testing.assert_array_equal(
+                rows[slot::2, 6 : 6 + width], np.tile(values, (2, 1))
+            )
+            if slot:
+                assert report.metrics["rmse"].weight == 2 * width
+            else:
+                assert not report.metrics
 
 
 @pytest.mark.parametrize(

@@ -59,6 +59,9 @@ if TYPE_CHECKING:
     from deepmd.infer.analysis.predictions import (
         PredictionBatch,
     )
+    from deepmd.infer.analysis.references import (
+        References,
+    )
     from deepmd.infer.prediction.session import (
         Session,
     )
@@ -244,9 +247,14 @@ class Report:
     """Accumulate per-source and global errors without averaging chunk means."""
 
     def __init__(
-        self, session: Session, data_task: str | None, symmetric: bool
+        self,
+        session: Session,
+        data_task: str | None,
+        symmetric: bool,
+        references: References,
     ) -> None:
         self.session = session
+        self.references = references
         self.data_task = data_task
         self.symmetric = symmetric
         self.sources = []
@@ -340,8 +348,8 @@ class Report:
             virial = self.kind == "ener" and name == "virial"
             if virial and self.symmetric:
                 result, reference = _project(result, name, reference, symmetric_part)
-            if self.kind == "ener" and name == "force" and not self.spin:
-                weights = batch.columns.get("atom_pref")
+            if name == "force" and self.references.weight is not None:
+                weights = batch.columns.get(self.references.weight)
                 if weights is not None:
                     self._record(
                         _WEIGHTED, result, name, reference, eligible, weights=weights
@@ -452,7 +460,7 @@ class Report:
                 outputs=tuple(k for k in self.fields if k in self.outputs),
                 compared=tuple(k for k in self.fields if k in self.compared),
                 reference_columns={
-                    k: self.session.reference_columns[k]
+                    k: self.references.names[k]
                     for k in self.fields
                     if k in self.outputs
                 },
@@ -484,7 +492,7 @@ class Report:
             next(iter(self.fields)),
         )
         if self.kind in _TENSOR_KINDS:
-            readout = self.session.reference_columns[readout]
+            readout = self.references.names[readout]
         elif any(field.quantity is not None for field in self.fields.values()):
             readout = tuple(self.fields)
         return DatasetEvaluation(

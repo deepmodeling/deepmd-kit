@@ -9,10 +9,6 @@ from deepmd.atomistic.frames import (
     AtomicFrames,
 )
 from deepmd.atomistic.quantities import (
-    ENERGY,
-    FORCE,
-    MAGNETIC_FORCE,
-    VIRIAL,
     QuantitySpec,
 )
 from deepmd.dpmodel.composition.evaluation.computation import (
@@ -26,6 +22,10 @@ from deepmd.dpmodel.fitting.projection.invariant import (
     InvarFitting,
 )
 from deepmd.dpmodel.fitting.projection.site_outputs import (
+    ENERGY_COLUMNS,
+    ENERGY_OUTPUTS,
+    MAGNETIC_COLUMNS,
+    MAGNETIC_OUTPUTS,
     ModelOutputDef,
 )
 from deepmd.dpmodel.neighbor.local.neighborhood import (
@@ -45,22 +45,8 @@ class EnergyOutput:
     full_graph_head: ClassVar[bool] = True
     fitting_type = InvarFitting
 
-    output_specs: ClassVar[dict[str, QuantitySpec]] = {
-        "energy": ENERGY,
-        "atom_energy": QuantitySpec(("atom",), "eV"),
-        "force": FORCE,
-        "virial": VIRIAL,
-        "atom_virial": QuantitySpec(("atom", "xyz", "xyz"), "eV"),
-        "hessian": QuantitySpec(("atom", "xyz", "atom", "xyz"), "eV/Å²"),
-        "hvp": QuantitySpec(("real_atom", "xyz", "probe"), "eV/Å²"),
-    }
-    reference_columns: ClassVar[dict[str, str]] = {
-        "energy": "energy",
-        "atom_energy": "atom_ener",
-        "force": "force",
-        "virial": "virial",
-        "hessian": "hessian",
-    }
+    output_specs: ClassVar[dict[str, QuantitySpec]] = ENERGY_OUTPUTS
+    reference_columns: ClassVar[dict[str, str]] = ENERGY_COLUMNS
     responses: ClassVar[dict[str, Response]] = {
         "force": Response("energy", "force"),
         "virial": Response("energy", "virial"),
@@ -96,14 +82,8 @@ class EnergyOutput:
 class MagneticEnergyOutput:
     """Report magnetic activity on physical atoms for either spin geometry."""
 
-    output_specs: ClassVar[dict[str, QuantitySpec]] = {
-        **EnergyOutput.output_specs,
-        "force_mag": MAGNETIC_FORCE,
-    }
-    reference_columns: ClassVar[dict[str, str]] = {
-        **EnergyOutput.reference_columns,
-        "force_mag": "force_mag",
-    }
+    output_specs: ClassVar[dict[str, QuantitySpec]] = MAGNETIC_OUTPUTS
+    reference_columns: ClassVar[dict[str, str]] = MAGNETIC_COLUMNS
     responses: ClassVar[dict[str, Response]] = {
         **EnergyOutput.responses,
         "force_mag": Response("energy", "force_mag"),

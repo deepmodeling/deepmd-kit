@@ -34,6 +34,9 @@ from deepmd.atomistic.virial import (
     stress_from_virial,
     symmetric_part,
 )
+from deepmd.data.reading.fields import (
+    ATOM_ENER_COEFF,
+)
 from deepmd.data.reading.windows import (
     test_chunk_atoms,
 )
@@ -97,7 +100,6 @@ from deepmd.train.reporting.validation_log import (
     validation_report,
 )
 from deepmd.train.sampling.delivery.fields import (
-    ATOM_ENER_COEFF,
     ENERGY_LABELS,
     MAGNETIC_FORCE_LABEL,
 )

@@ -105,9 +105,6 @@ QUERY_GRID = DataRequirementItem(
 DENSITY_LABEL = DataRequirementItem(
     "density", 1, must=True, high_prec=True, special_shape="frame_major"
 )
-ATOM_ENER_COEFF = DataRequirementItem(
-    "atom_ener_coeff", 1, atomic=True, default=1.0, source_policy="default"
-)
 
 
 def condition_fields(

@@ -711,6 +711,7 @@ struct Archive {
                                   manifest.contains("periodic") +
                                   manifest.contains("compression") +
                                   manifest.contains("output_kind") +
+                                  manifest.contains("intensive") +
                                   manifest.contains("selected_types"),
            "Unexpected deployment manifest fields.");
     for (const auto* flag :
@@ -735,6 +736,12 @@ struct Archive {
     if (manifest.contains("output_kind") &&
         !manifest.at("output_kind").is_null()) {
       text(manifest.at("output_kind"));
+    }
+    if (manifest.contains("intensive")) {
+      verify(manifest.at("intensive").is_boolean() &&
+                 manifest.contains("output_kind") &&
+                 manifest.at("output_kind") == "property",
+             "Expected a boolean intensive flag for a property output.");
     }
     if (manifest.contains("selected_types")) {
       const auto& selected = manifest.at("selected_types");

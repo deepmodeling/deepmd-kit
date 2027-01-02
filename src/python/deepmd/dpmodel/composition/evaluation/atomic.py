@@ -24,6 +24,7 @@ from deepmd.atomistic.frames import (
     FrameRequirements,
 )
 from deepmd.atomistic.quantities import (
+    POPULATION,
     QuantitySpec,
 )
 from deepmd.dpmodel.assembly.sharing import (
@@ -58,6 +59,7 @@ from deepmd.dpmodel.composition.terms.site import (
 )
 from deepmd.dpmodel.conditions.inputs import (
     bind_model_conditions,
+    condition_specs,
 )
 from deepmd.dpmodel.definition.precision import (
     GLOBAL_ENER_FLOAT_PRECISION,
@@ -75,9 +77,9 @@ from deepmd.dpmodel.fitting.projection.readout import (
     BaseFitting,
 )
 from deepmd.dpmodel.fitting.projection.site_outputs import (
-    TENSOR_OUTPUT_KINDS,
     OutputVariableDef,
     get_reduce_name,
+    readout_columns,
 )
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
@@ -271,25 +273,15 @@ class DPModelBase:
             self.output_specs = {}
             self.reference_columns = {}
             if self.output_kind == "population":
-                self.output_specs["population"] = QuantitySpec(
-                    ("atom", ("alpha", "beta")), "1"
-                )
+                self.output_specs["population"] = POPULATION
                 self.reference_columns["population"] = "atom_population"
             return
 
         field, atomic, frame = self._readout
-        # A named property can have three invariant channels and even share
-        # the name of a tensor without transforming as a Cartesian vector.
-        if self.output_kind in TENSOR_OUTPUT_KINDS:
-            axes = ("xyz",) * len(field.shape)
-            self.reference_columns = {atomic: f"atomic_{field.name}", frame: field.name}
-        else:
-            axes = tuple(field.shape)
-            self.reference_columns = {atomic: atomic, frame: frame}
-        self.output_specs = {
-            atomic: QuantitySpec(("atom", *axes)),
-            frame: QuantitySpec(axes),
-        }
+        self.reference_columns, self.output_specs = readout_columns(
+            self.output_kind, field.name, field.shape
+        )
+        axes = self.output_specs[frame].axes
         if field.r_differentiable:
             name = f"{atomic}_force"
             self.output_specs[name] = QuantitySpec((*axes, "atom", "xyz"))
@@ -350,16 +342,12 @@ class DPModelBase:
     def input_specs(self) -> dict[str, QuantitySpec]:
         """Return all conditions recognized by this model, including fixed ones."""
         atomic = self.atomic_model
-        conditions = {}
-        if width := atomic.get_dim_fparam():
-            conditions["fparam"] = QuantitySpec((width,))
-        if width := atomic.get_dim_aparam():
-            conditions["aparam"] = QuantitySpec(("atom", width))
-        if atomic.has_chg_spin_ebd():
-            conditions["charge_spin"] = QuantitySpec((2,), "1", value_kind="index")
-        if self.has_spin():
-            conditions["spin"] = QuantitySpec(("atom", "xyz"), "μB")
-        return conditions
+        return condition_specs(
+            atomic.get_dim_fparam(),
+            atomic.get_dim_aparam(),
+            charge_spin=atomic.has_chg_spin_ebd(),
+            spin=self.has_spin(),
+        )
 
     def select_computation(
         self, direct_outputs: tuple[str, ...], features: tuple[str, ...]

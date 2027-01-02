@@ -403,10 +403,14 @@ def loss_tensor() -> list[Argument]:
         "Nonnegative weight for the global `dipole.npy` or `polarizability.npy` labels."
     )
     doc_local_weight = (
-        "Nonnegative weight for the per-atom `atomic_dipole.npy` or "
-        "`atomic_polarizability.npy` labels."
+        "Nonnegative weight for per-atom dipoles or polarizabilities. "
+        "Each set uses ``atom_dipole.npy`` or ``atom_polarizability.npy`` first, "
+        "then the corresponding ``atomic_`` file if absent."
     )
-    doc_enable_atomic_weight = "Weight per-atom errors with ``atomic_weight.npy``. Missing weights default to one."
+    doc_enable_atomic_weight = (
+        "Weight per-atom errors with ``atom_weight.npy`` or, if absent, "
+        "``atomic_weight.npy``. Missing weights default to one."
+    )
     return [
         Argument(
             "pref", [float, int], extra_check=check_loss_weight, doc=doc_global_weight

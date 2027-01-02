@@ -19,6 +19,7 @@ from deepmd.dpmodel.fitting.projection.readout import (
     BaseFitting,
 )
 from deepmd.dpmodel.fitting.projection.site_outputs import (
+    TENSOR_READOUTS,
     FittingOutputDef,
     OutputVariableDef,
 )
@@ -139,11 +140,12 @@ class DipoleFitting(GeneralFitting):
         return super().deserialize(data)
 
     def output_def(self) -> FittingOutputDef:
+        name, shape = TENSOR_READOUTS[self.output_kind]
         return FittingOutputDef(
             [
                 OutputVariableDef(
-                    self.var_name,
-                    [3],
+                    name,
+                    list(shape),
                     reducible=True,
                     r_differentiable=self.r_differentiable,
                     c_differentiable=self.c_differentiable,

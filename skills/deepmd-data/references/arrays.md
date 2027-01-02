@@ -27,6 +27,11 @@ remaps the indices to `0 1 0` by name. Keep the full source table.
 The model must cover the elements in use. Keep coordinates, forces
 and all atomic inputs in source atom order.
 
+If NPY omits `type_map.raw` or LMDB omits `type_map`, `dp test --train-data`
+and `dp test --valid-data` use the selected data task's element order
+when available. Without either table, indices must already follow the
+model's order.
+
 For Python prediction, give `AtomicFrames` the same source names in
 `type_map` and indices in `atom_types`. Without a source map the
 indices must already follow the model's element order. See
@@ -51,6 +56,11 @@ For `F` frames and `N` atoms in a set, write numeric NumPy arrays with `np.save`
 | `hessian.npy`        | `(F, 9*N*N)` | Full energy Hessian in eV/Å², both Cartesian axes in the same atom order                   |
 
 NPY training and full validation apply `numb_copy` before drawing frames. For example, `[2, 0]` gives two copies of the first frame and none of the second. Independent `dp test` evaluates both stored frames once, in order. Omit copy counts for equal weighting in full validation.
+
+For atomic labels with two spellings, each NPY set uses `atom_x.npy`
+first and `atomic_x.npy` if the first is absent. A name declared for
+another quantity stays reserved for it. In LMDB, store only one
+spelling per label and one corresponding `find_*` flag at most.
 
 Use consistent energy references and parameter units across partitions. Convert fractional positions with `fractional @ cell` for row-vector cells. Convert tensile-positive stress in eV/Å³ to the total virial with `-abs(det(cell)) * stress`. Check the stress sign and six-component order in the program that produced the data. Expand the tensor to the nine entries listed above.
 

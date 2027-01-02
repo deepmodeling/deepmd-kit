@@ -17,6 +17,8 @@ from deepmd.atomistic.frames import (
     AtomicFrames,
 )
 from deepmd.atomistic.quantities import (
+    DENSITY,
+    GRID,
     QuantitySpec,
 )
 from deepmd.dpmodel.composition.evaluation.atomic import (
@@ -62,13 +64,13 @@ class DensityModelBase:
     feature_specs: ClassVar[dict[str, QuantitySpec]] = {}
 
     def _define_outputs(self) -> None:
-        self.output_specs = {"density": QuantitySpec(("point",))}
+        self.output_specs = {"density": DENSITY}
         self.reference_columns = {"density": "density"}
         self.responses = {}
 
     @property
     def input_specs(self) -> dict[str, QuantitySpec]:
-        return {**super().input_specs, "grid": QuantitySpec(("point", "xyz"), "Å")}
+        return {**super().input_specs, "grid": GRID}
 
     def _select_neighborhood(self) -> Neighborhood:
         """Append independent query centers without adding new neighbor sources."""

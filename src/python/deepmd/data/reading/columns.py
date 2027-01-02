@@ -72,7 +72,7 @@ def _column_candidates(
         prefix, suffix = key.split("_", 1)
         alias = ("atomic_" if prefix == "atom" else "atom_") + suffix
         if alias not in declared:
-            return key, alias
+            return "atom_" + suffix, "atomic_" + suffix
     return (key,)
 
 
@@ -227,8 +227,17 @@ def _decode(
     if selected is not None and row is not None and spec.axes[row] == "atom":
         present = np.isin(data["atype"], selected) & (data["atype"] != -1)
         sizes = present.sum(axis=1)
+        invalid = sizes * prod(components) != values[0].size
+        if np.any(invalid):
+            index = invalid.argmax()
+            raise ValueError(
+                f"{key} in {path}, frame {selection.frame_indices[rows[index]]} "
+                f"must have shape {dimensions} or {sizes[index]} selected rows "
+                f"(ndof {prod(components)}), got {shape}. Compact labels require "
+                "the selected elements of the data task."
+            )
         compact = (*components[:row], sizes[0], *components[row:])
-        if np.all(sizes == sizes[0]) and matches_shape(compact, row, shapes):
+        if matches_shape(compact, row, shapes):
             block = np.moveaxis(values.reshape(count, *compact), row + 1, 1)
             expanded = expand_atomic_labels(
                 block.reshape(count, sizes[0], prod(components)), present

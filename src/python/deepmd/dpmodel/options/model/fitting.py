@@ -92,12 +92,14 @@ doc_dos = (
     "The default DOS loss uses site spectra."
 )
 doc_dipole = (
-    "Fit atomic dipoles. Supply `atomic_dipole.npy` with shape `(n_frames, 3 * n_atoms)` "
-    "or `dipole.npy` with shape `(n_frames, 3)`."
+    "Fit dipoles. Supply ``dipole.npy`` with shape (n_frames, 3) for frame totals. "
+    "For atomic labels, each set uses ``atom_dipole.npy`` or, if absent, "
+    "``atomic_dipole.npy`` with shape (n_frames, 3 * n_atoms)."
 )
 doc_polar = (
-    "Fit atomic polarizabilities. Supply `atomic_polarizability.npy` with shape "
-    "`(n_frames, 9 * n_atoms)` or `polarizability.npy` with shape `(n_frames, 9)`."
+    "Fit polarizabilities. Supply ``polarizability.npy`` with shape (n_frames, 9) "
+    "for frame totals. For atomic labels, each set uses ``atom_polarizability.npy`` "
+    "or, if absent, ``atomic_polarizability.npy`` with shape (n_frames, 9 * n_atoms)."
 )
 doc_fitting_moe = (
     "Route fitting experts by task and element. A positive ``n_experts`` "

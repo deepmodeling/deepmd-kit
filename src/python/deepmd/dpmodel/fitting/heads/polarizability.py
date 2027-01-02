@@ -23,6 +23,7 @@ from deepmd.dpmodel.fitting.projection.readout import (
     BaseFitting,
 )
 from deepmd.dpmodel.fitting.projection.site_outputs import (
+    TENSOR_READOUTS,
     FittingOutputDef,
     OutputVariableDef,
 )
@@ -197,11 +198,12 @@ class PolarFitting(GeneralFitting):
         return super().deserialize(data)
 
     def output_def(self) -> FittingOutputDef:
+        name, shape = TENSOR_READOUTS[self.output_kind]
         return FittingOutputDef(
             [
                 OutputVariableDef(
-                    "polarizability",
-                    [3, 3],
+                    name,
+                    list(shape),
                     reducible=True,
                 ),
             ]

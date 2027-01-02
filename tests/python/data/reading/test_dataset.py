@@ -143,6 +143,106 @@ def test_cross_source_layouts_and_compact_labels(tmp_path: Path) -> None:
 
 
 @pytest.mark.cpu_ci
+@pytest.mark.parametrize("storage", ["fixed", "mixed", "lmdb"])
+def test_unnamed_element_order_belongs_to_reader(tmp_path: Path, storage: str) -> None:
+    """Two data tasks read the same source into one target order."""
+    types = np.array([0, -1, 1])
+    coord = np.arange(9).reshape(3, 3)
+    label = np.array([4, 5, 6])
+    if storage == "lmdb":
+        path = write_lmdb(
+            tmp_path / "labels.lmdb",
+            {"nframes": 1, "frame_idx_fmt": "03d", "system_info": {"natoms": [1, 1]}},
+            [
+                {
+                    "atom_types": training_array(types),
+                    "coords": training_array(coord),
+                    "atomic_dipole": training_array(label),
+                }
+            ],
+        )
+    else:
+        arrays = {"coord": coord[None], "atomic_dipole": label[None]}
+        if storage == "mixed":
+            arrays["real_atom_types"] = types[None]
+            types = np.zeros_like(types)
+        path = write_system(tmp_path, types, [arrays])
+        (tmp_path / "nopbc").touch()
+
+    selection = FrameSelection(0, [0, 0])
+    columns = {"atom_dipole": QuantitySpec(("atom", "xyz"))}
+    with open_dataset(path) as dataset:
+        for order, expected in ((["O", "H", "Si"], [1, -1, 0]), (None, [0, -1, 1])):
+            batch = dataset.reader(
+                type_map=["H", "O"],
+                source_type_map=order,
+                frames=FrameRequirements(),
+                columns=columns,
+                selected_types={"atom_dipole": [1]},
+            )(selection)
+            np.testing.assert_array_equal(batch.frames.atom_types, [expected] * 2)
+            observed = batch.columns["atom_dipole"]
+            np.testing.assert_array_equal(
+                observed.row_present, batch.frames.atom_types == 1
+            )
+            np.testing.assert_array_equal(
+                observed.values[observed.row_present], [label] * 2
+            )
+        with pytest.raises(ValueError, match=r"frame 0.*\[-1, 1\)"):
+            dataset.reader(
+                type_map=["H", "O"], source_type_map=["O"], frames=FrameRequirements()
+            )(selection)
+
+
+@pytest.mark.cpu_ci
+def test_atomic_alias_priority_per_set(tmp_path: Path) -> None:
+    """A literal frame name reserves its file even for an atomic-only read."""
+    data = {"coord": np.zeros((1, 6)), "atomic_v": np.array([[9, 9]])}
+    write_system(
+        tmp_path,
+        np.array([0, 1]),
+        [
+            {**data, "atom_v": np.array([[0, 2]])},
+            data,
+            {**data, "atom_v": np.array([[1, 2, 3]])},
+        ],
+    )
+    with open_dataset(tmp_path) as dataset:
+        columns = {"atomic_v": QuantitySpec(("atom",))}
+        read = dataset.reader(columns=columns)
+        selection = FrameSelection(0, [1, 0])
+        observed = read(selection).columns["atomic_v"]
+        np.testing.assert_array_equal(observed.values, [[9, 9], [0, 2]])
+        with pytest.raises(ValueError, match=r"atomic_v.*frame 2"):
+            read(FrameSelection(0, [2]))
+        literal = dataset.reader(columns={**columns, "atom_v": QuantitySpec((2,))})
+        result = literal(selection, columns=["atomic_v"])
+        np.testing.assert_array_equal(result.columns["atomic_v"].values, [[9, 9]] * 2)
+
+
+@pytest.mark.cpu_ci
+def test_lmdb_aliases_share_a_single_value_and_flag(tmp_path: Path) -> None:
+    label = training_array(np.array([0, 2]))
+    frame = {"atom_types": training_array(np.array([0, 1])), "atom_v": label}
+    path = write_lmdb(
+        tmp_path / "labels.lmdb",
+        {"nframes": 3, "frame_idx_fmt": "03d", "type_map": ["O", "H"]},
+        [
+            {**frame, "atomic_v": label},
+            {**frame, "find_atom_v": 1, "find_atomic_v": 1},
+            {**frame, "find_atomic_v": 0},
+        ],
+    )
+    with open_dataset(path) as dataset:
+        read = dataset.reader(columns={"atomic_v": QuantitySpec(("atom",))})
+        with pytest.raises(ValueError, match=r"Duplicate 'atomic_v'.*frame 0"):
+            read(FrameSelection(0, [0]))
+        with pytest.raises(ValueError, match=r"Duplicate 'find_atomic_v'.*frame 1"):
+            read(FrameSelection(0, [1]))
+        assert read(FrameSelection(0, [2])).columns["atomic_v"] is None
+
+
+@pytest.mark.cpu_ci
 def test_tensor_channels_preserve_row_order(tmp_path: Path) -> None:
     """Restore Cartesian components without merging the source slot axis."""
     tensors = np.arange(54).reshape(2, 3, 9)
@@ -294,6 +394,7 @@ def test_read_indexed_and_unindexed_occurrences(
         np.testing.assert_array_equal(dataset.slot_counts(selection), [3, 3, 3])
         read = dataset.reader(
             type_map=("O", "H"),
+            source_type_map=("Si",),
             frames=FrameRequirements(layout="packed"),
             columns={
                 "energy": ENERGY,

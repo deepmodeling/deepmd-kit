@@ -182,23 +182,40 @@ class Dataset(AbstractContextManager):
         self,
         *,
         type_map: Sequence[str] | None = None,
+        source_type_map: Sequence[str] | None = None,
         frames: FrameRequirements | None = None,
         columns: Mapping[str, QuantitySpec] | None = None,
         selected_types: Mapping[str, Sequence[int]] | None = None,
     ) -> BatchReader:
         """Bind the model type order, conditions and requested reference columns.
 
-        With no frame requirements the reader returns only the named columns.
-        Column names refer to stored quantities. For compact atomic labels,
-        selected_types supplies their element indices in the target type map.
-        The returned reader accepts a selection and an optional subset of
-        columns. Resolving aliases before subsetting preserves literal names.
+        Parameters
+        ----------
+        type_map : sequence of str, optional
+            Target element order. Defaults to the source order.
+        source_type_map : sequence of str, optional
+            Element order of the data task for sources without stored names.
+            Without either declaration, source indices follow the target order.
+        frames : FrameRequirements, optional
+            Geometry and conditions to include. Omit to read only columns.
+        columns : mapping of str to QuantitySpec, optional
+            Complete declaration of stored quantities. Aliases resolve before
+            subsetting so that literal names retain their meaning.
+        selected_types : mapping of str to sequence of int, optional
+            Elements of each compact atomic label in target numbering.
+            Full slot arrays retain every row regardless of this selection.
+
+        Returns
+        -------
+        BatchReader
+            Reader accepting a frame selection and an optional column subset.
         """
         from deepmd.data.reading.columns import (
             column_names,
         )
 
         target = tuple(type_map) if type_map is not None else None
+        source = tuple(source_type_map) if source_type_map is not None else None
         references = dict(columns or {})
         conditions = dict(frames.conditions) if frames is not None else {}
         for name in references.keys() & conditions.keys():
@@ -218,7 +235,14 @@ class Dataset(AbstractContextManager):
                 )
 
         return BatchReader(
-            self, target, frames, references, declared, bound, selected_types or {}
+            dataset=self,
+            target=target,
+            source_type_map=source,
+            frames=frames,
+            references=references,
+            specs=declared,
+            names=bound,
+            selected_types=selected_types or {},
         )
 
 
@@ -228,6 +252,7 @@ class BatchReader:
 
     dataset: Dataset
     target: tuple[str, ...] | None
+    source_type_map: tuple[str, ...] | None
     frames: FrameRequirements | None
     references: Mapping[str, QuantitySpec]
     specs: Mapping[str, QuantitySpec]
@@ -273,10 +298,11 @@ class BatchReader:
         groups = []
         result_map = self.target
         for source, rows, indices in self.dataset._groups(selection):
+            source_map = source.type_map or self.source_type_map
             if "atype" in self.names and self.target is None:
-                if groups and result_map != source.type_map:
+                if groups and result_map != source_map:
                     raise ValueError("Mixed element tables require a target type_map")
-                result_map = source.type_map
+                result_map = source_map
                 if result_map is None and (
                     source.mixed
                     if isinstance(source, NpySource)
@@ -285,11 +311,17 @@ class BatchReader:
                     raise ValueError(f"Missing type_map for {source.path}")
             if isinstance(source, NpySource):
                 blocks = source.read_sets(
-                    indices, self.names, self.dataset._load, self.target
+                    indices, self.names, self.dataset._load, source_map, self.target
                 )
             else:
                 blocks = _read_records(
-                    source, indices, self.names, self.target, self.specs, records
+                    source,
+                    indices,
+                    self.names,
+                    source_map,
+                    self.target,
+                    self.specs,
+                    records,
                 )
             for positions, data in blocks:
                 groups.append((rows[positions], data, source))
@@ -307,7 +339,8 @@ class BatchReader:
 def _read_records(
     source: LmdbSource,
     indices: np.ndarray,
-    names: dict[str, tuple[str, ...]],
+    names: Mapping[str, tuple[str, ...]],
+    source_map: tuple[str, ...] | None,
     type_map: tuple[str, ...] | None,
     specs: Mapping[str, QuantitySpec],
     records: dict[int, dict[str, np.ndarray | float | int]] | None,
@@ -344,9 +377,7 @@ def _read_records(
             data = {key: np.asarray([frame[key] for frame in frames]) for key in first}
         if "atype" in data:
             try:
-                data["atype"] = remap_atom_types(
-                    data["atype"], source.type_map, type_map
-                )
+                data["atype"] = remap_atom_types(data["atype"], source_map, type_map)
             except InvalidFrameError as error:
                 frame = indices[rows[error.frame]]
                 raise ValueError(

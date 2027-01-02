@@ -509,21 +509,36 @@ class Session:
         )
 
     @property
-    def output_kind(self) -> str:
-        """Physical readout of the selected task, independent of its label names."""
+    def _declared_kind(self) -> str | None:
         self._require_open()
         if self.deployed:
-            kind = self._source.info.output_kind
-            if kind is None:
-                raise ValueError(
-                    "Deployment has no output_kind declaration for testing."
-                )
-            return kind
-        return self._source.output_kind
+            return self._source.info.output_kind
+        return getattr(self._source, "output_kind", None)
+
+    @property
+    def output_kind(self) -> str:
+        """Physical readout of the selected task, independent of its label names."""
+        kind = self._declared_kind
+        if kind is None:
+            raise ValueError("Deployment has no output_kind declaration for testing.")
+        return kind
+
+    @property
+    def intensive(self) -> bool | None:
+        """Whether a property averages contributing sites, if declared."""
+        if self.output_kind != "property":
+            return None
+        if self.deployed:
+            return self._source.info.intensive
+        from deepmd.dpmodel.composition.evaluation.model import (
+            property_intensive,
+        )
+
+        return property_intensive(self._source)
 
     @property
     def selected_types(self) -> tuple[int, ...]:
-        """Model type indices for compact atomic references, empty for all types."""
+        """Selected model type indices in prediction order."""
         self._require_open()
         if self.deployed:
             return self._source.info.selected_types

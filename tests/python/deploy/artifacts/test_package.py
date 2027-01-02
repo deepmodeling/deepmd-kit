@@ -82,6 +82,8 @@ def test_delayed_read_after_replacement(tmp_path: Path) -> None:
         ("size", "Invalid or missing program"),
         ("target", "single|one device"),
         ("independent_points", "boolean for independent_points"),
+        ("intensive", "boolean intensive"),
+        ("energy_average", "property output"),
         ("output", "Inconsistent definitions"),
         ("geometry", "frame signature"),
         ("narrow_mesh_cell", "frame signature"),
@@ -101,6 +103,10 @@ def test_reject_malformed_declaration(tmp_path: Path, change: str, error: str) -
         second = replace(second, device="cuda")
     if change == "independent_points":
         manifest = replace(manifest, independent_points=1)
+    if change == "intensive":
+        manifest = replace(manifest, output_kind="property", intensive=1)
+    if change == "energy_average":
+        manifest = replace(manifest, output_kind="ener", intensive=True)
     if change == "output":
         second = replace(second, outputs=(replace(second.outputs[0], axes=("atom",)),))
     if change == "geometry":

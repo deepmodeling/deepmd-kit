@@ -41,6 +41,7 @@ from deepmd.dpmodel.conditions.inputs import (
     collect_folded_charge_states,
     common_default,
     require_calibration_fparam,
+    shared_condition_width,
 )
 from deepmd.dpmodel.definition.constraints import (
     resolve_linear_weights,
@@ -210,19 +211,12 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 + ", ".join(f"{type(m).__name__}={m.get_intensive()}" for m in models)
             )
 
-        # Only consumers of the shared tensor constrain its width.
-        for name, dim_of in (
-            ("fparam", lambda m: m.get_dim_fparam()),
-            ("aparam", lambda m: m.get_dim_aparam()),
-        ):
-            dims = {dim_of(m) for m in models} - {0}
-            if len(dims) > 1:
-                raise ValueError(
-                    f"LinearAtomicModel sub-models disagree on the {name} "
-                    "dimension, but the composition feeds them one shared "
-                    "tensor: "
-                    + ", ".join(f"{type(m).__name__}={dim_of(m)}" for m in models)
-                )
+        shared_condition_width(
+            "fparam", ((type(m).__name__, m.get_dim_fparam()) for m in models)
+        )
+        shared_condition_width(
+            "aparam", ((type(m).__name__, m.get_dim_aparam()) for m in models)
+        )
 
         self.models = ModuleList(models)
         # One slot per learned leaf, in the same order as learned_atomic_models.

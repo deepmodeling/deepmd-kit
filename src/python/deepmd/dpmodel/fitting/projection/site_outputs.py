@@ -14,6 +14,14 @@ from typing import (
     NamedTuple,
 )
 
+from deepmd.atomistic.quantities import (
+    ENERGY,
+    FORCE,
+    MAGNETIC_FORCE,
+    VIRIAL,
+    QuantitySpec,
+)
+
 
 def check_var(var: Any, var_def: "OutputVariableDef") -> None:
     """Check fitting components after the frame and optional node axes."""
@@ -199,7 +207,27 @@ class OutputRequest(NamedTuple):
         return self.reduced or self.needs_derivatives
 
 
-TENSOR_OUTPUT_KINDS = frozenset({"dipole", "polar"})
+ENERGY_OUTPUTS = {
+    "energy": ENERGY,
+    "atom_energy": QuantitySpec(("atom",), "eV"),
+    "force": FORCE,
+    "virial": VIRIAL,
+    "atom_virial": QuantitySpec(("atom", "xyz", "xyz"), "eV"),
+    "hessian": QuantitySpec(("atom", "xyz", "atom", "xyz"), "eV/Å²"),
+    "hvp": QuantitySpec(("real_atom", "xyz", "probe"), "eV/Å²"),
+}
+ENERGY_COLUMNS = {
+    "energy": "energy",
+    "atom_energy": "atom_ener",
+    "force": "force",
+    "virial": "virial",
+    "hessian": "hessian",
+}
+MAGNETIC_OUTPUTS = {**ENERGY_OUTPUTS, "force_mag": MAGNETIC_FORCE}
+MAGNETIC_COLUMNS = {**ENERGY_COLUMNS, "force_mag": "force_mag"}
+
+TENSOR_READOUTS = {"dipole": ("dipole", (3,)), "polar": ("polarizability", (3, 3))}
+TENSOR_OUTPUT_KINDS = frozenset(TENSOR_READOUTS)
 
 
 class OutputReadout(NamedTuple):
@@ -215,6 +243,23 @@ def readout_names(name: str, output_kind: str) -> tuple[str, str]:
     if output_kind in TENSOR_OUTPUT_KINDS:
         return output_kind, f"global_{output_kind}"
     return f"atom_{name}", name
+
+
+def readout_columns(
+    kind: str, name: str, shape: list[int] | tuple[int, ...]
+) -> tuple[dict[str, str], dict[str, QuantitySpec]]:
+    """Declare storage keys and physical axes for a site and frame readout.
+
+    Cartesian axes belong to the tensor task. An invariant property named
+    dipole with three channels retains a single integer axis of length three.
+    """
+    atomic, frame = readout_names(name, kind)
+    tensor = kind in TENSOR_OUTPUT_KINDS
+    axes = ("xyz",) * len(shape) if tensor else tuple(shape)
+    return (
+        {atomic: f"atomic_{name}" if tensor else atomic, frame: name},
+        {atomic: QuantitySpec(("atom", *axes)), frame: QuantitySpec(axes)},
+    )
 
 
 class _OutputDef(Mapping[str, OutputVariableDef]):

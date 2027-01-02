@@ -23,6 +23,7 @@ from pathlib import (
 )
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
 )
 
@@ -63,6 +64,10 @@ from deepmd.infer.analysis.predictions import (
 from deepmd.infer.analysis.publication import (
     staged_results,
 )
+from deepmd.infer.analysis.references import (
+    DataTask,
+    bind_references,
+)
 from deepmd.infer.prediction.session import (
     Session,
     open_session,
@@ -71,6 +76,7 @@ from deepmd.infer.prediction.session import (
 if TYPE_CHECKING:
     from collections.abc import (
         Iterator,
+        Mapping,
         Sequence,
     )
 
@@ -108,6 +114,18 @@ class DatasetSplit:
         data_task: str | None,
     ) -> tuple[list[str], str | None]:
         """Select data independently, then check the canonical task names."""
+        paths, selected, _ = self._select(
+            task=task, model_task=model_task, data_task=data_task
+        )
+        return paths, selected
+
+    def _select(
+        self,
+        *,
+        task: str | None,
+        model_task: str | None,
+        data_task: str | None,
+    ) -> tuple[list[str], str | None, dict[str, Any]]:
         from deepmd.config.input import (
             read_json,
         )
@@ -151,7 +169,7 @@ class DatasetSplit:
             if not paths:
                 raise ValueError(f"No systems in {key}[{index}] of {self.path}.")
             systems.extend(paths)
-        return systems, selected
+        return systems, selected, config
 
 
 def _observed_frames(
@@ -180,6 +198,7 @@ def _requests(
     *,
     atomic: bool,
     details: bool,
+    columns: Mapping[str, str],
     source: Path,
 ) -> Iterator[tuple[slice, tuple[str, ...]]]:
     """Make contiguous groups with identical physical output requirements."""
@@ -199,7 +218,7 @@ def _requests(
             frame = batch.selection.frame_indices[0]
             raise ValueError(f"No whole-frame prediction for {source}, frame {frame}.")
     for name in outputs:
-        column = session.reference_columns[name]
+        column = columns[name]
         spec = session.output_specs[name]
         offsets = (
             batch.frames.point_offsets
@@ -317,18 +336,21 @@ def evaluate_dataset(
             else resources.enter_context(open_session(model, task=task, device=device))
         )
         protected = [session.source_file] if session.source_file else []
+        data = None
         if isinstance(sources, DatasetSplit):
             protected.append(InputFile(sources.path))
             # Only a newly selected checkpoint branch has an independent
             # lookup in both directories. A borrowed session is already fixed.
             selection = session.selection
-            paths, data_task = sources.resolve(
+            paths, data_task, config = sources._select(
                 task=session.task
                 if borrowed or selection is None
                 else selection.requested,
                 model_task=session.task,
                 data_task=data_task,
             )
+            if config.get("model"):
+                data = DataTask.from_config(config, data_task, str(sources.path))
             dataset = resources.enter_context(Dataset(tuple(launch / p for p in paths)))
         elif isinstance(sources, Dataset):
             dataset = sources
@@ -356,19 +378,21 @@ def evaluate_dataset(
             prefix = directory / prefix.name
         else:
             prefix = None
-        report = Report(session, data_task, symm_virial)
         weighted = (
             session.output_kind == "ener"
             and "force" in outputs
             and "spin" not in session.input_specs
         )
+        references = bind_references(
+            session, outputs, dataset.paths, data, weighted_force=weighted
+        )
+        report = Report(session, data_task, symm_virial, references)
         batches = prediction_batches(
             session,
             dataset,
             FrameRequirements(session.input_specs),
             outputs,
-            references=True,
-            weighted_force=weighted,
+            references=references,
             by_observation=True,
         )
         for index, group in groupby(
@@ -398,13 +422,14 @@ def _evaluate_source(
             outputs,
             atomic=atomic,
             details=details is not None,
+            columns=report.references.names,
             source=path,
         ):
-            interval = interval_batch(session, batch, request, rows)
+            interval = interval_batch(session, batch, request, rows, report.references)
             periodic = interval.frames.cell is not None
             for outputs_group in session._analysis_requests(request, periodic):
                 part = predict_batch(
-                    session, interval, outputs_group, path, references=True
+                    session, interval, outputs_group, path, references=report.references
                 )
                 report.record(part, interval, details)
             report.frames += len(interval.selection)

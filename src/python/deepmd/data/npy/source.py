@@ -76,7 +76,9 @@ class NpySource:
         self.types = types.astype(np.int32)
         self.types.setflags(write=False)
         self._paths: dict[tuple[int, tuple[str, ...]], Path | None] = {}
-        self._type_maps: dict[tuple[str, ...] | None, np.ndarray] = {}
+        self._type_maps: dict[
+            tuple[tuple[str, ...] | None, tuple[str, ...] | None], np.ndarray
+        ] = {}
 
     @property
     def ntypes(self) -> int:
@@ -121,13 +123,21 @@ class NpySource:
     def nframes(self) -> int:
         return int(self.frame_offsets[-1])
 
-    def fixed_types(self, target: tuple[str, ...] | None) -> np.ndarray:
-        """Map the actual slots, including vacancies, to a target element order."""
-        if target not in self._type_maps:
-            types = remap_atom_types(self.types, self.type_map, target)
+    def fixed_types(
+        self,
+        target: tuple[str, ...] | None,
+        *,
+        source: tuple[str, ...] | None = None,
+    ) -> np.ndarray:
+        """Map slots from the bound source order, defaulting to the file order."""
+        if source is None:
+            source = self.type_map
+        key = (source, target)
+        if key not in self._type_maps:
+            types = remap_atom_types(self.types, source, target)
             types.setflags(write=False)
-            self._type_maps[target] = types
-        return self._type_maps[target]
+            self._type_maps[key] = types
+        return self._type_maps[key]
 
     def column_path(self, index: int, candidates: tuple[str, ...]) -> Path | None:
         key = (index, candidates)
@@ -157,6 +167,7 @@ class NpySource:
         indices: np.ndarray,
         names: Mapping[str, tuple[str, ...]],
         load: Callable[[Path], np.ndarray],
+        source_map: tuple[str, ...] | None,
         type_map: tuple[str, ...] | None,
     ) -> Iterator[tuple[slice | np.ndarray, dict[str, np.ndarray]]]:
         """Gather each requested column once per set, retaining every draw."""
@@ -166,7 +177,9 @@ class NpySource:
             for key, candidates in names.items():
                 if key == "atype":
                     try:
-                        columns[key] = self._read_types(index, rows, load, type_map)
+                        columns[key] = self._read_types(
+                            index, rows, load, source_map, type_map
+                        )
                     except InvalidFrameError as error:
                         frame = start + rows[error.frame]
                         subject = "Mixed atom types" if self.mixed else "Atom types"
@@ -188,11 +201,12 @@ class NpySource:
         index: int,
         rows: np.ndarray,
         load: Callable[[Path], np.ndarray],
+        source: tuple[str, ...] | None,
         target: tuple[str, ...] | None,
     ) -> np.ndarray:
         shape = (len(rows), self.slot_counts)
         if not self.mixed:
-            return np.broadcast_to(self.fixed_types(target), shape)
+            return np.broadcast_to(self.fixed_types(target, source=source), shape)
         path = self.column_path(index, ("real_atom_types",))
         if path is None:
             raise FileNotFoundError(self.set_paths[index] / "real_atom_types.npy")
@@ -203,7 +217,7 @@ class NpySource:
                 f"Expected {self.slot_counts} real_atom_types per frame in {path}, "
                 f"got {types.shape}"
             )
-        return remap_atom_types(types, self.type_map, target)
+        return remap_atom_types(types, source, target)
 
     @cached_property
     def copy_counts(self) -> np.ndarray | None:

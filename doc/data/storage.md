@@ -50,9 +50,10 @@ each frame in `frame_nlocs`, including any `-1` padding. Use zero-based
 frame keys encoded as bytes. The default
 `frame_idx_fmt` is `"012d"`, so the first key is `b"000000000000"`.
 
-If an existing database omits `type_map`, verify that the stored type
-indices already follow the model's element order. Reading it requires
-the model's type map or one count per type in `system_info.natoms`.
+If an existing database omits `type_map`, the [same element order rules](system.md#atom-types-and-boundaries)
+apply as for NPY without `type_map.raw`. The number of entries in
+`system_info.natoms`, when available, also bounds the stored indices.
+Reading atom types requires an element table or this count.
 
 For each frame, store `atom_types` with shape `(N,)`, `coords` with shape
 `(N, 3)` and, for periodic systems, `cells` with shape `(3, 3)`. Omit
@@ -71,6 +72,10 @@ An optional label is available when its data are present and its
 set `find_force` to 0, even when the array is named `forces`. A stored
 zero without this flag counts as a measured force. Omit `label_availability`
 from the metadata to let the reader check each frame.
+
+For atomic labels with two spellings, store only one value and at most
+one flag per frame. For example, a record with both `atom_dipole` and
+`atomic_dipole` is ambiguous and the reader rejects it.
 
 Set `frame_mask` to `false` to exclude a frame from normalization,
 output bias fitting, supervised losses and error metrics. The mask

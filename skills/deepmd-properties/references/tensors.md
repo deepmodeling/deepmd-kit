@@ -11,6 +11,11 @@ convention across all labels. Common choices are e·Å for dipole and
 | `dipole`     | `dipole.npy`         | `atomic_dipole.npy`         | x y z                      |
 | `polar`      | `polarizability.npy` | `atomic_polarizability.npy` | xx xy xz yx yy yz zx zy zz |
 
+Training, validation and `dp test` look for `atom_dipole.npy` or
+`atom_polarizability.npy` first in each set. If absent, they read
+the corresponding `atomic_` file in the table. Use only one spelling
+per label in an LMDB record.
+
 For C components, store frame labels with shape `(F, C)` and site labels
 with shape `(F, N*C)`. Include both triangles of the symmetric matrix.
 The polar head's `fit_diag` option restricts the internal coefficients.
@@ -71,7 +76,8 @@ each unused term to zero and keep at least one positive. A run can mix
 systems with frame labels and systems with site labels. The loss uses
 available labels. A missing term can show `nan` for its diagnostic on
 that batch. To weight sites set `loss.enable_atomic_weight` to true and
-supply `atomic_weight.npy` with one value per atom per frame. The weight
+supply `atom_weight.npy` or `atomic_weight.npy` with one value per atom
+per frame. The first file takes precedence. The weight
 multiplies the residual before squaring. Missing weights default to one.
 
 The frame term fits totals. Its training RMSE diagnostic divides each
@@ -80,6 +86,11 @@ different references. Run each test for which you have labels.
 Inspect both rows in `frame.dipole.out` or `frame.polar.out`. With
 `-a`, `sites.dipole.out` or `sites.polar.out` has one row per input
 slot. Check that only the oxygen in each frame is marked `compared`.
+
+If your test labels contain only selected atoms, use `--train-data`
+or `--valid-data` with the original training JSON. The data task
+identifies the elements in the compact rows. Without this selection,
+supply all real atoms or the full slot array.
 
 ## Check the full atom axis and frame sum
 

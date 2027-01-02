@@ -60,6 +60,7 @@ from deepmd.dpmodel.assembly.expert_merge import (
 )
 from deepmd.dpmodel.composition.evaluation.model import (
     model_output_kind,
+    property_intensive,
 )
 from deepmd.dpmodel.composition.models.deep_spin import (
     SpinModelBase,
@@ -753,6 +754,11 @@ def freeze(
         )
         return Constant(member, str(array.dtype), tuple(array.shape), value.device.type)
 
+    kind = (
+        model_output_kind(model)
+        if hasattr(model, "model_output_type")
+        else getattr(model, "output_kind", None)
+    )
     info = Manifest(
         identity=uuid4().hex,
         task=selected.task,
@@ -761,11 +767,8 @@ def freeze(
         entries=tuple(
             _entry(i, p, model, constant, units) for i, p in enumerate(programs)
         ),
-        output_kind=(
-            model_output_kind(model)
-            if hasattr(model, "model_output_type")
-            else getattr(model, "output_kind", None)
-        ),
+        output_kind=kind,
+        intensive=property_intensive(model) if kind == "property" else None,
         bounded_neighbors=any(program.bounded_neighbors for program in programs),
         independent_points=getattr(model, "independent_points", False),
         supports_partial_pbc=atomic is not None and atomic.supports_partial_pbc(),
