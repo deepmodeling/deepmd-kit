@@ -10,6 +10,7 @@ import math
 import os
 from typing import (
     TYPE_CHECKING,
+    Protocol,
 )
 
 import array_api_compat
@@ -50,17 +51,14 @@ if TYPE_CHECKING:
     from deepmd.atomistic.frames import (
         AtomicFrames,
     )
+    from deepmd.data.reading.geometry import (
+        GeometryWindow,
+    )
     from deepmd.dpmodel.composition.evaluation.model import (
         BaseModel,
     )
     from deepmd.tensors.array_api import (
         Array,
-    )
-    from deepmd.train.prepare.neighbors import (
-        NeighborStatData,
-    )
-    from deepmd.train.sampling.npy.stream import (
-        DeepmdDataSystem,
     )
 
 log = logging.getLogger(__name__)
@@ -114,9 +112,15 @@ def _stat_image_bounds(reduced_cell: Array, rcut: float) -> Array:
     return image_reach(xp.maximum(float(rcut) / heights, minimum))
 
 
-def iter_neighbor_stat_batches(
-    data: DeepmdDataSystem | NeighborStatData,
-) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
+class GeometrySurvey(Protocol):
+    """Provide a counting domain and selected windows for one measurement."""
+
+    def get_ntypes(self) -> int: ...
+
+    def iter_neighbor_sets(self) -> Iterator[GeometryWindow]: ...
+
+
+def iter_neighbor_stat_batches(data: GeometrySurvey) -> Iterator[GeometryWindow]:
     """Yield aligned frame batches for neighbor statistics.
 
     ``DP_NEIGHBOR_STAT_BATCH_SIZE`` limits the number of frames handed to a
@@ -133,21 +137,20 @@ def iter_neighbor_stat_batches(
         ) from exc
     if batch_size < 1:
         raise ValueError("DP_NEIGHBOR_STAT_BATCH_SIZE must be a positive integer")
-    for coord, atype, cell, set_path in data.iter_neighbor_sets():
-        for start in range(0, coord.shape[0], batch_size):
-            frames = slice(start, start + batch_size)
-            positions, types = coord[frames], atype[frames]
-            batch_cell = cell[frames] if cell is not None else None
+    for window in data.iter_neighbor_sets():
+        for start in range(0, len(window.rows), batch_size):
+            batch = window.select(slice(start, start + batch_size))
+            positions, types, batch_cell = batch.coord, batch.types, batch.cell
             finite = np.isfinite(positions.reshape(*types.shape, 3)).all(axis=2)
             invalid = (~finite & (types >= 0)).any(axis=1)
             if invalid.any():
                 raise ValueError(
-                    f"Non-finite atom coordinates in {set_path}, "
-                    f"frame {start + invalid.argmax()}."
+                    f"Non-finite atom coordinates in {batch.location(invalid.argmax())}."
                 )
             if not finite.all():
                 positions = positions.copy()
                 positions.reshape(*types.shape, 3)[~finite] = 0.0
+                batch = batch._replace(coord=positions)
             if batch_cell is not None:
                 valid = valid_cells(batch_cell)
                 if not valid.all():
@@ -157,10 +160,8 @@ def iter_neighbor_stat_batches(
                         if np.isfinite(batch_cell[frame]).all()
                         else "Non-finite"
                     )
-                    raise ValueError(
-                        f"{reason} cell in {set_path}, frame {start + frame}."
-                    )
-            yield positions, types, batch_cell, set_path
+                    raise ValueError(f"{reason} cell in {batch.location(frame)}.")
+            yield batch
 
 
 class NeighborStatOP(NativeOP):
@@ -358,7 +359,7 @@ class NeighborStatDP:
     @classmethod
     def measure(
         cls,
-        data: DeepmdDataSystem | NeighborStatData,
+        data: GeometrySurvey,
         type_map: list[str] | None,
         rcut: float,
         mixed_type: bool = False,
@@ -368,7 +369,7 @@ class NeighborStatDP:
         return cls(ntypes, rcut, mixed_type=mixed_type).get_stat(data)
 
     @classmethod
-    def minimum_distance(cls, data: DeepmdDataSystem | NeighborStatData) -> float:
+    def minimum_distance(cls, data: GeometrySurvey) -> float:
         """Return the closest distance in Å, capped at 10 Å.
 
         The distance reduction includes all candidates independently of the
@@ -385,17 +386,7 @@ class NeighborStatDP:
     ) -> tuple[np.ndarray, np.ndarray]:
         return self.op(coord, atype, cell)
 
-    def iterator(
-        self, data: DeepmdDataSystem | NeighborStatData
-    ) -> Iterator[tuple[np.ndarray, float, str]]:
-        """Yield the maximum counts, minimum squared distance and path per batch."""
-        for coord, atype, cell, set_path in iter_neighbor_stat_batches(data):
-            minrr2, max_nnei = self._evaluate_batch(coord, atype, cell)
-            yield np.max(max_nnei, axis=0), np.min(minrr2), set_path
-
-    def get_stat(
-        self, data: DeepmdDataSystem | NeighborStatData
-    ) -> tuple[float, np.ndarray]:
+    def get_stat(self, data: GeometrySurvey) -> tuple[float, np.ndarray]:
         """Return the minimum distance in Å and maximum neighbor counts.
 
         The distance is capped at 10 Å, including for an isolated atom.
@@ -403,15 +394,19 @@ class NeighborStatDP:
         """
         min_distance_sq = 100.0
         max_nbor_size = np.zeros(1 if self.mixed_type else self.ntypes, dtype=int)
-        for counts, distance_sq, path in self.iterator(data):
+        for batch in iter_neighbor_stat_batches(data):
+            minrr2, counts = self._evaluate_batch(batch.coord, batch.types, batch.cell)
+            distance_sq = np.min(minrr2)
             if np.isinf(distance_sq):
-                log.warning("No valid atom pairs in this batch from %s.", path)
+                log.warning("No valid atom pairs in this batch from %s.", batch.path)
             if distance_sq == 0.0:
+                row = int(minrr2.argmin()) // minrr2.shape[1]
                 raise RuntimeError(
-                    f"Found overlapping atoms in {path}. Check for duplicate positions."
+                    f"Found overlapping atoms in {batch.location(row)}. "
+                    "Check for duplicate positions."
                 )
             min_distance_sq = min(min_distance_sq, distance_sq)
-            max_nbor_size = np.maximum(counts, max_nbor_size)
+            max_nbor_size = np.maximum(counts.max(axis=0), max_nbor_size)
 
         min_nbor_dist = math.sqrt(min_distance_sq)
         log.info(

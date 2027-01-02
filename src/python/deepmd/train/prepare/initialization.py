@@ -77,7 +77,9 @@ from deepmd.train.prepare.finetune import (
     resolve_shared_transfers,
     transfer_finetune_weights,
 )
-from deepmd.train.prepare.neighbors import DeviceUpdateSel as UpdateSel
+from deepmd.train.prepare.neighbors import (
+    UpdateSel,
+)
 from deepmd.train.prepare.spin import (
     compute_native_spin_input_stats,
 )

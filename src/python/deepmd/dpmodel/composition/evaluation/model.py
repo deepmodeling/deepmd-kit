@@ -26,8 +26,8 @@ from deepmd.dpmodel.fitting.projection.readout import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.train.prepare.neighbors import (
-        UpdateSel,
+    from deepmd.dpmodel.neighbor.local.capacity import (
+        CapacityResolver,
     )
 
 
@@ -238,7 +238,7 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
         """Return the total number of neighbor slots per physical atom."""
 
     @classmethod
-    def resolve_selection(cls, config: dict, selector: "UpdateSel") -> dict:
+    def resolve_selection(cls, config: dict, selector: "CapacityResolver") -> dict:
         """Dispatch training input to the model that owns its neighborhood."""
         kind, descriptor = model_components(config)
         if descriptor is not config.get("descriptor"):
@@ -247,7 +247,7 @@ class BaseModel(ABC, PluginVariant, PluginRegistry, registry="model"):
 
     @classmethod
     @abstractmethod
-    def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
+    def update_sel(cls, config: dict, selector: "CapacityResolver") -> dict:
         """Resolve the component's neighbor settings before construction."""
 
     def enable_compression(

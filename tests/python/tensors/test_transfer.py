@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import warnings
 
+import ml_dtypes
 import numpy as np
 import pytest
 import torch
 
 from deepmd.tensors.device import (
     resolve_device,
+)
+from deepmd.tensors.dtypes import (
+    numpy_dtype,
 )
 from deepmd.tensors.transfer import (
     host_tensor,
@@ -89,3 +93,46 @@ def test_host_tensor_storage() -> None:
     assert ro_t.dtype == be_t.dtype == torch.float32
     np.testing.assert_array_equal(ro_t.numpy(), ro)
     np.testing.assert_array_equal(be_t.numpy(), be)
+
+
+def test_bfloat16_storage() -> None:
+    """Borrow bfloat16 words on the host and keep owned copies independent."""
+    values = np.array([1, 2, 3], dtype=ml_dtypes.bfloat16)
+    borrowed = host_tensor(values, device="cpu")
+    copied = to_torch_tensor(values, device="cpu")
+    assert borrowed.dtype == copied.dtype == torch.bfloat16
+    assert numpy_dtype(copied) == values.dtype
+    values[0] = 4
+    assert borrowed.tolist() == [4, 2, 3]
+    assert copied.tolist() == [1, 2, 3]
+
+
+def test_tensor_imports_leave_precision_unbound() -> None:
+    """Tensor utilities can load before selection of the model interface."""
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import sys
+import numpy as np
+
+os.environ["DP_INTERFACE_PREC"] = "unconfigured"
+from deepmd.tensors.array_api import xp_uniform
+from deepmd.tensors.transfer import to_torch_tensor
+
+assert to_torch_tensor(np.zeros(1), device="cpu").shape == (1,)
+xp_uniform(np.zeros(1), 1, rng=np.random.default_rng(42))
+assert "deepmd.dpmodel" not in sys.modules
+assert "deepmd.train" not in sys.modules
+os.environ["DP_INTERFACE_PREC"] = "low"
+from deepmd.dpmodel.definition.precision import precision_name
+assert precision_name("default") == "float32"
+""",
+        ],
+        check=True,
+    )

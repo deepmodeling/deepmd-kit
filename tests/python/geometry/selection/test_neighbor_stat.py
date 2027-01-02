@@ -16,6 +16,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.data.reading.geometry import (
+    GeometryWindow,
+)
 from deepmd.dpmodel.composition.evaluation.model import (
     BaseModel,
 )
@@ -30,7 +33,6 @@ from deepmd.infer.analysis.neighbors import (
     neighbor_stat,
 )
 from deepmd.train.prepare.neighbors import (
-    DeviceUpdateSel,
     UpdateSel,
 )
 from deepmd.train.sampling.npy.stream import (
@@ -132,9 +134,9 @@ def test_statistics_leave_the_training_cursor_untouched(
     data = make_data(tmp_path / "system")
     chunks = list(iter_neighbor_stat_batches(data))
     assert [chunk[0].shape[0] for chunk in chunks] == [8, 3, 6]
-    for coord, types, cell, path in data.iter_neighbor_sets():
-        selected = [chunk for chunk in chunks if chunk[3] == path]
-        for index, expected in enumerate((coord, types, cell)):
+    for window in data.iter_neighbor_sets():
+        selected = [chunk for chunk in chunks if chunk.path == window.path]
+        for index, expected in enumerate(window[:3]):
             np.testing.assert_array_equal(
                 np.concatenate([chunk[index] for chunk in selected]), expected
             )
@@ -237,7 +239,10 @@ def test_atom_budget_reduces_extrema_from_different_sets(
     types = np.zeros((2, 3), dtype=np.int64)
     data = SimpleNamespace(
         iter_neighbor_sets=lambda: iter(
-            ((xyz, types, None, "sparse"), (dense[1:], types[1:], None, "dense"))
+            (
+                GeometryWindow(xyz, types, None, "sparse", np.arange(2)),
+                GeometryWindow(dense[1:], types[1:], None, "dense", np.array([1])),
+            )
         )
     )
     stat = DeviceStat(1, 1.5)
@@ -267,7 +272,9 @@ def test_skew_cell_and_unwrapped_single_frames(stat_type: type[NeighborStat]) ->
         types = np.zeros((1, coords.shape[1]), dtype=np.int64)
         return SimpleNamespace(
             get_ntypes=lambda: 1,
-            iter_neighbor_sets=lambda: iter([(coords, types, cell[None], "single")]),
+            iter_neighbor_sets=lambda: iter(
+                [GeometryWindow(coords, types, cell[None], "single", np.array([0]))]
+            ),
         )
 
     # SKEW_CELL has shortest periodic image [-2, 1, 0] @ SKEW_CELL = [0, 0.125, 0].
@@ -381,25 +388,25 @@ def test_nonorthogonal_voronoi_refinement_and_blocking(
 
 
 @pytest.mark.parametrize(
-    ("selector_cls", "descriptor"),
+    "descriptor",
     [
-        (UpdateSel, {"type": "dpa4", "sel": "auto"}),
-        (DeviceUpdateSel, {"type": "dpa4", "sel": "auto:1.5"}),
-        (UpdateSel, {"type": "dpa4", "sel": [16, 32]}),
-        (DeviceUpdateSel, {"type": "dpa4", "sel": 64}),
-        (DeviceUpdateSel, {"type": "dpa4c", "sel": "auto"}),
-        (UpdateSel, {"type": "dpa4c"}),
+        {"type": "dpa4", "sel": "auto"},
+        {"type": "dpa4", "sel": "auto:1.5"},
+        {"type": "dpa4", "sel": [16, 32]},
+        {"type": "dpa4", "sel": 64},
+        {"type": "dpa4c", "sel": "auto"},
+        {"type": "dpa4c"},
     ],
 )
 def test_dpa4_and_dpa4c_never_trigger_neighbor_stat_scan(
-    selector_cls: type[UpdateSel], descriptor: dict[str, Any]
+    descriptor: dict[str, Any],
 ) -> None:
     """Explicit and implicit full neighborhoods leave the data source unopened."""
 
     def forbid_scan() -> Any:
         pytest.fail("Full-neighborhood descriptor opened the training data.")
 
-    selector = selector_cls(forbid_scan, ["O", "H"])
+    selector = UpdateSel(forbid_scan, ["O", "H"])
     model = normalize(
         {
             "model": {

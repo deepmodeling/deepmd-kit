@@ -12,9 +12,7 @@ from typing import (
 import array_api_compat
 
 from deepmd.dpmodel.definition.precision import (
-    GLOBAL_ENER_FLOAT_PRECISION,
-    RESERVED_PRECISION_DICT,
-    get_xp_precision,
+    energy_dtype,
 )
 from deepmd.dpmodel.fitting.projection.site_outputs import (
     ModelOutputDef,
@@ -109,7 +107,7 @@ def reduce_atomic_outputs(
     if n_local is None and raw_rows:
         n_local = graph_n_local
     xp = array_api_compat.array_namespace(n_node)
-    dtype = get_xp_precision(xp, RESERVED_PRECISION_DICT[GLOBAL_ENER_FLOAT_PRECISION])
+    dtype = energy_dtype(xp)
     nf = n_node.shape[0]
     # Counts and scalar predictions share the same frame reduction. Explicit
     # node indices are needed only for halo ownership or an indexed scatter.

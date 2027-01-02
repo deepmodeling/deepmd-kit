@@ -232,7 +232,10 @@ def test_merge_aware_training_acts_in_training_only(
 
     draws = iter(((0.25, 0.75), (0.75, 0.25)))
 
-    def sample(like: torch.Tensor, nframes: int) -> torch.Tensor:
+    def sample(
+        like: torch.Tensor, nframes: int, *, rng: np.random.Generator | None
+    ) -> torch.Tensor:
+        assert rng is None
         assert nframes == 2 and model.training
         return like.new_tensor(next(draws))
 
@@ -258,7 +261,7 @@ def test_output_statistics_evaluate_the_model(monkeypatch: pytest.MonkeyPatch) -
     batch = expert_inputs()
     monkeypatch.setattr(
         "deepmd.dpmodel.composition.evaluation.computation.xp_uniform",
-        lambda like, nframes: like.new_zeros(nframes),
+        lambda like, nframes, *, rng: like.new_zeros(nframes),
     )
     moe = {"n_experts": 2, "mat_prob": 0.5}
     params = expert_model_params(moe, moe)

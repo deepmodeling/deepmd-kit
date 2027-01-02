@@ -45,7 +45,6 @@ from deepmd.dpmodel.definition.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
     PRECISION_DICT,
     get_xp_precision,
-    numpy_dtype,
 )
 from deepmd.dpmodel.definition.registry import (
     BUILTIN_DESCRIPTORS,
@@ -115,6 +114,9 @@ from deepmd.tensors.array_api import (
     Array,
     to_numpy_array,
     xp_take_first_n,
+)
+from deepmd.tensors.dtypes import (
+    numpy_dtype,
 )
 
 

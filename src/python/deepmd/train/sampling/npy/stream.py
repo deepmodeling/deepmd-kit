@@ -23,9 +23,6 @@ from typing import (
 
 import numpy as np
 
-from deepmd.atomistic.frames import (
-    FrameRequirements,
-)
 from deepmd.atomistic.pair_distance import (
     assign_pair_margin,
     pair_margin_frame_mask,
@@ -54,6 +51,10 @@ from deepmd.data.reading.fields import (
     batch_find_flag,
     check_type_map_consistency,
     frame_type_counts,
+)
+from deepmd.data.reading.geometry import (
+    GeometryWindow,
+    npy_windows,
 )
 from deepmd.data.reading.paths import (
     SystemPath,
@@ -396,9 +397,7 @@ class DeepmdDataSystem:
             data.load_state_dict(data_state)
         self.sys_probs = saved_probs
 
-    def iter_neighbor_sets(
-        self,
-    ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
+    def iter_neighbor_sets(self) -> Iterator[GeometryWindow]:
         """Read source geometries without drawing a training batch."""
         for system in self.data_systems:
             yield from system.iter_neighbor_sets()
@@ -924,51 +923,31 @@ class DeepmdData:
             or next(self.iter_neighbor_sets(), None) is not None
         )
 
-    def iter_neighbor_sets(
-        self, *, training: bool = True
-    ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
+    def iter_neighbor_sets(self) -> Iterator[GeometryWindow]:
         """Read each eligible geometry once, independently of its multiplicity."""
-        read = self._dataset.reader(type_map=self._target, frames=FrameRequirements())
-        copies = self._source.copy_counts if training else None
-        for index, path in enumerate(self._source.set_paths):
-            begin, end = self._boundaries[index : index + 2]
-            for start in range(begin, end, _MAX_BLOCK_FRAMES):
-                rows = np.arange(
-                    start, min(start + _MAX_BLOCK_FRAMES, end), dtype=np.int64
-                )
-                if copies is not None:
-                    rows = rows[copies[rows] > 0]
-                if not rows.size:
-                    continue
-                sample = read(FrameSelection(self.source_index, rows))
-                frames = sample.frames
-                coord = frames.positions.reshape(len(rows), -1)
-                types = frames.atom_types
-                box = frames.cell.reshape(len(rows), 9) if self.pbc else None
-                if training and "pair_margin" in self.requirements:
-                    data = {}
-                    assign_pair_margin(
-                        data,
-                        self.requirements["pair_margin"],
-                        coord=coord,
-                        types=types,
-                        boxes=box,
-                    )
-                    keep = pair_margin_frame_mask(data, True)
-                    if not keep.any():
-                        continue
-                    coord, types = coord[keep], types[keep]
-                    if box is not None:
-                        box = box[keep]
-                yield coord, types, box, str(path)
+        margin = self.requirements.get("pair_margin")
+        for window in npy_windows(
+            self._dataset,
+            self.source_index,
+            self._target,
+            copies=self._source.copy_counts,
+        ):
+            if margin is None:
+                yield window
+                continue
+            data = {}
+            assign_pair_margin(
+                data, margin, coord=window.coord, types=window.types, boxes=window.cell
+            )
+            keep = pair_margin_frame_mask(data, True)
+            if keep.any():
+                yield window.select(keep)
 
     def get_ntypes(self) -> int:
         """Number of atom types in the system."""
         if self._target is not None:
             return len(self._target)
-        if self.type_map is not None:
-            return len(self.type_map)
-        return max(self.atom_type) + 1
+        return self._source.ntypes
 
     def get_type_map(self) -> list[str] | None:
         """Get the type map."""

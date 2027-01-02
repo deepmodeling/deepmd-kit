@@ -247,6 +247,18 @@ class LmdbSource:
             self.slot_counts = counts
         return counts
 
+    def geometries(
+        self, keys: Iterable[int], decoder: LmdbDecodeConfig
+    ) -> Iterator[tuple[int, dict[str, np.ndarray]]]:
+        """Decode original keys without labels or frame transforms."""
+        for key in keys:
+            index = int(key)
+            raw = self.index.read_frame(self.transaction, index)
+            frame = decode_lmdb_geometry(raw, index, decoder)
+            self.index.check_slot_count(index, len(frame["atype"]))
+            self.check_boundary(_is_periodic(frame.get("box")), index)
+            yield index, frame
+
     def read_records(
         self,
         frame_indices: Iterable[int],

@@ -86,14 +86,14 @@ if TYPE_CHECKING:
         Iterator,
     )
 
+    from deepmd.dpmodel.neighbor.local.capacity import (
+        CapacityResolver,
+    )
     from deepmd.dpmodel.neighbor.local.graph import (
         NeighborGraph,
     )
     from deepmd.dpmodel.stats.samples import (
         StatCache,
-    )
-    from deepmd.train.prepare.neighbors import (
-        UpdateSel,
     )
 
 
@@ -614,7 +614,7 @@ class SpeciesSE(TabulatedSE, EnvironmentDescriptor):
         return obj
 
     @classmethod
-    def update_sel(cls, config: dict, selector: UpdateSel) -> dict:
+    def update_sel(cls, config: dict, selector: CapacityResolver) -> dict:
         """Resolve the neighbor capacity for each species."""
         sel = selector.capacity(config, mixed_type=False)
         return {**config, "sel": sel}

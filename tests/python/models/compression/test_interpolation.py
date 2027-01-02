@@ -23,7 +23,6 @@ from deepmd.dpmodel.compression.tabulate import (
 )
 from deepmd.dpmodel.definition.precision import (
     PRECISION_DICT,
-    numpy_dtype,
 )
 from deepmd.dpmodel.descriptor.se.se_r import (
     DescrptSeR,
@@ -42,6 +41,9 @@ from deepmd.dpmodel.nn.layers.network import (
 )
 from deepmd.tensors.array_api import (
     to_numpy_array,
+)
+from deepmd.tensors.dtypes import (
+    numpy_dtype,
 )
 
 

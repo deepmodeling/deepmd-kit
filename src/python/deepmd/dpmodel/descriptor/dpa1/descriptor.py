@@ -67,8 +67,8 @@ from deepmd.tensors.array_api import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.train.prepare.neighbors import (
-        UpdateSel,
+    from deepmd.dpmodel.neighbor.local.capacity import (
+        CapacityResolver,
     )
 
 
@@ -561,7 +561,7 @@ class DescrptDPA1(AttentionDescriptor):
         return obj
 
     @classmethod
-    def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
+    def update_sel(cls, config: dict, selector: "CapacityResolver") -> dict:
         """Resolve the total attention neighborhood capacity."""
         sel = selector.capacity(config, mixed_type=True)
         return {**config, "sel": sel}

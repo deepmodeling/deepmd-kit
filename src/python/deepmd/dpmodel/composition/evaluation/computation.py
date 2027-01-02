@@ -16,6 +16,8 @@ from typing import (
     Protocol,
 )
 
+import numpy as np
+
 from deepmd.atomistic.frames import (
     AtomicFrames,
     FrameRequirements,
@@ -109,10 +111,16 @@ class GraphComputation(Protocol):
 
 
 def sample_mat(
-    terms: tuple[bool, ...], like: Array, nframes: int
+    terms: tuple[bool, ...],
+    like: Array,
+    nframes: int,
+    *,
+    rng: np.random.Generator | None = None,
 ) -> tuple[Array | None, ...]:
     """Draw once per physical frame and expert term in learned-term order."""
-    return tuple(xp_uniform(like, nframes) if active else None for active in terms)
+    return tuple(
+        xp_uniform(like, nframes, rng=rng) if active else None for active in terms
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,11 +186,13 @@ class Computation:
         source = self.charge_state_source
         return None if source is None else source.fixed_charge_spin
 
-    def draw_mat(self, like: Array, nframes: int) -> tuple[Array | None, ...] | None:
+    def draw_mat(
+        self, like: Array, nframes: int, *, rng: np.random.Generator | None = None
+    ) -> tuple[Array | None, ...] | None:
         """Sample one routing decision for the prediction and its parameter pullback."""
         if not self.mat_terms:
             return None
-        return sample_mat(self.mat_terms, like, nframes)
+        return sample_mat(self.mat_terms, like, nframes, rng=rng)
 
 
 class Model(Protocol):

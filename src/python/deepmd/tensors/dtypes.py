@@ -7,8 +7,38 @@ from typing import (
     Any,
 )
 
+import array_api_compat
 import ml_dtypes
 import numpy as np
+
+FLOAT_TYPES = ("float16", "bfloat16", "float32", "float64")
+_NATIVE_TYPES = (*FLOAT_TYPES, "int32", "int64", "bool")
+
+
+def native_dtype(xp: Any, name: str) -> Any:
+    """Resolve a concrete scalar type in an Array API namespace."""
+    if name == "bool" and xp is np:
+        return np.bool_
+    if name == "bfloat16":
+        return getattr(xp, name, ml_dtypes.bfloat16)
+    if name not in _NATIVE_TYPES:
+        raise ValueError(f"unsupported precision {name} for {xp}")
+    return getattr(xp, name)
+
+
+NUMPY_DTYPES = {name: native_dtype(np, name) for name in _NATIVE_TYPES}
+NUMPY_NAMES = {dtype: name for name, dtype in NUMPY_DTYPES.items()}
+
+
+def numpy_dtype(array: Any) -> np.dtype:
+    """Return a buffer's host dtype without transferring any values."""
+    if array_api_compat.is_numpy_array(array):
+        return array.dtype
+    xp = array_api_compat.array_namespace(array)
+    for name, dtype in NUMPY_DTYPES.items():
+        if array.dtype == native_dtype(xp, name):
+            return np.dtype(dtype)
+    raise ValueError(f"Unsupported array dtype {array.dtype}.")
 
 
 def interface_dtype(xp: Any) -> Any:

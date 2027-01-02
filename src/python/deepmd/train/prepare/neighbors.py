@@ -22,11 +22,10 @@ from typing import (
 from deepmd.data.reading.fields import (
     check_type_map_consistency,
 )
-from deepmd.dpmodel.composition.models.spin_types import (
-    virtual_neighbor_slots,
-)
 from deepmd.dpmodel.neighbor.local.capacity import (
+    automatic_capacity,
     parse_auto_sel_ratio,
+    slot_layout,
 )
 from deepmd.dpmodel.options.model.spin import (
     DEFAULT_SPIN_SCHEME,
@@ -34,7 +33,6 @@ from deepmd.dpmodel.options.model.spin import (
 )
 from deepmd.execution.geometry.statistics import (
     NeighborStat,
-    NeighborStatDP,
 )
 
 if TYPE_CHECKING:
@@ -45,6 +43,9 @@ if TYPE_CHECKING:
 
     import numpy as np
 
+    from deepmd.data.reading.geometry import (
+        GeometryWindow,
+    )
     from deepmd.train.sampling.lmdb.plan import (
         LmdbDataReader,
     )
@@ -60,7 +61,6 @@ class NeighborStatData:
     """Geometry sources for cutoff selection and distance calibration."""
 
     sources: list[DeepmdData | LmdbDataReader]
-    training: bool
 
     def get_ntypes(self) -> int:
         return max(source.get_ntypes() for source in self.sources)
@@ -70,16 +70,14 @@ class NeighborStatData:
             [source.get_type_map() for source in self.sources]
         )
 
-    def iter_neighbor_sets(
-        self,
-    ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray | None, str]]:
+    def iter_neighbor_sets(self) -> Iterator[GeometryWindow]:
         """Yield coordinates, atom types, optional cells and source names."""
         found = False
         for source in self.sources:
-            for geometry in source.iter_neighbor_sets(training=self.training):
+            for geometry in source.iter_neighbor_sets():
                 found = True
                 yield geometry
-        if self.training and not found:
+        if not found:
             raise RuntimeError(
                 "No training frames remain for neighbor statistics. "
                 "Check the minimum pair distance filter and numb_copy."
@@ -93,8 +91,6 @@ class UpdateSel:
     cutoff and type grouping share the measured counts, even when their
     capacity multipliers differ. An absent source disables measurement.
     """
-
-    neighbor_stat = NeighborStatDP
 
     def __init__(
         self,
@@ -172,7 +168,7 @@ class UpdateSel:
             ratio = parse_auto_sel_ratio(sel)
             if not isinstance(saved, (int, list)):
                 counts = (self._pooled_counts or self._counts)(rcut, mixed_type)
-                limits = [self.wrap_up_4(count * ratio) for count in counts]
+                limits = [automatic_capacity(count, ratio) for count in counts]
                 if not any(limits):
                     log.warning(
                         "Automatic %s produced no slots at %.6g Å with counts %s "
@@ -188,8 +184,11 @@ class UpdateSel:
         elif isinstance(saved, (int, list)):
             # Equal total widths can still allocate different species to the
             # statistics and weights of a bounded descriptor.
-            if self._slot_layout(sel, mixed_type, config) != self._slot_layout(
-                saved, mixed_type, config
+            virtual = None
+            if self._virtual and not mixed_type:
+                virtual = (config["type"], len(self._model_types))
+            if slot_layout(sel, mixed_type, virtual=virtual) != slot_layout(
+                saved, mixed_type, virtual=virtual
             ):
                 raise ValueError(
                     f"Cannot restore with {field}={sel}. "
@@ -199,9 +198,9 @@ class UpdateSel:
             return sel
 
         counts = self._counts(rcut, mixed_type)
-        limits = [sel] if isinstance(sel, int) else sel
+        limits = slot_layout(sel, mixed_type)
         if mixed_type:
-            total = sum(limits)
+            total = limits[0]
             if total and counts[0] > total:
                 log.warning(
                     "The largest neighborhood contains %d atoms within %g Å, "
@@ -229,19 +228,6 @@ class UpdateSel:
                 )
         return sel
 
-    def _slot_layout(
-        self, sel: int | list[int], mixed_type: bool, config: dict
-    ) -> list[int]:
-        """Compare restart capacities in the slot order seen by the descriptor."""
-        limits = [sel] if isinstance(sel, int) else sel
-        if mixed_type:
-            return [sum(limits)]
-        if self._virtual:
-            return virtual_neighbor_slots(
-                config["type"], limits, len(self._model_types)
-            )
-        return limits
-
     def _counts(self, rcut: float, mixed_type: bool) -> np.ndarray | list[int]:
         if self._get_data is None:
             raise ValueError(
@@ -254,7 +240,7 @@ class UpdateSel:
         )
         key = (rcut, mixed_type)
         if key not in self._stats:
-            self._stats[key] = self.neighbor_stat.measure(
+            self._stats[key] = NeighborStat.measure(
                 data, source_types, rcut, mixed_type=mixed_type
             )
         counts = self._stats[key][1]
@@ -270,14 +256,3 @@ class UpdateSel:
         # Align measured counts to the component's type order, zeroing absent species.
         by_type = dict(zip(source_types, counts, strict=True))
         return [by_type.get(element, 0) for element in self._model_types]
-
-    @staticmethod
-    def wrap_up_4(value: float) -> int:
-        """Discard the fractional part before rounding up to a multiple of four."""
-        return 4 * ((int(value) + 3) // 4)
-
-
-class DeviceUpdateSel(UpdateSel):
-    """Resolve neighbor limits with device-batched distance calculations."""
-
-    neighbor_stat = NeighborStat

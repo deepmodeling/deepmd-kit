@@ -34,6 +34,9 @@ from deepmd.data.reading.fields import (
 from deepmd.dpmodel.definition.precision import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
+from deepmd.infer.analysis.neighbors import (
+    neighbor_stat,
+)
 from deepmd.train.prepare.samples import (
     make_stat_input,
 )
@@ -231,15 +234,32 @@ def test_neighbor_stat_data_interface(tmp_path: Path) -> None:
         )
         assert data.get_type_map() == names
         assert data.get_ntypes() == 3
-        ((coord, atype, box, source),) = data.iter_neighbor_sets()
-        assert path in source
+        (window,) = data.iter_neighbor_sets()
+        coord, atype, box = window.coord, window.types, window.cell
+        np.testing.assert_array_equal(window.rows, np.arange(2, 12))
+        assert path in window.path
         assert box.shape == (10, 9)
         np.testing.assert_allclose(coord[:, 0], np.arange(2, 12) * 0.1)
         np.testing.assert_array_equal(atype, np.tile([1, 1, 0, 0, 0, 0], (10, 1)))
-        ((sample, _, _, _),) = reader.iter_neighbor_sets(max_frames=8)
+        (selected,) = reader.iter_neighbor_sets(max_frames=8)
+        sample = selected.coord
         assert len(np.unique(sample, axis=0)) == 8
         assert np.isin(sample[:, 0], coord[:, 0]).all()
         reader.add_data_requirements([DataRequirementItem("energy", 2)])
+
+
+@pytest.mark.cpu_ci
+def test_neighbor_overlap_reports_original_key(tmp_path: Path) -> None:
+    """Width grouping retains both the numeric frame and its encoded key."""
+    frames = [water_frame(size, i) for i, size in enumerate((6, 9, 6))]
+    frames[2]["coords"] = _array(np.zeros((6, 3)))
+    path = write_lmdb(
+        tmp_path / "overlap.lmdb",
+        {"nframes": 3, "frame_idx_fmt": "05d", "type_map": ["O", "H"]},
+        frames,
+    )
+    with pytest.raises(RuntimeError, match=r"overlapping.*frame 2 .*key 00002"):
+        neighbor_stat(system=path, rcut=1.0, type_map=None)
 
 
 @pytest.mark.cpu_ci

@@ -78,8 +78,8 @@ from deepmd.tensors.array_api import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.train.prepare.neighbors import (
-        UpdateSel,
+    from deepmd.dpmodel.neighbor.local.capacity import (
+        CapacityResolver,
     )
 
 
@@ -731,7 +731,7 @@ class DescrptDPA3(ProjectedTypeDescriptor):
         return obj
 
     @classmethod
-    def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
+    def update_sel(cls, config: dict, selector: "CapacityResolver") -> dict:
         """Resolve the edge and angle capacities at their respective cutoffs."""
         options = config["repflow"].copy()
         flow = selector.child("repflow")

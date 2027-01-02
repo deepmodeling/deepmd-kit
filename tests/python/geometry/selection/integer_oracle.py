@@ -17,6 +17,10 @@ from types import (
 
 import numpy as np
 
+from deepmd.data.reading.geometry import (
+    GeometryWindow,
+)
+
 SCALE = 256
 NTYPES = 3
 
@@ -108,7 +112,9 @@ def as_data(records: Records) -> SimpleNamespace:
             if periodic
             else None
         )
-        systems.append((coord, atype, box, f"system_{index}/set.000"))
+        systems.append(
+            GeometryWindow(coord, atype, box, f"system_{index}/set.000", np.arange(nf))
+        )
     return SimpleNamespace(iter_neighbor_sets=lambda: iter(systems))
 
 

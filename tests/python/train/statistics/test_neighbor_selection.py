@@ -18,8 +18,14 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.composition.evaluation.model import (
     BaseModel,
 )
+from deepmd.dpmodel.descriptor.representation.hybrid import (
+    DescrptHybrid,
+)
 from deepmd.dpmodel.neighbor.local.capacity import (
     parse_auto_sel_ratio,
+)
+from deepmd.execution.geometry.statistics import (
+    NeighborStat,
 )
 from deepmd.infer.analysis.neighbors import (
     neighbor_stat,
@@ -60,8 +66,7 @@ def test_hybrid_selection_keeps_each_blocks_policy(
     system = _write_chain(tmp_path, [0] * 4 + [1] * 20, ["O", "H"])
     reader = Mock(return_value=DeepmdDataSystem([str(system)], batch_size=1))
     selector = UpdateSel(reader, ["O", "H"])
-    stat = selector.neighbor_stat
-    with patch.object(stat, "measure", wraps=stat.measure) as measure:
+    with patch.object(NeighborStat, "measure", wraps=NeighborStat.measure) as measure:
         prepared = BaseModel.resolve_selection(model, selector)
 
     reader.assert_called_once_with()
@@ -183,8 +188,9 @@ def test_training_survey_excludes_ineligible_frames(tmp_path: Path) -> None:
     np.save(root / "set.000/numb_copy.npy", [1, 1, 3, 1, 0])
     config = {"systems": str(root), "min_pair_dist": 1.0}
     data = DataSelection(config).neighbor_data(["H"])
-    ((selected, _, _, _),) = data.iter_neighbor_sets()
-    np.testing.assert_array_equal(selected, positions[2:4].reshape(2, 18))
+    (window,) = data.iter_neighbor_sets()
+    np.testing.assert_array_equal(window.rows, [2, 3])
+    np.testing.assert_array_equal(window.coord, positions[2:4].reshape(2, 18))
     selector = UpdateSel(lambda: data, ["H"])
     model = _se_a(["H"])
     model["descriptor"]["rcut"] = 1.5
@@ -193,6 +199,20 @@ def test_training_survey_excludes_ineligible_frames(tmp_path: Path) -> None:
     assert resolved["descriptor"]["sel"] == [4]
     with pytest.raises(RuntimeError, match="overlapping"):
         neighbor_stat(system=str(root), rcut=1.5, type_map=["H"])
+
+
+def test_overlap_after_window_and_copy_filter(tmp_path: Path) -> None:
+    """The diagnostic uses the source frame even after two levels of batching."""
+    root = _write_chain(tmp_path, [0, 0], ["H"])
+    positions = np.zeros((140, 6))
+    positions[:-1, 3] = 1
+    copies = np.ones(140, dtype=int)
+    copies[128:130] = 0
+    np.save(root / "set.000/coord.npy", positions)
+    np.save(root / "set.000/numb_copy.npy", copies)
+    data = DataSelection({"systems": str(root)}).neighbor_data(["H"])
+    with pytest.raises(RuntimeError, match=r"overlapping.*set\.000, frame 139"):
+        NeighborStat.measure(data, ["H"], 1.5)
 
 
 def test_full_neighborhood_skips_data_scan() -> None:
@@ -237,3 +257,39 @@ def test_recorded_capacity_preserves_element_slots() -> None:
     with pytest.raises(ValueError, match=r"requires sel=\[4, 8\]"):
         BaseModel.resolve_selection(_se_a(types, [8, 4]), selector)
     reader.assert_not_called()
+
+    saved["spin"] = {"scheme": "deepspin"}
+    selector = UpdateSel(reader, types, recorded=saved)
+    expanded = _se_a(types, [4, 8, 4, 8])
+    assert BaseModel.resolve_selection(expanded, selector) == expanded
+    with pytest.raises(ValueError, match="checkpoint requires"):
+        BaseModel.resolve_selection(_se_a(types, [4, 8, 8, 4]), selector)
+    reader.assert_not_called()
+
+
+def test_hybrid_layout_tracks_ordered_radii_and_mixed_quotas() -> None:
+    """A hybrid records every active cutoff in descriptor declaration order."""
+    initial = {
+        "rcut": 6.0,
+        "nsel": [4, 8],
+        "use_three_body": True,
+        "three_body_rcut": 3.0,
+        "three_body_sel": 4,
+    }
+    update = {"rcut": 5.0, "nsel": 8}
+    flow = {"e_rcut": 4.0, "e_sel": 6, "a_rcut": 2.0, "a_sel": 3}
+    children = [
+        {"type": "dpa2", "repinit": initial, "repformer": update},
+        {"type": "dpa3", "repflow": flow},
+        {"type": "se_e2_a", "rcut": 6.0, "sel": [4, 8]},
+    ]
+    kinds, slots = DescrptHybrid.slot_layout({"list": children})
+    assert kinds == ["dpa2", "dpa3", "se_e2_a"]
+    assert slots == [
+        (6.0, [12]),
+        (5.0, [8]),
+        (3.0, [4]),
+        (4.0, [6]),
+        (2.0, [3]),
+        (6.0, [4, 8]),
+    ]

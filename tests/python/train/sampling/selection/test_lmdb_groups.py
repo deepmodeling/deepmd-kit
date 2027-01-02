@@ -126,5 +126,5 @@ class TestLmdbDatasetGroups(unittest.TestCase):
             self.addCleanup(source.close)
         self.assertEqual(data.get_ntypes(), 2)
         self.assertEqual(
-            [types.shape[1] for _, types, _, _ in data.iter_neighbor_sets()], [6, 8]
+            [window.types.shape[1] for window in data.iter_neighbor_sets()], [6, 8]
         )

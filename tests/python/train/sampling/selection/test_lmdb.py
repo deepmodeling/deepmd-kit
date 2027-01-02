@@ -556,5 +556,5 @@ class TestLmdbTrainingData(unittest.TestCase):
         for source in stats.sources:
             self.addCleanup(source.close)
         self.assertEqual(
-            [types.shape[1] for _, types, _, _ in stats.iter_neighbor_sets()], [3]
+            [window.types.shape[1] for window in stats.iter_neighbor_sets()], [3]
         )

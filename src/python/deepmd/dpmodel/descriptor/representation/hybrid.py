@@ -42,6 +42,10 @@ from deepmd.dpmodel.descriptor.representation.features import (
     GraphFeatures,
     TypeEmbedding,
 )
+from deepmd.dpmodel.neighbor.local.capacity import (
+    CapacityResolver,
+    slot_layout,
+)
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
@@ -75,9 +79,6 @@ from deepmd.tensors.array_api import (
     xp_take_along_axis,
     xp_take_first_n,
 )
-from deepmd.train.prepare.neighbors import (
-    UpdateSel,
-)
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.blocks.normalization import (
@@ -89,12 +90,16 @@ if TYPE_CHECKING:
     )
 
 
-class _SlotLayout(UpdateSel):
+class _SlotLayout:
     """Collect the ordered selection rules declared by each descriptor block."""
 
     def __init__(self) -> None:
-        super().__init__()
         self.blocks: list[tuple[float, list[int]]] = []
+
+    def child(
+        self, key: str, index: int | None = None, *, type_map: list[str] | None = None
+    ) -> Self:
+        return self
 
     def capacity(
         self,
@@ -105,7 +110,7 @@ class _SlotLayout(UpdateSel):
         cutoff: str = "rcut",
     ) -> int | list[int]:
         sel = config[field]
-        self.blocks.append((config[cutoff], self._slot_layout(sel, mixed_type, config)))
+        self.blocks.append((config[cutoff], slot_layout(sel, mixed_type)))
         return sel
 
 
@@ -854,7 +859,7 @@ class DescrptHybrid(BaseDescriptor):
         return children, layout.blocks
 
     @classmethod
-    def update_sel(cls, config: dict, selector: UpdateSel) -> dict:
+    def update_sel(cls, config: dict, selector: CapacityResolver) -> dict:
         """Resolve each child with its own cutoff and type grouping."""
         children = [
             BaseDescriptor.resolve_selection(child, selector.child("list", i))

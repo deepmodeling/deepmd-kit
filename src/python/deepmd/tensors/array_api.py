@@ -17,6 +17,13 @@ from packaging.version import (
     Version,
 )
 
+from deepmd.tensors.dtypes import (
+    numpy_dtype,
+)
+from deepmd.tensors.transfer import (
+    torch_host_view,
+)
+
 # Array API tensors need no runtime dependency on PyTorch.
 Array = np.ndarray | Any
 
@@ -50,22 +57,6 @@ def to_numpy_array(x: Array | None) -> np.ndarray | None:
         # DLPack requires a writable host buffer for NumPy.
         x = xp.asarray(x, device="cpu", copy=True)
         return np.from_dlpack(x)
-
-
-def torch_host_array(value: np.ndarray) -> np.ndarray:
-    """Prepare a NumPy view for borrowing by PyTorch.
-
-    Torch strides count elements. A C-contiguous NumPy view can still have
-    a negative or unaligned byte stride on a singleton or empty axis.
-    Flattening and restoring the shape normalizes these strides without
-    copying a contiguous buffer.
-    """
-    array = np.asarray(value)
-    if not array.dtype.isnative or not array.flags.writeable:
-        return array.astype(array.dtype.newbyteorder("="), order="C")
-    if any(stride < 0 or stride % array.itemsize for stride in array.strides):
-        return array.ravel().reshape(array.shape)
-    return array
 
 
 STOP_GRADIENT_ANNOTATION = "deepmd_stop_gradient"
@@ -204,13 +195,7 @@ def xp_asarray_nodetach(
             return obj
         obj = to_numpy_array(obj)
         if array_api_compat.is_torch_namespace(xp):
-            if obj.dtype == ml_dtypes.bfloat16:
-                # PyTorch does not import ml_dtypes arrays. Float32 represents
-                # every bfloat16 value exactly during the host transfer.
-                obj = obj.astype(np.float32)
-                if dtype is None:
-                    dtype = xp.bfloat16
-            obj = torch_host_array(obj)
+            obj = torch_host_view(obj)
     if dtype is None:
         return xp.asarray(obj, device=device)
     return xp.asarray(obj, dtype=dtype, device=device)
@@ -614,12 +599,18 @@ def xp_erf(x: Array) -> Array:
     return xp.asarray(erf(np.asarray(x)), dtype=x.dtype)
 
 
-def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> Array:
+def xp_uniform(
+    like: Array,
+    size: int,
+    low: float = 0.0,
+    high: float = 1.0,
+    *,
+    rng: np.random.Generator | None = None,
+) -> Array:
     """Draw ``size`` uniform samples in ``[low, high)`` on ``like``'s device.
 
     PyTorch uses its device generator so ``setup_seed`` replays draws
-    without a host copy. The reference path uses :mod:`deepmd.train.sampling.plan.rng`.
-    The two streams are independent.
+    without a host copy. Other namespaces use the caller's reference stream.
 
     Parameters
     ----------
@@ -631,16 +622,14 @@ def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> A
         Lower bound of the interval.
     high : float
         Upper bound of the interval, exclusive.
+    rng : numpy.random.Generator, optional
+        Independent reference stream, required for non-PyTorch arrays.
 
     Returns
     -------
     Array
         Samples of shape ``(size,)`` matching ``like``.
     """
-    from deepmd.dpmodel.definition.precision import (
-        numpy_dtype,
-    )
-
     torch_input = array_api_compat.is_torch_array(like)
     if torch_input:
         import torch
@@ -664,10 +653,11 @@ def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> A
         draws = torch.rand(size, dtype=like.dtype, device=like.device)
         return torch.clamp(draws * (high - low) + low, float(lower), float(upper))
 
-    from deepmd.train.sampling.plan import rng as sampling_rng
+    if rng is None:
+        raise ValueError("Non-Torch uniform sampling requires a reference rng.")
 
     xp = array_api_compat.array_namespace(like)
-    drawn = np.asarray(sampling_rng.random(size)) * (high - low) + low
+    drawn = rng.random(size) * (high - low) + low
     np.clip(drawn, float(lower), float(upper), out=drawn)
     return xp.astype(
         xp_asarray_nodetach(xp, drawn, device=like.device),

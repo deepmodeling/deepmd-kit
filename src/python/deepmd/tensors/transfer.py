@@ -16,17 +16,14 @@ from typing import (
 import ml_dtypes
 import numpy as np
 
-from deepmd.dpmodel.definition.precision import (
-    RESERVED_PRECISION_DICT,
-    get_xp_precision,
-)
-from deepmd.tensors.array_api import (
-    torch_host_array,
-)
 from deepmd.tensors.device import (
     default_device,
     require_dtype,
     resolve_device,
+)
+from deepmd.tensors.dtypes import (
+    NUMPY_NAMES,
+    native_dtype,
 )
 
 if TYPE_CHECKING:
@@ -50,19 +47,37 @@ def _transfer_device(device: torch.device | str) -> torch.device:
     return resolve_device(device) if device.type == "mps" else device
 
 
+def torch_host_view(value: np.ndarray) -> torch.Tensor:
+    """Prepare a NumPy view for borrowing by PyTorch.
+
+    Torch strides count elements. A C-contiguous NumPy view can still have
+    a negative or unaligned byte stride on a singleton or empty axis.
+    Flattening and restoring the shape normalizes these strides without
+    copying a contiguous buffer.
+    """
+    import torch
+
+    array = np.asarray(value)
+    if not array.dtype.isnative or not array.flags.writeable:
+        array = array.astype(array.dtype.newbyteorder("="), order="C")
+    elif any(stride < 0 or stride % array.itemsize for stride in array.strides):
+        array = array.ravel().reshape(array.shape)
+    if array.dtype == ml_dtypes.bfloat16:
+        # Torch cannot import ml_dtypes directly. Borrow the same 16-bit words
+        # and restore the floating type without a numerical conversion.
+        return torch.from_numpy(array.view(np.int16)).view(torch.bfloat16)
+    return torch.from_numpy(array)
+
+
 def host_tensor(
     value: np.ndarray, *, dtype: torch.dtype | None = None, device: torch.device | str
 ) -> torch.Tensor:
     """Bind a NumPy view to Torch, sharing compatible host storage."""
-    import torch
-
-    array = torch_host_array(value)
+    view = torch_host_view(value)
     device = _transfer_device(device)
     if device.type == "mps":
-        require_dtype(
-            device, dtype or getattr(torch, array.dtype.name), "Host transfer"
-        )
-    return torch.as_tensor(array, dtype=dtype, device=device)
+        require_dtype(device, dtype or view.dtype, "Host transfer")
+    return view.to(device=device, dtype=dtype)
 
 
 @overload
@@ -89,14 +104,10 @@ def to_torch_tensor(
         return None
     if not isinstance(value, np.ndarray):
         raise TypeError(f"Expected a NumPy array or None, got {type(value).__name__}.")
-    name = RESERVED_PRECISION_DICT.get(value.dtype.type)
+    name = NUMPY_NAMES.get(value.dtype.type)
     if name is None:
         raise ValueError(f"unknown precision {value.dtype}")
-    prec = get_xp_precision(torch, name)
-    value = torch_host_array(value)
-    if value.dtype == ml_dtypes.bfloat16:
-        # https://github.com/pytorch/pytorch/issues/109873
-        value = value.astype(np.float32)
+    prec = native_dtype(torch, name)
     target = default_device() if device is None else _transfer_device(device)
     require_dtype(target, prec, "Array transfer")
-    return torch.tensor(value, dtype=prec, device=target)
+    return torch_host_view(value).to(device=target, dtype=prec, copy=True)

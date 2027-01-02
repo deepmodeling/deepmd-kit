@@ -12,9 +12,6 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.definition.precision import (
-    numpy_dtype,
-)
 from deepmd.dpmodel.definition.versions import (
     check_version_compatibility,
 )
@@ -28,6 +25,9 @@ from deepmd.dpmodel.nn.state.module import (
 )
 from deepmd.tensors.array_api import (
     to_numpy_array,
+)
+from deepmd.tensors.dtypes import (
+    numpy_dtype,
 )
 
 if TYPE_CHECKING:

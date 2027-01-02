@@ -52,7 +52,9 @@ from deepmd.tensors.device import (
 from deepmd.tensors.dtypes import (
     interface_dtype,
 )
-from deepmd.train.prepare.neighbors import DeviceUpdateSel as UpdateSel
+from deepmd.train.prepare.neighbors import (
+    UpdateSel,
+)
 from tests.cases.data.periodic import (
     periodic_geometry,
 )

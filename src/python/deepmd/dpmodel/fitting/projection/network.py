@@ -23,7 +23,6 @@ from deepmd.dpmodel.definition.precision import (
     PRECISION_DICT,
     cast_precision,
     get_xp_precision,
-    numpy_dtype,
     safe_cast_array,
 )
 from deepmd.dpmodel.elements.type_map import (
@@ -87,6 +86,9 @@ from deepmd.tensors.array_api import (
     Array,
     to_numpy_array,
     xp_asarray_nodetach,
+)
+from deepmd.tensors.dtypes import (
+    numpy_dtype,
 )
 
 

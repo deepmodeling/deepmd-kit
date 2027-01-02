@@ -101,8 +101,8 @@ from deepmd.tensors.array_api import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.train.prepare.neighbors import (
-        UpdateSel,
+    from deepmd.dpmodel.neighbor.local.capacity import (
+        CapacityResolver,
     )
 
 
@@ -951,7 +951,7 @@ class DescrptDPA2(AttentionDescriptor):
         return obj
 
     @classmethod
-    def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
+    def update_sel(cls, config: dict, selector: "CapacityResolver") -> dict:
         """Resolve RepInit and Repformer capacities for the active blocks."""
         repinit = config["repinit"].copy()
         repformer = config["repformer"].copy()

@@ -294,3 +294,31 @@ def test_edge_cartesian_float16_small_eps_stays_finite() -> None:
         (grad,) = torch.autograd.grad(out.sum(), coord)
         assert torch.isfinite(out).all()
         assert torch.isfinite(grad).all()
+
+
+def test_reference_gamma() -> None:
+    """An explicit roll reproduces the draw without advancing the stream."""
+    rng = np.random.default_rng(43)
+    expected = np.random.default_rng(43)
+    options = {
+        "type_ebed": np.ones((3, 1)),
+        "edge_index": np.array([[1, 2, 0], [0, 0, 1]]),
+        "edge_vec": np.eye(3),
+        "edge_mask": np.ones(3, dtype=bool),
+        "compute_dtype": np.float64,
+        "eps": 1.0e-12,
+        "deg_norm_floor": 1.0,
+        "read_distance": None,
+        "edge_envelope": np.ones_like,
+        "radial_basis": np.ones_like,
+        "random_gamma": True,
+        "wigner_calc": None,
+        "need_quaternion": True,
+        "rng": rng,
+    }
+    sampled = _edge_cache_from_arrays(**options)
+    gamma = expected.random(3) * (2 * np.pi)
+    pinned = _edge_cache_from_arrays(**options, gamma=gamma)
+    assert sampled.edge_quat.shape == (3, 4)
+    np.testing.assert_array_equal(sampled.edge_quat, pinned.edge_quat)
+    assert rng.random() == expected.random()

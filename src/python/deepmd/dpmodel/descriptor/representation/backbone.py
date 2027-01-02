@@ -33,9 +33,8 @@ from deepmd.dpmodel.definition.names import (
     j_get_type,
 )
 from deepmd.dpmodel.definition.precision import (
-    PRECISION_DICT,
-    RESERVED_PRECISION_DICT,
     get_xp_precision,
+    precision_name,
 )
 from deepmd.dpmodel.definition.registry import (
     AtomicComponent,
@@ -75,14 +74,14 @@ from deepmd.tensors.array_api import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.neighbor.local.capacity import (
+        CapacityResolver,
+    )
     from deepmd.dpmodel.nn.experts.routing import (
         ExpertScenario,
     )
     from deepmd.dpmodel.stats.env_mat import (
         ParentNeighborhood,
-    )
-    from deepmd.train.prepare.neighbors import (
-        UpdateSel,
     )
 
 
@@ -245,7 +244,7 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
 
     def ranked_edge_precision(self) -> str | None:
         """Return the concrete endpoint dtype before combining ranked consumers."""
-        return RESERVED_PRECISION_DICT[PRECISION_DICT[self.precision]]
+        return precision_name(self.precision)
 
     def min_frame_size(self) -> int:
         """Minimum number of valid atoms per frame."""
@@ -705,13 +704,13 @@ class BaseDescriptor(DescriptorOp, AtomicComponent, registry="descriptor"):
         """Validate constraints between descriptor options before construction."""
 
     @classmethod
-    def resolve_selection(cls, config: dict, selector: "UpdateSel") -> dict:
+    def resolve_selection(cls, config: dict, selector: "CapacityResolver") -> dict:
         """Apply the selected descriptor's neighborhood requirements."""
         descriptor = cls.get_class_by_type(j_get_type(config, cls._registry_name))
         return descriptor.update_sel(config, selector)
 
     @classmethod
-    def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
+    def update_sel(cls, config: dict, selector: "CapacityResolver") -> dict:
         """Request only the neighbor measurements needed before construction.
 
         Descriptors with a fixed computation domain need no dataset survey.

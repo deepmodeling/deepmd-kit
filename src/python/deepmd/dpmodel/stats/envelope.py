@@ -14,9 +14,6 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-from deepmd.dpmodel.definition.precision import (
-    numpy_dtype,
-)
 from deepmd.dpmodel.neighbor.environment.cutoff import (
     C3CutoffEnvelope,
 )
@@ -29,6 +26,9 @@ from deepmd.dpmodel.stats.moments import (
 from deepmd.tensors.array_api import (
     to_numpy_array,
     xp_asarray_nodetach,
+)
+from deepmd.tensors.dtypes import (
+    numpy_dtype,
 )
 
 if TYPE_CHECKING:

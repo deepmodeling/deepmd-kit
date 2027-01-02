@@ -356,7 +356,10 @@ def mat_energy(
     assert samples.shape == (len(coord),)
     calls = []
 
-    def draw(reference: torch.Tensor, nframes: int) -> torch.Tensor:
+    def draw(
+        reference: torch.Tensor, nframes: int, *, rng: np.random.Generator | None
+    ) -> torch.Tensor:
+        assert rng is None
         calls.append(nframes)
         assert nframes == len(coord)
         return reference.new_tensor(samples)

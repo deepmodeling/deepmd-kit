@@ -102,11 +102,11 @@ from deepmd.tensors.array_api import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.dpmodel.neighbor.local.capacity import (
+        CapacityResolver,
+    )
     from deepmd.dpmodel.stats.samples import (
         StatSampler,
-    )
-    from deepmd.train.prepare.neighbors import (
-        UpdateSel,
     )
 
 
@@ -667,7 +667,7 @@ class DPModelBase:
         return self.model_output_def().translated(model_output_kind(self))
 
     @classmethod
-    def update_sel(cls, config: dict, selector: "UpdateSel") -> dict:
+    def update_sel(cls, config: dict, selector: "CapacityResolver") -> dict:
         """Resolve the learned and tabulated terms of one task."""
         if "models" in config:
             children = []

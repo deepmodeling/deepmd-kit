@@ -138,7 +138,9 @@ def test_bridge_uses_the_learned_neighborhood() -> None:
     from deepmd.dpmodel.options.model.composition import (
         model_args,
     )
-    from deepmd.train.prepare.neighbors import DeviceUpdateSel as UpdateSel
+    from deepmd.train.prepare.neighbors import (
+        UpdateSel,
+    )
 
     cfg = model_args().normalize_value(_canonical_config(), trim_pattern="_*")
     cfg["models"][0]["descriptor"]["sel"] = "auto"

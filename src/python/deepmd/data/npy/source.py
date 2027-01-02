@@ -78,6 +78,13 @@ class NpySource:
         self._paths: dict[tuple[int, tuple[str, ...]], Path | None] = {}
         self._type_maps: dict[tuple[str, ...] | None, np.ndarray] = {}
 
+    @property
+    def ntypes(self) -> int:
+        """Number of source types, including any named but unused species."""
+        if self.type_map is not None:
+            return len(self.type_map)
+        return int(self.types.max()) + 1
+
     @cached_property
     def set_paths(self) -> tuple[Path, ...]:
         """Only sources passing a slot budget need to open their frame sets."""

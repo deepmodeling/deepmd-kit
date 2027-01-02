@@ -21,6 +21,7 @@ from dataclasses import (
     replace,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
@@ -42,6 +43,9 @@ from deepmd.tensors.array_api import (
     xp_take_rows,
     xp_uniform,
 )
+
+if TYPE_CHECKING:
+    import numpy as np
 
 WignerCalculatorFn = Callable[[Any], "tuple[Any, Any]"]
 # Distance and keep weight to the keep-weighted envelope and radial basis, the
@@ -330,6 +334,7 @@ def _edge_cache_from_arrays(
     wigner_calc: WignerCalculatorFn | None,
     need_quaternion: bool = False,
     gamma: Any = None,
+    rng: np.random.Generator | None = None,
     fused_radial: FusedRadialFn | None = None,
     variable_cutoffs: bool = False,
 ) -> EdgeCache:
@@ -379,9 +384,9 @@ def _edge_cache_from_arrays(
         ``wigner_calc`` is None and no dense matrices are needed.
     gamma
         Optional per-edge roll angles with shape (E,), used only when
-        ``random_gamma`` is True. When None, drawn with the backend's RNG
-        (:func:`~deepmd.tensors.array_api.xp_uniform`) uniformly in
-        ``[0, 2*pi)``; callers may inject angles to pin a draw.
+        ``random_gamma`` is True. Missing angles are uniform in ``[0, 2*pi)``.
+    rng
+        Reference stream for drawing missing angles on non-PyTorch arrays.
 
     Returns
     -------
@@ -434,6 +439,7 @@ def _edge_cache_from_arrays(
         random_gamma=random_gamma,
         wigner_calc=wigner_calc,
         gamma=gamma,
+        rng=rng,
         need_quaternion=need_quaternion,
     )  # (E, D, D), (E, D, D), (E, 4)
 
@@ -469,6 +475,7 @@ def _build_edge_wigner(
     random_gamma: bool,
     wigner_calc: WignerCalculatorFn | None,
     gamma: Any = None,
+    rng: np.random.Generator | None = None,
     need_quaternion: bool,
 ) -> tuple[Any, Any, Any]:
     """
@@ -489,9 +496,9 @@ def _build_edge_wigner(
         blocks.
     gamma
         Optional per-edge roll angles with shape (E,), used only when
-        ``random_gamma`` is True. When None, drawn with the backend's RNG
-        (:func:`~deepmd.tensors.array_api.xp_uniform`) uniformly in
-        ``[0, 2*pi)``.
+        ``random_gamma`` is True. Missing angles are uniform in ``[0, 2*pi)``.
+    rng
+        Reference stream for drawing missing angles on non-PyTorch arrays.
     need_quaternion
         Whether the initial embedding or a packed rotation needs the
         quaternion without dense Wigner matrices.
@@ -508,7 +515,7 @@ def _build_edge_wigner(
     device = edge_vec.device
     # Preserve the training generator's position across rotation strategies.
     if random_gamma and gamma is None:
-        gamma = xp_uniform(edge_vec, edge_vec.shape[0], 0.0, 2.0 * math.pi)
+        gamma = xp_uniform(edge_vec, edge_vec.shape[0], 0.0, 2.0 * math.pi, rng=rng)
     if wigner_calc is None and not need_quaternion:
         return None, None, None
 

@@ -458,15 +458,11 @@ class DataSelection:
             )
         )
 
-    def neighbor_data(
-        self, type_map: list[str] | None, *, training: bool = True
-    ) -> NeighborStatData:
-        """Select training geometries or survey the original structures for the CLI."""
+    def neighbor_data(self, type_map: list[str] | None) -> NeighborStatData:
+        """Select training geometries using each group's sampling restrictions."""
         sources = []
         for group in self.groups:
-            margin = (
-                min_pair_dist_requirement(group.min_pair_dist) if training else None
-            )
+            margin = min_pair_dist_requirement(group.min_pair_dist)
             for source in group.sources():
                 for path in source.systems:
                     if source.format == "deepmd":
@@ -484,4 +480,4 @@ class DataSelection:
             NeighborStatData,
         )
 
-        return NeighborStatData(sources, training)
+        return NeighborStatData(sources)
