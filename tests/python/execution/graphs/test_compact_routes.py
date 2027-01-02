@@ -49,10 +49,14 @@ from deepmd.execution.geometry.frames import (
     forward_graph,
 )
 from deepmd.execution.kernels.dpa4c import (
+    availability,
     frames,
 )
 from deepmd.execution.kernels.matching import (
     registration,
+)
+from deepmd.execution.runtime.target import (
+    backend_device_type,
 )
 from deepmd.tensors import (
     device,
@@ -77,6 +81,23 @@ from tests.support.deployment.artifacts.responses import (
 )
 
 
+def _installed(
+    monkeypatch: pytest.MonkeyPatch,
+    kernels: set[str] | None = None,
+    *,
+    target: str = "cuda",
+) -> None:
+    """Simulate the target without changing the host reference kernels."""
+
+    def available(name: str) -> bool:
+        if backend_device_type() != target:
+            return registration.operator_available(name)
+        return kernels is None or name in kernels
+
+    monkeypatch.setattr(availability, "operator_available", available)
+    monkeypatch.setattr(frames, "operator_available", available)
+
+
 @pytest.fixture
 def target(
     nvidia_target: torch.device, monkeypatch: pytest.MonkeyPatch
@@ -86,8 +107,10 @@ def target(
     monkeypatch.setattr(
         device, "resolve_device", lambda value=None: value or torch.device("cpu")
     )
-    monkeypatch.setattr(frames, "cuda_shape_available", lambda desc: True)
-    monkeypatch.setattr(frames, "operator_available", lambda name, **kwargs: True)
+    monkeypatch.setattr(
+        torch.ops.deepmd, "dpa4c_shape_compiled", lambda *args: True, raising=False
+    )
+    _installed(monkeypatch)
     return execution.Target(nvidia_target)
 
 
@@ -212,10 +235,8 @@ def test_compression_preflight_checks_canonical_operator_availability(
     model.atomic_model.enable_compression(0.5)
     required = {"dpa4c_frames", "dpa4c_canonical_compress_energy_force"}
     for missing in (None, *sorted(required)):
-        monkeypatch.setattr(
-            frames,
-            "operator_available",
-            lambda name, **kwargs: name in required and name != missing,
+        _installed(
+            monkeypatch, required - {missing} if missing is not None else required
         )
         bound = execution.bind(model, _RESPONSE, target)
         assert isinstance(bound.kernel, frames.FrameEnergy) is (missing is None)
@@ -231,9 +252,10 @@ def test_auto_lower_kind_selects_compact_canonical(
     assert isinstance(
         execution.bind(model, _RESPONSE, target).kernel, frames.FrameEnergy
     )
-    monkeypatch.setattr(frames, "cuda_shape_available", lambda desc: False)
-    bound = execution.bind(model, _RESPONSE, target)
-    assert bound.kernel is None and not bound.operators
+    for query in (lambda *args: False, None):
+        monkeypatch.setattr(torch.ops.deepmd, "dpa4c_shape_compiled", query)
+        bound = execution.bind(model, _RESPONSE, target)
+        assert bound.kernel is None and not bound.operators
 
 
 def test_folded_charge_state_selects_compact_lower(
@@ -252,9 +274,7 @@ def test_folded_charge_state_selects_compact_lower(
         execution.bind(model, _RESPONSE, target).kernel, frames.FrameEnergy
     )
     kernels = {"dpa4c_graph_compress", "dpa4c_graph_compress_backward"}
-    monkeypatch.setattr(
-        frames, "operator_available", lambda name, **kwargs: name in kernels
-    )
+    _installed(monkeypatch, kernels)
     bound = execution.bind(model, _RESPONSE, target)
     assert bound.kernel is None and kernels <= set(bound.operators)
     kernels.clear()
@@ -314,7 +334,7 @@ def test_cpu_domain_descriptor(
     request = execution.Request(("energy", "force", "virial"))
     cpu = torch.device("cpu")
     domain = execution.Target(cpu, "domain")
-    monkeypatch.setattr(frames, "operator_available", lambda name, **kwargs: True)
+    _installed(monkeypatch, target="cpu")
     bound = execution.bind(model, request, domain)
     candidates = execution.bind(model, request, execution.Target(cpu, "candidates"))
     assert bound.kernel is None and bound.remote_sources
@@ -346,9 +366,7 @@ def test_canonical_operator_requirements(
         graph - {"graph_fitting_energy_gradient"},
         graph - {"dpa4c_graph_compress_backward"},
     ):
-        monkeypatch.setattr(
-            frames, "operator_available", lambda name, **kwargs: name in kernels
-        )
+        _installed(monkeypatch, kernels)
         bound = execution.bind(model, _RESPONSE, target)
         assert (bound.kernel is not None) is (fused <= kernels)
         assert ("dpa4c_graph_compress" in bound.operators) is (

@@ -35,9 +35,6 @@ from deepmd.dpmodel.composition.terms.learned import (
 from deepmd.dpmodel.composition.terms.linear import (
     LinearEnergyAtomicModel,
 )
-from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
-    supports_compression_profile,
-)
 from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
     DescrptDPA4C,
 )
@@ -47,11 +44,13 @@ from deepmd.execution.binding.vacuum import (
 from deepmd.execution.compile.capture import (
     has_module_hooks,
 )
-from deepmd.execution.kernels.device.nv.readout.dpa4c import (
-    graph_layout_supported,
-)
 from deepmd.execution.kernels.dpa4c.availability import (
-    cuda_shape_available,
+    GRAPH_OPERATORS,
+    op_available,
+)
+from deepmd.execution.kernels.dpa4c.descriptor import (
+    descriptor_supported,
+    single_reduction,
 )
 from deepmd.execution.kernels.dpa4c.tables import (
     compressed_operator_arguments,
@@ -67,14 +66,13 @@ from deepmd.execution.kernels.matching.registration import (
     operator_available,
 )
 from deepmd.execution.kernels.readout.fitting import (
-    FittingArguments,
     FittingLayout,
     fitting_layout,
     node_tile,
 )
-from deepmd.execution.kernels.readout.long_range import (
-    charge_constraint_arguments,
-    interaction_parameters,
+from deepmd.execution.runtime.target import (
+    backend_device_type,
+    is_nvidia,
 )
 from deepmd.tensors.segments import (
     masked_endpoint_csr,
@@ -103,21 +101,6 @@ if TYPE_CHECKING:
         ModelParts,
     )
 
-_DESCRIPTOR = ("dpa4c_graph_compress", "dpa4c_graph_compress_backward")
-
-
-def _cuda_projection(
-    fitting: FittingArguments, bias: torch.Tensor
-) -> tuple[torch.Tensor, ...]:
-    """Encode the weight count independently of the hidden layer count."""
-    weights, biases, residuals, head, offset, bias, activation = fitting.canonical_head(
-        bias
-    )
-    layout = torch.tensor(
-        [activation, len(weights), *residuals], dtype=torch.int64, device="cpu"
-    )
-    return layout, *weights, *biases, head, offset, bias
-
 
 @dataclass(frozen=True, slots=True)
 class FrameEnergy:
@@ -136,9 +119,9 @@ class FrameEnergy:
         return self._state(prepack=response)
 
     def _state(self, *, prepack: bool) -> tuple[torch.Tensor, ...]:
-        learned, pair = self.parts
+        learned = self.parts.learned
         desc = learned.descriptor
-        cuda = desc.compress_data.is_cuda
+        cuda = is_nvidia(desc.compress_data.device)
         fitting = self.fitting.pack(prepack=cuda and prepack)
         bias = fused_atom_bias(self.atomic, learned)
         state = (
@@ -149,52 +132,31 @@ class FrameEnergy:
                 device="cpu",
             ),
         )
-        if not cuda:
-            return (
-                *state,
-                torch.tensor(
-                    [
-                        int(desc.lmax),
-                        fitting.activation,
-                        node_tile(),
-                        *fitting.residuals,
-                    ],
-                    dtype=torch.int64,
-                    device="cpu",
-                ),
-                *fitting.weights,
-                *fitting.biases,
-                fitting.head_weight,
-                fitting.head_bias,
-                bias.double().contiguous(),
+        if cuda:
+            from deepmd.execution.kernels.device.nv.readout.dpa4c import (
+                frame_readout,
             )
-        state += (
-            torch.tensor(
-                [int(desc.lmax), node_tile()], dtype=torch.int64, device="cpu"
-            ),
-            *_cuda_projection(fitting, bias),
-            desc.compress_blocks,
-            desc.compress_data.new_empty(0) if pair is None else pair.pair_table,
-        )
-        if self.charge is None:
-            return state
-        module = learned.long_range
-        # The constraint supplies the same total charge for every frame.
-        total, channel = charge_constraint_arguments(module, 1, desc.compress_data)
-        kernel, coefficients, spacing, prefactor = interaction_parameters(module)
+
+            return state + frame_readout(
+                self.parts, fitting, bias, self.charge, prepack=prepack
+            )
         return (
             *state,
             torch.tensor(
-                [int(module.periodic), kernel, channel, module.pme_order],
+                [
+                    int(desc.lmax),
+                    fitting.activation,
+                    node_tile(),
+                    *fitting.residuals,
+                ],
                 dtype=torch.int64,
                 device="cpu",
             ),
-            torch.tensor([prefactor, spacing], dtype=torch.float64, device="cpu"),
-            total,
-            coefficients,
-            *_cuda_projection(
-                self.charge.pack(prepack=prepack), module.charge_net.bias_atom_e[:, 0]
-            ),
+            *fitting.weights,
+            *fitting.biases,
+            fitting.head_weight,
+            fitting.head_bias,
+            bias.double().contiguous(),
         )
 
     @torch.no_grad()
@@ -249,7 +211,7 @@ def _bind_descriptor(evaluate: Evaluator) -> Evaluator:
     return replace(
         evaluate,
         computation=replace(computation, neighborhood=neighborhood),
-        operators=(*_DESCRIPTOR, "graph_fitting", "graph_fitting_backward"),
+        operators=(*GRAPH_OPERATORS, "graph_fitting", "graph_fitting_backward"),
     )
 
 
@@ -260,10 +222,10 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
     atomic = model.atomic_model
     learned, pair = parts
     desc = learned.descriptor
-    device = evaluate.target.device
-    cuda = device.type == "cuda"
+    device = backend_device_type()
+    cuda = is_nvidia(device)
     target_layout = evaluate.target.layout
-    cpu_domain = device.type == "cpu" and target_layout == "domain"
+    cpu_domain = device == "cpu" and target_layout == "domain"
     magnetic = type(model) is NativeSpinEnergyModel
     if (
         (target_layout not in ("padded", "candidates") and not cpu_domain)
@@ -274,7 +236,6 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
         or model.training
         or desc.training
         or (desc.spin is not None) != magnetic
-        or (magnetic and not cuda)
         or desc.exclude_types
         or request.parameter_gradients
         or request.feature_gradients
@@ -283,21 +244,19 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
         or model_uses_bounded_neighbors(model)
         or has_module_hooks(*model.modules())
         or not fused_operators_enabled()
-        or not supports_compression_profile(desc)
-        or (cuda and not cuda_shape_available(desc))
     ):
         return evaluate
 
     # The ordinary response combines the descriptor pullback with every
     # readout's direct geometry term when the complete kernel is ineligible.
-    bound = evaluate
-    if graph_layout_supported(desc) and all(
-        operator_available(name, device=device) for name in _DESCRIPTOR
-    ):
-        bound = _bind_descriptor(evaluate)
+    graph = single_reduction(desc) and op_available(magnetic)
+    frame = fused_energy_force_enabled() and operator_available(FrameEnergy.operator)
+    if not (graph or frame) or not descriptor_supported(desc):
+        return evaluate
+    bound = _bind_descriptor(evaluate) if graph else evaluate
     # A single block reads copies as edge sources. The domain response owns
     # remote charges, frame sums and the return of endpoint gradients.
-    if not cuda and target_layout != "padded":
+    if not frame or (not cuda and target_layout != "padded"):
         return bound
     conditions = set(evaluate.frame_requirements.conditions)
     if evaluate.computation.fixed_charge_spin is not None:
@@ -311,8 +270,6 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
         or atomic.pair_excl is not None
         or learned.fitting_net.vacuum_ref
         or conditions != ({"spin"} if magnetic else set())
-        or not fused_energy_force_enabled()
-        or not operator_available(FrameEnergy.operator, device=device)
     ):
         return bound
     charge = None
@@ -337,7 +294,7 @@ def select(evaluate: Evaluator, parts: ModelParts) -> Evaluator:
             else ("graph_fitting",)
         )
         operators = ("neighbor_graph", *readout)
-    if not all(operator_available(name, device=device) for name in operators):
+    if not all(operator_available(name) for name in operators):
         return bound
     layout = fitting_layout(learned.fitting_net, gated=False)
     if not isinstance(layout, FittingLayout):

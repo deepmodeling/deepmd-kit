@@ -6,6 +6,7 @@
 
 #include "runtime/exchange/domain.h"
 #include "runtime/session/frames.h"
+#include "runtime/storage/device.h"
 #include "runtime/storage/streams.h"
 #include "runtime/storage/views.h"
 #ifdef DEEPMD_TORCH_HAS_CUDA
@@ -75,7 +76,7 @@ DP_Session::DP_Session(const DP_Program& source,
   if (entry.layout == DP_DOMAIN) {
     deepmd::runtime::register_domain_operators();
   }
-  runner = deepmd::runtime::bind(program, entry, device.index());
+  runner = deepmd::runtime::bind(program, entry, device);
   condition_defaults.resize(entry.input_count);
   for (size_t i = 0; i < entry.input_count; ++i) {
     const auto& slot = entry.inputs[i];
@@ -160,7 +161,7 @@ std::vector<at::Tensor> DP_Session::run(
 std::unique_ptr<DP_Result> DP_Session::evaluate(const DP_Call& call,
                                                 void* stream) {
   c10::InferenceMode guard;
-  const DP_Stream producer{{DP_CUDA, device.index()}, stream};
+  const DP_Stream producer{deepmd::runtime::array_device(device), stream};
   deepmd::runtime::Exchange exchange(call.partition,
                                      device.is_cuda() ? &producer : nullptr);
   auto pending = exchange.prepare(

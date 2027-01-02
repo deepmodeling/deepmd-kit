@@ -16,15 +16,19 @@ from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
 from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
     build_compression_artifacts,
 )
-from deepmd.execution.kernels.device.nv.readout import dpa4c as graph_compress
 from deepmd.execution.kernels.device.nv.readout.dpa4c import (
     all_shapes_available,
-    ef_op_available,
-    graph_operator_eligible,
-    op_available,
+    cuda_shape_available,
+)
+from deepmd.execution.kernels.dpa4c import (
+    availability,
 )
 from deepmd.execution.kernels.dpa4c.availability import (
-    cuda_shape_available,
+    ef_op_available,
+    op_available,
+)
+from deepmd.execution.kernels.dpa4c.descriptor import (
+    descriptor_supported,
 )
 from deepmd.execution.kernels.dpa4c.selection import (
     bind_descriptor,
@@ -98,10 +102,27 @@ def test_spin_operator_requires_nvidia(
 ) -> None:
     monkeypatch.setattr(torch.version, "cuda", cuda)
     monkeypatch.setattr(torch.version, "hip", hip)
-    monkeypatch.setattr(graph_compress, "backend_device_type", lambda: target)
-    monkeypatch.setattr(graph_compress, "operator_available", lambda name: registered)
+    monkeypatch.setattr(availability, "backend_device_type", lambda: target)
+    monkeypatch.setattr(availability, "operator_available", lambda name: registered)
     assert op_available(spin=True) is expected
     assert ef_op_available(spin=True) is expected
+
+
+@pytest.mark.cpu_ci
+def test_extended_shapes_require_a_query(
+    monkeypatch: pytest.MonkeyPatch, nvidia_target: torch.device
+) -> None:
+    from deepmd.execution.runtime.target import (
+        kernel_target,
+    )
+
+    monkeypatch.setattr(availability, "operator_available", lambda name: True)
+    with kernel_target(nvidia_target):
+        for query in (lambda: True, None):
+            monkeypatch.setattr(
+                torch.ops.deepmd, "dpa4c_all_shapes_available", query, raising=False
+            )
+            assert all_shapes_available() is (query is not None)
 
 
 def _misaligned(tensor: torch.Tensor) -> torch.Tensor:
@@ -426,7 +447,7 @@ def test_selective_compilation_preset_union_and_fallback(
     custom_single = build(custom).cpu().eval().atomic_model.descriptor
     assert supports_compression_profile(custom_single)
     assert cuda_shape_available(custom_single) is extended
-    assert graph_operator_eligible(custom_single) is extended
+    assert descriptor_supported(custom_single) is extended
 
     custom["descriptor"].update(n_blocks=2, rcut=[3.0, 2.5])
     monkeypatch.setenv("DP_CUDA_INFER", "2")

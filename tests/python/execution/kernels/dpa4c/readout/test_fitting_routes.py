@@ -28,6 +28,9 @@ from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
 from deepmd.execution.binding.vacuum import (
     fused_atom_bias,
 )
+from deepmd.execution.kernels.device.nv.readout.fitting import (
+    SWIGLU,
+)
 from deepmd.execution.kernels.dpa4c.readout import (
     dpa4c_canonical_compress_energy_force,
 )
@@ -35,7 +38,6 @@ from deepmd.execution.kernels.matching.compact import (
     ModelParts,
 )
 from deepmd.execution.kernels.readout.fitting import (
-    SWIGLU,
     FittingArguments,
     fitting_operator_arguments,
     fitting_probe_limit,
@@ -626,8 +628,15 @@ def test_the_route_tuner_leaves_other_models_alone(
     assert fitting_routes.tune_fitting_routes(model, cpu, tables) == []
     with torch_operators_only():
         assert fitting_routes.tune_fitting_routes(model, device, tables) == []
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.ops.deepmd, "dpa4c_shape_compiled", None)
+        assert fitting_routes.tune_fitting_routes(model, device, tables) == []
     tune.assert_not_called()
     assert not tables
+
+    fitting = model.get_fitting_net()
+    monkeypatch.setattr(torch.ops.deepmd, "graph_fitting_route_choices", None)
+    assert fitting_operator_arguments(fitting, prepack=True).transposed is None
 
 
 @pytest.mark.parametrize("width", [96, 192])

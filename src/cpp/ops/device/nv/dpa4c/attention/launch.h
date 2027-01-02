@@ -6,9 +6,9 @@
 // Block k reads per-node features of the edge sources -- keys, an encoded
 // state and the neighbor term of an edge hidden layer -- that the node maps
 // form from the moments and the invariants of block k - 1, and corrects the
-// moments of the first block over the edges inside its own cutoff (see
-// deepmd.execution.kernels.dpa4c.attention for the equations and the block
-// record layout). Its stages are:
+// moments of the first block over the edges inside its own cutoff. See
+// deepmd.dpmodel.descriptor.dpa4c.compression.blocks for the equations and
+// the record layout. The block stages are
 //
 //   maps          node maps of block k from block k - 1: the source features,
 //                 the null-mass logits of every centre and the divisor columns
@@ -73,7 +73,8 @@ constexpr int kNullFloor = 5;
 constexpr int kBlockHeader = 8;
 
 /// Widths of a further block and the offsets of the sections of its record,
-/// matching ``block_layout`` in deepmd.execution.kernels.dpa4c.attention.
+/// matching ``block_layout`` in
+/// deepmd.dpmodel.descriptor.dpa4c.compression.blocks.
 ///
 /// The record is independent of any native-spin specialization: only the
 /// descriptor-facing node-map matrices scale with ``descriptor_stride``, and

@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 def bind_descriptor(descriptor: DescrptDPA4C) -> Callable:
     """Select the graph operator without changing the shared descriptor."""
-    from deepmd.execution.kernels.device.nv.readout.dpa4c import (
+    from deepmd.execution.kernels.dpa4c.descriptor import (
         dpa4c_graph_compress,
     )
     from deepmd.execution.runtime.precision import (
@@ -77,10 +77,15 @@ def resolve_fused_energy_force(
         or graph.source_row_ptr is None
     ):
         return None
-    from deepmd.execution.kernels.device.nv.readout.dpa4c import (
-        dpa4c_graph_compress_energy_force,
+    from deepmd.execution.kernels.dpa4c.availability import (
         ef_op_available,
-        graph_operator_eligible,
+    )
+    from deepmd.execution.kernels.dpa4c.descriptor import (
+        descriptor_supported,
+        single_reduction,
+    )
+    from deepmd.execution.kernels.dpa4c.readout import (
+        dpa4c_graph_compress_energy_force,
     )
     from deepmd.execution.kernels.readout.fitting import (
         FittingLayout,
@@ -89,7 +94,8 @@ def resolve_fused_energy_force(
 
     if (
         not ef_op_available(descriptor.spin is not None)
-        or not graph_operator_eligible(descriptor)
+        or not single_reduction(descriptor)
+        or not descriptor_supported(descriptor)
         or not isinstance(layout := fitting_layout(fitting, gated=False), FittingLayout)
     ):
         return None

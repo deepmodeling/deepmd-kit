@@ -456,7 +456,7 @@ def _rank_candidates(gains: dict[int, list[float]], stage: int) -> list[int] | N
 def _choices(
     device: torch.device, network: FittingArguments, node_count: int
 ) -> list[int]:
-    from deepmd.execution.kernels.readout.fitting import (
+    from deepmd.execution.kernels.device.nv.readout.fitting import (
         SWIGLU,
     )
 
@@ -474,7 +474,7 @@ def _measure(
     The intervals cover the run sizes up to ``largest``; the last one extends
     beyond it.
     """
-    from deepmd.execution.kernels.readout.fitting import (
+    from deepmd.execution.kernels.device.nv.readout.fitting import (
         hidden_width,
     )
 
@@ -535,14 +535,13 @@ def _tune_network(
     layout: FittingLayout,
 ) -> tuple[int, ...]:
     """Measure only networks with a fused candidate for the sample or tail."""
+    from deepmd.execution.kernels.device.nv.readout.fitting import (
+        has_fused_route,
+    )
+
     weights = [layer.w for layer in layout.hidden]
     device, largest = workload.device, workload.largest
-    if not any(
-        torch.ops.deepmd.graph_fitting_route_choices(
-            device.index, weights, nodes, layout.activation
-        )
-        for nodes in (1, largest)
-    ):
+    if not has_fused_route(device, weights, layout.activation, largest):
         return ()
     start = time.perf_counter()
     # The neighbor search and timing events use the current CUDA device.
@@ -627,6 +626,10 @@ def tune_fitting_routes(
         )
     ):
         return []
+    from deepmd.execution.kernels.device.nv.readout.dpa4c import (
+        cuda_shape_available,
+    )
+
     parts = ModelParts.resolve(atomic)
     if parts is None:
         return []
@@ -636,6 +639,7 @@ def tune_fitting_routes(
         type(descriptor) is not DescrptDPA4C
         or not descriptor.compress
         or not supports_compression_profile(descriptor)
+        or not cuda_shape_available(descriptor, device=device)
         or has_module_hooks(*descriptor.modules())
         or descriptor.exclude_types
         or (parts.pair is not None and parts.pair.pair_table.dtype != torch.float32)

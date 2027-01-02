@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "ops/long_range/mesh_size.h"
+#include "runtime/storage/device.h"
 #include "runtime/validation/error.h"
 
 namespace deepmd::runtime {
@@ -537,7 +538,7 @@ struct Archive {
     return value;
   }
 
-  std::vector<at::Tensor> load_constants(size_t index, int device_index) {
+  std::vector<at::Tensor> load_constants(size_t index, c10::Device device) {
     std::vector<at::Tensor> tensors;
     const auto& field = manifest.at("entries").at(index);
     if (!field.contains("constants")) {
@@ -546,8 +547,8 @@ struct Archive {
     std::lock_guard<std::mutex> lock(extraction);
     for (const auto& item : field.at("constants")) {
       auto tensor = constant(item, true);
-      if (item.at("device") == "cuda") {
-        tensor = tensor.to(c10::Device(c10::kCUDA, device_index));
+      if (!device.is_cpu() && item.at("device") == field.at("device")) {
+        tensor = tensor.to(device);
       }
       tensors.push_back(std::move(tensor));
     }
@@ -593,6 +594,7 @@ struct Archive {
     verify(id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST"
                                 "UVWXYZ0123456789_-") == std::string::npos,
            "Invalid entry identifier: " + id);
+    entry.device_kind = device_kind(text(field.at("device")), id);
     auto& source = sources.emplace_back();
     if (field.contains("operators")) {
       const auto& names = field.at("operators");
@@ -610,14 +612,14 @@ struct Archive {
       verify(field.at("program").is_null() && !size &&
                  source.dependencies.empty() &&
                  (field.at("layout") == "padded" ||
-                  (field.at("device") == "cuda" &&
+                  (entry.device_kind == DP_CUDA &&
                    field.at("layout") == "candidates")) &&
                  state.is_array() &&
                  (!field.contains("constants") || !state.empty()),
              "Invalid installed function for " + id);
       for (const auto& item : state) {
-        verify(item.at("device") == "cpu" ||
-                   item.at("device") == field.at("device"),
+        const auto kind = device_kind(text(item.at("device")), id);
+        verify(kind == DP_CPU || kind == entry.device_kind,
                "Invalid operator constant device.");
         constant(item, false);
       }
@@ -631,9 +633,6 @@ struct Archive {
              "Invalid program size: " + record);
     }
     source.torch_version = text(field.at("torch_version"));
-    verify(field.at("device") == "cpu" || field.at("device") == "cuda",
-           "Unknown target device for " + id);
-    entry.device_kind = field.at("device") == "cpu" ? DP_CPU : DP_CUDA;
     if (selected || domain || field.at("layout") == "candidates") {
       entry.edge_count = extent(field.at("edge_count"));
       if (selected) {
@@ -885,8 +884,8 @@ const deepmd::runtime::EntrySource& DP_Program::source(
 }
 
 std::vector<at::Tensor> DP_Program::constants(const DP_EntryInfo& entry,
-                                              int device_index) const {
-  return archive->load_constants(&entry - info.entries, device_index);
+                                              c10::Device device) const {
+  return archive->load_constants(&entry - info.entries, device);
 }
 
 void DP_Program::extract(const std::string& name,

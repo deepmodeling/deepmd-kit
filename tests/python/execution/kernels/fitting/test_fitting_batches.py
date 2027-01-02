@@ -23,11 +23,11 @@ from threading import (
 import pytest
 import torch
 
+from deepmd.execution.kernels.device.nv.readout.fitting import (
+    SWIGLU,
+)
 from deepmd.execution.kernels.matching.registration import (
     has_op,
-)
-from deepmd.execution.kernels.readout.fitting import (
-    SWIGLU,
 )
 from tools.kernels.fitting_routes import (
     PER_LAYER,

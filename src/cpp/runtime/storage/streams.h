@@ -5,7 +5,6 @@
 #include <c10/core/StreamGuard.h>
 
 #ifdef DEEPMD_TORCH_HAS_CUDA
-#include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime_api.h>
 #endif
@@ -15,21 +14,6 @@
 #include "runtime/validation/error.h"
 
 namespace deepmd::runtime {
-
-inline c10::Device execution_device(DP_Device device) {
-  if (device.kind == DP_CPU) {
-    require(device.index == 0, "The CPU device index must be zero.");
-    return c10::Device(c10::kCPU);
-  }
-#ifdef DEEPMD_TORCH_HAS_CUDA
-  if (device.kind == DP_CUDA) {
-    require(device.index >= 0 && device.index < c10::cuda::device_count(),
-            "CUDA device index is outside the visible device range.");
-    return c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(device.index));
-  }
-#endif
-  throw Failure(DP_UNSUPPORTED, "Device is unavailable in this DeePMD build.");
-}
 
 inline c10::Stream device_stream(c10::Device device, const DP_Stream* stream) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
@@ -50,6 +34,8 @@ inline c10::Stream device_stream(c10::Device device, const DP_Stream* stream) {
       cudaStreamGetDevice(handle, &actual) == cudaSuccess && actual == index,
       "Expected a valid CUDA stream on the session device.");
 #else
+  // Before CUDA 12.8 the runtime can validate the handle but cannot
+  // report its owning device. The caller supplies that association.
   unsigned int flags;
   require(cudaStreamGetFlags(handle, &flags) == cudaSuccess,
           "Expected a valid CUDA stream on the session device.");

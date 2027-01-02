@@ -45,6 +45,6 @@ struct Runner {
 
 Runner bind(const DP_Program& program,
             const DP_EntryInfo& entry,
-            int device_index);
+            c10::Device device);
 
 }  // namespace deepmd::runtime

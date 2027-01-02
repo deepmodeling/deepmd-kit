@@ -68,9 +68,13 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.kernels.device.nv.readout import dpa4c as graph_compress
 from deepmd.execution.kernels.device.nv.readout.dpa4c import (
     all_shapes_available,
+)
+from deepmd.execution.kernels.dpa4c import (
+    readout,
+)
+from deepmd.execution.kernels.dpa4c.availability import (
     ef_op_available,
 )
 from deepmd.execution.kernels.dpa4c.readout import (
@@ -705,9 +709,9 @@ class TestCompressedDPA4CZBLBridging:
         torch.testing.assert_close(reference["energy"], dp + zbl, atol=2e-4, rtol=2e-4)
 
         with patch.object(
-            graph_compress,
+            readout,
             "dpa4c_graph_compress_energy_force",
-            wraps=graph_compress.dpa4c_graph_compress_energy_force,
+            wraps=readout.dpa4c_graph_compress_energy_force,
         ) as operator:
             fused = evaluate_graph_outputs(self.model, inputs, do_atomic_virial=True)
             operator.assert_called_once()

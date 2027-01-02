@@ -31,7 +31,12 @@ from deepmd.execution.binding.vacuum import (
 from deepmd.execution.geometry.frames import (
     forward_graph,
 )
-from deepmd.execution.kernels.device.nv.readout import dpa4c as graph_compress
+from deepmd.execution.kernels.dpa4c import (
+    readout,
+)
+from deepmd.execution.kernels.dpa4c.availability import (
+    ef_op_available,
+)
 from deepmd.execution.kernels.dpa4c.readout import (
     dpa4c_canonical_compress_energy_force,
 )
@@ -578,7 +583,7 @@ def test_charge_state_is_per_frame() -> None:
 
 @pytest.mark.native_ci
 @pytest.mark.skipif(
-    not graph_compress.ef_op_available(),
+    not ef_op_available(),
     reason="the fused DPA4C energy-force operators are required",
 )
 @pytest.mark.parametrize("channels", [8, 64])
@@ -625,7 +630,7 @@ def test_compressed_spin_lowers_match_autograd(
     gate: float,
 ) -> None:
     """Match on-site and edge magnetic forces with active and closed spin gates."""
-    assert graph_compress.ef_op_available(spin=True)
+    assert ef_op_available(spin=True)
     config = _compressed_config()
     config["descriptor"]["use_spin"] = [True, False]
     model = build(config).to(default_device()).eval()
@@ -645,9 +650,9 @@ def test_compressed_spin_lowers_match_autograd(
     descriptor.enable_compression(min_nbor_dist=0.5)
 
     with patch.object(
-        graph_compress,
+        readout,
         "dpa4c_graph_compress_energy_force",
-        wraps=graph_compress.dpa4c_graph_compress_energy_force,
+        wraps=readout.dpa4c_graph_compress_energy_force,
     ) as operator:
         monkeypatch.setenv("DP_CUDA_INFER", "1")
         reference = evaluate_graph_outputs(model, inputs)

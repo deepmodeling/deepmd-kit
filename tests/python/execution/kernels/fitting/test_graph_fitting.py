@@ -24,6 +24,7 @@ from deepmd.execution.kernels.readout.fitting import (
 from deepmd.execution.runtime.target import (
     backend_device_type,
     is_nvidia,
+    kernel_target,
 )
 from deepmd.tensors.device import (
     default_device,
@@ -150,6 +151,28 @@ def test_silu_negative_tail() -> None:
         (x, gradient),
     ):
         torch.testing.assert_close(output.double(), target, atol=1e-9, rtol=1e-5)
+
+
+def test_swiglu_requires_linear_projections(nvidia_target: torch.device) -> None:
+    from deepmd.dpmodel.fitting.heads.dpa4_energy import (
+        SeZMEnergyFittingNet,
+    )
+
+    fit = SeZMEnergyFittingNet(
+        ntypes=2,
+        dim_descrpt=8,
+        neuron=[32, 32],
+        precision="float32",
+        mixed_types=True,
+        seed=5,
+    )
+    with pytest.raises(ValueError, match="NVIDIA"):
+        fitting_operator_arguments(fit)
+    with kernel_target(nvidia_target):
+        fitting_operator_arguments(fit)
+        fit.nets[0].hidden_layers[1].activation_function = "tanh"
+        with pytest.raises(ValueError, match="projections must be linear"):
+            fitting_operator_arguments(fit)
 
 
 def test_unsupported_networks_reject_conversion() -> None:

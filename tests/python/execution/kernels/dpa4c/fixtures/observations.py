@@ -25,10 +25,10 @@ from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
 from deepmd.execution.kernels.device.nv.readout.dpa4c import (
-    op_available,
+    cuda_shape_available,
 )
 from deepmd.execution.kernels.dpa4c.availability import (
-    cuda_shape_available,
+    op_available,
 )
 from deepmd.execution.runtime.target import (
     backend_device_type,

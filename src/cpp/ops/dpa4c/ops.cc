@@ -34,8 +34,9 @@
 //
 // A descriptor of several message-passing blocks passes the records of its
 // further blocks as `blocks`, one row per block in the layout of
-// deepmd.execution.kernels.dpa4c.attention, and may pass their cutoffs in Å
-// as `block_rcut`, one per record, none above the one before or above `rcut`:
+// deepmd.dpmodel.descriptor.dpa4c.compression.blocks. Optional `block_rcut`
+// values in Å give one cutoff per record, none above the preceding cutoff
+// or above `rcut`:
 // a further block of a smaller cutoff than the block before then scans the
 // edges inside it alone, and without them every further block scans the edges
 // of the first. A descriptor of one block passes none or an empty matrix, and

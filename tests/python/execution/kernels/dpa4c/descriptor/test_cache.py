@@ -12,7 +12,7 @@ from deepmd.dpmodel.descriptor.dpa4c.compression.tables import (
     build_compression_artifacts,
     contact_edges_input,
 )
-from deepmd.execution.kernels.device.nv.readout.dpa4c import (
+from deepmd.execution.kernels.dpa4c.descriptor import (
     dpa4c_graph_compress,
 )
 from deepmd.execution.kernels.dpa4c.reference import (

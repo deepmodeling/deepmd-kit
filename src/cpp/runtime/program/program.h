@@ -58,7 +58,7 @@ struct DP_Program {
   const deepmd::runtime::FrameLimits& limits(const DP_EntryInfo& entry) const;
   const deepmd::runtime::EntrySource& source(const DP_EntryInfo& entry) const;
   std::vector<at::Tensor> constants(const DP_EntryInfo& entry,
-                                    int device_index) const;
+                                    c10::Device device) const;
   void extract(const std::string& record, const std::string& path) const;
   DP_ProgramInfo info{};
 };

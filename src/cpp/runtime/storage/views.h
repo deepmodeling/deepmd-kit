@@ -8,20 +8,19 @@
 #include <cuda_runtime_api.h>
 #endif
 
+#include "runtime/storage/device.h"
 #include "runtime/validation/error.h"
 
 namespace deepmd::runtime {
 
 inline DP_View view(const at::Tensor& value, int32_t dtype) {
-  return {value.const_data_ptr(),
-          {{value.is_cuda() ? DP_CUDA : DP_CPU,
-            value.is_cuda() ? value.get_device() : 0},
-           dtype,
-           static_cast<uint32_t>(value.dim()),
-           value.sizes().data(),
-           value.is_contiguous() ? nullptr : value.strides().data(),
-           value.storage().nbytes() -
-               value.storage_offset() * value.element_size()}};
+  const auto device = array_device(value.device());
+  return {
+      value.const_data_ptr(),
+      {device, dtype, static_cast<uint32_t>(value.dim()), value.sizes().data(),
+       value.is_contiguous() ? nullptr : value.strides().data(),
+       value.storage().nbytes() -
+           value.storage_offset() * value.element_size()}};
 }
 
 inline at::ScalarType scalar_type(int32_t dtype) {
@@ -44,12 +43,12 @@ inline at::ScalarType scalar_type(int32_t dtype) {
 inline void check_device_address(const void* data,
                                  const DP_Layout& layout,
                                  c10::Device device) {
-  const bool cuda = device.is_cuda();
-  require(layout.device.kind == (cuda ? DP_CUDA : DP_CPU) &&
-              layout.device.index == (cuda ? device.index() : 0),
+  const auto expected = array_device(device);
+  require(layout.device.kind == expected.kind &&
+              layout.device.index == expected.index,
           "Array must reside on the requested device.");
 #ifdef DEEPMD_TORCH_HAS_CUDA
-  if (cuda && data) {
+  if (device.is_cuda() && data) {
     cudaPointerAttributes attributes{};
     C10_CUDA_CHECK(cudaPointerGetAttributes(&attributes, data));
     require(attributes.type == cudaMemoryTypeDevice &&

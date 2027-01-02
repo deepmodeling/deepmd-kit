@@ -53,7 +53,6 @@ __all__ = [
     "fitting_operator_arguments",
     "fitting_probe_limit",
     "graph_fitting",
-    "hidden_width",
     "node_tile",
     "op_available",
 ]
@@ -89,16 +88,8 @@ def op_available(*, backward: bool = True) -> bool:
     )
 
 
-# Activation codes match the native fitting kernels. SwiGLU separates the
-# value and gate columns before applying SiLU to the gate.
+# Activation codes match the native elementwise fitting kernels.
 ACT_CODES = {"tanh": 0, "silu": 1}
-SWIGLU = 2
-
-
-def hidden_width(weight: torch.Tensor, activation: int) -> int:
-    """Return the hidden width after combining the SwiGLU value and gate."""
-    columns = int(weight.shape[1])
-    return columns // 2 if activation == SWIGLU else columns
 
 
 class FittingLayout(NamedTuple):
@@ -113,9 +104,16 @@ class FittingLayout(NamedTuple):
         hidden, head, activation = self
         empty = hidden[0].w.new_empty(0)
         weights = [layer.w.contiguous() for layer in hidden]
+        transposed = None
+        if prepack and is_nvidia(weights[0].device):
+            from deepmd.execution.kernels.device.nv.readout.fitting import (
+                pack_transposes,
+            )
+
+            transposed = pack_transposes(weights, activation, fitting_probe_limit())
         return FittingArguments(
             weights=weights,
-            transposed=_pack_transposes(weights, activation) if prepack else None,
+            transposed=transposed,
             biases=[
                 layer.b.contiguous() if layer.b is not None else empty
                 for layer in hidden
@@ -179,17 +177,15 @@ def fitting_layout(fit: Any, *, gated: bool | None = None) -> FittingLayout | st
             return "the operator requires elementwise hidden activations"
         if not is_nvidia(backend_device_type()):
             return "SwiGLU fitting requires an NVIDIA GPU"
-        if net.activation_function != "silu" or len(net.hidden_layers) != 2:
-            return "gated fitting requires two SwiGLU hidden layers"
+        from deepmd.execution.kernels.device.nv.readout.fitting import (
+            SWIGLU,
+            swiglu_rejection,
+        )
+
+        if reason := swiglu_rejection(net):
+            return reason
         hidden = list(net.hidden_layers)
         head = net.output_layer
-        width = hidden[1].w.shape[0]
-        if width % 32 or width > 1024:
-            return "SwiGLU widths must be multiples of 32 up to 1024"
-        if head.w.shape[0] != width or any(
-            layer.w.shape[1] != 2 * width or layer.resnet for layer in hidden
-        ):
-            return "SwiGLU layers must share one width and omit residuals"
         activation = SWIGLU
     else:
         if gated is True:
@@ -303,26 +299,6 @@ def fitting_operator_arguments(
             f"The fused fitting operator cannot reproduce this network because {layout}."
         )
     return layout.pack(prepack=prepack)
-
-
-@torch.no_grad()
-def _pack_transposes(
-    weights: list[torch.Tensor], activation: int
-) -> torch.Tensor | None:
-    """Pack immutable float4-aligned rows for a fused backward pass."""
-    # Full runs and tails select kernels independently. A per-layer full
-    # run can still have a fused tail requiring all backward sheets.
-    device = weights[0].device
-    if device.type != "cuda" or not any(
-        torch.ops.deepmd.graph_fitting_route_choices(
-            device.index, weights, nodes, activation
-        )
-        for nodes in (1, fitting_probe_limit())
-    ):
-        return None
-    return torch.cat(
-        [torch.nn.functional.pad(w.mT, (0, -w.shape[0] % 4)).flatten() for w in weights]
-    )
 
 
 def _forward_fake(

@@ -1,37 +1,53 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compiled DPA4C layouts on the selected device."""
+"""Device registrations for the compressed DPA4C graph and its readout."""
 
-from typing import (
-    Any,
+from deepmd.execution.kernels.matching.registration import (
+    operator_available,
 )
-
-import torch
-
 from deepmd.execution.runtime.target import (
     backend_device_type,
     is_nvidia,
 )
 
+GRAPH_OPERATORS = ("dpa4c_graph_compress", "dpa4c_graph_compress_backward")
 
-def cuda_shape_available(descriptor: Any) -> bool:
-    """Check the compiled width, degree and spin layout on CUDA."""
-    if not is_nvidia(backend_device_type()):
-        return True
-    has_blocks = int(getattr(descriptor, "n_blocks", 1)) > 1
-    fn = getattr(torch.ops.deepmd, "dpa4c_shape_compiled", None)
-    if fn is None:
-        return True
-    spin = getattr(descriptor, "spin", None)
-    if spin is None:
-        spin_mode_int = 0
-    else:
-        is_orbit = str(getattr(descriptor, "spin_mode", "orbit")) == "orbit"
-        spin_mode_int = 1 if is_orbit else 2
-    return bool(
-        fn(
-            int(descriptor.channels),
-            int(descriptor.lmax),
-            has_blocks,
-            spin_mode_int,
-        )
+
+def op_available(spin: bool = False) -> bool:
+    """Return whether the backend device carries the DPA4C compressed operator.
+
+    The CPU operator supports spin-free descriptors only.
+
+    Parameters
+    ----------
+    spin
+        Whether the caller needs the native-spin variant.
+
+    Returns
+    -------
+    bool
+        Whether the operator is registered for the backend device.
+    """
+    if spin and not is_nvidia(backend_device_type()):
+        return False
+    return all(operator_available(name) for name in GRAPH_OPERATORS)
+
+
+def ef_op_available(spin: bool = False) -> bool:
+    """Return whether the descriptor, fitting, and force operators are present.
+
+    Parameters
+    ----------
+    spin
+        Whether the caller needs the native-spin variant.
+
+    Returns
+    -------
+    bool
+        Whether every operator of the fused energy-force route is registered.
+    """
+    return (
+        op_available(spin)
+        and operator_available("graph_fitting_energy_gradient")
+        and operator_available("edge_force_virial")
+        and operator_available("frame_scalar_sum")
     )

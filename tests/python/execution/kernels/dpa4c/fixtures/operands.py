@@ -26,6 +26,9 @@ from deepmd.dpmodel.descriptor.dpa4c.network.descriptor import (
 from deepmd.dpmodel.neighbor.local.graph import (
     NeighborGraph,
 )
+
+# Raw dispatcher calls require the graph's tracing and autograd registrations.
+from deepmd.execution.kernels.dpa4c import descriptor as graph_descriptor  # noqa: F401
 from deepmd.execution.kernels.dpa4c.tables import (
     OperatorTables,
     compressed_operator_arguments,

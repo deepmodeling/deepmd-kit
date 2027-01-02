@@ -86,7 +86,7 @@ def test_selection_and_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
     request["label"] = "Test CUDA"
     assert "cu130" in select_checks(request, ["doc/howto.md"], targets)["targets"]
 
-    app = select_checks(event, ["src/python/dpa_adapt/cli.py"], targets)
+    app = select_checks(event, ["src/python/dpa_adapt/cli/main.py"], targets)
     assert app["checks"]["build_docs"]
     assert list(app["targets"]) == ["portable"]
 

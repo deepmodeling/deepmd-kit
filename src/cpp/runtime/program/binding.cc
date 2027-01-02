@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <json.hpp>
 
+#include "runtime/storage/device.h"
 #include "runtime/validation/error.h"
 
 namespace deepmd::runtime {
@@ -168,7 +169,7 @@ const DP_EntryInfo& select_entry(const DP_ProgramInfo& info,
 
 Runner bind(const DP_Program& program,
             const DP_EntryInfo& entry,
-            int device_index) {
+            c10::Device device) {
   const auto& limits = program.limits(entry);
   if (entry.layout == DP_DOMAIN && limits.restricted_size()) {
     throw Failure(DP_UNSUPPORTED,
@@ -180,8 +181,8 @@ Runner bind(const DP_Program& program,
                   std::string(entry.entry_id) + " requires PyTorch " +
                       source.torch_version + ", loaded " TORCH_VERSION ".");
   }
-  const auto key = entry.device_kind == DP_CPU ? c10::DispatchKey::CPU
-                                               : c10::DispatchKey::CUDA;
+  const auto& target = device_spec(entry.device_kind);
+  const auto key = target.key;
   auto lookup = [key](const std::string& operation) {
     const auto name = "deepmd::" + operation;
     auto handle = c10::Dispatcher::singleton().findSchema({name, ""});
@@ -195,7 +196,7 @@ Runner bind(const DP_Program& program,
     auto op = lookup(source.operation)
                   .typed<Tensors(const Tensors&, const Tensors&,
                                  const std::vector<std::string>&)>();
-    auto state = program.constants(entry, device_index);
+    auto state = program.constants(entry, device);
     if (source.operation == "dpa4c_frames") {
       if (entry.device_kind == DP_CPU) {
         verify(!limits.reciprocal(),
@@ -220,19 +221,18 @@ Runner bind(const DP_Program& program,
   auto compiled = std::make_shared<CompiledProgram>();
   program.extract(record, compiled->file.path);
   compiled->runner = std::make_unique<Loader>(compiled->file.path, "model",
-                                              true, 1, device_index);
+                                              true, 1, device.index());
   const auto metadata = compiled->runner->get_metadata();
-  const auto target_device = entry.device_kind == DP_CPU ? "cpu" : "cuda";
-  verify(metadata.at("AOTI_DEVICE_KEY") == target_device,
+  verify(metadata.at("AOTI_DEVICE_KEY") == target.name,
          "Unexpected AOTInductor device for " + record);
 #ifdef DEEPMD_TORCH_HAS_CUDA
   if (entry.device_kind == DP_CUDA) {
-    const auto* properties = at::cuda::getDeviceProperties(device_index);
-    const auto target =
+    const auto* properties = at::cuda::getDeviceProperties(device.index());
+    const auto capability =
         std::to_string(10 * properties->major + properties->minor);
-    if (metadata.at("AOTI_COMPUTE_CAPABILITY") != target) {
+    if (metadata.at("AOTI_COMPUTE_CAPABILITY") != capability) {
       throw Failure(DP_UNSUPPORTED,
-                    record + " does not target CUDA capability " + target);
+                    record + " does not target CUDA capability " + capability);
     }
   }
 #endif

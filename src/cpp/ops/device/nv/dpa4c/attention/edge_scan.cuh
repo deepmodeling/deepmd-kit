@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
 // Device templates of the further message-passing blocks of the compressed
-// DPA4C descriptor (stages, buffers and record layout in block_launch.h; the
-// equations in deepmd.execution.kernels.dpa4c.attention).
+// DPA4C descriptor. See launch.h for the stages, buffers and record layout
+// and deepmd.dpmodel.descriptor.dpa4c.compression.blocks for the equations.
 //
 // The edge stages scan panels of consecutive edges of a block of destination
 // rows. Every lane of a block owns the same tile of edges and channels in every

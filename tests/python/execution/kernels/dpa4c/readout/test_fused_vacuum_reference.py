@@ -31,9 +31,12 @@ from deepmd.execution.geometry.frames import (
     GraphInputs,
     forward_graph,
 )
-from deepmd.execution.kernels.device.nv.readout import dpa4c as graph_compress
 from deepmd.execution.kernels.dpa4c import (
+    readout,
     selection,
+)
+from deepmd.execution.kernels.dpa4c.availability import (
+    ef_op_available,
 )
 from deepmd.execution.search.dense import (
     build_neighbor_graph,
@@ -93,9 +96,9 @@ def fused_and_autograd(
         coord_t, atype_t, None, RCUT, with_csr=True, canonicalize=True
     )
     with patch.object(
-        graph_compress,
+        readout,
         "dpa4c_graph_compress_energy_force",
-        wraps=graph_compress.dpa4c_graph_compress_energy_force,
+        wraps=readout.dpa4c_graph_compress_energy_force,
     ) as operator:
         fused = evaluate_graph_outputs(model, GraphInputs(graph, atype_t.reshape(-1)))
         operator.assert_called_once()
@@ -110,7 +113,7 @@ def fused_and_autograd(
 
 @pytest.mark.native_ci
 @pytest.mark.skipif(
-    not graph_compress.ef_op_available(),
+    not ef_op_available(),
     reason="Requires native DPA4C energy and forces",
 )
 def test_fused_route_matches_autograd_with_vacuum_ref(

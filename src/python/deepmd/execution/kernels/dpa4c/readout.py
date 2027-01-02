@@ -16,6 +16,9 @@ from deepmd.dpmodel.descriptor.dpa4c.compression.profile import (
     supports_compression_profile,
 )
 from deepmd.execution.kernels.dpa4c import compact_ops  # noqa: F401
+from deepmd.execution.kernels.dpa4c.descriptor import (
+    graph_arguments,
+)
 from deepmd.execution.kernels.dpa4c.tables import (
     compressed_operator_arguments,
 )
@@ -33,6 +36,146 @@ if TYPE_CHECKING:
     from deepmd.execution.kernels.readout.fitting import (
         FittingArguments,
     )
+
+
+def dpa4c_graph_compress_energy_force(
+    descriptor: Any,
+    fitting: FittingArguments,
+    graph: Any,
+    atype: torch.Tensor,
+    ownership: torch.Tensor,
+    atom_bias: torch.Tensor,
+    node_capacity: int,
+    do_atomic_virial: bool,
+    spin: torch.Tensor | None = None,
+    pair_table: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Evaluate compressed DPA4C energy, force, virial and magnetic force.
+
+    Parameters
+    ----------
+    descriptor
+        Compressed DPA4C descriptor.
+    fitting
+        Validated and packed energy fitting layers.
+    graph
+        NeighborGraph with destination and source CSR topology.
+    atype
+        Flat node atom types with shape ``(N,)``.
+    ownership
+        Boolean mask selecting energy-contributing nodes with shape ``(N,)``.
+    atom_bias
+        Combined atomic energy bias with shape ``(ntypes,)``.
+    node_capacity
+        Force-scatter node capacity.
+    do_atomic_virial
+        Whether to return per-node virials.
+    spin
+        Per-node magnetic moments with shape ``(N, 3)``, or ``None``.
+    pair_table
+        Series constants of an analytical pair potential with shape
+        ``((T + 1) ** 2, 16)``, or ``None``. The backward scan adds its energy
+        to the node energies and its slope to the edge gradient.
+
+    Returns
+    -------
+    energy
+        Per-frame energy with shape ``(F, 1)``, fp64.
+    atom_energy
+        Per-node energy with shape ``(N, 1)``, fp64.
+    force
+        Per-node force with shape ``(N, 3)``, fp32.
+    virial
+        Per-frame virial with shape ``(F, 3, 3)``, fp32.
+    atom_virial
+        Per-node virial with shape ``(N, 3, 3)`` or an empty tensor.
+    force_mag
+        Per-node magnetic force with shape ``(N, 3)``, or an empty tensor.
+
+    Raises
+    ------
+    ValueError
+        If the graph lacks destination or source CSR topology.
+    """
+    from deepmd.execution.kernels.graph.force_virial import (
+        edge_force_virial,
+    )
+    from deepmd.execution.kernels.graph.frame_sum import (
+        frame_scalar_sum,
+    )
+    from deepmd.execution.kernels.readout.fitting import (
+        fitting_energy_and_gradient,
+    )
+
+    spin = None if descriptor.spin is None else descriptor.require_spin(spin)
+    atype = native_atom_types(atype)
+    operator_args = graph_arguments(descriptor, graph, atype, spin)
+    if graph.source_order is None or graph.source_row_ptr is None:
+        raise ValueError(
+            "Compressed DPA4C energy-force inference requires source CSR topology."
+        )
+    edge_vec = graph.edge_vec.to(torch.float32).contiguous()
+    node_descriptor, state = torch.ops.deepmd.dpa4c_graph_compress(
+        edge_vec,
+        *operator_args,
+    )
+
+    atom_energy, descriptor_gradient = fitting_energy_and_gradient(
+        fitting,
+        node_descriptor,
+        atype,
+        ownership,
+        atom_bias,
+    )
+    del node_descriptor
+    # The energy cotangent of the pair term is the ownership of each node;
+    # empty tensors denote a model without an analytical pair potential.
+    no_pair = edge_vec.new_empty(0)
+    seed = no_pair if pair_table is None else ownership.to(torch.float64)
+    (
+        edge_gradient,
+        spin_gradient,
+        edge_spin_gradient,
+        pair_energy,
+    ) = torch.ops.deepmd.dpa4c_graph_compress_backward(
+        descriptor_gradient,
+        state,
+        edge_vec,
+        *operator_args,
+        no_pair if pair_table is None else pair_table,
+        seed,
+    )
+    if pair_table is not None:
+        # The fitting energies are masked by ownership already, whereas the
+        # scan returns the pair energy of every node.
+        atom_energy = atom_energy + pair_energy * seed[:, None]
+    energy = frame_scalar_sum(atom_energy, graph.n_node)
+    # The on-site magnetic gradient closes in the node kernel; the neighbour
+    # part belongs to source nodes, and the force assembly already walks that
+    # grouping, so it is reduced there rather than in a pass of its own.
+    force, atom_virial, virial, source_spin = edge_force_virial(
+        edge_gradient,
+        edge_vec,
+        graph.edge_index,
+        graph.edge_mask,
+        graph.destination_order,
+        graph.destination_row_ptr,
+        graph.source_order,
+        graph.source_row_ptr,
+        graph.n_node,
+        edge_spin_gradient,
+        node_capacity,
+        do_atomic_virial,
+    )
+    force_mag = spin_gradient if spin is None else -(spin_gradient + source_spin)
+    return energy, atom_energy, force, virial, atom_virial, force_mag
 
 
 def _projection(fitting: Any) -> FittingArguments:
