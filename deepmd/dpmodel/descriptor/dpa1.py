@@ -62,6 +62,11 @@ from deepmd.dpmodel.neighbor.graph import (
     segment_softmax,
     segment_sum,
 )
+from deepmd.dpmodel.neighbor.graph.attention import (
+    block_center_chunk_size,
+    block_dense_softmax,
+    try_build_block_dense_graph,
+)
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
@@ -655,19 +660,21 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         return self.type_embedding.call()
 
     def uses_compact_edge_pairs(self) -> bool:
-        """Returns whether the graph lower traces compact edge pairs.
+        """Returns whether the graph lower uses compact dynamic attention packing.
 
-        The transformer attention lower (``attn_layer > 0``) enumerates
-        neighbor pairs via the compact ``center_edge_pairs`` realization
-        (unbacked-SymInt ``nonzero``/``repeat`` sizes, ``pairs.py``);
+        The transformer attention lower (``attn_layer > 0``) packs per-center
+        neighborhoods via
+        :func:`~deepmd.dpmodel.neighbor.graph.attention.build_block_dense_graph`
+        (unbacked-SymInt ``nonzero``/``item`` sizes in ``attention.py``);
         the factorizable lower (``attn_layer == 0``) traces with backed
         symbols only.  ``check_graph_trace_torch_version`` keys its
-        torch >= 2.6 requirement on this capability.
+        ``torch >= 2.6`` requirement on this capability.
 
         Returns
         -------
         bool
-            Whether tracing :meth:`call_graph` runs ``center_edge_pairs``.
+            Whether tracing :meth:`call_graph` packs dynamic block-dense
+            neighborhoods.
         """
         return self.se_atten.attn_layer > 0
 
@@ -1891,13 +1898,20 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             gg = radial * gate + radial
         if self.attn_layer > 0:
             gg = self._graph_attention(
-                gg, env, dst, n_total, graph.edge_mask, sw, static_nnei
+                gg,
+                env,
+                dst,
+                n_total,
+                graph.edge_mask,
+                sw,
+                static_nnei,
+                presorted=graph.destination_sorted,
             )
         gg = gg * xp.astype(graph.edge_mask[:, None], gg.dtype)
         moments = segment_sum(gg[:, :, None] * basis[:, None, :], dst, n_total)
         return self._contract_moments(moments, graph.edge_vec.dtype)
 
-    def _graph_attention(
+    def _graph_attention_pairs(
         self,
         gg: Array,
         env: Array,
@@ -1906,8 +1920,10 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         edge_mask: Array,
         sw: Array,
         static_nnei: int | None,
+        *,
+        presorted: bool = False,
     ) -> Array:
-        """Apply all layers to the same ordered pairs, including the diagonal."""
+        """Fallback pair attention when padded block storage is disproportionate."""
         xp = array_api_compat.array_namespace(gg)
         query, key, valid = center_edge_pairs(
             dst,
@@ -1916,6 +1932,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             include_self=True,
             ordered=True,
             static_nnei=static_nnei,
+            presorted=presorted,
         )
         layers = self.dpa1_attention.attention_layers
         angular = None
@@ -1935,8 +1952,6 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             q, k, v = attention._split_qkv(attention.in_proj.call(gg))
             logits = xp.sum(xp_take_rows(q, query) * xp_take_rows(k, key), axis=-1)
             if attention.smooth:
-                # Static padding keys have zero switch but still participate
-                # in the softmax denominator at the fixed negative shift.
                 logits = (logits + _ATTENTION_SHIFT) * sw_q * sw_k - _ATTENTION_SHIFT
                 weights = segment_softmax(logits, query, gg.shape[0]) * sw_q * sw_k
             else:
@@ -1947,6 +1962,112 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             output = attention.out_proj.call(segment_sum(values, query, gg.shape[0]))
             gg = layer.attn_layer_norm.call(gg + output)
         return gg
+
+    def _graph_attention(
+        self,
+        gg: Array,
+        env: Array,
+        dst: Array,
+        n_total: int,
+        edge_mask: Array,
+        sw: Array,
+        static_nnei: int | None,
+        *,
+        presorted: bool = False,
+    ) -> Array:
+        """Apply all layers to per-center block-dense edge neighborhoods."""
+        xp = array_api_compat.array_namespace(gg)
+        layers = self.dpa1_attention.attention_layers
+        if not layers:
+            return gg
+
+        block = try_build_block_dense_graph(
+            dst,
+            edge_mask,
+            n_total,
+            presorted=presorted,
+            static_nnei=static_nnei,
+        )
+        if block is None:
+            return self._graph_attention_pairs(
+                gg,
+                env,
+                dst,
+                n_total,
+                edge_mask,
+                sw,
+                static_nnei,
+                presorted=presorted,
+            )
+
+        need_sw = any(layer.attention_layer.smooth for layer in layers)
+        need_dotr = any(layer.attention_layer.dotr for layer in layers)
+        channels = gg.shape[-1] * 3 + (3 if need_dotr else 0) + (1 if need_sw else 0)
+        chunk = block_center_chunk_size(n_total, block.dmax, 1, gg, channels=channels)
+
+        def _run_chunk(
+            gg_c: Array,
+            valid_c: Array,
+            sw_c: Array | None,
+            dir_c: Array | None,
+        ) -> Array:
+            angular_c = (
+                xp.matmul(dir_c, xp.matrix_transpose(dir_c))[:, None, :, :]
+                if dir_c is not None
+                else None
+            )
+            for layer in layers:
+                attention = layer.attention_layer
+                if attention.num_heads != 1:
+                    raise NotImplementedError(
+                        "DPA1 graph attention requires a single head"
+                    )
+                q, k, v = attention._split_qkv(attention.in_proj.call(gg_c))
+                logits = xp.matmul(
+                    q[:, None, :, :],
+                    xp.matrix_transpose(k)[:, None, :, :],
+                )
+                weights = block_dense_softmax(
+                    logits,
+                    valid_c,
+                    smooth=attention.smooth,
+                    shift=_ATTENTION_SHIFT,
+                    sw_b=sw_c,
+                    allow_masked_keys_in_smooth=(static_nnei is not None),
+                )
+                if attention.dotr:
+                    assert angular_c is not None
+                    weights = weights * angular_c
+                attended = xp.matmul(weights, v[:, None, :, :])[:, 0, :, :]
+                output = attention.out_proj.call(attended)
+                gg_c = layer.attn_layer_norm.call(gg_c + output)
+            return gg_c
+
+        if not isinstance(n_total, int) or chunk >= n_total:
+            gg_b = block.gather(gg)
+            sw_b = block.gather(sw[:, 0]) if need_sw else None
+            dir_b = block.gather(_attention_direction(env)) if need_dotr else None
+            gg_b = _run_chunk(gg_b, block.valid, sw_b, dir_b)
+            return block.scatter_sum(gg_b)
+
+        gg_pad = block.pad_edge(gg)
+        sw_pad = block.pad_edge(sw[:, 0]) if need_sw else None
+        dir_pad = block.pad_edge(_attention_direction(env)) if need_dotr else None
+        val_chunks: list[Array] = []
+        idx_chunks: list[Array] = []
+        for c0 in range(0, n_total, chunk):
+            c1 = min(c0 + chunk, n_total)
+            gg_c = block.gather_padded(gg_pad, c0, c1)
+            sw_c = block.gather_padded(sw_pad, c0, c1) if sw_pad is not None else None
+            dir_c = (
+                block.gather_padded(dir_pad, c0, c1) if dir_pad is not None else None
+            )
+            out_c = _run_chunk(gg_c, block.valid[c0:c1, ...], sw_c, dir_c)
+            val_c, idx_c = block.extract_chunk_scatter(out_c, c0, c1)
+            val_chunks.append(val_c)
+            if idx_c is not None:
+                idx_chunks.append(idx_c)
+        return block.scatter_extracted(val_chunks, idx_chunks, gg, gg.shape[1:])
 
     def has_message_passing(self) -> bool:
         """Returns whether the descriptor block has message passing."""

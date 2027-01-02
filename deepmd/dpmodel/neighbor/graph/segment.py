@@ -221,6 +221,8 @@ def segment_softmax(
     slot_weight: Array | None = None,
     *,
     vacant_count: Array | None = None,
+    theta: Array | None = None,
+    free_capacity: Array | None = None,
 ) -> Array:
     """Softmax over entries sharing a segment id, numerically stable.
 
@@ -259,6 +261,14 @@ def segment_softmax(
         or ``(num_segments, *f)`` when each column represents a separate
         query. Each vacancy contributes one denominator term without
         computing soft occupancy. Mutually exclusive with ``phantom_count``.
+    theta
+        Optional precomputed per-entry slot occupancy in ``[0, 1]`` from
+        :func:`_slot_occupancy`. When supplied alongside ``phantom_count``,
+        skips recomputing ``_slot_occupancy``.
+    free_capacity
+        Optional precomputed per-segment unoccupied capacity
+        ``max(sel - sum theta, 0)``. Must accompany ``theta`` when skipping
+        the occupancy reduction.
 
     Returns
     -------
@@ -352,7 +362,7 @@ def segment_softmax(
         # zero-weight guarantee never depends on the shift implementation
         ex = ex * xp.astype(mask_b, ex.dtype)
     if phantom_count is not None:
-        if slot_weight is None:
+        if theta is None and slot_weight is None:
             raise ValueError(
                 "segment_softmax: phantom_count requires slot_weight (the "
                 "smooth per-entry envelope) -- the sel-slot occupancy that "
@@ -381,21 +391,30 @@ def segment_softmax(
         # in-design; strictly positive; C1 in logits and envelope (forces
         # carry no kink at the below-phantom surface or at water-filling
         # active-set changes); cutoff-continuous at every crossing.
-        if mask is not None:
-            m_f = xp.astype(mask, ex.dtype)
-            n_real_seg = segment_sum(m_f, segment_ids, num_segments)
-            sw_eff = xp.astype(slot_weight, ex.dtype) * m_f
+        if theta is None or free_capacity is None:
+            if mask is not None:
+                m_f = xp.astype(mask, ex.dtype)
+                n_real_seg = segment_sum(m_f, segment_ids, num_segments)
+            else:
+                n_real_seg = segment_sum(
+                    xp.ones(data.shape[:1], dtype=ex.dtype, device=dev),
+                    segment_ids,
+                    num_segments,
+                )
+            cap = n_real_seg + xp.astype(
+                xp.reshape(phantom_count, (-1,)), ex.dtype
+            )  # (S,) == sel
+        if theta is None:
+            assert slot_weight is not None
+            if mask is not None:
+                sw_eff = xp.astype(slot_weight, ex.dtype) * m_f
+            else:
+                sw_eff = xp.astype(slot_weight, ex.dtype)
+            theta = _slot_occupancy(sw_eff, segment_ids, num_segments, cap)
         else:
-            n_real_seg = segment_sum(
-                xp.ones(data.shape[:1], dtype=ex.dtype, device=dev),
-                segment_ids,
-                num_segments,
-            )
-            sw_eff = xp.astype(slot_weight, ex.dtype)
-        cap = n_real_seg + xp.astype(
-            xp.reshape(phantom_count, (-1,)), ex.dtype
-        )  # (S,) == sel
-        theta = _slot_occupancy(sw_eff, segment_ids, num_segments, cap)
+            theta = xp.astype(theta, ex.dtype)
+            if mask is not None:
+                theta = theta * xp.astype(mask, ex.dtype)
         theta_b = xp.reshape(theta, theta.shape + (1,) * (ex.ndim - 1))
         ph_e = xp.take(ph_term, segment_ids, axis=0)  # (n, *f)
         # Per-entry bracket, C1 in the logit:
@@ -449,8 +468,11 @@ def segment_softmax(
         theta_dead = xp.where(dead, xp.zeros_like(theta_b), theta_b * one_t)
         bracket = theta_dead * ex + (1.0 - theta_dead) * (ex - ph_e) * chi
         denom = segment_sum(bracket, segment_ids, num_segments)
-        occ = segment_sum(theta, segment_ids, num_segments)  # (S,)
-        free = xp.maximum(cap - occ, xp.zeros_like(cap))
+        if free_capacity is None:
+            occ = segment_sum(theta, segment_ids, num_segments)  # (S,)
+            free = xp.maximum(cap - occ, xp.zeros_like(cap))
+        else:
+            free = xp.astype(free_capacity, ex.dtype)
         denom = denom + xp.reshape(free, free.shape + (1,) * (denom.ndim - 1)) * ph_term
     else:
         denom = segment_sum(ex, segment_ids, num_segments)
