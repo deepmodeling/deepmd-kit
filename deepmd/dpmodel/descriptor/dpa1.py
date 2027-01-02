@@ -2062,7 +2062,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             dir_c = (
                 block.gather_padded(dir_pad, c0, c1) if dir_pad is not None else None
             )
-            out_c = _run_chunk(gg_c, block.valid[c0:c1], sw_c, dir_c)
+            out_c = _run_chunk(gg_c, block.valid[c0:c1, ...], sw_c, dir_c)
             val_c, idx_c = block.extract_chunk_scatter(out_c, c0, c1)
             val_chunks.append(val_c)
             if idx_c is not None:

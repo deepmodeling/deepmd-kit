@@ -93,7 +93,7 @@ class BlockDenseGraph(NamedTuple):
                     x_pad, (self.n_total, self.static_nnei, *x_pad.shape[1:])
                 )
             assert c1 is not None
-            x_slice = x_pad[c0 * self.static_nnei : c1 * self.static_nnei]
+            x_slice = x_pad[c0 * self.static_nnei : c1 * self.static_nnei, ...]
             return xp.reshape(x_slice, (c1 - c0, self.static_nnei, *x_pad.shape[1:]))
         assert self.e_idx is not None
         if c0 is None:
@@ -101,7 +101,7 @@ class BlockDenseGraph(NamedTuple):
             rows = self.valid.shape[0]
         else:
             assert c1 is not None
-            e_idx_c = self.e_idx[c0:c1]
+            e_idx_c = self.e_idx[c0:c1, ...]
             rows = c1 - c0
         gathered = xp_take_rows(x_pad, xp.reshape(e_idx_c, (-1,)))
         return xp.reshape(gathered, (rows, *self.valid.shape[1:], *x_pad.shape[1:]))
@@ -119,9 +119,9 @@ class BlockDenseGraph(NamedTuple):
         if self.static_nnei is not None:
             return xp.reshape(vals_c, (-1, *trailing)), None
         assert self.e_idx is not None
-        flat_valid = xp.reshape(self.valid[c0:c1], (-1,))
+        flat_valid = xp.reshape(self.valid[c0:c1, ...], (-1,))
         flat_vals = xp.reshape(vals_c, (-1, *trailing))[flat_valid]
-        flat_idx = xp.reshape(self.e_idx[c0:c1], (-1,))[flat_valid]
+        flat_idx = xp.reshape(self.e_idx[c0:c1, ...], (-1,))[flat_valid]
         return flat_vals, flat_idx
 
     def scatter_extracted(
@@ -327,6 +327,14 @@ def block_dense_softmax(
 ) -> Array:
     """Compute masked or smooth slot-occupancy softmax over ``(C, H, Q, K)`` blocks."""
     xp = array_api_compat.array_namespace(logits, valid)
+    if logits.shape[-1] == 0:
+        out_dtype = logits.dtype
+        if smooth:
+            assert sw_b is not None
+            out_dtype = xp.result_type(logits.dtype, sw_b.dtype)
+        return xp.zeros(
+            logits.shape, dtype=out_dtype, device=array_api_compat.device(logits)
+        )
     key_valid = valid[:, None, None, :]
     query_valid = valid[:, None, :, None]
     if not smooth:

@@ -2869,19 +2869,19 @@ class RepformerLayer(NativeOP):
             c1 = min(c0 + chunk, n_total)
             g2_c = block.gather_padded(g2_pad, c0, c1)
             if h2_b is not None:
-                h2_c = h2_b[c0:c1]
+                h2_c = h2_b[c0:c1, ...]
             else:
                 assert h2_pad is not None
                 h2_c = block.gather_padded(h2_pad, c0, c1)
             sw_c = (
-                sw_b[c0:c1]
+                sw_b[c0:c1, ...]
                 if sw_b is not None
                 else (
                     block.gather_padded(sw_pad, c0, c1) if sw_pad is not None else None
                 )
             )
             theta_c = (
-                theta_b[c0:c1]
+                theta_b[c0:c1, ...]
                 if theta_b is not None
                 else (
                     block.gather_padded(theta_pad, c0, c1)
@@ -2892,13 +2892,13 @@ class RepformerLayer(NativeOP):
             g2_c_out, h2_c_out = _run_chunk(
                 g2_c,
                 h2_c,
-                h2h2t_b[c0:c1] if h2h2t_b is not None else None,
-                block.valid[c0:c1],
+                h2h2t_b[c0:c1, ...] if h2h2t_b is not None else None,
+                block.valid[c0:c1, ...],
                 sw_c,
                 theta_c,
-                free_b[c0:c1] if free_b is not None else None,
-                block.degree[c0:c1],
-                vacant_count[c0:c1] if vacant_count is not None else None,
+                free_b[c0:c1, ...] if free_b is not None else None,
+                block.degree[c0:c1, ...],
+                vacant_count[c0:c1, ...] if vacant_count is not None else None,
             )
             if g2_c_out is not None:
                 v_c, i_c = block.extract_chunk_scatter(g2_c_out, c0, c1)

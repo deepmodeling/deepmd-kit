@@ -1429,3 +1429,301 @@ class TestBlockDenseGraphAttention:
         np.testing.assert_allclose(got_jax, float(ref.sum()), rtol=1e-6, atol=1e-6)
         grad_jax = np.asarray(jax.grad(jax_loss)(jnp.asarray(sw_np)))
         assert np.all(np.isfinite(grad_jax))
+
+    @pytest.mark.parametrize("smooth", [True, False])
+    def test_array_api_strict_chunked_block_dense(
+        self, monkeypatch, smooth: bool
+    ) -> None:
+        strict = pytest.importorskip("array_api_strict")
+
+        from deepmd.dpmodel.descriptor import dpa1 as dpa1_mod
+        from deepmd.dpmodel.descriptor import repformers as rep_mod
+        from deepmd.dpmodel.descriptor.dpa2 import (
+            RepformerArgs,
+            RepinitArgs,
+        )
+        from deepmd.dpmodel.neighbor.graph import (
+            NeighborGraph,
+        )
+        from deepmd.dpmodel.neighbor.graph import attention as attn_mod
+        from deepmd.dpmodel.neighbor.graph import (
+            build_neighbor_graph,
+            graph_from_dense_quartet,
+        )
+
+        from ...array_api_strict.descriptor.dpa1 import (
+            DescrptDPA1 as StrictDPA1,
+        )
+        from ...array_api_strict.descriptor.dpa2 import (
+            DescrptDPA2 as StrictDPA2,
+        )
+
+        # Standalone BlockDenseGraph chunked gather / scatter_extracted vs scatter_sum.
+        dst_s = strict.asarray([0, 0, 1, 1, 2, 2], dtype=strict.int64)
+        mask_s = strict.asarray([True, True, False, False, True, False])
+        x_s = strict.reshape(strict.arange(12, dtype=strict.float64), (6, 2))
+        for width in (None, 2):
+            block = attn_mod.build_block_dense_graph(
+                dst_s, mask_s, 3, presorted=True, static_nnei=width
+            )
+            full = block.gather(x_s)
+            vals, idxs = [], []
+            for c0 in range(3):
+                gc = block.gather(x_s, c0, c0 + 1)
+                assert strict.all(gc == full[c0 : c0 + 1, ...])
+                vc, ic = block.extract_chunk_scatter(gc, c0, c0 + 1)
+                vals.append(vc)
+                if ic is not None:
+                    idxs.append(ic)
+            sc_ext = block.scatter_extracted(vals, idxs, x_s, x_s.shape[1:])
+            sc_sum = block.scatter_sum(full)
+            np.testing.assert_allclose(
+                np.asarray(sc_ext), np.asarray(sc_sum), rtol=0.0, atol=0.0
+            )
+
+        rng = np.random.default_rng(31)
+        n = 6
+        coord = rng.normal(size=(1, n, 3)) * 1.4
+        atype = np.array([[0, 1, 0, 1, 0, 1]], dtype=np.int64)
+        box = (np.eye(3) * 6.0).reshape(1, 9)
+        ng_packed = build_neighbor_graph(coord, atype, box, 4.0)
+        nlist = np.array(
+            [
+                [
+                    [1, 2, -1],
+                    [0, -1, -1],
+                    [0, 3, 4],
+                    [2, 5, -1],
+                    [2, -1, -1],
+                    [3, -1, -1],
+                ]
+            ],
+            dtype=np.int64,
+        )
+        ng_static, _ = graph_from_dense_quartet(coord, atype, nlist, None)
+
+        def _to_strict(g):
+            return NeighborGraph(
+                n_node=strict.asarray(np.asarray(g.n_node)),
+                edge_index=strict.asarray(np.asarray(g.edge_index)),
+                edge_vec=strict.asarray(np.asarray(g.edge_vec)),
+                edge_mask=strict.asarray(np.asarray(g.edge_mask)),
+                destination_sorted=g.destination_sorted,
+            )
+
+        atype_s = strict.asarray(atype.reshape(-1))
+        dpa1 = StrictDPA1(
+            rcut=4.0,
+            rcut_smth=0.5,
+            sel=[12],
+            ntypes=2,
+            neuron=[4, 8],
+            axis_neuron=2,
+            tebd_dim=4,
+            attn=8,
+            attn_layer=2,
+            attn_dotr=True,
+            smooth_type_embedding=smooth,
+            precision="float64",
+            seed=5,
+        )
+        dpa2 = StrictDPA2(
+            ntypes=2,
+            repinit=RepinitArgs(
+                rcut=4.0,
+                rcut_smth=0.5,
+                nsel=12,
+                neuron=[4, 8],
+                axis_neuron=2,
+                tebd_dim=4,
+            ),
+            repformer=RepformerArgs(
+                rcut=3.0,
+                rcut_smth=0.5,
+                nsel=6,
+                nlayers=2,
+                g1_dim=8,
+                g2_dim=4,
+                axis_neuron=2,
+                update_g1_has_attn=True,
+                update_g2_has_attn=True,
+                update_h2=True,
+                attn1_hidden=4,
+                attn1_nhead=2,
+                attn2_hidden=4,
+                attn2_nhead=2,
+                attn2_has_gate=True,
+            ),
+            smooth=smooth,
+            precision="float64",
+            seed=6,
+        )
+
+        orig_dpa1_softmax = dpa1_mod.block_dense_softmax
+        orig_rep_softmax = rep_mod.block_dense_softmax
+
+        def _spy_softmax(orig_fn, batches):
+            def wrapper(logits, *args, **kwargs):
+                batches.append(int(logits.shape[0]))
+                return orig_fn(logits, *args, **kwargs)
+
+            return wrapper
+
+        for ng_raw, sn in ((ng_packed, None), (ng_static, 3)):
+            ng_s = _to_strict(ng_raw)
+            out1_ref = dpa1.call_graph(ng_s, atype_s, static_nnei=sn)
+            out2_ref = dpa2.call_graph(ng_s, atype_s, static_nnei=sn)
+
+            dpa1_batches: list[int] = []
+            rep_batches: list[int] = []
+            with monkeypatch.context() as mp:
+                mp.setattr(attn_mod, "_MAX_BLOCK_ELEMENTS", 1)
+                mp.setattr(
+                    dpa1_mod,
+                    "block_dense_softmax",
+                    _spy_softmax(orig_dpa1_softmax, dpa1_batches),
+                )
+                mp.setattr(
+                    rep_mod,
+                    "block_dense_softmax",
+                    _spy_softmax(orig_rep_softmax, rep_batches),
+                )
+                out1_chk = dpa1.call_graph(ng_s, atype_s, static_nnei=sn)
+                out2_chk = dpa2.call_graph(ng_s, atype_s, static_nnei=sn)
+
+            assert len(dpa1_batches) == n * 2
+            assert all(b == 1 for b in dpa1_batches)
+            assert len(rep_batches) == n
+            assert all(b == 1 for b in rep_batches)
+            np.testing.assert_allclose(
+                np.asarray(out1_chk.invariant),
+                np.asarray(out1_ref.invariant),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                np.asarray(out1_chk.rot_mat),
+                np.asarray(out1_ref.rot_mat),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                np.asarray(out2_chk.invariant),
+                np.asarray(out2_ref.invariant),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                np.asarray(out2_chk.rot_mat),
+                np.asarray(out2_ref.rot_mat),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
+    @pytest.mark.parametrize("smooth", [True, False])
+    def test_empty_static_nnei_zero_neighbors(self, monkeypatch, smooth: bool) -> None:
+        from deepmd.dpmodel.descriptor import dpa1 as dpa1_mod
+        from deepmd.dpmodel.descriptor import repformers as rep_mod
+        from deepmd.dpmodel.descriptor.dpa1 import (
+            DescrptDPA1,
+        )
+        from deepmd.dpmodel.descriptor.dpa2 import (
+            DescrptDPA2,
+            RepformerArgs,
+            RepinitArgs,
+        )
+        from deepmd.dpmodel.neighbor.graph import (
+            graph_from_dense_quartet,
+        )
+        from deepmd.dpmodel.neighbor.graph.attention import (
+            block_dense_softmax,
+        )
+
+        # Direct block_dense_softmax on zero-width key axis across all modes.
+        logits = np.zeros((3, 2, 0, 0), dtype=np.float64)
+        valid = np.zeros((3, 0), dtype=bool)
+        sw_b = np.zeros((3, 0), dtype=np.float64)
+        deg = np.zeros((3,), dtype=np.int64)
+        for kw in (
+            {"smooth": False},
+            {"smooth": True, "sw_b": sw_b, "allow_masked_keys_in_smooth": True},
+            {"smooth": True, "sw_b": sw_b, "vacant_count": np.full((3,), 4)},
+            {
+                "smooth": True,
+                "sw_b": sw_b,
+                "theta_b": np.zeros((3, 0), dtype=np.float64),
+                "free_b": np.full((3,), 4.0, dtype=np.float64),
+                "degree": deg,
+                "sel": 4,
+            },
+            {"smooth": True, "sw_b": sw_b},
+        ):
+            w = block_dense_softmax(logits, valid, shift=20.0, **kw)
+            assert w.shape == (3, 2, 0, 0)
+            assert w.dtype == np.float64
+
+        coord = np.zeros((1, 3, 3), dtype=np.float64)
+        atype = np.array([[0, 1, 0]], dtype=np.int64)
+        nlist = np.zeros((1, 3, 0), dtype=np.int64)
+        ng, at = graph_from_dense_quartet(coord, atype, nlist, None)
+
+        dpa1 = DescrptDPA1(
+            rcut=4.0,
+            rcut_smth=0.5,
+            sel=[12],
+            ntypes=2,
+            neuron=[4, 8],
+            axis_neuron=2,
+            tebd_dim=4,
+            attn=8,
+            attn_layer=2,
+            attn_dotr=True,
+            smooth_type_embedding=smooth,
+            precision="float64",
+            seed=5,
+        )
+        dpa2 = DescrptDPA2(
+            ntypes=2,
+            repinit=RepinitArgs(
+                rcut=4.0,
+                rcut_smth=0.5,
+                nsel=12,
+                neuron=[4, 8],
+                axis_neuron=2,
+                tebd_dim=4,
+            ),
+            repformer=RepformerArgs(
+                rcut=3.0,
+                rcut_smth=0.5,
+                nsel=6,
+                nlayers=2,
+                g1_dim=8,
+                g2_dim=4,
+                axis_neuron=2,
+                update_g1_has_attn=True,
+                update_g2_has_attn=True,
+                update_h2=True,
+                attn1_hidden=4,
+                attn1_nhead=2,
+                attn2_hidden=4,
+                attn2_nhead=2,
+                attn2_has_gate=True,
+            ),
+            smooth=smooth,
+            precision="float64",
+            seed=6,
+        )
+
+        out1 = dpa1.call_graph(ng, at, static_nnei=0)
+        out2 = dpa2.call_graph(ng, at, static_nnei=0)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(dpa1_mod, "try_build_block_dense_graph", lambda *a, **kw: None)
+            mp.setattr(rep_mod, "try_build_block_dense_graph", lambda *a, **kw: None)
+            ref1 = dpa1.call_graph(ng, at, static_nnei=0)
+            ref2 = dpa2.call_graph(ng, at, static_nnei=0)
+
+        np.testing.assert_allclose(out1.invariant, ref1.invariant, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(out1.rot_mat, ref1.rot_mat, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(out2.invariant, ref2.invariant, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(out2.rot_mat, ref2.rot_mat, rtol=0.0, atol=0.0)
