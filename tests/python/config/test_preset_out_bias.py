@@ -18,10 +18,10 @@ from deepmd.dpmodel.definition.records import (
 from deepmd.dpmodel.elements.output_bias import (
     REFERENCE_CHARGE_SPIN_KEY,
     REFERENCE_SPIN_KEY,
-    bundled_preset_out_bias_tables,
     check_preset_out_bias,
 )
 from deepmd.files.model_tables import (
+    bundled_preset_out_bias_tables,
     load_preset_out_bias_table,
 )
 

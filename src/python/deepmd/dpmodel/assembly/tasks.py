@@ -418,11 +418,7 @@ def _require_contact_records(
 
 
 class TaskModels(SharedState):
-    """Registered model branches and their persistent checkpoint metadata.
-
-    The scheduler and optimizer state determine the learning rate.
-    The checkpoint field ``train_infos.lr`` may be stale.
-    """
+    """Registered model branches, effective definitions and sharing relations."""
 
     def __init__(
         self,
@@ -433,7 +429,6 @@ class TaskModels(SharedState):
         self.register_load_state_dict_pre_hook(_require_contact_records)
         self._shared: dict[str, tuple[SharedGroup, str]] | None = {}
         self.model_params = model_params if model_params is not None else {}
-        self.train_infos: dict[str, Any] = {"lr": 0, "step": 0}
         self.multi_task = isinstance(model, dict)
         self.model = torch.nn.ModuleDict(
             model if self.multi_task else {DEFAULT_TASK_KEY: model}
@@ -554,7 +549,6 @@ class TaskModels(SharedState):
 
     def set_extra_state(self, state: dict) -> None:
         self.model_params = state.get("model_params", {})
-        self.train_infos = state.get("train_infos", {"lr": 0, "step": 0})
 
     def _checkpoint_params(self) -> dict[str, Any]:
         """Include effective component settings in each task definition."""
@@ -631,7 +625,6 @@ class TaskModels(SharedState):
         state = {
             "model_version": MODEL_VERSION,
             "model_params": self._checkpoint_params(),
-            "train_infos": self.train_infos,
         }
         # A switched model's parent owns the bias. The learned term alone
         # determines whether the isolated reference is subtracted.
@@ -645,12 +638,8 @@ class TaskModels(SharedState):
         if references:
             state["srtab_vacuum_ref"] = references
         if self.multi_task and self._shared is not None:
-            from deepmd.checkpoint.tasks import (
-                encode_group,
-            )
-
             state["shared_links"] = {
-                name: encode_group(group, component)
+                name: group.record(component)
                 for name, (group, component) in self._shared.items()
             }
         if aliases := self.tensor_references():

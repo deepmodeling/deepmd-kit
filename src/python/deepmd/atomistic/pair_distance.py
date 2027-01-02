@@ -10,10 +10,6 @@ from __future__ import (
 )
 
 import math
-from typing import (
-    TYPE_CHECKING,
-    Any,
-)
 
 import numpy as np
 
@@ -22,11 +18,6 @@ from deepmd.atomistic.cell import (
     normalize_coord,
     reduce_cells,
 )
-
-if TYPE_CHECKING:
-    from deepmd.data.reading.fields import (
-        DataRequirementItem,
-    )
 
 #: Pairs a row block of the single-frame scan holds at once.
 _MIN_PAIR_DIST_BLOCK_PAIRS = 262_144
@@ -514,70 +505,3 @@ def _min_pair_margin_block(
         active = active[~settled]
         shift += 1
     return np.sqrt(minima) / threshold
-
-
-def assign_pair_margin(
-    batch: dict[str, Any],
-    requirement: DataRequirementItem,
-    *,
-    coord: np.ndarray | None,
-    types: np.ndarray | None,
-    boxes: np.ndarray | None,
-    n_node: np.ndarray | None = None,
-) -> None:
-    """Derive the per-frame filter margin from a reader's selected geometry."""
-    if not isinstance(coord, np.ndarray) or not isinstance(types, np.ndarray):
-        batch.pop("pair_margin", None)
-        batch["find_pair_margin"] = np.float32(0)
-        return
-    margins = compute_min_pair_margin_batch(
-        coord,
-        boxes,
-        types,
-        float(requirement.default),
-        n_node=n_node,
-        screened=True,
-    )
-    batch["pair_margin"] = margins.reshape(-1, 1).astype(
-        requirement.resolved_dtype, copy=False
-    )
-    batch["find_pair_margin"] = np.float32(1)
-
-
-def pair_margin_frame_mask(
-    batch: dict[str, Any],
-    enabled: bool,
-) -> np.ndarray | None:
-    """Mark the frames of a batch whose atom pairs all clear their window.
-
-    The margin already includes the distance threshold. A pair exactly
-    at its threshold is admissible.
-
-    Parameters
-    ----------
-    batch : dict[str, Any]
-        Normalized NumPy batch carrying the derived `pair_margin` field,
-        which holds each frame's margin against the filter distance.
-    enabled : bool
-        Whether the pair-clearance filter is configured for this data.
-
-    Returns
-    -------
-    np.ndarray or None
-        Boolean mask with shape (nframes,), or None when the filter is
-        disabled.
-
-    Raises
-    ------
-    RuntimeError
-        If the batch carries a placeholder instead of a derived margin,
-        which would otherwise accept every frame silently.
-    """
-    if not enabled:
-        return None
-    if not batch.get("find_pair_margin", False):
-        raise RuntimeError(
-            "The pair-clearance filter is enabled, but the data source did not "
-            "derive the pair margin of the batch."
-        )
-    return batch["pair_margin"].reshape(-1) >= 1.0

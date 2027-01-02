@@ -347,10 +347,11 @@ class _ValidationModel:
         model_ema: ModelEMA | None,
         included_types: set[int] | None,
         auto_batch_size: AutoBatchSize,
+        dtype: torch.dtype,
     ) -> None:
         self.task = task
         self.device = default_device()
-        self.dtype = get_xp_precision(torch, "default")
+        self.dtype = dtype
         self.model = task.model
         self._evaluators = {}
         if model_ema is not None:
@@ -528,13 +529,15 @@ def build_full_validators(
         symm_virial=task.loss.symm_virial,
     )
     save_best = bool(validating_params.get("save_best", True))
+    dtype = get_xp_precision(torch, "default")
     ranking_id = validation_ranking_id(
         report,
         sources,
         snapshot=task.validation_snapshot if save_best else None,
         energy_coefficients=task.loss.enable_atom_ener_coeff,
         included_types=included_types,
-        amp_infer=validating_params.get("amp_infer", False),
+        interface_dtype=str(dtype),
+        amp_infer=task.validation_policy.amp_infer,
         matmul_precision=wrapper.matmul_precision.eval_precision,
     )
     validation_freq = int(validating_params.get("validation_freq", 5000))
@@ -549,6 +552,7 @@ def build_full_validators(
             model_ema if averaged and rank == 0 else None,
             included_types,
             batches.auto_batch_size,
+            dtype,
         )
         return FullValidator(
             batches=batches,

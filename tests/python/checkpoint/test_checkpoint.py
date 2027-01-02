@@ -25,7 +25,6 @@ from deepmd.checkpoint import (
 from deepmd.checkpoint.tasks import (
     TaskDirectory,
     decode_group,
-    encode_group,
 )
 from deepmd.dpmodel import (
     build,
@@ -427,6 +426,10 @@ def test_pt_expt_shared_tasks(tmp_path: Path) -> None:
     )
     state = models.state_dict()
     extra = state["_extra_state"]
+    assert "train_infos" not in extra
+    extra["train_infos"] = {"step": 7, "lr": 0.001}
+    models.load_state_dict(state)
+    assert "train_infos" not in models.state_dict()["_extra_state"]
     extra.pop("model_version")
     references = extra.pop("references")
     # v3 saves the request even when no preset activates the subtraction.
@@ -682,7 +685,7 @@ def test_shared_reference_checkpoint_roundtrip() -> None:
         SharedReference("task", "descriptor", 1, 1),
         SharedReference("owner", "descriptor"),
     )
-    assert encode_group(group, "DescrptDPA1") == {
+    assert group.record("DescrptDPA1") == {
         "type": "DescrptDPA1",
         "links": [{**link, "shared_level": 1}, owner],
     }

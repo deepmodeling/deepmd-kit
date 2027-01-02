@@ -398,8 +398,8 @@ def test_property_resume_with_omitted_distinguish_types(
         optimizer.zero_grad(set_to_none=True)
         (forward_graph(model, coord, atype)["property"] - 1.0).square().sum().backward()
         optimizer.step()
-    source.train_infos = copy.deepcopy(saved_train_infos)
     stored_state = source.state_dict()
+    stored_state["_extra_state"]["train_infos"] = copy.deepcopy(saved_train_infos)
     stored_state["_extra_state"]["model_params"]["fitting_net"].pop("distinguish_types")
     stored_path = tmp_path / "without_distinguish_types.pt"
     torch.save(
@@ -419,7 +419,9 @@ def test_property_resume_with_omitted_distinguish_types(
             TrainingSource.load(restart_model=str(stored_path))
         with closing(Trainer(*resolve_training(config, record))) as writer:
             stored_path = tmp_path / "full.pt"
-            writer.wrapper.train_infos = copy.deepcopy(saved_train_infos)
+            writer.wrapper.train_infos = {
+                k: v for k, v in saved_train_infos.items() if k != "step"
+            }
             writer.clock.updates_applied = saved_train_infos["step"]
             writer.checkpoints.write_restart_checkpoint(
                 stored_path,
@@ -447,12 +449,16 @@ def test_property_resume_with_omitted_distinguish_types(
         assert branch["fitting_net"]["distinguish_types"] is False
     trainer = Trainer(*resolve_training(config, record))
     expected_train_infos = (
-        saved_train_infos if resume_kind == "restart_model" else {"lr": 0, "step": 0}
+        saved_train_infos if resume_kind == "restart_model" else {"step": 0}
     )
+    assert trainer.start_step == record.progress.batches_consumed
     assert trainer.start_step == expected_train_infos["step"]
     moments = optimizer.state_dict()["state"] if resume_kind == "restart_model" else {}
     torch.testing.assert_close(trainer.optimizer.state_dict()["state"], moments)
-    assert trainer.wrapper.train_infos == expected_train_infos
+    assert trainer.wrapper.train_infos == {
+        k: v for k, v in expected_train_infos.items() if k != "step"
+    }
+    assert "train_infos" not in trainer.wrapper.state_dict()["_extra_state"]
     trained = trainer.tasks["Default"].model
     assert trained.atomic_model.fitting_net.get_distinguish_types() is True
     assert trainer.wrapper.model_params["fitting_net"]["distinguish_types"] is True

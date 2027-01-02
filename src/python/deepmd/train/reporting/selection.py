@@ -81,6 +81,7 @@ def validation_ranking_id(
     snapshot: str | None = None,
     energy_coefficients: bool = False,
     included_types: set[int] | None = None,
+    interface_dtype: str | None = None,
     amp_infer: bool = False,
     matmul_precision: str = "highest",
 ) -> str:
@@ -96,6 +97,7 @@ def validation_ranking_id(
         "quantity": report.metric_key,
         "unit": (report.selected.unit, report.selected.scale),
         "symm_virial": report.symm_virial,
+        "interface_dtype": interface_dtype,
         "amp_infer": amp_infer,
         "matmul_precision": matmul_precision,
         "energy_coefficients": energy_coefficients,

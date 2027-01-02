@@ -39,12 +39,18 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
     old.write_bytes(b"original")
 
     def resume(
-        source: str = "water", *, save_best: bool = True, criterion: str = metric
+        source: str = "water",
+        *,
+        save_best: bool = True,
+        criterion: str = metric,
+        interface_dtype: str = "torch.float64",
     ) -> FullValidator:
         report = validation_report(ENERGY_FULL_VALIDATION_PROFILE, f"{criterion}:mae")
         validator = FullValidator(
             report=report,
-            ranking_id=validation_ranking_id(report, (source,)),
+            ranking_id=validation_ranking_id(
+                report, (source,), interface_dtype=interface_dtype
+            ),
             batches=(scores,),
             compare=lambda batch: batch,
             start_step=0,
@@ -81,6 +87,7 @@ def test_resume_per_atom_ranking(tmp_path: Path, metric: str) -> None:
     assert record.metric == pytest.approx(expected)
     first = Path(result.saved_best_path)
     assert not resume("nio").topk_records
+    assert not resume(interface_dtype="torch.float32").topk_records
     assert resume().topk_records == [record]
     first.write_bytes(b"water")
     assert not resume().topk_records

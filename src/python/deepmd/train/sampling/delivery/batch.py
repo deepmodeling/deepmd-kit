@@ -19,10 +19,6 @@ from deepmd.atomistic.charge_state import (
     check_charge_state_cast,
     validate_charge_states,
 )
-from deepmd.atomistic.pair_distance import (
-    assign_pair_margin,
-    pair_margin_frame_mask,
-)
 from deepmd.data.reading.batch import (
     DataBatch,
     FrameSelection,
@@ -33,7 +29,9 @@ from deepmd.data.reading.columns import (
 )
 from deepmd.data.reading.fields import (
     DataRequirementItem,
+    assign_pair_margin,
     batch_find_flag,
+    pair_margin_frame_mask,
 )
 from deepmd.dpmodel.definition.precision import (
     get_xp_precision,

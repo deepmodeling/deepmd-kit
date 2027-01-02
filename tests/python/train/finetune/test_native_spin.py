@@ -840,8 +840,8 @@ def _prepare_spin_transfer(
         {"magnetic": source} if multitask else source,
         model_params={"model_dict": {"magnetic": params}} if multitask else params,
     )
-    wrapper.train_infos["step"] = 100
     checkpoint = {"model": wrapper.state_dict()}
+    checkpoint["model"]["_extra_state"]["train_infos"] = {"lr": 0, "step": 100}
     if steps:
         checkpoint.update(optimizer={"source_only": True}, ema={"source_only": True})
     torch.save(checkpoint, "pretrained.pt")

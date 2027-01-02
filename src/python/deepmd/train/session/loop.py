@@ -446,6 +446,7 @@ class Trainer:
                 self.tasks,
                 model_params=self._config["model"],
                 matmul_precision=self.matmul_precision,
+                train_infos=progress.train_infos,
             )
             observed = bind_task_layout(
                 self.wrapper,
@@ -455,7 +456,7 @@ class Trainer:
                 bindings.shared_links,
                 inherit_model=bindings.inherit_model,
             )
-            self.start_step = self.wrapper.train_infos["step"]
+            self.start_step = progress.batches_consumed
 
             data_progress, model_rng = self._prepare_data_progress(
                 progress.data_progress,

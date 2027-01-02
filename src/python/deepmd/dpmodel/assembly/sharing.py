@@ -115,6 +115,20 @@ class SharedGroup:
         if len(self.links) < 2 or len({ref.field for ref in self.links}) != 1:
             raise ValueError("A shared group requires multiple uses of one component.")
 
+    def record(self, component_type: str) -> dict[str, Any]:
+        """Represent each use in PyTorch module state, preserving hybrid slots."""
+        return {
+            "type": component_type,
+            "links": [
+                {
+                    "model_key": ref.task,
+                    "shared_type": ref.shared_type,
+                    "shared_level": ref.level,
+                }
+                for ref in self.links
+            ],
+        }
+
 
 def shared_references(
     branches: dict[str, Any],

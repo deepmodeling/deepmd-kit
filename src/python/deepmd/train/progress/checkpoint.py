@@ -12,9 +12,6 @@ import logging
 import math
 import os
 import shutil
-from copy import (
-    deepcopy,
-)
 from dataclasses import (
     dataclass,
     field,
@@ -103,6 +100,9 @@ if TYPE_CHECKING:
     )
     from deepmd.train.session.ema import (
         ModelEMA,
+    )
+    from deepmd.train.session.objective import (
+        TrainingObjective,
     )
     from deepmd.train.session.tasks import (
         TrainingTask,
@@ -224,6 +224,8 @@ def _validate_optimizer_clocks(
 class TrainingProgress:
     """Training state recorded alongside the weights of a restart checkpoint."""
 
+    batches_consumed: int = 0
+    train_infos: dict[str, Any] | None = None
     optimizer: dict[str, Any] | None = None
     optimizer_parameters: list[tuple[list[str], bool]] | None = None
     scheduler_step: int = 0
@@ -331,6 +333,8 @@ class TrainingProgress:
         ) or not math.isclose(sum(probabilities), 1.0, rel_tol=1e-12):
             raise ValueError(f"Invalid task probabilities in '{path}'.")
         return cls(
+            batches_consumed=step,
+            train_infos={k: v for k, v in train_infos.items() if k != "step"},
             optimizer=optimizer,
             plan=plan,
             recent=recent,
@@ -613,9 +617,6 @@ class TrainingSource:
                         f"or type mappings at {name!r}. Use --init-model to "
                         "initialize a task with different settings."
                     )
-            extra["train_infos"] = deepcopy(
-                self.model_state["_extra_state"]["train_infos"]
-            )
         else:
             # Initialization keeps the target's type tables and may add
             # complete expert banks without inheriting their values.
@@ -799,7 +800,7 @@ class CheckpointWriter:
     names and aliases describe the complete model before distribution.
     """
 
-    wrapper: TaskModels
+    wrapper: TrainingObjective
     optimizer: torch.optim.Optimizer
     parameters: list[tuple[list[str], bool]]
     shard_optimizer: bool
@@ -836,8 +837,8 @@ class CheckpointWriter:
         step: int,
         model: dict[str, Any],
         *,
+        train_infos: dict[str, Any],
         progress: dict[str, Any] | None = None,
-        validation_state: dict[str, Any] | None = None,
     ) -> None:
         from deepmd.train.session.ema import (
             EMA_MODEL_STATE_KEY,
@@ -850,11 +851,7 @@ class CheckpointWriter:
             else {}
         )
         check_finite_updates(model, self.parameters, progress.get("optimizer"), shadows)
-        model["_extra_state"]["train_infos"] = {
-            **self.wrapper.train_infos,
-            **(validation_state or {}),
-            "step": step,
-        }
+        model["_extra_state"]["train_infos"] = {**train_infos, "step": step}
         if progress:
             progress["progress_digests"] = _progress_digests(
                 progress, model["_extra_state"]["train_infos"]
@@ -918,13 +915,17 @@ class CheckpointWriter:
                 ema_path,
                 step=step,
                 snapshot=progress[EMA_CHECKPOINT_KEY],
-                validation_state=ema_validation,
+                validation_state=progress[EMA_CHECKPOINT_KEY]["validation_state"],
             )
             if periodic:
                 recent[1][step] = self.stores[1].staged_revision(ema_path)
         progress["recent"] = recent
         self._write(
-            path, step, model, progress=progress, validation_state=validation_state
+            path,
+            step,
+            model,
+            train_infos=self.wrapper.train_infos | (validation_state or {}),
+            progress=progress,
         )
 
     def write_ema_weights(
@@ -932,13 +933,13 @@ class CheckpointWriter:
         path: Path,
         *,
         step: int,
+        validation_state: dict[str, Any],
         snapshot: dict[str, Any] | None = None,
-        validation_state: dict[str, Any] | None = None,
     ) -> None:
         """Write replicated EMA weights without mutating the live model."""
         assert self.ema is not None
         model = self.ema.averaged_state(self.wrapper, snapshot)
-        self._write(path, step, model, validation_state=validation_state)
+        self._write(path, step, model, train_infos=validation_state)
 
     def publish(
         self,

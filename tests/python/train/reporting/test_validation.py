@@ -553,7 +553,7 @@ def test_ema_full_validation_selects_its_own_best(
     """Live and averaged weights have independent rankings and validation logs."""
     monkeypatch.setenv("DP_TF32_INFER", "invalid")
     monkeypatch.setenv("DP_AMP_INFER", "invalid")
-    water["training"].update(numb_steps=2, save_freq=100, enable_ema=True)
+    water["training"].update(numb_steps=3, save_freq=2, enable_ema=True)
     water["loss"]["symm_virial"] = True
     water["validating"] = {
         "full_validation": True,
@@ -575,12 +575,12 @@ def test_ema_full_validation_selects_its_own_best(
             return {"mae_e_per_atom": MetricTotal(next(self.metrics), 1.0)}
 
     trainer.full_validator.batches = trainer.ema_full_validator.batches = (None,)
-    trainer.full_validator.compare = Scores(1.0, 3.0)
-    trainer.ema_full_validator.compare = Scores(2.0, 0.5)
+    trainer.full_validator.compare = Scores(1.0, 3.0, 4.0)
+    trainer.ema_full_validator.compare = Scores(2.0, 0.5, 4.0)
     trainer.run()
 
     for path in (Path("val.log"), Path("val_ema.log")):
-        assert len(np.loadtxt(path, ndmin=2)) == 2
+        assert len(np.loadtxt(path, ndmin=2)) == 3
     records = "full_validation_topk_records"
     (live_record,) = trainer.wrapper.train_infos[records]
     (ema_record,) = trainer.checkpoints.ema_validation_state[records]
@@ -595,7 +595,7 @@ def test_ema_full_validation_selects_its_own_best(
     (first_ema,) = progress["ema"]["validation_state"][records]
     assert (first_ema["metric"], first_ema["step"]) == (2.0, 1)
     best_ema = read(ema_path, include_progress=True)
-    periodic_ema = read("model_ema.ckpt.pt", include_progress=True)
+    periodic_ema = read("model_ema.ckpt-2.pt", include_progress=True)
     for saved_ema in (best_ema, periodic_ema):
         assert saved_ema.progress == {}
         info = saved_ema.state["_extra_state"]["train_infos"]
@@ -607,7 +607,15 @@ def test_ema_full_validation_selects_its_own_best(
                 best_ema.state[key], value, rtol=0, atol=0, msg=key
             )
 
-    regular = TrainingSource.load(restart_model="model.ckpt-2.pt")
+    # Neither candidate enters the ranking at the final save.
+    final = read("model.ckpt.pt", include_progress=True)
+    final_ema = read("model_ema.ckpt.pt", include_progress=True)
+    ranking = final.progress["ema"]["validation_state"]
+    assert ranking[records] == [ema_record]
+    assert final_ema.progress == {}
+    assert final_ema.state["_extra_state"]["train_infos"] == {**ranking, "step": 3}
+
+    regular = TrainingSource.load(restart_model="model.ckpt-3.pt")
     replay = copy.deepcopy(config)
     replay["training"]["disp_freq"] = 7
     restored = Trainer(*resolve_training(replay, regular))
@@ -629,7 +637,7 @@ def test_ema_full_validation_selects_its_own_best(
     changed = copy.deepcopy(config)
     changed["loss"]["symm_virial"] = False
     alternate = Trainer(
-        *resolve_training(changed, TrainingSource.load(restart_model="model.ckpt-2.pt"))
+        *resolve_training(changed, TrainingSource.load(restart_model="model.ckpt-3.pt"))
     )
     try:
         assert not alternate.full_validator.topk_records
@@ -650,7 +658,7 @@ def test_ema_full_validation_selects_its_own_best(
     assert resumed.checkpoints.ema_validation_state[records] == []
     for validator in (resumed.full_validator, resumed.ema_full_validator):
         validator.batches = (None,)
-        validator.compare = Scores(3.0)
+        validator.compare = Scores(3.0, 4.0)
     resumed.run()
     assert ema_path.read_bytes() == saved_ema
     (replacement,) = resumed.checkpoints.ema_validation_state[records]

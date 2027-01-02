@@ -21,9 +21,6 @@ from deepmd.dpmodel.definition.names import (
     DESCRIPTOR_TYPE_ALIASES,
     DPA4_ENERGY_FITTINGS,
 )
-from deepmd.dpmodel.elements.output_bias import (
-    bundled_preset_out_bias_tables,
-)
 from deepmd.dpmodel.options.descriptor.choices import (
     descriptor_fields,
     descrpt_variant_type_args,
@@ -56,6 +53,9 @@ from deepmd.dpmodel.options.model.short_range import (
 )
 from deepmd.dpmodel.options.model.spin import (
     DEFAULT_SPIN_SCHEME,
+)
+from deepmd.files.model_tables import (
+    bundled_preset_out_bias_tables,
 )
 
 

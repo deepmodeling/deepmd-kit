@@ -32,9 +32,6 @@ from typing import (
 import lmdb
 import numpy as np
 
-from deepmd.atomistic.pair_distance import (
-    assign_pair_margin,
-)
 from deepmd.data.lmdb.fields import (
     _STRUCTURAL_KEYS,
     LmdbDecodeConfig,
@@ -66,6 +63,7 @@ from deepmd.data.reading.batch import (
 )
 from deepmd.data.reading.fields import (
     DataRequirementItem,
+    assign_pair_margin,
     availability_requirement_keys,
     batch_find_flag,
     frame_type_counts,

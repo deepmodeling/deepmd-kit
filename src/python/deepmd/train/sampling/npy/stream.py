@@ -23,10 +23,6 @@ from typing import (
 
 import numpy as np
 
-from deepmd.atomistic.pair_distance import (
-    assign_pair_margin,
-    pair_margin_frame_mask,
-)
 from deepmd.config.sources import (
     BatchRule,
     is_batch_count,
@@ -47,10 +43,12 @@ from deepmd.data.reading.dataset import (
 )
 from deepmd.data.reading.fields import (
     DataRequirementItem,
+    assign_pair_margin,
     availability_requirement_keys,
     batch_find_flag,
     check_type_map_consistency,
     frame_type_counts,
+    pair_margin_frame_mask,
 )
 from deepmd.data.reading.geometry import (
     GeometryWindow,

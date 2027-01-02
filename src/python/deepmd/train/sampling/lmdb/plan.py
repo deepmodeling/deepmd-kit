@@ -29,9 +29,6 @@ import lmdb
 import msgpack
 import numpy as np
 
-from deepmd.atomistic.pair_distance import (
-    pair_margin_frame_mask,
-)
 from deepmd.config.sources import (
     BatchRule,
 )
@@ -66,6 +63,7 @@ from deepmd.data.lmdb.storage import (
 from deepmd.data.reading.fields import (
     DataRequirementItem,
     availability_requirement_keys,
+    pair_margin_frame_mask,
 )
 from deepmd.data.reading.geometry import (
     GeometryWindow,

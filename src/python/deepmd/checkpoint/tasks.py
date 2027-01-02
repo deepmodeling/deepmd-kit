@@ -139,21 +139,6 @@ def decode_group(record: Mapping[str, Any]) -> SharedGroup:
     return SharedGroup(tuple(_decode_reference(link) for link in record["links"]))
 
 
-def encode_group(group: SharedGroup, component_type: str) -> dict[str, Any]:
-    """Record each use, including distinct positions within one hybrid."""
-    return {
-        "type": component_type,
-        "links": [
-            {
-                "model_key": ref.task,
-                "shared_type": ref.shared_type,
-                "shared_level": ref.level,
-            }
-            for ref in group.links
-        ],
-    }
-
-
 def shared_links(state: Mapping[str, Any]) -> dict[str, SharedGroup] | None:
     """Decode explicit references, distinguishing absent records from no sharing."""
     records = state.get("_extra_state", {}).get("shared_links")

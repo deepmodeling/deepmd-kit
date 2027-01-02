@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from copy import (
+    deepcopy,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -238,6 +241,7 @@ class TrainingObjective(TaskModels):
         tasks: dict[str, TrainingTask],
         model_params: dict[str, Any] | None = None,
         matmul_precision: MatmulPrecisionPolicy | None = None,
+        train_infos: dict[str, Any] | None = None,
     ) -> None:
         models = {key: task.model for key, task in tasks.items()}
         # A single unnamed model uses unprefixed EMA keys and omits the
@@ -247,6 +251,7 @@ class TrainingObjective(TaskModels):
         ]
         super().__init__(models if named else models[DEFAULT_TASK_KEY], model_params)
         self.tasks = tasks
+        self.train_infos = deepcopy(train_infos) if train_infos is not None else {}
         self.matmul_precision = matmul_precision or MatmulPrecisionPolicy(
             enable_tf32=False, device=default_device(), eval_precision="highest"
         )

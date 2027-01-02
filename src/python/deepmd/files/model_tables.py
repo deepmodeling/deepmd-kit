@@ -11,10 +11,23 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.elements.output_bias import (
-    BUNDLED_TABLES_FILE,
-    bundled_preset_out_bias_tables,
+BUNDLED_TABLES_FILE = (
+    Path(__file__).parents[1] / "dpmodel/elements/preset_out_bias_tables.json"
 )
+
+
+def bundled_preset_out_bias_tables() -> dict[str, dict[str, Any]]:
+    """Load the bundled isolated-atom reference energies in eV.
+
+    Returns
+    -------
+    dict[str, dict[str, Any]]
+        Tables keyed by name. Each table maps element symbols to energies
+        or records with a value and reference state.
+    """
+    with BUNDLED_TABLES_FILE.open(encoding="utf-8") as stream:
+        database = json.load(stream)
+    return {name: entry["values"] for name, entry in database.items()}
 
 
 def load_preset_out_bias_table(
